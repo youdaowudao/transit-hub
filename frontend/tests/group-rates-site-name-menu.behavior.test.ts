@@ -79,8 +79,8 @@ beforeEach(() => {
         return json({});
     }));
 });
-const P1 = '点击选择：去分组健康查看对接的主站分组，或在新标签页打开上游网站；只跳转，不会修改主站'
-const P5 = '点站点名称可以跳到分组健康查看对接的主站分组，或在新标签页打开上游网站；只跳转，不会修改主站。'
+const P1 = '点击去分组健康查看对应主站分组。进入后自动刷新可能登记已确认的 New API 上游分组名称；只用于公开倍率显示，不修改实际成本倍率、账号名称、备注或调度。打开上游网站只跳转，不会修改主站。'
+const P5 = P1
 const trigger = (w: VueWrapper, index = 0) => w.findAll('[data-site-name-trigger]')[index]!
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')!
 const item = (label: string) => Array.from(menu().querySelectorAll<HTMLElement>('[role="menuitem"]')).find(e => e.textContent?.includes(label))!
@@ -93,7 +93,10 @@ describe('new site menu RED', () => {
   const w = await open(); await openMenu(w)
   expect(Array.from(menu().querySelectorAll('[role="menuitem"]')).map(e => e.textContent)).toHaveLength(3)
   expect(Array.from(menu().querySelectorAll('button[role="menuitem"]')).map(e=>e.firstElementChild?.textContent)).toEqual(row(w).findAll('[data-own-group-line]').map(e=>'去分组健康：'+e.text()))
-  expect(menu().textContent).toContain('只跳转，不会修改主站。')
+  expect(item('去分组健康：甲组').textContent).toContain('进入后自动刷新可能登记已确认的 New API 上游分组名称')
+  expect(item('去分组健康：甲组').textContent).not.toContain('不会修改主站')
+  expect(item('打开上游网站').textContent).toContain('只打开网页，不会修改主站。')
+  expect(item('打开上游网站').textContent).not.toContain('登记已确认')
   expect(menu().textContent).toContain('在分组健康选中这个主站分组，并标出对应账号')
   expect(menu().textContent).toContain('在新标签页打开 up.example.test:8443'); expect(menu().textContent).not.toContain('/path')
  })

@@ -463,6 +463,7 @@ export function useConnectionHealth() {
           : 'admin.connectionHealth.errors.request'
     const summary: AdminGroupsRefreshSummary = terminal.status === 'failed'
       ? {
+          ...terminal.refresh,
           state: 'failure',
           errorKey: terminal.errorKey?.trim() || terminal.refresh.errorKey?.trim() || failedStageErrorKey,
           sites: terminal.refresh.sites,

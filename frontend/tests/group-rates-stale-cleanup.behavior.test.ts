@@ -96,6 +96,8 @@ describe('group rates stale connection cleanup', () => {
     await namedButton(page, '清理失效对接').trigger('click')
     const dialog = openedCleanup(page)
     expect(dialog.text()).toContain('只删除调度站自己的对接记录，不会修改主站账号和上游 Key。')
+    expect(dialog.text()).toContain('不登记主站上游分组')
+    expect(dialog.text()).not.toContain('同时补齐或更新主站的上游分组名称')
     expect(state.calls).toHaveLength(callsBefore)
     await namedButton(dialog, '开始核对').trigger('click')
     await flushPromises()

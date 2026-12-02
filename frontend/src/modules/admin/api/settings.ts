@@ -1,3 +1,5 @@
+import { parseNewAPIGroupRegistration } from '../utils/newAPIGroupRegistration'
+import type { NewAPIGroupRegistration } from '../types/mySites'
 import type {
   EmailTemplate,
   NotificationChannelSettings,
@@ -150,6 +152,7 @@ export const testSmtpEmail = async (payload: TestSmtpEmailPayload): Promise<Test
 
 export interface MainAccountCheckScope { workspaceAdminAccountId: string; workspaceCreatedAt: string }
 export interface MainAccountCheckRecord {
+  newAPIGroupRegistration?: NewAPIGroupRegistration | null
   scheduledAt: string; startedAt: string; finishedAt?: string
   status: 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'unknown'
   confirmedActive: number; confirmedMissing: number; unconfirmed: number; skipped: number
@@ -159,7 +162,16 @@ export interface MainAccountCheckSettings extends MainAccountCheckScope {
   enabled: boolean; times: string[]; configError?: string; recentScheduled: MainAccountCheckRecord | null; recentReadError?: string
 }
 const accountCheckSettingsPath = '/settings/main-account-check'
+const normalizeMainAccountCheckSettings = (data: MainAccountCheckSettings): MainAccountCheckSettings => ({
+  ...data,
+  ...(data.recentScheduled?.newAPIGroupRegistration !== undefined ? {
+    recentScheduled: {
+      ...data.recentScheduled,
+      newAPIGroupRegistration: parseNewAPIGroupRegistration(data.recentScheduled.newAPIGroupRegistration, true),
+    },
+  } : {}),
+})
 export const readMainAccountCheckSettings = (scope: MainAccountCheckScope, signal?: AbortSignal) =>
-  requestJson<MainAccountCheckSettings>(`${accountCheckSettingsPath}?${new URLSearchParams({ ...scope })}`, { signal })
+  requestJson<MainAccountCheckSettings>(`${accountCheckSettingsPath}?${new URLSearchParams({ ...scope })}`, { signal }).then(normalizeMainAccountCheckSettings)
 export const saveMainAccountCheckSettings = (scope: MainAccountCheckScope, config: { enabled: boolean; times: string[] }, signal?: AbortSignal) =>
-  requestJson<MainAccountCheckSettings>(accountCheckSettingsPath, { method: 'PUT', body: JSON.stringify({ ...scope, ...config }), signal })
+  requestJson<MainAccountCheckSettings>(accountCheckSettingsPath, { method: 'PUT', body: JSON.stringify({ ...scope, ...config }), signal }).then(normalizeMainAccountCheckSettings)

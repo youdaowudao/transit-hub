@@ -63,8 +63,8 @@ const success = (req: RealConnectRequest) => ({
 const failure = (changes: Record<string, unknown> = {}) => ({ message: 'admin.mySites.errors.importModelSyncFailed', stage: 'model_sync', cleanup: 'confirmed', retryAllowed: true, upstreamKeyId: '207', upstreamResourceName: 'C5-isolated-key', ...changes })
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(next => { resolve = next }); return { resolve, promise } }
 const wrappers: VueWrapper[] = []
-const openView = async (type = 'openai') => {
-  harness.listGroupRates.mockImplementation(async () => rows(type))
+const openView = async (type = 'openai', upstreamPlatform = rate.platform) => {
+  harness.listGroupRates.mockImplementation(async () => ({ ...rows(type), items: rows(type).items.map(item => ({...item, platform:upstreamPlatform})), platforms:[upstreamPlatform] }))
   const wrapper = mount(GroupRatesView, { attachTo: document.body })
   wrappers.push(wrapper)
   await flushPromises()
@@ -1159,4 +1159,51 @@ describe('accurate import result account names', () => {
     expect(submitButton(w).element).toHaveProperty('disabled',true)
     await submit(w);expect(harness.requests).toHaveLength(1)
   })
+})
+
+describe('New API group registration warning is independent of model and configuration results', () => {
+  const groupWarning = { stage: 'newapi_group_registration', target: 'main', message: 'admin.mySites.errors.newAPIGroupRegistrationUnconfirmed', detail: '主站详情没有返回已登记的分组名称' }
+  it.each([false, true])('keeps confirmed configuration and both warnings when needed (model warning: %s)', async (modelWarning) => {
+    harness.importResponse = async (req: RealConnectRequest) => {
+      const result = modelWarning ? warningSuccess(req) : success(req)
+      return json({ ...result, diagnostics: [...('diagnostics' in result ? result.diagnostics as any[] : []), groupWarning] })
+    }
+    const wrapper = await openView('openai', 'newapi')
+    await chooseGroup(wrapper)
+    await submit(wrapper)
+    const text = dialog(wrapper).text()
+    expect(text).toContain('账号和 Key 已对接，但主站没有确认上游分组登记')
+    expect(text).toContain('主站详情没有返回已登记的分组名称')
+    expect(text).toContain('不要重复创建账号')
+    expect(text).not.toContain('配置暂无法读取')
+    expect(text.includes('导入成功，模型未同步')).toBe(modelWarning)
+    expect(dialog(wrapper).find('[data-import-diagnostics-unavailable]').exists()).toBe(false)
+    expect(dialog(wrapper).find('button[type="submit"]').exists()).toBe(false)
+    const count = harness.requests.length
+    await dialog(wrapper).findAll('button').find(button => button.text() === '完成')!.trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(harness.requests.length).toBe(count)
+  })
+  it.each([[{...groupWarning, target:'upstream'}], [{...groupWarning, message: 'wrong'}], [{...groupWarning, detail: 'unsafe\u0000text'}], [[groupWarning, groupWarning]]])('malformed group diagnostics do not invalidate a valid existing model warning: %j', async bad => {
+    harness.importResponse = async (req: RealConnectRequest) => {
+      const result = warningSuccess(req)
+      return json({ ...result, diagnostics: [...result.diagnostics, ...(Array.isArray(bad) ? bad : [bad])] })
+    }
+    const wrapper = await openView(); await chooseGroup(wrapper); await submit(wrapper)
+    expect(dialog(wrapper).text()).toContain('导入成功，模型未同步')
+    expect(dialog(wrapper).text()).not.toContain('配置暂无法读取')
+    expect(dialog(wrapper).text()).not.toContain('账号和 Key 已对接，但主站没有确认上游分组登记')
+    expect(dialog(wrapper).find('[data-import-diagnostics-unavailable]').exists()).toBe(true)
+  })
+})
+
+it.each(['newapi','sub2api'])('only explains new group registration for applicable upstream type: %s',async platform=>{
+  const wrapper=await openView('openai',platform)
+  expect(dialog(wrapper).text().includes('新建主站账号时会同时登记这个上游 Key 的分组')).toBe(platform==='newapi')
+  expect(dialog(wrapper).text()).not.toContain('已有账号的上游分组将在后续')
+  await dialog(wrapper).findAll('button').find(button=>button.text().includes('使用已有资源'))!.trigger('click');await flushPromises()
+  expect(dialog(wrapper).text().includes('已有账号的上游分组将在后续分组健康刷新或主站账号核对时确认补齐')).toBe(platform==='newapi')
+  expect(dialog(wrapper).text()).not.toContain('新建主站账号时会同时登记')
+  expect(harness.requests).toHaveLength(0)
+  expect(harness.bindings).toHaveLength(0)
 })

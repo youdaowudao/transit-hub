@@ -8,6 +8,7 @@ import { listUpstreamSiteOptions } from '../api/upstream'
 import { getUpstreamKeyUsageToday, getUpstreamKeyRecordedTotals, type UpstreamKeyUsageTodayResponse, type UpstreamKeyRecordedTotalsResponse } from '../api/dashboardAdmin'
 import type { UpstreamSiteOption } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
+import { healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
 import { costFailureText, upstreamWebsiteLink } from '../utils/upstream'
 import { useGroupRates } from '../composables/useGroupRates'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
@@ -25,7 +26,9 @@ const siteMenuRate = ref<GroupRate | null>(null)
 const siteMenuPosition = ref({ left: 8, top: 8, maxHeight: 0 })
 const siteMenuRef = ref<HTMLElement | null>(null)
 let siteMenuTrigger: HTMLElement | null = null
-const siteNameMenuHelp = '点击选择：去分组健康查看对接的主站分组，或在新标签页打开上游网站；只跳转，不会修改主站'
+const siteNameMenuHelp = computed(() => currentAccount.value?.platform === 'sub2api'
+  ? `点击去分组健康查看对应主站分组。${healthNavigationGroupRegistrationHelp}打开上游网站只跳转，不会修改主站。`
+  : '点击选择：去分组健康查看对接的主站分组，或在新标签页打开上游网站；只跳转，不会修改主站。')
 const closeSiteMenu = (restoreFocus = false) => {
   siteMenuRate.value = null
   if (restoreFocus) siteMenuTrigger?.focus()
@@ -355,6 +358,7 @@ const importReasonLabel = (reason: string | undefined, target?: ImportDiagnostic
   return te(reason) ? t(reason) : ''
 }
 const diagnosticGuide = (diagnostic: ImportDiagnostic): string => {
+  if (diagnostic.stage === 'newapi_group_registration' && diagnostic.message === 'admin.mySites.errors.newAPIGroupRegistrationUnconfirmed') return '请在分组健康刷新后核对主站账号，不要重复创建账号。'
   const object = t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`)
   const prefix = 'admin.groupRates.connect.importResult.guides.'
   const reason = diagnostic.reason ?? ''
@@ -2213,11 +2217,11 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
     <div v-if="siteMenuRate" ref="siteMenuRef" role="menu" class="fixed w-72 rounded-xl border border-border/60 bg-surface-elevated shadow-lg py-1 overflow-y-auto z-[60]" :style="{ left: `${siteMenuPosition.left}px`, top: `${siteMenuPosition.top}px`, maxHeight: `${siteMenuPosition.maxHeight}px`, maxWidth: 'calc(100vw - 16px)' }">
       <div class="px-3 py-2.5 border-b border-border/40">
         <p class="text-sm font-medium text-foreground break-words">{{ siteMenuRate.siteName }} · {{ siteMenuRate.groupName }}</p>
-        <p class="mt-1 text-xs text-muted-foreground">只跳转，不会修改主站。</p>
+        <p class="mt-1 text-xs text-muted-foreground">请选择要查看的主站分组或打开上游网站。</p>
       </div>
       <button v-for="item in siteMenuHealthItems" :key="item.key" type="button" role="menuitem" :disabled="Boolean(item.disabledReason) || siteMenuNavigating" :aria-disabled="item.disabledReason ? 'true' : undefined" class="block w-full px-3 py-2.5 text-left text-sm text-muted-foreground" :class="item.disabledReason ? 'cursor-not-allowed opacity-60' : 'hover:bg-surface-line hover:text-foreground'" @click="goToHealthGroup(item)">
         <span class="block">{{ item.label }}</span>
-        <span class="mt-1 block text-xs leading-5">{{ item.disabledReason || '在分组健康选中这个主站分组，并标出对应账号' }}</span>
+        <span class="mt-1 block text-xs leading-5">{{ item.disabledReason || `在分组健康选中这个主站分组，并标出对应账号。${adminPlatform === 'sub2api' ? healthNavigationGroupRegistrationHelp : ''}` }}</span>
       </button>
       <div v-if="siteMenuWebsite.disabledReason" role="menuitem" aria-disabled="true" class="px-3 py-2.5 text-sm text-muted-foreground cursor-not-allowed opacity-60">
         <span class="block">打开上游网站</span><span class="mt-1 block text-xs leading-5">{{ siteMenuWebsite.disabledReason }}</span>
@@ -2275,7 +2279,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </select>
           </label>
           <p class="text-xs text-muted-foreground">网站筛选只改变这里的已有对接；倍率搜索、分类和翻页不会改变此列表。</p>
-          <p class="text-xs text-muted-foreground">核对本站账号会检查这个网站全部已有对接的主站账号，不创建、删除或修改主站账号。处理对接会打开解除本地对接选项，不会删除主站账号或上游Key。</p>
+          <p class="text-xs text-muted-foreground">核对本站账号会检查这个网站全部已有对接的主站账号，只更新调度站的对接状态，不登记主站上游分组，不创建、删除或修改主站账号。处理对接会打开解除本地对接选项，不会删除主站账号或上游Key。</p>
           <p v-if="attentionCheckSummary" class="break-words text-sm text-muted-foreground">{{ attentionCheckSummary }}</p>
         </div>
         <div v-if="attentionLoading" class="flex items-center justify-center p-6 text-sm text-muted-foreground"><Loader2 class="mr-2 h-4 w-4 animate-spin" />正在读取已有对接</div>
@@ -2291,7 +2295,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 <td class="px-4 py-3 text-muted-foreground">{{ formatDateTime(item.lastSyncedAt) }}</td>
                 <td class="px-4 py-3"><p class="max-w-md break-words text-xs leading-5 text-muted-foreground">{{ item.reason === 'group_not_found' ? 'Hub保存的上游分组资料里未找到这个分组，不能据此确认上游删除。已有对接仍保留，你可以核对主站账号或解除本地对接。' : `这个对接对应的上游分组资料暂时无法确认：${item.detail}。对接和主站账号未改变，请到上游管理核查网站资料。` }}</p>
                   <div class="mt-3 flex flex-wrap gap-2">
-                    <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isAnyDialogOpen || !upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" title="检查这个网站全部已有对接的主站账号，不创建、删除或修改主站账号" @click="checkAttentionSite(item.connection)">核对本站账号</Button>
+                    <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isAnyDialogOpen || !upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" title="检查这个网站全部已有对接的主站账号，只更新调度站的对接状态，不登记主站上游分组，不创建、删除或修改主站账号" @click="checkAttentionSite(item.connection)">核对本站账号</Button>
                     <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isDisconnecting || isAnyDialogOpen" title="打开解除本地对接选项，不会删除主站账号或上游Key" @click="openAttentionDisconnect(item.connection)">处理对接</Button>
                   </div>
                   <p v-if="!upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" class="mt-2 text-xs text-muted-foreground">网站资料不存在或网站选项未读取，当前不能核对本站账号；仍可解除本地对接。</p>
@@ -2608,7 +2612,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
     </div>
 
     <p data-account-consumption-hint class="shrink-0 text-xs leading-5 text-muted-foreground">今日消费和累计消费是该主站账号对应上游 Key 的金额；累计只统计 Hub 按新加坡日期已保存的天数，不是上游账单全部历史；整站余额来自上游管理上次同步。页面不会重新查询上游或修改主站。今日消费、整站余额需要更新时，请先在上游管理同步，再点‘刷新数据’；累计消费需要更新时，请到首页成本区点‘刷新账号统计’，再点‘刷新数据’。</p>
-      <p data-site-name-menu-hint class="shrink-0 text-xs leading-5 text-muted-foreground">点站点名称可以跳到分组健康查看对接的主站分组，或在新标签页打开上游网站；只跳转，不会修改主站。</p>
+      <p data-site-name-menu-hint class="shrink-0 text-xs leading-5 text-muted-foreground">{{ siteNameMenuHelp }}</p>
 
     <div v-if="isHistoryOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm">
       <div data-group-rates-dialog role="dialog" aria-modal="true" aria-labelledby="group-rate-history-title" tabindex="-1" class="max-h-[calc(100dvh-2rem)] w-full max-w-4xl overflow-hidden overscroll-contain rounded-xl border border-border/50 bg-card shadow-xl">
@@ -2811,6 +2815,10 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               </span>
             </div>
           </div>
+
+          <p v-if="adminPlatform === 'sub2api' && connectingRate?.platform === 'newapi'" class="text-xs leading-5 text-muted-foreground">
+            {{ connectMode === 'real' ? '新建主站账号时会同时登记这个上游 Key 的分组（只在 Key 指定固定分组时），只供主站读取公开倍率和显示，不会修改成本倍率或调度。' : '已有账号的上游分组将在后续分组健康刷新或主站账号核对时确认补齐。' }}
+          </p>
 
           <p v-if="!isAdminReady" class="text-sm text-warning" data-import-admin-unavailable>{{ t('admin.groupRates.connect.adminUnavailable') }}</p>
 
@@ -3109,7 +3117,8 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           </section>
           <div v-if="connectDiagnostics.length" class="space-y-3 break-words text-sm text-warning" data-import-diagnostics>
             <div v-for="(diagnostic, index) in connectDiagnostics" :key="index" class="space-y-1">
-              <p class="font-medium">{{ t(diagnostic.stage === 'model_sync' ? 'admin.groupRates.connect.importResult.modelHint' : ['account_cleanup', 'key_cleanup'].includes(diagnostic.stage) ? 'admin.groupRates.connect.importResult.cleanupHint' : 'admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${diagnostic.stage}`) }}</p>
+              <p v-if="diagnostic.stage === 'newapi_group_registration'" class="font-medium">{{ t(diagnostic.message) }}</p>
+              <p v-else class="font-medium">{{ t(diagnostic.stage === 'model_sync' ? 'admin.groupRates.connect.importResult.modelHint' : ['account_cleanup', 'key_cleanup'].includes(diagnostic.stage) ? 'admin.groupRates.connect.importResult.cleanupHint' : 'admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${diagnostic.stage}`) }}</p>
               <p>{{ t('admin.groupRates.connect.importResult.target') }}：{{ t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`) }}<span v-if="diagnostic.stage === 'model_sync'">；{{ t('admin.groupRates.connect.importResult.modelReturnedByMain') }}</span></p>
               <p v-if="diagnostic.httpStatus">{{ t('admin.groupRates.connect.importResult.httpStatus') }}：{{ diagnostic.httpStatus }}</p>
               <p v-if="diagnostic.reason">{{ importReasonLabel(diagnostic.reason, diagnostic.target) }}</p>

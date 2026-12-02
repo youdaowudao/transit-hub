@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/authctx"
 	"transithub/backend/internal/shared/httpjson"
 	"transithub/backend/internal/shared/workspacescope"
@@ -25,16 +26,17 @@ type MainAccountCheckWorkspace struct {
 }
 
 type MainAccountCheckRecord struct {
-	ScheduledAt      time.Time  `json:"scheduledAt"`
-	StartedAt        time.Time  `json:"startedAt"`
-	FinishedAt       *time.Time `json:"finishedAt,omitempty"`
-	Status           string     `json:"status"`
-	ConfirmedActive  int        `json:"confirmedActive"`
-	ConfirmedMissing int        `json:"confirmedMissing"`
-	Unconfirmed      int        `json:"unconfirmed"`
-	Skipped          int        `json:"skipped"`
-	Reason           string     `json:"reason,omitempty"`
-	Next             string     `json:"next,omitempty"`
+	ScheduledAt             time.Time                                `json:"scheduledAt"`
+	StartedAt               time.Time                                `json:"startedAt"`
+	FinishedAt              *time.Time                               `json:"finishedAt,omitempty"`
+	Status                  string                                   `json:"status"`
+	ConfirmedActive         int                                      `json:"confirmedActive"`
+	ConfirmedMissing        int                                      `json:"confirmedMissing"`
+	Unconfirmed             int                                      `json:"unconfirmed"`
+	Skipped                 int                                      `json:"skipped"`
+	Reason                  string                                   `json:"reason,omitempty"`
+	Next                    string                                   `json:"next,omitempty"`
+	NewAPIGroupRegistration *upstream.NewAPIGroupRegistrationSummary `json:"newAPIGroupRegistration,omitempty"`
 }
 
 var errMainAccountCheckConfig = errors.New("定时核对设置需要明确的开关和四个不重复、按时间从早到晚排列的 HH:mm 时间；请修正后保存。")

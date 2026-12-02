@@ -2991,6 +2991,11 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 		Cookie: session.Cookie, UserID: session.UserID,
 		AccessToken: session.AccessToken, TokenType: session.TokenType,
 	}
+	var observation *newAPITokenGroupObservation
+	if remaining != nil {
+		observation = newTokenGroupObservation()
+		authOptions.projectJSON = observation.project
+	}
 	tokens := make([]Sub2APIKeyItem, 0)
 	fetched := 0
 	complete := false
@@ -3000,6 +3005,9 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 			return nil, err
 		}
 		items := dataArray(response.Payload)
+		if observation != nil {
+			observation.confirm(items)
+		}
 		total, hasTotal := paginationTotal(response.Payload)
 		if len(items) == 0 {
 			if hasTotal && fetched < total {
@@ -3053,6 +3061,14 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 	}
 	if !complete {
 		return nil, newRequestError(ErrorInvalidResponse, PlatformNewAPI)
+	}
+	if observation != nil && observation.valid {
+		for i := range tokens {
+			if group, exists := observation.groups[tokens[i].ID]; exists {
+				value := group
+				tokens[i].NewAPIGroup = &value
+			}
+		}
 	}
 	return tokens, nil
 }

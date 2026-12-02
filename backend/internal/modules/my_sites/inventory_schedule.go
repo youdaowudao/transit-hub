@@ -167,6 +167,7 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 		return
 	}
 	result, checkErr := s.check(ctx, job.scope, false, "")
+	record.NewAPIGroupRegistration = result.NewAPIGroupRegistration.ScheduledSummary()
 	finished := s.now()
 	record.FinishedAt = &finished
 	for _, status := range result.ConfirmedStatuses {

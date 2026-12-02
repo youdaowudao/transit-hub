@@ -117,7 +117,7 @@ export type ImportStage = 'validation' | 'upstream_key' | 'model_sync' | 'accoun
 export type ImportCleanup = 'not_needed' | 'confirmed' | 'retained' | 'pending'
 
 export interface ImportDiagnostic {
-  stage: ImportStage | 'account_cleanup' | 'key_cleanup'
+  stage: ImportStage | 'account_cleanup' | 'key_cleanup' | 'newapi_group_registration'
   target: 'main' | 'upstream' | 'local'
   message: string
   reason?: string
@@ -358,6 +358,13 @@ export interface ScopedCheckIssue {
   retryAllowed: boolean
   httpStatus?: number
 }
+/** Optional independent outcome of the New API grouping metadata update. */
+export interface NewAPIGroupRegistration {
+  updated: number
+  unchanged: number
+  unconfirmed: number
+  issues?: { accountId?: string; accountName?: string; detail: string; next: string }[]
+}
 export interface ScopedCheckResult {
   workspaceAdminAccountId: string
   total: number
@@ -368,6 +375,7 @@ export interface ScopedCheckResult {
   confirmedStatuses: Record<string, 'active' | 'missing'>
   issues: ScopedCheckIssue[]
   storageUncertain: boolean
+  newAPIGroupRegistration?: NewAPIGroupRegistration | null
 }
 
 export interface OwnGroupRate {

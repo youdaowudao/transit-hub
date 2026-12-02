@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"transithub/backend/internal/modules/upstream"
 )
 
 type ScopedGroupRef struct {
@@ -87,15 +89,16 @@ type ScopedCheckIssue struct {
 	HTTPStatus   int    `json:"httpStatus,omitempty"`
 }
 type ScopedCheckResult struct {
-	WorkspaceAdminAccountID  string             `json:"workspaceAdminAccountId"`
-	Total                    int                `json:"total"`
-	ConfirmedConnectionIDs   []string           `json:"confirmedConnectionIds"`
-	UnconfirmedConnectionIDs []string           `json:"unconfirmedConnectionIds"`
-	SkippedConnectionIDs     []string           `json:"skippedConnectionIds"`
-	ChangedConnectionIDs     []string           `json:"changedConnectionIds"`
-	ConfirmedStatuses        map[string]string  `json:"confirmedStatuses"`
-	Issues                   []ScopedCheckIssue `json:"issues"`
-	StorageUncertain         bool               `json:"storageUncertain"`
+	WorkspaceAdminAccountID  string                                   `json:"workspaceAdminAccountId"`
+	Total                    int                                      `json:"total"`
+	ConfirmedConnectionIDs   []string                                 `json:"confirmedConnectionIds"`
+	UnconfirmedConnectionIDs []string                                 `json:"unconfirmedConnectionIds"`
+	SkippedConnectionIDs     []string                                 `json:"skippedConnectionIds"`
+	ChangedConnectionIDs     []string                                 `json:"changedConnectionIds"`
+	ConfirmedStatuses        map[string]string                        `json:"confirmedStatuses"`
+	Issues                   []ScopedCheckIssue                       `json:"issues"`
+	StorageUncertain         bool                                     `json:"storageUncertain"`
+	NewAPIGroupRegistration  *upstream.NewAPIGroupRegistrationSummary `json:"newAPIGroupRegistration,omitempty"`
 }
 
 // ScopedConnectionSnapshot is an ephemeral PostgreSQL identity/version snapshot.
@@ -113,6 +116,14 @@ type ScopedConnectionSnapshot struct {
 	Status                  string
 	Xmin                    string
 }
+
+// InventoryGroupBindingMetadata augments only the full-inventory read. It
+// never participates in ScopedConnectionSnapshot equality or its xmin guard.
+type InventoryGroupBindingMetadata struct {
+	UpstreamKeyID    string
+	UpstreamPlatform string
+}
+
 type ScopedStatusApplyResult struct {
 	ConfirmedConnectionIDs []string
 	ChangedConnectionIDs   []string

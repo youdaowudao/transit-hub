@@ -40,6 +40,12 @@ type requestOptions struct {
 	ImportDiagnostics bool
 	// PreserveJSONNumbers retains numeric spelling for callers that validate an enum.
 	PreserveJSONNumbers bool
+	// Scoped to the new account metadata contract; old callers retain their wire format.
+	standardAccountContract bool
+	// Optional synchronous observation of the existing response bytes. A failed
+	// observation cannot alter the legacy parser or request result.
+	projectJSON     func([]byte)
+	errorRedactions []string
 }
 
 type jsonResponse struct {
@@ -89,6 +95,9 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		return jsonResponse{}, &RequestError{MessageKey: ErrorInvalidURL, MutationOutcome: MutationNotSent}
 	}
 	req.Header.Set("Accept", "application/json")
+	if options.standardAccountContract {
+		req.Header.Set("X-Admin-Account-Contract", "standard")
+	}
 	if options.Body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -138,7 +147,17 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
-	response, err := c.client.Do(req)
+	client := c.client
+	if options.standardAccountContract && method == http.MethodPut {
+		// A conditional write must not follow a redirect and replay against a
+		// different endpoint. Preserve the shared client's older behavior.
+		direct := *client
+		direct.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &direct
+	}
+	response, err := client.Do(req)
 	receivedAt := time.Now().UTC()
 	if err != nil {
 		traceMu.Lock()
@@ -239,7 +258,7 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		counted = &importDiagnosticReader{Reader: reader}
 		reader = counted
 	}
-	payload, err := parseJSONWithNumberMode(reader, reqURL, maxResponseBytes, options.PreserveJSONNumbers)
+	payload, err := parseJSONWithNumberMode(reader, reqURL, maxResponseBytes, options.PreserveJSONNumbers, options.projectJSON)
 	if err != nil {
 		var requestErr *RequestError
 		if errors.As(err, &requestErr) {
@@ -300,7 +319,7 @@ func parseJSONWithLimit(reader io.Reader, reqURL string, maxBytes int64) (any, e
 	return parseJSONWithNumberMode(reader, reqURL, maxBytes, false)
 }
 
-func parseJSONWithNumberMode(reader io.Reader, reqURL string, maxBytes int64, preserveNumbers bool) (any, error) {
+func parseJSONWithNumberMode(reader io.Reader, reqURL string, maxBytes int64, preserveNumbers bool, projection ...func([]byte)) (any, error) {
 	if maxBytes > 0 {
 		reader = io.LimitReader(reader, maxBytes+1)
 	}
@@ -312,6 +331,9 @@ func parseJSONWithNumberMode(reader io.Reader, reqURL string, maxBytes int64, pr
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		log.Printf("[http-client] 响应体超过限制 %s limit=%d", safeHTTPDiagnostic(reqURL), maxBytes)
 		return nil, newRequestError(ErrorInvalidResponse, "")
+	}
+	if len(projection) > 0 && projection[0] != nil {
+		projection[0](data)
 	}
 	if len(data) == 0 {
 		return map[string]any{}, nil
@@ -361,7 +383,8 @@ func safeRemoteMutationMessage(value string) string {
 }
 
 func safeRequestMessage(message string, options requestOptions) string {
-	secrets := []string{options.AccessToken, options.Cookie, options.AdminAPIKey}
+	secrets := append([]string{}, options.errorRedactions...)
+	secrets = append(secrets, options.AccessToken, options.Cookie, options.AdminAPIKey)
 	for _, cookie := range strings.Split(options.Cookie, ";") {
 		if _, value, ok := strings.Cut(strings.TrimSpace(cookie), "="); ok {
 			secrets = append(secrets, value)
@@ -427,6 +450,11 @@ func safeImportResponseMessage(record map[string]any, options requestOptions) st
 		}
 	}
 	message = ImportDiagnosticHint(message)
+	for _, value := range options.errorRedactions {
+		if value != "" {
+			message = strings.ReplaceAll(message, value, "[已遮盖]")
+		}
+	}
 	secrets := importCredentialValues(record)
 	for _, key := range []string{"data", "error"} {
 		if nested, ok := record[key].(map[string]any); ok {

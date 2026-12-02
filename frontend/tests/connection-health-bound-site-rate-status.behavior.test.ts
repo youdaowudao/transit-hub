@@ -110,7 +110,7 @@ const P2 = '这些站点在分组倍率页的记录和调价提醒可能没有�
 const P4 = '没有记录具体原因，请到上游站点页同步该站后再查看'
 const P5 = '时间未知'
 const P6_PREFIX = '暂时无法判断哪些已对接站点的分组倍率没确认：'
-const P6_SUFFIX = '本次没有修改主站；请重新进入本页或点“刷新”重试，仍失败时请查看 Hub 后端日志里对应的读取记录。'
+const P6_SUFFIX = '这次读取不会修改主站；请重新进入本页或点“刷新”重试，仍失败时请查看 Hub 后端日志里对应的读取记录。'
 const P6A = '连不上 Hub 后端（网络中断或后端没有运行）'
 const P6B = '登录状态已过期，请重新登录后继续'
 const P6C = '原因未能确认'
@@ -435,4 +435,17 @@ it('manual inventory updates the saved missing count without triggering the old 
   await w.get('[data-testid="health-check-main-accounts"]').trigger('click');await flushPromises()
   expect(harness.checkInventory).toHaveBeenCalledWith({workspaceAdminAccountId:'ws1',workspaceCreatedAt:'2026-11-27T01:00:00Z',mode:'inventory',workspaceWide:true},expect.any(AbortSignal))
   expect(w.text()).toContain('1 条已删除');expect(w.text()).toContain('有 1 条对接已被标记为主站账号不存在');expect(harness.refreshAdminGroups).not.toHaveBeenCalled()
+})
+
+it('manual inventory renders confirmed presence and registration independently without full refresh', async () => {
+  harness.currentAccount.value={id:'ws1',platform:'sub2api',createdAt:'2026-11-27T01:00:00Z',displayName:'测试工作区'}
+  const w=await mountView()
+  harness.checkInventory.mockResolvedValueOnce({workspaceAdminAccountId:'ws1',total:1,confirmedConnectionIds:['c-s1'],confirmedStatuses:{'c-s1':'active'},unconfirmedConnectionIds:[],changedConnectionIds:[],skippedConnectionIds:[],issues:[],storageUncertain:false,newAPIGroupRegistration:{updated:0,unchanged:0,unconfirmed:1,issues:[{accountId:'1',detail:'主站地址不一致，本次未更新',next:'请核对主站账号和原上游 Key，再刷新'}]}})
+  await w.get('[data-testid="health-check-main-accounts"]').trigger('click');await flushPromises()
+  expect(w.text()).toContain('1 条对接的主站账号仍在')
+  expect(w.text()).toContain('New API 分组登记：0 个已更新、0 个登记值相同或无需更新、1 个未确认')
+  expect(w.text()).toContain('主站地址不一致，本次未更新')
+  expect(w.text()).not.toContain('未修改主站或上游 Key')
+  expect(w.text()).not.toContain('有 1 条对接已被标记为主站账号不存在')
+  expect(harness.refreshAdminGroups).not.toHaveBeenCalled()
 })

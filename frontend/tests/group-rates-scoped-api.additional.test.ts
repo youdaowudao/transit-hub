@@ -137,3 +137,18 @@ describe('account-name response contract', () => {
     expect(error.result).toBeUndefined()
   })
 })
+
+describe('inventory registration summary validation is independent of old existence evidence',()=>{
+  const registration = {updated:1,unchanged:2,unconfirmed:1,issues:[{accountId:'101',detail:'主站地址不一致 token=fixture-secret',next:'请核对主站账号'}]}
+  const inventory = {...request,mode:'inventory' as const}
+  it.each([200,503])('preserves existence evidence and independent summary on %s',async status=>{
+    const old = {...result(),confirmedConnectionIds:['a'],unconfirmedConnectionIds:['b'],confirmedStatuses:{a:'active'}}
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({...old,newAPIGroupRegistration:registration}),{status})))
+    const response = await checkScopedRealConnections(inventory).catch(e=>e.result)
+    expect(response).toMatchObject({...old,newAPIGroupRegistration:{...registration,issues:[{accountId:'101',detail:'主站地址不一致 [凭据已遮盖]',next:'请核对主站账号'}]}})
+  })
+  it.each([null,{...registration,updated:'1'},{...registration,unconfirmed:-1},{...registration,issues:[{detail:'bad',next:[]}] }])('marks malformed optional field as unconfirmed and preserves old result: %j',async invalid=>{
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({...result(),newAPIGroupRegistration:invalid}))))
+    expect(await checkScopedRealConnections(inventory)).toEqual({...result(),newAPIGroupRegistration:null})
+  })
+})

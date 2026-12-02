@@ -336,12 +336,16 @@ func (s Session) IsAuthenticated() bool {
 // Sub2APIKeyItem 表示从上游 Sub2API 站点获取的单个 API Key 信息。
 // 用于手动绑定时展示 key 列表供用户选择。
 type Sub2APIKeyItem struct {
-	ID        string `json:"id"`
-	Key       string `json:"key"`
-	Name      string `json:"name"`
-	GroupID   string `json:"groupId"`
-	GroupName string `json:"groupName"`
-	Status    string `json:"status"`
+	// Internal evidence from the same selective token read; nil means unknown,
+	// while a non-nil empty value explicitly means no fixed group.
+	NewAPIGroup       *string `json:"-"`
+	NewAPIGroupSource string  `json:"-"`
+	ID                string  `json:"id"`
+	Key               string  `json:"key"`
+	Name              string  `json:"name"`
+	GroupID           string  `json:"groupId"`
+	GroupName         string  `json:"groupName"`
+	Status            string  `json:"status"`
 }
 
 type LoginResult struct {

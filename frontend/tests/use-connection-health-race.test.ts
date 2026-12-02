@@ -817,3 +817,14 @@ describe('test configuration save snapshot ordering', () => {
     expect(service.adminGroups.value[0].accounts[0].testConfiguration?.protocol).toBe('responses')
   })
 })
+
+it('preserves independent group registration results on failure terminal reconstruction', async () => {
+  const newAPIGroupRegistration = { updated:1, unchanged:2, unconfirmed:1, issues:[{detail:'主站结果未确认',next:'请核对'}] }
+  getConnectionHealthAdminGroupsMock.mockResolvedValueOnce([{id:'group-original',accounts:[]}])
+  const service = useConnectionHealth()
+  await service.loadAdminGroups()
+  refreshConnectionHealthAdminGroupsMock.mockResolvedValueOnce({status:'failed',failedStage:'main_groups',refresh:{state:'failure',sites:[],newAPIGroupRegistration}})
+  await expect(service.refreshAdminGroups()).resolves.toBe(false)
+  expect(service.terminalRefreshSummary.value).toEqual({state:'failure',errorKey:'main_groups_unavailable',sites:[],newAPIGroupRegistration})
+  expect(service.adminGroups.value).toEqual([{id:'group-original',accounts:[]}])
+})

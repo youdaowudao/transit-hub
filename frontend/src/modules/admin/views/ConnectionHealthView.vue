@@ -32,6 +32,7 @@ import type { AdminGroupsRefreshSite, ProbeTargetProgressPhase, RemoteActionCurr
 import { listUpstreamSites } from '../api/upstream'
 import { listRealConnections } from '../api/mySites'
 import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
+import { groupRegistrationLines, inventoryGroupRegistrationHelp, refreshGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
 import type { UpstreamSiteResponse } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { canOpenManualProbeHistory, connectionHealthMessageKey, formatConnectionHealthTime, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
@@ -859,7 +860,7 @@ const loadBoundSiteRateStatus = async (owner: () => boolean = () => true): Promi
   return false
 }
 const mainAccountInventoryCheck = useMainAccountInventoryCheck(() => currentAccount.value, loadBoundSiteRateStatus)
-const { busy: inventoryBusy, summary: inventorySummary, error: inventoryError } = mainAccountInventoryCheck
+const { busy: inventoryBusy, summary: inventorySummary, error: inventoryError, registrationLines: inventoryRegistrationLines } = mainAccountInventoryCheck
 const checkMainAccountInventory = () => mainAccountInventoryCheck.run()
 
 const boundSiteRateTime = (value: unknown): string => {
@@ -1859,6 +1860,7 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       <div class="min-w-0">
         <h1 class="text-xl font-semibold text-foreground">{{ t('admin.connectionHealth.title') }}</h1>
         <p class="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">{{ t('admin.connectionHealth.simplifiedSubtitle') }}</p>
+        <p v-if="currentAccount?.platform === 'sub2api'" class="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">{{ refreshGroupRegistrationHelp }}</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Tooltip v-if="modelAudit.enabled.value && currentAccount?.platform === 'sub2api'" text="打开检测页，选择账号或查看以前的报告；不会修改主站。">
@@ -1882,7 +1884,7 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
           {{ t('admin.connectionHealth.refreshStatus.running', { seconds: refreshWaitSeconds }) }}
         </span>
         <span v-else-if="!refreshLoading && lastRefreshMode === 'manual' && refreshSummaryState === 'success'" class="text-xs text-emerald-600 dark:text-emerald-400" aria-live="polite">
-          {{ t('admin.connectionHealth.refreshStatus.success') }}
+          {{ t('admin.connectionHealth.refreshStatus.success') }}<span v-if="terminalRefreshSummary?.newAPIGroupRegistration !== undefined">（站点和分组数据；上游分组登记结果另见下方）</span>
         </span>
         <span v-else-if="!refreshLoading && lastRefreshMode === 'manual' && refreshSummaryState" class="text-xs text-muted-foreground" aria-live="polite">
           {{ t(`admin.connectionHealth.refreshStatus.${refreshSummaryState}`) }}
@@ -1890,9 +1892,10 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       </div>
     </header>
     <div v-if="currentAccount?.platform === 'sub2api'" class="text-xs text-muted-foreground space-y-1" aria-live="polite">
-      <p>核对当前工作区的全部对接，不探活、不修改主站。对接状态和分组名单按最近读取结果显示；定时核对结果在重新打开后显示。</p>
+      <p>核对当前工作区的全部对接，不探活。{{ inventoryGroupRegistrationHelp }}对接状态和分组名单按最近读取结果显示；定时核对结果在重新打开后显示。</p>
       <p v-if="inventoryBusy">正在核对主站账号，请稍候。</p>
       <p v-if="inventorySummary">{{ inventorySummary }}</p>
+      <p v-for="(line, index) in inventoryRegistrationLines" :key="index" class="break-words">{{ line }}</p>
       <p v-if="inventoryError" role="alert" class="text-warning break-words">{{ inventoryError }}</p>
     </div>
 
@@ -1947,6 +1950,7 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
     </div>
 
     <div v-if="!manualRefreshLoading" class="space-y-1 text-xs text-muted-foreground" aria-live="polite">
+      <p v-for="(line, index) in groupRegistrationLines(terminalRefreshSummary?.newAPIGroupRegistration)" :key="index" class="break-words">{{ line }}</p>
       <div v-if="failedRefreshSites.length > 0" class="flex flex-wrap items-center gap-x-4 gap-y-1">
         <span class="font-medium text-destructive">{{ t('admin.connectionHealth.refreshStatus.failedSitesLabel') }}</span>
         <span v-for="site in failedRefreshSites" :key="`failed:${site.siteId}`">

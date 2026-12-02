@@ -664,3 +664,16 @@ describe('notification bell and drawer display states', () => {
     else expect(wrapper.text()).not.toContain('通知暂时无法读取')
   })
 })
+
+it.each([['connection_health',true],['group_rates',true],['connection_health',false]] as const)('discloses navigation side effects only for valid health routes: %s / %s',async(kind,available)=>{
+  const entry = {...notice('route-side-effect',1),content:{...notice('route-side-effect',1).content,action:kind==='connection_health'?{kind}:{kind,siteId:'site'}}}
+  harness.history.mockResolvedValue({workspaceAdminAccountId:'workspace-a',items:[entry],nextCursor:null})
+  harness.detail.mockResolvedValue({workspaceAdminAccountId:'workspace-a',item:entry,checkAction:{available,message:available?'可查看对应页面':'对应页面暂不可定位'}})
+  const { wrapper }=await mountLayout()
+  await bell(wrapper).trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(b=>b.text().includes('隔离提醒 route-side-effect'))!.trigger('click');await flushPromises()
+  const check=button(wrapper,'查看对应分组')
+  expect(check.element).toHaveProperty('disabled',!available)
+  expect(wrapper.text().includes('进入后自动刷新可能登记已确认的 New API 上游分组名称')).toBe(available&&kind==='connection_health')
+  expect(wrapper.text().includes('打开现有页面检查，不会自动修改主站')).toBe(available&&kind==='group_rates')
+})

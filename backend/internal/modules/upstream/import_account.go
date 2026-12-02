@@ -386,6 +386,9 @@ func (s *PlatformService) CreateSub2APIImportAccountContext(ctx context.Context,
 	defer cancel()
 	options := adminAuthOptions(session)
 	options.Method, options.Body = http.MethodPost, payload
+	if _, present := payload["upstream_newapi_group"]; present {
+		options.standardAccountContract = true
+	}
 	options.PreserveImportMutationID = true
 	options.ImportDiagnostics = true
 	response, err := s.httpClient.requestJSONWithContext(ctx, session.BaseURL+"/api/v1/admin/accounts", options)
@@ -412,6 +415,9 @@ func (s *PlatformService) CreateSub2APIImportAccountContext(ctx context.Context,
 // Sub2APIImportConfiguration is a safe internal projection: no API keys, base
 // URLs, credentials objects or extra objects leave this function.
 type Sub2APIImportConfiguration struct {
+	// NewAPIGroup is read only for the existing detail request of a creation
+	// carrying that field. A nil pointer means the added metadata is unconfirmed.
+	NewAPIGroup                                                                        *string `json:"-"`
 	ID, Name, Platform, Type                                                           string
 	Priority, Concurrency                                                              int
 	Passthrough, PoolMode, UpstreamBillingProbeEnabled, UpstreamBillingRateSyncEnabled bool
@@ -430,6 +436,14 @@ func importBoolean(record map[string]any, key string) (bool, bool) {
 }
 
 func (s *PlatformService) ReadSub2APIImportConfigurationContext(ctx context.Context, session Session, accountID string) (Sub2APIImportConfiguration, error) {
+	return s.readSub2APIImportConfigurationContext(ctx, session, accountID, false)
+}
+
+func (s *PlatformService) ReadSub2APIImportConfigurationContextWithGroupObservation(ctx context.Context, session Session, accountID string) (Sub2APIImportConfiguration, error) {
+	return s.readSub2APIImportConfigurationContext(ctx, session, accountID, true)
+}
+
+func (s *PlatformService) readSub2APIImportConfigurationContext(ctx context.Context, session Session, accountID string, observeGroup bool) (Sub2APIImportConfiguration, error) {
 	var result Sub2APIImportConfiguration
 	if _, valid := strictSub2APIInventoryID(accountID); !valid || session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return result, localMutationError(ErrorAuth)
@@ -438,6 +452,33 @@ func (s *PlatformService) ReadSub2APIImportConfigurationContext(ctx context.Cont
 	defer cancel()
 	options := adminAuthOptions(session)
 	options.ImportDiagnostics = true
+	if observeGroup {
+		options.projectJSON = func(raw []byte) {
+			payload, valid := strictGroupObservationJSON(raw)
+			if !valid {
+				return
+			}
+			data, valid := strictImportSub2APIData(payload)
+			id, idValid := strictSub2APIInventoryID(data["id"])
+			if !valid || !idValid || id != accountID {
+				return
+			}
+			if name, ok := data["name"].(string); !ok || !validGroupObservationText(name) {
+				return
+			}
+			if credentials, ok := data["credentials"].(map[string]any); ok {
+				if rawURL, exists := credentials["base_url"]; exists {
+					if baseURL, ok := rawURL.(string); !ok || !validGroupObservationText(baseURL) {
+						return
+					}
+				}
+			}
+			group, present, valid := strictNewAPIRegisteredGroup(data)
+			if present && valid {
+				result.NewAPIGroup = &group
+			}
+		}
+	}
 	response, err := s.httpClient.requestJSONWithContext(ctx, session.BaseURL+"/api/v1/admin/accounts/"+accountID, options)
 	if err != nil {
 		return result, err

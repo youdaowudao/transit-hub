@@ -1,5 +1,6 @@
 import { t, te } from '@/locales'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
+import { parseNewAPIGroupRegistration } from '../utils/newAPIGroupRegistration'
 import type {
   OwnGroupRatesResponse,
   RunAutoPricingRequest,
@@ -334,7 +335,27 @@ const parseImportSuccess = (payload: unknown, request: RealConnectRequest, works
     ...(safeText(source.provisioningMode) ? { provisioningMode: source.provisioningMode } : {}),
     ...(safeText(source.upstreamPlatform) ? { upstreamPlatform: source.upstreamPlatform } : {}),
   }
-  const diagnosticInfo = parseImportDiagnostics(payload.diagnostics)
+  // New registration warnings never participate in the existing model/configuration checks.
+  const registrationDiagnostics = Array.isArray(payload.diagnostics)
+    ? payload.diagnostics.filter(item => isObject(item) && item.stage === 'newapi_group_registration')
+    : []
+  const diagnosticInfo = parseImportDiagnostics(Array.isArray(payload.diagnostics)
+    ? payload.diagnostics.filter(item => !isObject(item) || item.stage !== 'newapi_group_registration')
+    : payload.diagnostics)
+  let registrationWarning: ImportDiagnostic | undefined
+  if (registrationDiagnostics.length === 1) {
+    const item = registrationDiagnostics[0]
+    if (item.target === 'main' && item.message === 'admin.mySites.errors.newAPIGroupRegistrationUnconfirmed'
+      && (item.detail === undefined || safeText(item.detail))
+      && (item.reason === undefined || typeof item.reason === 'string' && importReasonKeys.has(item.reason))
+      && (item.httpStatus === undefined || integerInRange(item.httpStatus, 100, 599))) {
+      registrationWarning = { stage: 'newapi_group_registration', target: 'main', message: item.message,
+        ...(typeof item.detail === 'string' ? { detail: safeScopedErrorText(item.detail) } : {}),
+        ...(typeof item.reason === 'string' ? { reason: item.reason } : {}),
+        ...(typeof item.httpStatus === 'number' ? { httpStatus: item.httpStatus } : {}),
+      }
+    }
+  }
   let configuration = payload.configurationStatus === 'confirmed' ? parseImportConfiguration(payload.configuration, connection) : null
   const warnings = diagnosticInfo.diagnostics?.filter(item => item.stage === 'model_sync' || item.message === 'admin.mySites.errors.importModelSyncWarning') ?? []
   if (configuration?.modelState === 'not_synced') {
@@ -344,6 +365,8 @@ const parseImportSuccess = (payload: unknown, request: RealConnectRequest, works
   return {
     connection, workspaceAdminAccountId,
     ...diagnosticInfo,
+    ...(registrationWarning ? { diagnostics: [...(diagnosticInfo.diagnostics ?? []), registrationWarning] } : {}),
+    ...(registrationDiagnostics.length && !registrationWarning ? { diagnosticsUnavailable: true } : {}),
     configurationStatus: configuration ? 'confirmed' : 'unavailable',
     ...(configuration ? { configuration } : { message: 'admin.mySites.errors.importConfigurationUnavailable' }),
   }
@@ -542,7 +565,7 @@ const parseScopedCheckResult = (value: unknown, workspace: string): import('../t
     issues.push({ step: issue.step, detail: scopedSafeText(issue.detail), next: scopedSafeText(issue.next), retryAllowed: issue.retryAllowed,
       ...(typeof issue.connectionId === 'string' ? { connectionId: issue.connectionId } : {}), ...(typeof issue.accountId === 'string' ? { accountId: issue.accountId } : {}), ...(hasAccountName ? { accountName: scopedAccountNameText(issue.accountName) } : {}), ...(typeof issue.httpStatus === 'number' ? { httpStatus: issue.httpStatus } : {}) })
   }
-  return { workspaceAdminAccountId: workspace, total: Number(value.total), confirmedConnectionIds: [...confirmed], unconfirmedConnectionIds: [...value.unconfirmedConnectionIds as string[]], skippedConnectionIds: [...value.skippedConnectionIds as string[]], changedConnectionIds: [...value.changedConnectionIds as string[]], confirmedStatuses: Object.fromEntries(confirmed.map(id => [id, (value.confirmedStatuses as Record<string, 'active' | 'missing'>)[id]])), issues, storageUncertain: value.storageUncertain }
+  return { workspaceAdminAccountId: workspace, total: Number(value.total), confirmedConnectionIds: [...confirmed], unconfirmedConnectionIds: [...value.unconfirmedConnectionIds as string[]], skippedConnectionIds: [...value.skippedConnectionIds as string[]], changedConnectionIds: [...value.changedConnectionIds as string[]], confirmedStatuses: Object.fromEntries(confirmed.map(id => [id, (value.confirmedStatuses as Record<string, 'active' | 'missing'>)[id]])), issues, storageUncertain: value.storageUncertain, ...(value.newAPIGroupRegistration !== undefined ? { newAPIGroupRegistration: parseNewAPIGroupRegistration(value.newAPIGroupRegistration) } : {}) }
 }
 export const checkScopedRealConnections = async (request: import('../types/mySites').ScopedCheckRequest, signal?: AbortSignal): Promise<import('../types/mySites').ScopedCheckResult> => {
   let response: Response

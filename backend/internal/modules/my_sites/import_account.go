@@ -304,6 +304,12 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if err = ctx.Err(); err != nil {
 		return RealConnectResponse{}, stopBeforeCreate(err)
 	}
+	registerGroup := sourcePlatform == upstream.PlatformNewAPI &&
+		connectionCtx.upstreamSession.Platform == upstream.PlatformNewAPI &&
+		req.UpstreamGroupID != "" && req.UpstreamGroupID != "auto" && upstream.ValidNewAPIGroupValue(req.UpstreamGroupID)
+	if registerGroup {
+		payload["upstream_newapi_group"] = req.UpstreamGroupID
+	}
 	accountID, err := s.platformService.CreateSub2APIImportAccountContext(ctx, state.Session, payload)
 	if err != nil {
 		failure := importFailure(ErrorImportAccountCreateFailed, "account_create", "main", "pending", http.StatusBadGateway, err)
@@ -317,7 +323,13 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 		}
 		return RealConnectResponse{}, failure
 	}
-	observed, readErr := s.platformService.ReadSub2APIImportConfigurationContext(ctx, state.Session, accountID)
+	var observed upstream.Sub2APIImportConfiguration
+	var readErr error
+	if registerGroup {
+		observed, readErr = s.platformService.ReadSub2APIImportConfigurationContextWithGroupObservation(ctx, state.Session, accountID)
+	} else {
+		observed, readErr = s.platformService.ReadSub2APIImportConfigurationContext(ctx, state.Session, accountID)
+	}
 	if readErr != nil {
 		failure := importFailure(ErrorImportConfigurationUnavailable, "configuration_check", "main", "retained", http.StatusBadGateway, readErr)
 		failure.AdminResourceID, failure.UpstreamKeyID, failure.UpstreamResourceName = accountID, credential.ID, resourceName
@@ -375,6 +387,15 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	response = RealConnectResponse{Connection: publicRealConnection(conn), WorkspaceAdminAccountID: workspace, ConfigurationStatus: "confirmed", Configuration: &configuration}
 	if modelResult.Warning != nil {
 		response.Diagnostics = []ImportDiagnostic{*modelResult.Warning}
+	}
+	if registerGroup && (observed.NewAPIGroup == nil || *observed.NewAPIGroup != req.UpstreamGroupID) {
+		reason := "主站未取得可确认的分组"
+		if observed.NewAPIGroup != nil {
+			reason = "主站返回的分组和创建所选分组不一致"
+		}
+		response.Diagnostics = append(response.Diagnostics, newImportDiagnostic(
+			"newapi_group_registration", "main", "admin.mySites.errors.newAPIGroupRegistrationUnconfirmed", nil,
+			"账号和 Key 已对接，但主站没有确认上游分组登记："+reason+"；请在分组健康刷新后核对主站账号。不要重复创建账号。"))
 	}
 	return response, nil
 }

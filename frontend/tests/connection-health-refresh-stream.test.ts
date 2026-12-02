@@ -246,3 +246,28 @@ describe('connection health refresh stream transport', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('new optional group registration results', () => {
+  const groupRegistration = { updated: 1, unchanged: 2, unconfirmed: 1, issues: [{ accountId:'12', detail:'主站未确认分组更新', next:'请刷新后核对' }] }
+  it.each(['manual', 'automatic', 'fallback'] as const)('preserves old successful refresh with optional summary: %s', async mode => {
+    const data = { status:'success', groups:[], refresh: { state:'success', sites:[], newAPIGroupRegistration:groupRegistration } }
+    const fetchMock = vi.fn().mockResolvedValue(mode === 'fallback'
+      ? new Response(JSON.stringify(data), { headers:{ 'Content-Type': 'application/json' } })
+      : sseResponse({event:'terminal',data}))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('localStorage', {getItem:()=>null})
+    const result = await (mode==='automatic' ? automaticRefresh() : manualRefresh())
+    expect(result).toMatchObject({status:'success',groups:[],refresh:{state:'success',newAPIGroupRegistration:groupRegistration}})
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+  it.each([null,{...groupRegistration, updated:'1'},{...groupRegistration, unchanged:-1},{...groupRegistration, issues:[{detail:'bad',next:[]}] }])('marks malformed registration independently while retaining successful groups %j', async invalid => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse({event:'terminal',data:{status:'success',groups:[],refresh:{state:'success',sites:[],newAPIGroupRegistration:invalid}}})))
+    vi.stubGlobal('localStorage', {getItem:()=>null})
+    await expect(manualRefresh()).resolves.toMatchObject({status:'success',groups:[],refresh:{state:'success',newAPIGroupRegistration:null}})
+  })
+  it('keeps a failed terminal and its retained registration results', async () => {
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValue(sseResponse({event:'terminal',data:{status:'failed',failedStage:'main_groups',refresh:{state:'failure',sites:[],newAPIGroupRegistration:groupRegistration}}})))
+    vi.stubGlobal('localStorage',{getItem:()=>null})
+    await expect(manualRefresh()).resolves.toMatchObject({status:'failed',refresh:{state:'failure',newAPIGroupRegistration:groupRegistration}})
+  })
+})

@@ -91,21 +91,24 @@ type BotNotifier interface {
 // Service 负责分组映射的查询与保存，以及真实对接的编排。
 // 供仪表盘分组弹窗和分组倍率页面复用。
 type Service struct {
-	repository          StateRepository
-	connRepository      RealConnectionRepository
-	platformService     *upstream.PlatformService
-	upstreamLookup      UpstreamSiteLookup
-	botNotifier         BotNotifier
-	accounts            AdminAccountResolver
-	runtimeCleaner      ConnectionRuntimeCleaner
-	safeAdminDeletion   SafeAdminAccountDeletion
-	managedGroupChanger ManagedAccountGroupChanger
-	now                 func() time.Time
-	inventoryMutex      sync.Mutex
-	inventoryInFlight   map[[2]string]bool
-	creationMutex       sync.Mutex
-	creationTargets     map[connectionCreationTarget]bool
-	creationOperations  map[connectionCreationOperation]bool
+	repository                StateRepository
+	connRepository            RealConnectionRepository
+	platformService           *upstream.PlatformService
+	upstreamLookup            UpstreamSiteLookup
+	botNotifier               BotNotifier
+	accounts                  AdminAccountResolver
+	runtimeCleaner            ConnectionRuntimeCleaner
+	safeAdminDeletion         SafeAdminAccountDeletion
+	managedGroupChanger       ManagedAccountGroupChanger
+	now                       func() time.Time
+	inventoryMutex            sync.Mutex
+	inventoryInFlight         map[[2]string]bool
+	groupObservations         GroupObservationReader
+	groupRegistrationMu       sync.Mutex
+	groupRegistrationInFlight map[[2]string]bool
+	creationMutex             sync.Mutex
+	creationTargets           map[connectionCreationTarget]bool
+	creationOperations        map[connectionCreationOperation]bool
 }
 
 type SafeAdminAccountDeletion interface {
@@ -670,6 +673,12 @@ func (s *Service) listUpstreamKeysForWorkspace(ctx context.Context, userID strin
 		return nil, err
 	}
 	session := *upstreamSite.Session
+	// Prove the actual site/session used by the selective read, not any
+	// earlier multiplier preparation read. No second site lookup.
+	groupSource := ""
+	if keyIDs != nil && session.Platform == upstream.PlatformNewAPI {
+		groupSource = newAPIGroupSource(upstreamSite)
+	}
 	var keys []upstream.Sub2APIKeyItem
 	switch session.Platform {
 	case upstream.PlatformNewAPI:
@@ -692,6 +701,13 @@ func (s *Service) listUpstreamKeysForWorkspace(ctx context.Context, userID strin
 	if session.Platform == upstream.PlatformSub2API {
 		if err := s.validateWorkspaceUpstreamRead(ctx, upstreamSite); err != nil {
 			return nil, err
+		}
+	}
+	if groupSource != "" && ctx.Err() == nil {
+		for i := range keys {
+			if keys[i].NewAPIGroup != nil {
+				keys[i].NewAPIGroupSource = groupSource
+			}
 		}
 	}
 	return keys, nil

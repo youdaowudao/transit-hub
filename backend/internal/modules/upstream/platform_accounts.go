@@ -208,7 +208,7 @@ func (s *PlatformService) listSub2APIGroupAccounts(session Session, group AdminG
 	return s.listSub2APIGroupAccountsContext(context.Background(), session, group)
 }
 
-func (s *PlatformService) listSub2APIGroupAccountsContext(ctx context.Context, session Session, group AdminGroupInfo) ([]AdminGroupAccountInfo, error) {
+func (s *PlatformService) listSub2APIGroupAccountsContext(ctx context.Context, session Session, group AdminGroupInfo, observations ...*accountGroupInventoryObservation) ([]AdminGroupAccountInfo, error) {
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return nil, newRequestError(ErrorAuth, PlatformSub2API)
 	}
@@ -224,9 +224,18 @@ func (s *PlatformService) listSub2APIGroupAccountsContext(ctx context.Context, s
 	expectedTotal := 0
 	hasExpectedTotal := false
 	responseTimes := make([]InventoryResponseTime, 0)
+	var observation *accountGroupInventoryObservation
+	if len(observations) > 0 {
+		observation = observations[0]
+	}
 	for page := 1; page <= maxPages; page++ {
 		pageURL := session.BaseURL + "/api/v1/admin/accounts?group=" + url.QueryEscape(group.ID) +
 			"&page=" + strconvInt(int64(page)) + "&page_size=" + strconvInt(pageSize)
+		if observation != nil {
+			authOptions.projectJSON = func(data []byte) {
+				observation.project(page, pageSize, maxPages, data)
+			}
+		}
 		response, err := s.httpClient.requestJSONWithContext(ctx, pageURL, authOptions)
 		if err != nil {
 			return nil, err
@@ -271,12 +280,33 @@ func (s *PlatformService) listSub2APIGroupAccountsContext(ctx context.Context, s
 		if !validPage {
 			return nil, newRequestError(ErrorInvalidResponse, PlatformSub2API)
 		}
+		if observation != nil {
+			observation.confirm(items, finished)
+		}
 		if finished {
 			GuardSub2APIAccountTimes(session.BaseURL, accounts, responseTimes)
 			return accounts, nil
 		}
 	}
 	return nil, newRequestError(ErrorInvalidResponse, PlatformSub2API)
+}
+
+// ListAdminGroupAccountsContextWithGroupObservation reads the original group
+// inventory and projects independent metadata evidence from those same pages.
+func (s *PlatformService) ListAdminGroupAccountsContextWithGroupObservation(ctx context.Context, session Session, group AdminGroupInfo) ([]AdminGroupAccountInfo, map[string]Sub2APIAccountGroupObservation, error) {
+	if session.Platform != PlatformSub2API {
+		accounts, err := s.ListAdminGroupAccountsContext(ctx, session, group)
+		return accounts, nil, err
+	}
+	observation := newAccountGroupInventoryObservation()
+	accounts, err := s.listSub2APIGroupAccountsContext(ctx, session, group, observation)
+	if err != nil {
+		return accounts, nil, err
+	}
+	if !observation.finished {
+		return accounts, nil, nil
+	}
+	return accounts, observation.accounts, nil
 }
 
 // Sub2API 的账号接口在不同版本中使用过多种容器与分页字段。这里允许兼容字段并存，

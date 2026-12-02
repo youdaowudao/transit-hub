@@ -1,3 +1,5 @@
+import { parseNewAPIGroupRegistration } from '../utils/newAPIGroupRegistration'
+import type { NewAPIGroupRegistration } from '../types/mySites'
 import type { AdminGroupTestConfiguration, GroupTestConfiguration } from '../types/connectionHealth'
 import { t, te } from '@/locales'
 import { questionAnswerReadableError } from '../utils/questionAnswers'
@@ -373,6 +375,7 @@ export type AdminGroupsRefreshSummary = {
   state: 'success' | 'partial' | 'failure' | 'timeout'
   errorKey?: string
   sites: AdminGroupsRefreshSite[]
+  newAPIGroupRegistration?: NewAPIGroupRegistration | null
 }
 
 export type AdminGroupsFreshResponse = {
@@ -465,6 +468,7 @@ const parseAdminGroupsFreshResponse = (payload: AdminGroupsFreshResponse | Admin
   return {
     ...payload,
     groups: parseAdminGroupHealth(payload.groups),
+    refresh: parseRefreshRegistrationSummary(payload.refresh),
   }
 }
 
@@ -474,6 +478,13 @@ class RefreshStreamProtocolError extends Error {}
 
 const refreshStreamProtocolError = (): RefreshStreamProtocolError =>
   new RefreshStreamProtocolError('admin.connectionHealth.errors.request')
+
+const parseRefreshRegistrationSummary = (refresh: AdminGroupsRefreshSummary): AdminGroupsRefreshSummary => ({
+  ...refresh,
+  ...(refresh.newAPIGroupRegistration !== undefined
+    ? { newAPIGroupRegistration: parseNewAPIGroupRegistration(refresh.newAPIGroupRegistration) }
+    : {}),
+})
 
 const parseRefreshTerminal = (payload: unknown): AdminGroupsRefreshTerminal => {
   if (!payload || typeof payload !== 'object') throw refreshStreamProtocolError()
@@ -496,6 +507,7 @@ const parseRefreshTerminal = (payload: unknown): AdminGroupsRefreshTerminal => {
       throw refreshStreamProtocolError()
     }
   }
+  terminal.refresh = parseRefreshRegistrationSummary(terminal.refresh)
   return terminal as AdminGroupsRefreshTerminal
 }
 

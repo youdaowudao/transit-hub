@@ -45,6 +45,24 @@ func scopedAccountEnvelopeError(response jsonResponse, options requestOptions, r
 // ListSub2APIAdminAccountIDsStrictContext is separate from the shared display
 // inventory: deletion requires original IDs and every page's strict code=0.
 func (s *PlatformService) ListSub2APIAdminAccountIDsStrictContext(ctx context.Context, session Session) (map[string]struct{}, error) {
+	return s.listSub2APIAdminAccountIDsStrictContext(ctx, session, nil)
+}
+
+// ListSub2APIAdminAccountsGroupObservationStrictContext reuses the strict
+// existence check. Metadata ambiguity suppresses notification, not existence.
+func (s *PlatformService) ListSub2APIAdminAccountsGroupObservationStrictContext(ctx context.Context, session Session) (map[string]struct{}, map[string]Sub2APIAccountGroupObservation, error) {
+	observation := newAccountGroupInventoryObservation()
+	ids, err := s.listSub2APIAdminAccountIDsStrictContext(ctx, session, observation)
+	if err != nil {
+		return ids, nil, err
+	}
+	if !observation.finished {
+		return ids, nil, nil
+	}
+	return ids, observation.accounts, nil
+}
+
+func (s *PlatformService) listSub2APIAdminAccountIDsStrictContext(ctx context.Context, session Session, observation *accountGroupInventoryObservation) (map[string]struct{}, error) {
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return nil, newRequestError(ErrorAuth, PlatformSub2API)
 	}
@@ -56,6 +74,11 @@ func (s *PlatformService) ListSub2APIAdminAccountIDsStrictContext(ctx context.Co
 	for page := 1; page <= maxPages; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if observation != nil {
+			options.projectJSON = func(data []byte) {
+				observation.project(page, pageSize, maxPages, data)
+			}
 		}
 		response, err := s.httpClient.requestJSONWithContext(ctx, fmt.Sprintf("%s/api/v1/admin/accounts?page=%d&page_size=%d", session.BaseURL, page, pageSize), options)
 		if err != nil {
@@ -106,6 +129,9 @@ func (s *PlatformService) ListSub2APIAdminAccountIDsStrictContext(ctx context.Co
 		finished, validPage := sub2APIInventoryPageFinished(response.Payload, page, pageSize, len(items), len(ids))
 		if !validPage {
 			return nil, scopedAccountEnvelopeError(response, options, "完整账号列表的页码、条数或继续分页说明互相矛盾，无法确认删除")
+		}
+		if observation != nil {
+			observation.confirm(items, finished)
 		}
 		if finished {
 			return ids, nil

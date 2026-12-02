@@ -26,6 +26,11 @@ type InventoryConnectionStatusRepository interface {
 	ApplyInventoryConnectionStatuses(context.Context, workspacescope.Scope, bool, []ScopedConnectionSnapshot, map[string]string) (ScopedStatusApplyResult, error)
 }
 
+// Optional: legacy repositories keep their original single snapshot query.
+type inventoryGroupBindingReader interface {
+	ReadInventoryConnectionSnapshots(context.Context, string, string, ScopedConnectionScope) ([]ScopedConnectionSnapshot, map[string]InventoryGroupBindingMetadata, error)
+}
+
 func scopedCheckLimits(mode string) (time.Duration, time.Duration) {
 	if mode == "manual" || mode == "inventory" {
 		return 45 * time.Second, 10 * time.Second
@@ -152,7 +157,14 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 	if !ok {
 		return ScopedCheckResult{}, scopedReadFailure("本批账号对接资料", nil)
 	}
-	snapshots, err := repo.ReadScopedConnectionSnapshots(ctx, userID, workspace, ScopedConnectionScope{WorkspaceAdminAccountID: workspace, SiteID: req.SiteID, GroupRefs: refs, WorkspaceWide: req.WorkspaceWide})
+	scope := ScopedConnectionScope{WorkspaceAdminAccountID: workspace, SiteID: req.SiteID, GroupRefs: refs, WorkspaceWide: req.WorkspaceWide}
+	var snapshots []ScopedConnectionSnapshot
+	var groupBindings map[string]InventoryGroupBindingMetadata
+	if groupReader, ok := repo.(inventoryGroupBindingReader); inventoryScope != nil && s.groupObservations != nil && ok {
+		snapshots, groupBindings, err = groupReader.ReadInventoryConnectionSnapshots(ctx, userID, workspace, scope)
+	} else {
+		snapshots, err = repo.ReadScopedConnectionSnapshots(ctx, userID, workspace, scope)
+	}
 	if err != nil {
 		var known *scopedRequestError
 		if errors.As(err, &known) {
@@ -244,8 +256,15 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 		return result, nil
 	}
 	determined := make(map[string]string)
+	var groupInventory map[string]upstream.Sub2APIAccountGroupObservation
 	if inventoryScope != nil {
-		ids, listErr := s.platformService.ListSub2APIAdminAccountIDsStrictContext(batchCtx, session)
+		var ids map[string]struct{}
+		var listErr error
+		if groupBindings != nil {
+			ids, groupInventory, listErr = s.platformService.ListSub2APIAdminAccountsGroupObservationStrictContext(batchCtx, session)
+		} else {
+			ids, listErr = s.platformService.ListSub2APIAdminAccountIDsStrictContext(batchCtx, session)
+		}
 		if listErr == nil {
 			listErr = batchCtx.Err()
 		}
@@ -402,6 +421,25 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 	for _, id := range applied.ConfirmedConnectionIDs {
 		categories[id] = "confirmed"
 		result.ConfirmedStatuses[id] = determined[id]
+	}
+	if inventoryScope != nil && groupBindings != nil {
+		// Only use this same inventory's rows confirmed by the original
+		// successful xmin-checked state transaction. Retired, missing or
+		// changed rows must not become notification candidates.
+		var bindings []RealConnection
+		for _, row := range snapshots {
+			meta, ok := groupBindings[row.ID]
+			if !ok || categories[row.ID] != "confirmed" || result.ConfirmedStatuses[row.ID] != ConnectionStatusActive ||
+				(row.Status != "" && row.Status != ConnectionStatusActive) {
+				continue
+			}
+			bindings = append(bindings, RealConnection{
+				ID: row.ID, UserID: row.UserID, WorkspaceAdminAccountID: row.WorkspaceAdminAccountID,
+				UpstreamSiteID: row.UpstreamSiteID, UpstreamKeyID: meta.UpstreamKeyID, UpstreamPlatform: meta.UpstreamPlatform,
+				AdminAccountID: row.AdminAccountID, AdminPlatform: row.AdminPlatform, AdminAccountName: row.AdminAccountName, Status: ConnectionStatusActive,
+			})
+		}
+		result.NewAPIGroupRegistration = s.NotifyNewAPIGroupRegistration(batchCtx, userID, workspace, session, bindings, groupInventory, nil)
 	}
 	finish()
 	return result, nil

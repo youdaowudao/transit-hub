@@ -175,3 +175,11 @@ test('upstream absorption keeps local core membership and full CI discovery', as
   assert.ok(ci.includes('TEST_REDIS_URL: redis://localhost:6379/0'))
   assert.ok(ci.includes('image: redis:7-alpine'))
 })
+
+// Keep the new guarded metadata path in the lightweight local gate.
+test('core gate includes New API group registration and race contracts', async () => {
+  const script = await readFile(path.join(rootDir, 'scripts/test-core-regression.sh'), 'utf8')
+  for (const member of ['^TestNewAPIGroup', 'newapi-group-registration-settings-api.test.ts', 'connection-health-refresh-stream.test.ts', 'connection-health-refresh-progress.behavior.test.ts', 'group-rates-stale-cleanup.behavior.test.ts']) {
+    assert.ok(script.includes(member), `missing New API group core regression: ${member}`)
+  }
+})

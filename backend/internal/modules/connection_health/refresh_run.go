@@ -359,6 +359,11 @@ func (s *Service) adminGroupsRefreshResultWithRun(ctx context.Context, userID st
 		return mergeAdminGroupsRefreshSummary(syncSites, multiplier, syncErrorKey)
 	}
 
+	notifier, _ := s.mySites.(newAPIGroupRegistrationNotifier)
+	var groupInventory *newAPIGroupRefreshInventory
+	if notifier != nil {
+		groupInventory = &newAPIGroupRefreshInventory{}
+	}
 	groups, err := s.adminGroupsForWorkspaceWithConnectionsProgress(ctx, userID, adminAccountID, manual, manual, connections, connectionsReady, func(siteIDs []string) {
 		multiplierProgressMu.Lock()
 		multiplierProgressWaiting = adminGroupsRefreshWaitingForSiteIDs(siteIDs, connections, "multiplier_refresh")
@@ -393,9 +398,17 @@ func (s *Service) adminGroupsRefreshResultWithRun(ctx context.Context, userID st
 		run.setRefreshSummary(refresh)
 		run.publishStage(adminGroupsRefreshStageMultiplierRefresh, multiplierCompleted, multiplierTotal, nil, multiplierIssues)
 		run.publishStage(adminGroupsRefreshStageMainGroups, 0, 0, nil, nil)
-	}, time.Now(), 0)
+	}, time.Now(), 0, groupInventory)
 	refresh := mergeSummary(s.multiplierRefreshSummary(userID, adminAccountID))
 	run.setRefreshSummary(refresh)
+	if err == nil && ctx.Err() == nil && groupInventory != nil && groupInventory.ready {
+		refresh.NewAPIGroupRegistration = notifier.NotifyNewAPIGroupRegistration(ctx, userID, adminAccountID, groupInventory.session, connections, groupInventory.observations, func(summary upstream.NewAPIGroupRegistrationSummary) {
+			current := refresh
+			current.NewAPIGroupRegistration = &summary
+			run.setRefreshSummary(current)
+		})
+		run.setRefreshSummary(refresh)
+	}
 	return AdminGroupsFreshResult{Groups: groups, Refresh: refresh}, err
 }
 
@@ -553,6 +566,12 @@ func (run *adminGroupsRefreshRun) publishTerminal(terminal adminGroupsRefreshTer
 	}
 	terminal.RunID = run.snapshot.RunID
 	terminal.Revision = run.snapshot.Revision + 1
+	if terminal.Status != "success" && run.refresh.NewAPIGroupRegistration != nil {
+		// A cancellation can be selected concurrently with the request's
+		// progress callback. Freeze the latest known metadata result at
+		// publication, not from an earlier unlocked failure snapshot.
+		terminal.Refresh.NewAPIGroupRegistration = run.refresh.NewAPIGroupRegistration
+	}
 	terminal.Refresh = normalizeAdminGroupsRefreshSummary(terminal.Refresh)
 	run.snapshot.RunState = adminGroupsRefreshRunStateComplete
 	run.snapshot.Stage = adminGroupsRefreshStageComplete
@@ -643,6 +662,9 @@ func (run *adminGroupsRefreshRun) failureTerminalLocked(stage adminGroupsRefresh
 func (run *adminGroupsRefreshRun) setRefreshSummary(summary AdminGroupsRefreshSummary) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
+	if run.snapshot.RunState == adminGroupsRefreshRunStateComplete {
+		return
+	}
 	run.refresh = normalizeAdminGroupsRefreshSummary(summary)
 }
 
@@ -785,6 +807,7 @@ func normalizeAdminGroupsRefreshSummary(summary AdminGroupsRefreshSummary) Admin
 	} else {
 		summary.Sites = append([]AdminGroupsRefreshSite{}, summary.Sites...)
 	}
+	summary.NewAPIGroupRegistration = summary.NewAPIGroupRegistration.Clone()
 	return summary
 }
 

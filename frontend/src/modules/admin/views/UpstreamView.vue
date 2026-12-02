@@ -11,6 +11,7 @@ import { listRealConnections } from '../api/mySites'
 import { useUpstreamSites } from '../composables/useUpstreamSites'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
+import { inventoryGroupRegistrationHelp, healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
 import SiteSettingsModal from '../components/upstream/SiteSettingsModal.vue'
 import type { UpstreamFailure, UpstreamGroupInfo, UpstreamMetricValue, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
 import type { AdminGroupHealth } from '../types/connectionHealth'
@@ -510,7 +511,7 @@ const loadGroupNavigationData = async () => {
   })()])
 }
 const inventoryCheck = useMainAccountInventoryCheck(() => currentAccount.value, readNavigationConnections)
-const { busy: inventoryBusy, site: inventorySite, summary: inventorySummary, error: inventoryError } = inventoryCheck
+const { busy: inventoryBusy, site: inventorySite, summary: inventorySummary, error: inventoryError, registrationLines: inventoryRegistrationLines } = inventoryCheck
 const checkAllMainAccounts = () => inventoryCheck.run()
 const checkSiteMainAccounts = () => {
   const siteId = selectedGroupSiteId.value
@@ -857,9 +858,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="isSub2APIMain" class="text-xs text-muted-foreground space-y-1" aria-live="polite">
-      <p>只检查主站账号是否还在，并更新调度站的对接状态，不会修改主站或访问外部上游。</p>
+      <p>{{ inventoryGroupRegistrationHelp }}</p>
       <p v-if="inventoryBusy && !inventorySite">正在核对主站账号，请稍候。</p>
       <p v-if="!inventorySite && inventorySummary">{{ inventorySummary }}</p>
+      <template v-if="!inventorySite"><p v-for="(line, index) in inventoryRegistrationLines" :key="index" class="break-words">{{ line }}</p></template>
       <p v-if="!inventorySite && inventoryError" role="alert" class="text-warning break-words">{{ inventoryError }}</p>
     </div>
 
@@ -1287,10 +1289,12 @@ onBeforeUnmount(() => {
           <div class="min-h-0 flex-1 space-y-6 overflow-y-auto p-6 overscroll-contain">
  <div v-if="isSub2APIMain" class="space-y-2 text-xs text-muted-foreground">
               <Button variant="secondary" size="sm" data-testid="check-site-main-accounts" :disabled="inventoryBusy || navigationClickBusy || !currentAccount?.createdAt" @click="checkSiteMainAccounts">核对本站主站账号</Button>
-              <p>只更新这个上游站点关联的主站账号状态，不会修改主站或上游 Key。</p>
+              <p>仅核对这个上游站点关联的账号。{{ inventoryGroupRegistrationHelp }}</p>
               <p>对接状态按最近读取结果显示。主站刚有改动，请点击核对；本地定时核对结果在重新打开后显示。</p>
+              <p>点击分组若打开分组健康，{{ healthNavigationGroupRegistrationHelp }}若打开分组倍率，只查看原对接状态，不会自动修改主站。</p>
               <p v-if="inventoryBusy" role="status">正在核对主站账号，请稍候。</p>
               <p v-if="inventorySite === selectedGroupSiteId && inventorySummary" role="status">{{ inventorySummary }}</p>
+              <template v-if="inventorySite === selectedGroupSiteId"><p v-for="(line, index) in inventoryRegistrationLines" :key="index" class="break-words">{{ line }}</p></template>
               <p v-if="inventorySite === selectedGroupSiteId && inventoryError" role="alert" class="text-warning break-words">{{ inventoryError }}</p>
               <p v-if="navigationError" role="alert" class="text-warning break-words">{{ navigationError }}</p>
             </div>

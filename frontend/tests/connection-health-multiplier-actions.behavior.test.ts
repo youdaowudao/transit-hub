@@ -89,7 +89,7 @@ vi.mock('@/modules/admin/api/mySites', async importOriginal => ({
   listRealConnections: harness.listRealConnections,
 }))
 
-const refreshLabel = '更新这个账号的倍率。先同步它对接的启用中上游站点，再在后台读取倍率，读完后的下一次自动刷新会显示新值。主站账号不会被修改，已开启自动调价的主站分组可能调整倍率。'
+const refreshLabel = '更新这个账号的倍率。先同步这个账号对接的启用中上游站点，再由原自动刷新读取倍率。刷新可能登记已确认的 New API 上游分组名称，仅供公开倍率显示，不修改主站账号实际成本倍率、名称、备注、调度或上游 Key。原已开启自动调价的主站分组仍可能按原规则调整倍率。'
 const manualDisabledLabel = '整页刷新进行中，完成后再试'
 const disabledRowText = '上游站点已禁用，主站“可调度”开关仍开着'
 const successText = '已同步上游站点，倍率会在之后的自动刷新中更新；若仍未变化可稍后再点'

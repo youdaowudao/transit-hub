@@ -97,21 +97,39 @@ func (r *Repository) ListScopedRealConnections(ctx context.Context, userID, work
 }
 
 func (r *Repository) ReadScopedConnectionSnapshots(ctx context.Context, userID, workspaceID string, scope ScopedConnectionScope) ([]ScopedConnectionSnapshot, error) {
+	rows, _, err := r.readScopedConnectionSnapshots(ctx, userID, workspaceID, scope, false)
+	return rows, err
+}
+
+// ReadInventoryConnectionSnapshots uses the same single query with two
+// additional non-secret columns. FOR UPDATE and the xmin comparison use the
+// original snapshot shape, exactly as before.
+func (r *Repository) ReadInventoryConnectionSnapshots(ctx context.Context, userID, workspaceID string, scope ScopedConnectionScope) ([]ScopedConnectionSnapshot, map[string]InventoryGroupBindingMetadata, error) {
+	return r.readScopedConnectionSnapshots(ctx, userID, workspaceID, scope, true)
+}
+
+func (r *Repository) readScopedConnectionSnapshots(ctx context.Context, userID, workspaceID string, scope ScopedConnectionScope, withGroupMetadata bool) ([]ScopedConnectionSnapshot, map[string]InventoryGroupBindingMetadata, error) {
 	if !scope.WorkspaceWide {
 		if err := r.validateScopedOwnership(ctx, userID, workspaceID, scope); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	raw, err := json.Marshal(scope.GroupRefs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if scope.GroupRefs == nil {
 		raw = []byte("[]")
 	}
+	columns := ""
+	var sidecar map[string]InventoryGroupBindingMetadata
+	if withGroupMetadata {
+		columns = ",upstream_key_id,upstream_platform"
+		sidecar = make(map[string]InventoryGroupBindingMetadata)
+	}
 	rows, err := r.db.Query(ctx, `
  SELECT id,user_id,workspace_admin_account_id,upstream_site_id,upstream_group_id,upstream_group_name,
- admin_account_id,admin_account_name,admin_platform,status,xmin::text
+ admin_account_id,admin_account_name,admin_platform,status,xmin::text`+columns+`
  FROM real_connections AS connection_row
  WHERE user_id=$1 AND workspace_admin_account_id=$2 AND
  ($5 OR ($3<>'' AND upstream_site_id=$3) OR ($3='' AND EXISTS(
@@ -121,18 +139,26 @@ func (r *Repository) ReadScopedConnectionSnapshots(ctx context.Context, userID, 
  ((upstream_group_id='' OR ref."groupId"='') AND upstream_group_name=ref."groupName")))))
  ORDER BY id`, userID, workspaceID, scope.SiteID, raw, scope.WorkspaceWide)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	result := make([]ScopedConnectionSnapshot, 0)
 	for rows.Next() {
 		var row ScopedConnectionSnapshot
-		if err := rows.Scan(&row.ID, &row.UserID, &row.WorkspaceAdminAccountID, &row.UpstreamSiteID, &row.UpstreamGroupID, &row.UpstreamGroupName, &row.AdminAccountID, &row.AdminAccountName, &row.AdminPlatform, &row.Status, &row.Xmin); err != nil {
-			return nil, err
+		fields := []any{&row.ID, &row.UserID, &row.WorkspaceAdminAccountID, &row.UpstreamSiteID, &row.UpstreamGroupID, &row.UpstreamGroupName, &row.AdminAccountID, &row.AdminAccountName, &row.AdminPlatform, &row.Status, &row.Xmin}
+		var metadata InventoryGroupBindingMetadata
+		if withGroupMetadata {
+			fields = append(fields, &metadata.UpstreamKeyID, &metadata.UpstreamPlatform)
+		}
+		if err := rows.Scan(fields...); err != nil {
+			return nil, nil, err
+		}
+		if withGroupMetadata {
+			sidecar[row.ID] = metadata
 		}
 		result = append(result, row)
 	}
-	return result, rows.Err()
+	return result, sidecar, rows.Err()
 }
 
 func (r *Repository) ValidateInventoryWorkspace(ctx context.Context, scope workspacescope.Scope, current bool) error {

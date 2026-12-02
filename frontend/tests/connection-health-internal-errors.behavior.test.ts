@@ -113,7 +113,7 @@ describe('background internal failures explain recovery', () => {
     harness.refs.terminalRefreshSummary.value = { state: 'failed', sites: [], errorKey: 'refresh_internal_error', failedStage: 'site_sync' }
     const wrapper = await mountView({ status: 'idle', failedCount: 0 })
     await nextTick()
-    expect(wrapper.text()).toContain('刷新流程：程序内部出错，本轮已结束并保留原列表，没有修改主站；请再点“刷新”，仍失败请查看服务日志')
+    expect(wrapper.text()).toContain('刷新流程：程序内部出错，本轮已结束并保留原列表；分组登记以本轮已确认结果为准，请再点“刷新”后核对主站账号，仍失败请查看服务日志')
     expect(wrapper.text()).not.toContain('原因未提供')
     expect(wrapper.text()).not.toContain('刷新阶段未知')
   })

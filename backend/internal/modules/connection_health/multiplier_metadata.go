@@ -152,6 +152,7 @@ type multiplierSnapshotEntry struct {
 	manualReason         string
 	manualBlockedAt      time.Time
 	confirmedDeletedKeys map[string]struct{}
+	groupRead            *newAPIGroupRead
 }
 
 // multiplierSiteMetadata is deliberately narrower than upstream.Site. A snapshot must not
@@ -161,6 +162,9 @@ type multiplierSiteMetadata struct {
 	groups             []upstream.GroupInfo
 	syncErrorKey       string
 	nonSub2APIPlatform bool
+	// Transient projection from the same selective list, moved into the
+	// owning snapshot only when this read successfully completes.
+	groupRead *newAPIGroupRead
 }
 
 func (s *Service) multiplierCurrentTime() time.Time {
@@ -504,6 +508,7 @@ func (s *Service) prepareMultiplierSnapshotsProgress(ctx context.Context, reader
 			continue
 		}
 		entry.inFlight = true
+		entry.groupRead = nil
 		entry.done = make(chan struct{})
 		if len(entry.keys) == 0 {
 			entry.status = multiplierResolutionUpdating
@@ -643,6 +648,11 @@ func (s *Service) refreshMultiplierSnapshot(parent context.Context, reader Upstr
 
 	upstreamRequestStarted := false
 	keys, keyFailures, site, capability, err := s.fetchMultiplierSnapshot(ctx, reader, captured, &upstreamRequestStarted)
+	if ctx.Err() != nil {
+		// Cancellation invalidates the new notification evidence without
+		// changing the original multiplier result handling.
+		site.groupRead = nil
+	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		if upstreamRequestStarted {
 			err = errMultiplierRequestTimeout
@@ -755,6 +765,9 @@ func (s *Service) fetchMultiplierSnapshot(ctx context.Context, reader UpstreamKe
 			keys[id] = upstreamKeyMetadata{id: id, groupID: strings.TrimSpace(item.GroupID), groupName: strings.TrimSpace(item.GroupName)}
 		}
 	}
+	// No extra upstream read. The proof was captured by the actual
+	// selective list reader and is independent of the price directory.
+	siteMetadata.groupRead = newAPIGroupReadFromKeys(items, neededIDs)
 	capability := entry.capability
 	if site.Platform == upstream.PlatformSub2API && capability != multiplierDirectUnsupported {
 		capability = multiplierDirectUnsupported
@@ -780,6 +793,7 @@ func (s *Service) finishMultiplierSnapshotLocked(target *multiplierSnapshotEntry
 	if current != target || current.generation != captured.generation || current.bindingSignature != captured.bindingSignature {
 		return
 	}
+	current.groupRead = nil
 	if site.nonSub2APIPlatform {
 		// A failed read from the new platform must not retain Sub2API deletion evidence.
 		current.confirmedDeletedKeys = nil
@@ -795,6 +809,10 @@ func (s *Service) finishMultiplierSnapshotLocked(target *multiplierSnapshotEntry
 		} else {
 			current.keys = keys
 			current.keyFailures = keyFailures
+			if len(keyFailures) == 0 {
+				current.groupRead = site.groupRead
+			}
+			site.groupRead = nil
 			current.site = site
 			current.siteFingerprint = captured.siteFingerprint
 			current.status = "complete"

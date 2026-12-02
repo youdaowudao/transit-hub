@@ -5,6 +5,7 @@ import { Timer } from 'lucide-vue-next'
 import { t, te } from '@/locales'
 import { readMainAccountCheckSettings, saveMainAccountCheckSettings, type MainAccountCheckSettings, type MainAccountCheckScope } from '../../api/settings'
 import { safeScopedErrorText } from '../../utils/scopedErrorText'
+import { groupRegistrationLines, inventoryGroupRegistrationHelp } from '../../utils/newAPIGroupRegistration'
 const props = defineProps<{ scope: MainAccountCheckScope; switching?: boolean }>()
 const enabled = ref(false)
 const times = ref<string[]>([])
@@ -66,7 +67,7 @@ const displayTime = (value: string) => { const date = new Date(value); return Nu
       <div class="p-2 bg-blue-500/10 text-blue-500 rounded-xl shrink-0"><Timer class="w-5 h-5" /></div>
       <div class="min-w-0 flex-1 space-y-1">
         <h4 class="text-sm font-semibold text-foreground">主站账号定时核对</h4>
-        <p class="text-xs leading-5 text-muted-foreground">每天在以下四个时间（新加坡时间）核对主站账号，仅更新调度站对接状态，不探活，不修改主站或上游 Key。关闭后仍可手动核对。</p>
+        <p class="text-xs leading-5 text-muted-foreground">每天在以下四个时间（新加坡时间）核对主站账号，不探活。{{ inventoryGroupRegistrationHelp }}关闭后仍可手动核对。</p>
       </div>
     </div>
     <p v-if="loading" role="status" class="text-sm text-muted-foreground">正在读取核对设置…</p>
@@ -88,8 +89,9 @@ const displayTime = (value: string) => { const date = new Date(value); return Nu
     <p v-if="recentError" role="alert" class="text-xs text-warning">{{ recentError }}</p>
     <div v-else-if="recent" class="text-xs leading-5 text-muted-foreground" role="status">
       <p>最近定时核对：{{ displayTime(recent.startedAt) }}，{{ statusText }}</p>
-      <p v-if="recent.status !== 'running' && recent.status !== 'unknown'">本次确认 {{ recent.confirmedActive }} 条对接的主站账号仍在、{{ recent.confirmedMissing }} 条已删除；{{ recent.unconfirmed }} 条未确认，{{ recent.skipped }} 条未检查。未删除任何记录、未修改主站或上游 Key。</p>
+      <p v-if="recent.status !== 'running' && recent.status !== 'unknown'">本次确认 {{ recent.confirmedActive }} 条对接的主站账号仍在、{{ recent.confirmedMissing }} 条已删除；{{ recent.unconfirmed }} 条未确认，{{ recent.skipped }} 条未检查。未删除任何记录，未修改成本倍率、账号名称、调度或上游 Key。</p>
       <p v-if="recent.reason">{{ recent.reason }} {{ recent.next }}</p>
+      <p v-for="(line, index) in groupRegistrationLines(recent.newAPIGroupRegistration)" :key="index" class="break-words">{{ line }}</p>
     </div>
     <p v-else-if="loaded" class="text-xs text-muted-foreground">近期没有可显示的定时核对记录。</p>
   </section>

@@ -20,11 +20,12 @@ type Message struct {
 
 // CallRequest mirrors gateway.CallRequest.
 type CallRequest struct {
-	Model     string          `json:"model"`
-	MaxTokens int             `json:"max_tokens"`
-	System    string          `json:"system,omitempty"`
-	Messages  []Message       `json:"messages"`
-	Thinking  *ThinkingConfig `json:"thinking,omitempty"`
+	Model       string          `json:"model"`
+	MaxTokens   int             `json:"max_tokens"`
+	Temperature *float64        `json:"temperature,omitempty"`
+	System      string          `json:"system,omitempty"`
+	Messages    []Message       `json:"messages"`
+	Thinking    *ThinkingConfig `json:"thinking,omitempty"`
 	// Replay is set only by signature audit. Thinking stays nil.
 	Replay *Replay `json:"replay,omitempty"`
 	// StopOnInvalidSignature stops the transport on the expected forged-signature 400.
@@ -35,14 +36,17 @@ type CallRequest struct {
 
 // Replay is one assistant thinking block followed by a short user turn.
 type Replay struct {
-	PriorUser string `json:"prior_user"`
-	Signature string `json:"signature"`
-	FollowUp  string `json:"follow_up"`
+	PriorUser    string `json:"prior_user"`
+	ThinkingText string `json:"thinking_text,omitempty"`
+	PriorAnswer  string `json:"prior_answer,omitempty"`
+	Signature    string `json:"signature"`
+	FollowUp     string `json:"follow_up"`
 }
 
 // Metrics mirrors gateway.Metrics (subset of fields needed for the
 // thinking check plus the shared bookkeeping fields).
 type Metrics struct {
+	ReceivedAtMs    int64
 	Status          int
 	Ms              int64
 	Err             string
@@ -62,4 +66,20 @@ type Metrics struct {
 // Caller mirrors the gateway client surface used by Check.
 type Caller interface {
 	CallMessages(ctx context.Context, req CallRequest) (Metrics, error)
+}
+
+// StrictnessCheck is one Anthropic Messages validation probe: a real upstream
+// rejects the malformed request with 400.
+type StrictnessCheck struct {
+	Name    string `json:"name"`
+	Title   string `json:"title,omitempty"`
+	Status  int    `json:"status"`
+	Pass    bool   `json:"pass"`
+	Skipped bool   `json:"skipped,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+// StrictnessProber is optional; only the Claude adapter implements it.
+type StrictnessProber interface {
+	ProbeStrictness(ctx context.Context, model string) []StrictnessCheck
 }

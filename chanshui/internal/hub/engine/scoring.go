@@ -84,7 +84,7 @@ func restoreScorePartKeys(source, cleaned map[string]any) {
 				continue
 			}
 			switch key, _ := before["key"].(string); key {
-			case "fingerprint", "iq", "vision", "injection", "tools", "web", "thinking", "cache":
+			case "fingerprint", "iq", "vision", "injection", "tools", "web", "thinking", "cache", "strictness", "deep", "forcecache", "deepseek_official", "kimi_kvv":
 				after["key"] = key
 			}
 		}
@@ -108,9 +108,32 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	answers := map[string]api.QuestionResult{}
 	identityPending := false
 	cachePending := false
+	unknownParts := map[string]bool{}
+	observations := map[string]api.HubAntiCheatEvidence{}
+	earned := map[string]int{}
+	conversationTurns := []any{}
+	conversationComplete := true
 	for _, q := range defs {
 		kind := q.Definition.Kind
 		r := results[q.Definition.ID]
+		if (r.Error != "" || r.Judgment.Status == "unknown") && !((kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual") && r.Judgment.Status != "not_applicable" {
+			for _, part := range api.HubItemParts(kind) {
+				unknownParts[part] = true
+			}
+		}
+
+		if r.Error == "" && r.Judgment.Status != "unknown" {
+			observations[q.Definition.ID] = r.AntiCheat
+			if r.Judgment.Earned != nil {
+				earned[q.Definition.ID] = *r.Judgment.Earned
+			}
+		}
+		if isConversationQuestion(q.Definition, model) {
+			ev := asMap(r.Evidence)
+			turns := slice(ev["conversation_turns"])
+			conversationTurns = append(conversationTurns, turns...)
+			conversationComplete = conversationComplete && len(turns) > 0 && r.Error == "" && r.Judgment.Status != "unknown"
+		}
 		if q.Definition.Judge.Type == questions.ModelIdentityJudge {
 			if !questions.ModelIdentityApplies(model) {
 				continue
@@ -188,12 +211,26 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			evidenceError, _ := ev["error"].(string)
 			cachePending = cachePending || (verifiedCache && (r.Judgment.Status != "known" || !hasPass || evidenceError != ""))
 			v.Cache = ev
+		case "claude_deep":
+			v.ClaudeDeep = ev
+		case "cache_force":
+			v.ForceCache = ev
+		case "deepseek_official":
+			v.DeepSeekOfficial = ev
+		case "kimi_kvv":
+			v.KimiKVV = ev
+		case "token_inflation":
+			v.TokenInflation = ev
 		case "thinking":
 			v.Thinking = ev
 		}
 	}
 	if cachePending {
 		v.Cache = map[string]any{"pass": nil}
+	}
+	v.AntiCheat = api.AssembleHubAntiCheat(observations, earned, model)
+	if len(conversationTurns) > 0 {
+		v.Conversation = conversationSummary(conversationTurns, conversationComplete)
 	}
 	v = api.AssembleVerdict(v, paper, answers, model, selected)
 	if identityPending {
@@ -216,7 +253,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		delete(iqMap, "per_question")
 	}
 	verdict := asMap(v)
-	for _, key := range []string{"fingerprint", "vision", "injection", "tools", "web", "cache", "thinking"} {
+	for _, key := range []string{"fingerprint", "vision", "injection", "tools", "web", "cache", "thinking", "claude_deep", "force_cache", "deepseek_official", "kimi_kvv", "token_inflation"} {
 		verdict[key] = nil
 	}
 	iqMap := asMap(v.IQ)
@@ -227,6 +264,19 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			total["score"] = nil
 		} else {
 			total["reason"] = api.HubCacheUnconfirmedReason
+		}
+		verdict["total"] = total
+	}
+	if scoringVersion == api.HubScoringVersion {
+		for _, raw := range slice(total["parts"]) {
+			p, _ := raw.(map[string]any)
+			key, _ := p["key"].(string)
+			if unknownParts[key] {
+				p["known"], p["points"], p["contribution"] = false, 0, 0
+			}
+			if p["applicable"] == true && p["known"] != true {
+				total["score"], total["complete"] = nil, false
+			}
 		}
 		verdict["total"] = total
 	}

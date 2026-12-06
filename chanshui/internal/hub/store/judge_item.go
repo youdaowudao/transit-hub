@@ -53,6 +53,9 @@ func (s *Store) JudgeItem(ctx context.Context, o Owner, req JudgeRequest, rescor
 		if err != nil {
 			return err
 		}
+		if !writableReportVersion(snapshotRaw, summaryRaw) {
+			return Fail(409, readOnlyReportMessage(summaryRaw), "judge-item")
+		}
 		if status == "queued" || status == "running" {
 			return Fail(409, "这份报告正在检测或补测，结束后再人工判定。本题分数没有改动。", "judge-item")
 		}
@@ -128,6 +131,39 @@ func writeManualJudgment(ctx context.Context, tx *sql.Tx, req JudgeRequest, mode
 	if status != "done" || requestError != "" || !identityJudge && !cacheJudge {
 		return ineligible
 	}
+	if cacheJudge {
+		var raw string
+		if err = tx.QueryRowContext(ctx, `SELECT result_json FROM hub_items WHERE report_id=? AND item_id=?`, req.ReportID, req.ItemID).Scan(&raw); err != nil {
+			return err
+		}
+		var result struct {
+			Evidence struct {
+				Source   string   `json:"source"`
+				Complete bool     `json:"complete"`
+				Expected []string `json:"expected_ids"`
+				Samples  []struct {
+					Error    string `json:"error"`
+					Attempts int    `json:"attempts"`
+				} `json:"samples"`
+			} `json:"evidence"`
+		}
+		if json.Unmarshal([]byte(raw), &result) != nil {
+			return ineligible
+		}
+		ev := result.Evidence
+		if ev.Source == "conversation" {
+			if !ev.Complete || len(ev.Expected) == 0 || len(ev.Samples) < len(ev.Expected)+1 {
+				return ineligible
+			}
+		} else if len(ev.Samples) != 6 {
+			return ineligible
+		}
+		for _, sample := range ev.Samples {
+			if sample.Error != "" {
+				return ineligible
+			}
+		}
+	}
 	var old manualJudgment
 	if json.Unmarshal([]byte(stored), &old) != nil || (old.Status != "unknown" && old.Source != "manual") {
 		return ineligible
@@ -188,7 +224,7 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 	if verdict == nil {
 		verdict = map[string]json.RawMessage{}
 	}
-	for _, key := range []string{"scoring_version", "total", "integrity", "iq"} {
+	for _, key := range []string{"scoring_version", "total", "integrity", "iq", "anticheat"} {
 		if value, ok := newVerdict[key]; ok {
 			verdict[key], err = json.Marshal(value)
 			if err != nil {

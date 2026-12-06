@@ -20,6 +20,7 @@ type BatchTaskInput struct {
 	ExpectedContext ExpectedContext `json:"expectedContext"`
 }
 type BatchInput struct {
+	Conversation        *bool            `json:"conversation,omitempty"`
 	BatchID             string           `json:"batchId"`
 	SettingsRevision    int              `json:"settingsRevision"`
 	SelectedSectionIDs  []string         `json:"selectedSectionIds"`
@@ -42,6 +43,10 @@ type batchTarget struct {
 }
 
 func normalizeBatchInput(input BatchInput) (BatchInput, error) {
+	if input.Conversation == nil {
+		v := true
+		input.Conversation = &v
+	}
 	fail := func(msg string) (BatchInput, error) {
 		return input, problem(422, "batch", msg+"；请重新确认整批清单，本次没有创建报告或发送检测请求")
 	}
@@ -62,6 +67,10 @@ func normalizeBatchInput(input BatchInput) (BatchInput, error) {
 		}
 		sort.Strings(out)
 		return out
+	}
+	if input.Conversation != nil {
+		v := *input.Conversation
+		input.Conversation = &v
 	}
 	input.SelectedSectionIDs = unique(input.SelectedSectionIDs)
 	input.SelectedQuestionIDs = unique(input.SelectedQuestionIDs)
@@ -89,7 +98,7 @@ func normalizeBatchInput(input BatchInput) (BatchInput, error) {
 	return input, nil
 }
 func (t BatchTaskInput) start(input BatchInput) StartInput {
-	return StartInput{ReportID: t.ReportID, TargetID: t.TargetID, GroupID: t.GroupID, Model: t.Model, ExpectedContext: t.ExpectedContext, SelectedSectionIDs: input.SelectedSectionIDs, SelectedQuestionIDs: input.SelectedQuestionIDs}
+	return StartInput{Conversation: input.Conversation, ReportID: t.ReportID, TargetID: t.TargetID, GroupID: t.GroupID, Model: t.Model, ExpectedContext: t.ExpectedContext, SelectedSectionIDs: input.SelectedSectionIDs, SelectedQuestionIDs: input.SelectedQuestionIDs}
 }
 func (s *Service) containsBatchWaitingLocked(owner Owner, batchID string) bool {
 	for _, w := range s.waiting {
@@ -118,6 +127,7 @@ func batchProblem(id, msg string) *Problem {
 func (s *Service) StartBatch(ctx context.Context, owner Owner, input BatchInput) (any, error) {
 	ctx, cancel := admissionContext(ctx)
 	defer cancel()
+	conversationOmitted := input.Conversation == nil
 	input, err := normalizeBatchInput(input)
 	if err != nil {
 		return nil, err
@@ -132,7 +142,11 @@ func (s *Service) StartBatch(ctx context.Context, owner Owner, input BatchInput)
 	if err = s.checkAdmissionLocked(); err != nil {
 		return nil, err
 	}
-	args := map[string]any{"batchId": input.BatchID, "request": input}
+	lookup := input
+	if conversationOmitted {
+		lookup.Conversation = nil
+	}
+	args := map[string]any{"batchId": input.BatchID, "request": lookup}
 	prior, err := s.queryJSON(ctx, "read-batch", owner, args, nil, true)
 	if err == nil {
 		return s.confirmAcceptedBatch(owner, input, prior)

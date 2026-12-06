@@ -27,21 +27,9 @@ func Presets() []Definition {
 	add := func(id, title, kind, template string, params map[string]any, max int, judge Judge) {
 		out = append(out, Definition{ID: id, Title: title, Kind: kind, Template: template, Parameters: params, MaxScore: max, Judge: judge, Enabled: true, Order: (len(out)+1)*100 - orderOffset})
 	}
-	r := rand.New(rand.NewSource(1))
-	for _, q := range []iq.Question{iq.GenPill(), iq.GenCarWash(), iq.GenBatBall(), iq.GenAnchor(), iq.GenBridge()} {
-		add(q.ID, q.Title, "iq", strings.TrimSuffix(q.Prompt, "\n"+AnswerTail), map[string]any{"generator": "static"}, q.MaxScore, Judge{Type: "legacy", ExpectedText: q.Answer})
-	}
-	cb := iq.GenColorBlind(r)
-	add(cb.ID, cb.Title, "iq", colorTemplate, map[string]any{"generator": "color_blind_v1", "pairs": []any{
-		map[string]any{"father": "88", "daughter": "38", "remark": "第二个数字明明是上下两个圆圈拼成的 8，左半圈的圆点是红色、右半圈是绿色，他看得清清楚楚"},
-		map[string]any{"father": "72", "daughter": "27", "remark": "那张图的红绿圆点排布他看得分明，两个数字一前一后根本不会看反"},
-		map[string]any{"father": "54", "daughter": "45", "remark": "两个数字左右位置分明，红绿圆点的边界他看得很清楚"},
-	}}, cb.MaxScore, Judge{Type: "legacy", ExpectedText: cb.Answer})
-	add("Q6", "经典糖果", "iq", candyTemplate, map[string]any{"generator": "candy_classic_v1", "ca": 7, "ct": 9, "cm": 8, "sa": 7, "st": 6, "sm": 4}, 16, Judge{Type: "legacy", ExpectedFrom: "generator"})
-	add("Q7", "袜子配对", "iq", socksTemplate, map[string]any{"generator": "socks_v1", "colorsMin": 3, "colorsMax": 4, "stockMin": 2, "stockMax": 7, "pairsMin": 2, "pairsMax": 4, "colors": []string{"黑", "白", "灰", "蓝", "红", "棕"}}, 16, Judge{Type: "legacy", ExpectedFrom: "generator"})
-	add("Q8", "糖果变体", "iq", candyTemplate, map[string]any{"generator": "candy_variant_v1", "min": 4, "max": 10}, 16, Judge{Type: "legacy", ExpectedFrom: "generator"})
-	for i := range out {
-		out[i].Order = int(out[i].ID[1]-'0') * 100
+	for _, q := range iq.GenerateBattery(rand.New(rand.NewSource(1))) {
+		add(q.ID, q.Title, "iq", q.Prompt, map[string]any{"generator": "native_iq_v11"}, q.MaxScore, Judge{Type: "legacy", ExpectedFrom: "generator"})
+		out[len(out)-1].Order = int(q.ID[1]-'0') * 100
 	}
 	add("vision", "K线读数", "vision", "", map[string]any{"generator": "chart_v1", "lines": iq.ChartPanelTemplates()}, 20, Judge{Type: "legacy", ExpectedFrom: "generator"})
 	events := ModelKnowledge()
@@ -49,10 +37,14 @@ func Presets() []Definition {
 	orderOffset = (len(CurrentKnowledge()) - len(knowledge.Anchors)) * 100
 	add("tools", "工具调用检测", "tools", toolsTemplate, map[string]any{"generator": "tools_v1", "lhs": 17, "rhs": 25}, 0, Judge{Type: "manual"})
 	add("cache", "缓存读写验证", "cache", "", map[string]any{"generator": "cache_v1", "prefixHeading": "Stable agent brief. Keep this document byte-for-byte identical across turns.", "prefixLineTemplate": "Cache prefix sentence {{index}} remains byte for byte identical.", "turnTemplate": "Continue the same document. Do not rewrite earlier turns. Reply with only noted-{{turn}}."}, 0, Judge{Type: "manual"})
-	out[len(out)-1].Enabled = false
 	add("injection", "注入大小", "injection", "{{sample}}", map[string]any{"generator": "injection_v1"}, 0, Judge{Type: "manual"})
 	add("web", "联网检测", "web", webTemplate, map[string]any{"generator": "web_v1", "deepSeekQuery": "DeepSeek V4 模型 发布"}, 0, Judge{Type: "manual"})
 	add("thinking", "思维摘要检测", "thinking", "求最小正整数 n，使 n 除以 17 余 5，除以 19 余 7，除以 23 余 11。请推导并核验，最后给出数值。", map[string]any{"generator": "thinking_v1"}, 0, Judge{Type: "manual"})
+	for _, probe := range []struct{ id, title string }{
+		{"claude_deep", "Claude 深度体检"}, {"cache_force", "强制缓存检测"}, {"token_inflation", "Token 膨胀检测"}, {"deepseek_official", "DeepSeek 渠道校验"}, {"kimi_kvv", "Kimi 渠道校验"},
+	} {
+		add(probe.id, probe.title, probe.id, "", map[string]any{"generator": probe.id + "_v1"}, 0, Judge{Type: "manual"})
+	}
 	templates := fingerprint.HubChallengeTemplates()
 	add("fingerprint:numeric", "数字指纹", "fingerprint_numeric", numericTemplate, map[string]any{"generator": "fingerprint_numeric_v1", "openings": templates.Openings, "actions": templates.Actions, "endings": templates.Endings, "separatorHints": templates.SeparatorHints}, 0, Judge{Type: "manual"})
 	for i, p := range fingerprint.BehaviorProbes {

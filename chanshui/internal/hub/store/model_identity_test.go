@@ -204,7 +204,7 @@ func TestModelIdentityConcurrentUpgradeAndDisabledQuestionStayStable(t *testing.
 	}
 }
 
-func TestCacheRestoringDefaultStillRequiresExplicitEnable(t *testing.T) {
+func TestCacheRestoringDefaultEnablesNewDefaultAndHonorsLaterDisable(t *testing.T) {
 	s, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -220,8 +220,8 @@ func TestCacheRestoringDefaultStillRequiresExplicitEnable(t *testing.T) {
 		t.Fatal(err)
 	}
 	q, err = s.SaveQuestion(t.Context(), testOwner, q, q.Revision, true)
-	if err != nil || q.Enabled {
-		t.Fatal("restore no longer returns disabled definition", q, err)
+	if err != nil || !q.Enabled {
+		t.Fatal("restore must return enabled definition", q, err)
 	}
 	create := func(id string) bool {
 		t.Helper()
@@ -239,8 +239,8 @@ func TestCacheRestoringDefaultStillRequiresExplicitEnable(t *testing.T) {
 		}
 		return false
 	}
-	if create(strings.Repeat("d", 32)) {
-		t.Fatal("homepage checkbox bypassed explicit restored disable")
+	if !create(strings.Repeat("d", 32)) {
+		t.Fatal("restored default must enable cache")
 	}
 	q.Enabled = true
 	if _, err = s.SaveQuestion(t.Context(), testOwner, q, q.Revision, false); err != nil {

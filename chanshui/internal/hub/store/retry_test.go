@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"strings"
 	"testing"
 )
@@ -26,7 +27,7 @@ func retryFixture(t *testing.T) (*Store, string) {
 	if e := s.SaveItem(ctx, testOwner, id, "Q2", "error", map[string]any{"error": "fixture", "judgment": map[string]any{"status": "unknown"}}, 1); e != nil {
 		t.Fatal(e)
 	}
-	if e := s.Finish(ctx, testOwner, id, "partial", map[string]any{"knowledge": map[string]any{"note": "keep-observations"}, "attempts": 1}, nil); e != nil {
+	if e := s.Finish(ctx, testOwner, id, "partial", map[string]any{"verdict": map[string]any{"scoring_version": api.HubScoringVersion}, "knowledge": map[string]any{"note": "keep-observations"}, "attempts": 1}, nil); e != nil {
 		t.Fatal(e)
 	}
 	return s, id

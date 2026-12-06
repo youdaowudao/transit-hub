@@ -38,6 +38,10 @@ type workspaceTargetReader interface {
 
 func copyStartInput(input StartInput) StartInput {
 	input.SingleAsk = append(json.RawMessage(nil), input.SingleAsk...)
+	if input.Conversation != nil {
+		v := *input.Conversation
+		input.Conversation = &v
+	}
 	input.SelectedSectionIDs = append([]string(nil), input.SelectedSectionIDs...)
 	input.SelectedQuestionIDs = append([]string(nil), input.SelectedQuestionIDs...)
 	return input
@@ -90,6 +94,10 @@ func (s *Service) Start(ctx context.Context, owner Owner, input StartInput) (any
 	if asProblem(err).Status != 404 {
 		return nil, err
 	}
+	if input.Conversation == nil {
+		v := len(input.SingleAsk) == 0 || string(input.SingleAsk) == "null"
+		input.Conversation = &v
+	}
 	if err := s.checkCapacityLocked(owner, 1); err != nil {
 		return nil, err
 	}
@@ -104,7 +112,7 @@ func (s *Service) Start(ctx context.Context, owner Owner, input StartInput) (any
 		return nil, err
 	}
 	created, err := s.queryJSON(ctx, "create-report", owner, map[string]any{
-		"reportId": input.ReportID, "targetId": input.TargetID, "groupId": input.GroupID, "model": input.Model, "selectedSectionIds": input.SelectedSectionIDs, "selectedQuestionIds": input.SelectedQuestionIDs, "singleAsk": input.SingleAsk, "expectedContext": input.ExpectedContext, "request": input,
+		"conversation": input.Conversation, "reportId": input.ReportID, "targetId": input.TargetID, "groupId": input.GroupID, "model": input.Model, "selectedSectionIds": input.SelectedSectionIDs, "selectedQuestionIds": input.SelectedQuestionIDs, "singleAsk": input.SingleAsk, "expectedContext": input.ExpectedContext, "request": input,
 		"target": map[string]any{"accountId": audit.AccountID, "accountName": audit.AccountName, "groupName": audit.GroupName, "baseURL": audit.BaseURL, "protocol": audit.Protocol},
 	}, nil, false)
 	if err != nil {

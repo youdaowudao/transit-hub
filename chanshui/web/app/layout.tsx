@@ -1,4 +1,7 @@
 import "./globals.css";
+import "./styles/home.css";
+import "./styles/report.css";
+import "./styles/docs-admin.css";
 const hubProfile = process.env.NEXT_PUBLIC_TRANSITHUB === "1";
 import BuildGuard from "@/components/BuildGuard";
 import DocsLink from "@/components/DocsLink";
@@ -52,7 +55,7 @@ export default function RootLayout({
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try{const t=JSON.parse(localStorage.getItem('chanshui-theme')||'{}');document.documentElement.dataset.accent=t.accent==='mint'?'mint':'orange';document.documentElement.dataset.mode=t.mode==='dark'?'dark':'light'}catch{}",
+              "try{const d=document.documentElement,t=JSON.parse(localStorage.getItem('chanshui-theme')||'{}');d.dataset.accent=['orange','mint','mono'].includes(t.accent)?t.accent:'mono';d.dataset.mode=t.mode==='dark'?'dark':'light';const l=localStorage.getItem('chanshui-lang');d.dataset.lang=['zh','zh-Hant','en','ja','ko','ru'].includes(l)?l:'zh';d.lang=d.dataset.lang==='zh'?'zh-CN':d.dataset.lang}catch{}",
           }}
         />
         <script
@@ -63,7 +66,7 @@ export default function RootLayout({
         />
       </head>
       <body>
-        <I18nProvider fixedLang={hubProfile ? "zh" : undefined}>
+        <I18nProvider>
           {!hubProfile && <BuildGuard />}
           <SkipLink />
           {!hubProfile && <Sidebar />}

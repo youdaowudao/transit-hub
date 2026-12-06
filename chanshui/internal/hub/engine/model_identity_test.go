@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 	"io"
@@ -27,7 +28,7 @@ func TestJudgeIdentityUsesSavedScoringAndKeepsReportEvidence(t *testing.T) {
 			ctx := t.Context()
 			owner := store.Owner{UserID: "judge-user", WorkspaceID: "judge-workspace"}
 			id := strings.Repeat("a", 32)
-			req := store.CreateRequest{ReportID: id, TargetID: "fixture", Model: "gpt-6.2-sol",
+			req := store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "fixture", Model: "gpt-6.2-sol",
 				SelectedQuestionIDs: []string{"Q2", "Q10"}, Target: store.Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}}
 			if _, err := s.CreateReport(ctx, owner, req); err != nil {
 				t.Fatal(err)
@@ -53,6 +54,9 @@ func TestJudgeIdentityUsesSavedScoringAndKeepsReportEvidence(t *testing.T) {
 			if otherStatus == "cancelled" {
 				originalStatus = "cancelled"
 			}
+			currentSummary := asMap(before)
+			currentSummary["verdict"].(map[string]any)["scoring_version"] = api.HubScoringVersion
+			before, _ = json.Marshal(currentSummary)
 			if err := s.Finish(ctx, owner, id, originalStatus, before, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -145,7 +149,7 @@ func TestModelIdentityRunOneUsesOneRequestNoToolsNoSelfGradeAndRetriesSameReport
 				t.Fatal(err)
 			}
 			id := strings.Repeat("a", 32)
-			_, err = s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "gpt-6.2-sol", SelectedQuestionIDs: []string{"Q2", "Q10"}, Target: store.Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}})
+			_, err = s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "gpt-6.2-sol", SelectedQuestionIDs: []string{"Q2", "Q10"}, Target: store.Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +165,7 @@ func TestModelIdentityRunOneUsesOneRequestNoToolsNoSelfGradeAndRetriesSameReport
 					}
 					return fixtureResponse(r, currentAnswer), nil
 				}
-				return fixtureResponse(r, "最终答案: 开车去"), nil
+				return fixtureResponse(r, "最终答案: "+frozenIQAnswer(t, s, o, id, "Q2")), nil
 			})
 			cfg := Config{DisableBankSync: true, Transport: transport}
 			credential := Credential{BaseURL: "https://fixture.invalid", Key: "isolated-test", Protocol: "chat"}
@@ -222,7 +226,7 @@ func TestModelIdentityOtherModelsDoNotSendRequests(t *testing.T) {
 			defer s.Close()
 			o := store.Owner{UserID: "a", WorkspaceID: "a"}
 			id := strings.Repeat("c", 32)
-			if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: model, SelectedQuestionIDs: []string{"Q10"}, Target: store.Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}}); err != nil {
+			if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: model, SelectedQuestionIDs: []string{"Q10"}, Target: store.Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}}); err != nil {
 				t.Fatal(err)
 			}
 			if err = RunOne(t.Context(), s, o, id, Credential{BaseURL: "https://fixture.invalid", Key: "isolated-test", Protocol: "chat"}, Config{DisableBankSync: true, Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) {

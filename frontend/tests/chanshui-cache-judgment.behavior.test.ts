@@ -11,9 +11,9 @@ import { HUB_SCORING_VERSION } from '../../chanshui/web/lib/report-view'
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react')
 const { createRoot } = require('react-dom/client')
-const totalReason = '缓存读写尚未确认，这一项暂按 0 分计入总分；详情见下方「缓存读写验证」，确认后总分会更新。'
-const finishedReason = '缓存尚未确认，总分里这一项暂按 0 分计算。请展开下面的缓存项查看原因：六轮都已完成的，可以人工判为通过或不通过；请求失败或未完成的，可以补测。'
-const runningReason = '检测还在进行，缓存这一项暂按 0 分计入总分；检测结束后这里会显示缓存结果和可用的处理办法。'
+const totalReason = '缓存读写尚未确认，总分暂不公布；详情见下方「缓存读写验证」，确认后总分会更新。'
+const finishedReason = '缓存尚未确认，总分暂不公布。请展开下面的缓存项查看原因：本段对话或独立六轮都已完整结束的，可以人工判为通过或不通过；请求失败或未完成的，可以补测。'
+const runningReason = '检测还在进行，缓存和总分尚未确认；检测结束后这里会显示缓存结果和可用的处理办法。'
 const oldReason = '缓存尚未确认。可以展开本项查看缺少的回包字段或未完成的轮次，本次报告的总分也暂未确认。'
 const judgeHelp = '看过下面各轮的缓存读取和写入后由你判定：通过计入缓存这一项的分数，不通过得 0 分。只改本报告这一项并重算总分，不重新请求、不产生费用、不修改主站；之后可以改判。'
 const automatedReason = '缓存尚未确认：第3轮没有返回有效的缓存读取或总输入。'
@@ -49,7 +49,7 @@ async function show(report: HubReport, item?: HubItem, call = vi.fn(), onRefresh
   })))
 }
 
-const totalCard = () => container.querySelector('.total-card')!
+const totalCard = () => container.querySelector('.score-hero, .total-card')!
 const cacheCard = () => [...container.querySelectorAll('.result-card')].find(card => card.querySelector('h3')?.textContent === '缓存读写验证')!
 const cacheItem = () => cacheCard().querySelector<HTMLDetailsElement>('details[data-item-id="cache"]')!
 const button = (label: string) => [...cacheItem().querySelectorAll('button')].find(node => node.textContent?.trim() === label)
@@ -72,14 +72,14 @@ afterEach(async () => {
 })
 
 describe('模型检测报告的缓存人工判定和总分', () => {
-  it('显示后端数字总分、缓存未确认分项和检测结束后的处理说明', async () => {
+  it('新版缓存未确认时不公布数字总分，保留分项和处理说明', async () => {
     const { report, item } = fixture()
     await show(report, item)
-    expect(totalCard().textContent).toContain('93 / 100')
+    expect(totalCard().textContent).not.toContain('93 / 100')
     expect(totalCard().textContent).toContain(totalReason)
-    expect(totalCard().textContent).not.toContain('总分尚未确认')
+    expect(totalCard().textContent).toContain('总分尚未确认')
     expect(totalCard().textContent).not.toContain('未知不当0分')
-    expect([...totalCard().querySelectorAll('.integrity-signal')].find(row => row.querySelector('span')?.textContent === '缓存读写')?.querySelector('b')?.textContent).toBe('尚未确认')
+    expect([...totalCard().querySelectorAll('.sh-part, .integrity-signal')].find(row => row.querySelector('span')?.textContent === '缓存读写')?.querySelector('b')?.textContent).toBe('尚未确认')
     expect(cacheCard().textContent).toContain(finishedReason)
     expect(cacheCard().textContent).not.toContain(oldReason)
   })
@@ -122,7 +122,7 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     report.status = 'running'
     report.retry = { id: 'retry', expectedRetryId: '', itemIds: ['cache'], attemptsBefore: 6, acceptedAtMs: 3 }
     await show(report, { ...item, status: 'running' })
-    expect(totalCard().textContent).toContain('补测中')
+    expect(totalCard().textContent).toContain('总分尚未确认')
     expect(totalCard().textContent).toContain(totalReason)
     expect(totalCard().textContent).not.toContain('93 / 100')
     expect(totalCard().textContent).not.toContain('未知不当0分')
@@ -151,9 +151,10 @@ describe('模型检测报告的缓存人工判定和总分', () => {
 
   it('旧报告已保存的空总分和缓存区块原句仍显示', async () => {
     const { report, item } = fixture({ score: null })
+    ;(report.summary!.verdict as any).scoring_version='2026-11-19-v7-hub'
     await show(report, item)
     expect(totalCard().textContent).toContain('总分尚未确认')
-    expect(cacheCard().textContent).toContain(oldReason)
+    expect(cacheCard().textContent).toContain(automatedReason)
     expect(cacheCard().textContent).not.toContain(finishedReason)
   })
 
@@ -168,19 +169,19 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     expect(call).not.toHaveBeenCalled()
   })
 
-  it('首次检测显示已有分数，缓存区块只说明当前进度', async () => {
+  it('首次检测未知项不公布总分，缓存区块只说明当前进度', async () => {
     const { report, item } = fixture()
     await show({ ...report, status: 'running' }, { ...item, status: 'running', result: undefined })
-    expect(totalCard().textContent).toContain('93 / 100')
+    expect(totalCard().textContent).not.toContain('93 / 100')
     expect(totalCard().textContent).toContain(totalReason)
     expect(cacheCard().textContent).toContain(runningReason)
     expect(cacheCard().textContent).not.toMatch(/人工判为通过或不通过|可以补测|总分也暂未确认/)
   })
 
-  it('指纹尚无结果且缓存未确认时直接显示后端的 60 分', async () => {
+  it('指纹尚无结果且缓存未确认时不公布完整总分', async () => {
     const { report, item } = fixture({ score: 60, fingerprintPending: true })
     await show({ ...report, status: 'running' }, { ...item, status: 'running', result: undefined })
-    expect(totalCard().querySelector('.score-chip')?.textContent).toBe('60 / 100')
+    expect(totalCard().textContent).toContain('总分尚未确认')
     expect(totalCard().textContent).not.toContain('79 / 100')
   })
 
@@ -193,27 +194,27 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     total.parts[1].known = false
     item.result = { judgment: { status: 'known', max: 1, earned, source: 'manual' }, evidence: { ...(item.result!.evidence as object), pass: null } }
     await show(report, item)
-    expect(totalCard().querySelector('.score-chip')?.textContent).toBe(`${saved} / 100`)
+    expect(totalCard().textContent).toContain('总分尚未确认')
     expect(totalCard().textContent).not.toContain(`${inflated} / 100`)
-    const fingerprint = [...totalCard().querySelectorAll('.integrity-signal')].find(row => row.querySelector('span')?.textContent === '模型指纹')
-    expect(fingerprint?.querySelector('b')?.textContent).toBe('0/19')
+    const fingerprint = [...totalCard().querySelectorAll('.sh-part, .integrity-signal')].find(row => row.querySelector('span')?.textContent === '模型指纹')
+    expect(fingerprint?.querySelector('b')?.textContent).toBe('尚未确认')
   })
 
   it('重开或刷新已判定报告时，逐题未读齐也先显示保存分数', async () => {
     const { report, item } = fixture({ score: 65, known: true, fingerprintPending: true })
     await show(report)
-    expect(totalCard().querySelector('.score-chip')?.textContent).toBe('65 / 100')
+    expect(totalCard().querySelector('.sh-score .sr-only')?.textContent + ' / 100').toBe('65 / 100')
     await show(report, item, vi.fn(), vi.fn(), '')
-    expect(totalCard().querySelector('.score-chip')?.textContent).toBe('65 / 100')
+    expect(totalCard().querySelector('.sh-score .sr-only')?.textContent + ' / 100').toBe('65 / 100')
     item.result = { judgment: { status: 'known', max: 1, earned: 1, source: 'manual' }, evidence: { ...(item.result!.evidence as object), pass: null } }
     await show(report, item)
-    expect(totalCard().querySelector('.score-chip')?.textContent).toBe('65 / 100')
+    expect(totalCard().querySelector('.sh-score .sr-only')?.textContent + ' / 100').toBe('65 / 100')
   })
 
-  it('逐题读完后的自动缓存结论沿用原指纹展示', async () => {
+  it('逐题读完后仍保留后端保存总分，不在前端重算指纹权重', async () => {
     const { report, item } = fixture({ score: 65, known: true, fingerprintPending: true })
     await show(report, item)
-    expect(totalCard().querySelector('.score-chip')?.textContent).toBe('84 / 100')
+    expect(totalCard().querySelector('.sh-score .sr-only')?.textContent + ' / 100').toBe('65 / 100')
   })
 
   it('刚选择另一份报告时，缓存判定的迟到响应不会发起原报告读取', async () => {
@@ -259,7 +260,7 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     try {
       await React.act(async () => root.render(React.createElement(HubApp)))
       await settleHub()
-      expect(totalCard().querySelector('.score-chip')?.textContent).toBe('93 / 100')
+      expect(totalCard().textContent).toContain('总分尚未确认')
       await React.act(async () => button(pass)!.click())
       await settleHub()
       expect(replyToJudge).toBeTypeOf('function')
@@ -276,7 +277,7 @@ describe('模型检测报告的缓存人工判定和总分', () => {
       await settleHub()
       expect(reportReads.slice(earlierReads)).toContain(current.report.reportId)
       expect(reportReads.slice(earlierReads)).not.toContain(original.report.reportId)
-      expect(totalCard().querySelector('.score-chip')?.textContent).toBe('98 / 100')
+      expect(totalCard().querySelector('.sh-score .sr-only')?.textContent + ' / 100').toBe('98 / 100')
     } finally {
       window.removeEventListener('message', onRequest)
     }

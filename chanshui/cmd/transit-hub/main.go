@@ -148,6 +148,9 @@ func query(ctx context.Context, s *store.Store, env wire.Envelope, c wire.Contin
 		}
 		defer runner.Close()
 		return runner.BankStats(), "", nil
+	case "audit-stats":
+		v, e := s.AuditStats(ctx, env.Owner, store.Now())
+		return v, "", e
 	case "read-settings":
 		v, e := s.Settings(ctx, o)
 		return v, "", e

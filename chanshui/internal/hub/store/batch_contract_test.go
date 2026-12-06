@@ -17,7 +17,7 @@ func TestBatchV8PreservesOldReportAndSingleActive(t *testing.T) {
 		}
 	}
 	var version int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema v8 required: version=%d err=%v", version, err)
 	}
 	var count int

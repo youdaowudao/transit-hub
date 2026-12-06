@@ -69,6 +69,19 @@ type Request struct {
 	Concurrency  int    `json:"concurrency"`
 	Timeout      int    `json:"timeout"`
 	Cache        bool   `json:"cache"`
+	// Conversation runs the reasoning paper as one serial chat thread so a
+	// gateway that classifies or re-routes mid-session shows up as a cache drop.
+	Conversation bool `json:"conversation,omitempty"`
+	// ClaudeDeep opts into the expensive Claude-only checks: channel
+	// fingerprint, thinking block binding and context compaction.
+	ClaudeDeep bool `json:"claude_deep,omitempty"`
+	// ForceCache measures whether the upstream writes cache without
+	// cache_control. Costs about 48k input tokens.
+	ForceCache bool `json:"force_cache,omitempty"`
+	// IQVisionOnly runs only the reasoning paper (Q1–Q9) and vision chart check,
+	// skipping fingerprint, injection, tools, web, knowledge, thinking, cache,
+	// and Claude deep/force-cache checks.
+	IQVisionOnly bool `json:"iq_vision_only,omitempty"`
 }
 type Probe struct {
 	ID     string `json:"id"`
@@ -78,43 +91,54 @@ type Probe struct {
 	Error  string `json:"error,omitempty"`
 }
 type Verdict struct {
-	Timing         *Timing `json:"timing,omitempty"`
-	Protocol       string  `json:"protocol,omitempty"`
-	Tools          any     `json:"tools"`
-	Web            any     `json:"web"`
-	ScoringVersion string  `json:"scoring_version"`
-	Injection      any     `json:"injection"`
-	Hidden         any     `json:"hidden"`
-	Fingerprint    any     `json:"fingerprint"`
-	Thinking       any     `json:"thinking"`
-	Vision         any     `json:"vision"`
-	Cache          any     `json:"cache"`
-	Knowledge      any     `json:"knowledge"`
-	Integrity      any     `json:"integrity"`
-	Total          any     `json:"total,omitempty"`
-	IQ             any     `json:"iq"`
+	Timing           *Timing                `json:"timing,omitempty"`
+	Usage            *gateway.UsageSnapshot `json:"usage,omitempty"`
+	Protocol         string                 `json:"protocol,omitempty"`
+	Sections         []string               `json:"sections,omitempty"`
+	Tools            any                    `json:"tools"`
+	Web              any                    `json:"web"`
+	ScoringVersion   string                 `json:"scoring_version"`
+	Injection        any                    `json:"injection"`
+	Hidden           any                    `json:"hidden"`
+	Fingerprint      any                    `json:"fingerprint"`
+	Thinking         any                    `json:"thinking"`
+	ClaudeDeep       any                    `json:"claude_deep,omitempty"`
+	ForceCache       any                    `json:"force_cache,omitempty"`
+	DeepSeekOfficial any                    `json:"deepseek_official,omitempty"`
+	KimiKVV          any                    `json:"kimi_kvv,omitempty"`
+	Vision           any                    `json:"vision"`
+	Conversation     any                    `json:"conversation,omitempty"`
+	Cache            any                    `json:"cache"`
+	Knowledge        any                    `json:"knowledge"`
+	TokenInflation   any                    `json:"token_inflation,omitempty"`
+	Integrity        any                    `json:"integrity"`
+	AntiCheat        any                    `json:"anticheat,omitempty"`
+	Total            any                    `json:"total,omitempty"`
+	IQ               any                    `json:"iq"`
 }
 type Task struct {
-	ID          string  `json:"id"`
-	Status      string  `json:"status"`
-	BaseURL     string  `json:"-"`
-	Model       string  `json:"model"`
-	CreatedAt   string  `json:"created_at"`
-	Probes      []Probe `json:"probes"`
-	Verdict     Verdict `json:"verdict"`
-	ReportID    string  `json:"report_id,omitempty"`
-	HistoryID   int64   `json:"history_id,omitempty"`
-	Warning     string  `json:"warning,omitempty"`
-	ExpiresAt   int64   `json:"expires_at"`
-	Source      string  `json:"-"`
-	persistMu   sync.Mutex
-	controlHash string
-	visitorHash string
-	finished    time.Time
-	mu          sync.Mutex
-	cancel      context.CancelFunc
-	questions   []iq.Question
-	answers     map[string]QuestionResult
+	ID           string  `json:"id"`
+	Status       string  `json:"status"`
+	BaseURL      string  `json:"-"`
+	Model        string  `json:"model"`
+	CreatedAt    string  `json:"created_at"`
+	Probes       []Probe `json:"probes"`
+	Verdict      Verdict `json:"verdict"`
+	ReportID     string  `json:"report_id,omitempty"`
+	HistoryID    int64   `json:"history_id,omitempty"`
+	Warning      string  `json:"warning,omitempty"`
+	ExpiresAt    int64   `json:"expires_at"`
+	Source       string  `json:"-"`
+	persistMu    sync.Mutex
+	controlHash  string
+	visitorHash  string
+	finished     time.Time
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	questions    []iq.Question
+	answers      map[string]QuestionResult
+	baseUsage    gateway.UsageSnapshot
+	usageTracker *gateway.UsageTracker
 }
 type QuestionResult struct {
 	ID           string   `json:"id"`
@@ -275,9 +299,9 @@ func cleanModel(id string) string {
 	if i := strings.Index(id, "/"); i >= 0 {
 		id = id[i+1:]
 	}
-	if strings.HasPrefix(id, "claude-") {
+	if strings.HasPrefix(strings.ToLower(id), "claude-") {
 		id = strings.ReplaceAll(id, ".", "-")
-		if id == "claude-haiku-4-5" {
+		if strings.EqualFold(id, "claude-haiku-4-5") {
 			id = "claude-haiku-4-5-20251001"
 		}
 	}
@@ -288,13 +312,14 @@ func (s *Server) supported(id string) bool {
 	if bank.NumericModel(id) != nil {
 		return true
 	}
+	want := cleanModel(id)
 	for _, m := range bank.Numeric.Models {
-		if m.ID == id {
+		if m.ID == id || cleanModel(m.ID) == want {
 			return true
 		}
 	}
 	for _, m := range bank.Behavioral.Models {
-		if cleanModel(m.ModelID) == id {
+		if cleanModel(m.ModelID) == want {
 			return true
 		}
 	}
@@ -306,9 +331,9 @@ func (s *Server) bankStats() map[string]any {
 	seen := map[string]bool{}
 	familySet := map[string]bool{}
 	for _, m := range bank.Numeric.Models {
-		seen[m.ID] = true
+		seen[cleanModel(m.ID)] = true
 		for _, alias := range m.Aliases {
-			seen[alias] = true
+			seen[cleanModel(alias)] = true
 		}
 		familySet[m.FamilyName] = true
 	}
@@ -355,19 +380,49 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	rng := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	t.questions = iq.Paper(rng)
 	t.Verdict.Protocol = q.Protocol
-	t.Verdict.ScoringVersion = "2026-10-02-v6-total"
-	t.Probes = []Probe{{ID: "fingerprint", Name: "模型指纹归因", Status: "queued"}, {ID: "injection", Name: "注入大小", Status: "queued"}, {ID: "tools", Name: "工具调用检测", Status: "queued"}, {ID: "web", Name: "联网检测", Status: "queued"}, {ID: "knowledge", Name: "知识截止日期", Status: "queued"}, {ID: "vision", Name: "识图能力", Status: "queued"}}
-	if q.Cache {
-		t.Probes = append(t.Probes[:2], append([]Probe{{ID: "cache", Name: "缓存读写验证", Status: "queued"}}, t.Probes[2:]...)...)
-	}
-	if gateway.IsClaude(q.Model) {
-		t.Probes = append(t.Probes, Probe{ID: "thinking", Name: "思维链回传", Status: "queued"})
-	}
-	for _, item := range t.questions {
-		if item.ID == "vision" {
-			continue
+	t.Verdict.ScoringVersion = "2026-11-28-v10-encoded-iq"
+	var selected map[string]bool
+	if q.IQVisionOnly {
+		q.Cache = false
+		q.Conversation = false
+		q.ClaudeDeep = false
+		q.ForceCache = false
+		t.Verdict.Sections = []string{"iq", "vision"}
+		selected = map[string]bool{"iq": true, "vision": true}
+		t.Probes = []Probe{{ID: "vision", Name: "识图能力", Status: "queued"}}
+		for _, item := range t.questions {
+			if item.ID == "vision" {
+				continue
+			}
+			t.Probes = append(t.Probes, Probe{ID: item.ID, Name: item.Title, Status: "queued"})
+			selected[item.ID] = true
 		}
-		t.Probes = append(t.Probes, Probe{ID: item.ID, Name: item.Title, Status: "queued"})
+	} else {
+		t.Probes = []Probe{{ID: "fingerprint", Name: "模型指纹归因", Status: "queued"}, {ID: "injection", Name: "注入大小", Status: "queued"}, {ID: "tools", Name: "工具调用检测", Status: "queued"}, {ID: "web", Name: "联网检测", Status: "queued"}, {ID: "knowledge", Name: "知识截止日期", Status: "queued"}, {ID: "token_inflation", Name: "Token 膨胀检测", Status: "queued"}, {ID: "vision", Name: "识图能力", Status: "queued"}}
+		if q.Cache && !q.Conversation {
+			t.Probes = append(t.Probes[:2], append([]Probe{{ID: "cache", Name: "缓存读写验证", Status: "queued"}}, t.Probes[2:]...)...)
+		}
+		if gateway.IsClaude(q.Model) {
+			t.Probes = append(t.Probes, Probe{ID: "thinking", Name: "思维链回传", Status: "queued"})
+			if q.ClaudeDeep {
+				t.Probes = append(t.Probes, Probe{ID: "claude_deep", Name: "Claude 深度体检", Status: "queued"})
+			}
+			if q.ForceCache {
+				t.Probes = append(t.Probes, Probe{ID: "cache_force", Name: "强制缓存检测", Status: "queued"})
+			}
+		}
+		if gateway.IsDeepSeek(q.Model) {
+			t.Probes = append(t.Probes, Probe{ID: "deepseek_official", Name: "DeepSeek 原厂鉴定", Status: "queued"})
+		}
+		if gateway.IsKimi(q.Model) {
+			t.Probes = append(t.Probes, Probe{ID: "kimi_kvv", Name: "Kimi KVV 校验", Status: "queued"})
+		}
+		for _, item := range t.questions {
+			if item.ID == "vision" {
+				continue
+			}
+			t.Probes = append(t.Probes, Probe{ID: item.ID, Name: item.Title, Status: "queued"})
+		}
 	}
 	ctx, cancel := s.executionContext(q, t.ExpiresAt)
 	t.cancel = cancel
@@ -396,7 +451,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	}
 	t.HistoryID = historyID
 	s.tasks[id] = t
-	s.queue <- queuedJob{t, q, nil, ctx}
+	s.queue <- queuedJob{t, q, selected, ctx}
 	reply(w, 202, map[string]any{"task_id": id, "job_id": id, "report_id": id, "control_token": token, "expires_at": t.ExpiresAt})
 }
 func (s *Server) find(id string) *Task { s.mu.Lock(); defer s.mu.Unlock(); return s.tasks[id] }
@@ -417,6 +472,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.refreshUsageLocked()
 	if t.ExpiresAt <= time.Now().Unix() {
 		reply(w, 410, map[string]string{"error": "检测报告已超过24小时有效期"})
 		return
@@ -761,6 +817,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 	if t := s.find(id); t != nil && t.Source != "api" {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		t.refreshUsageLocked()
 		if t.ExpiresAt <= time.Now().Unix() {
 			reply(w, 410, map[string]string{"error": "报告已过期"})
 			return

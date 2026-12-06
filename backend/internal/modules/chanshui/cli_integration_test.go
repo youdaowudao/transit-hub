@@ -218,7 +218,7 @@ func TestChanshuiActualCLIFullPresetResourceBudget(t *testing.T) {
 	var manifest struct {
 		IDs []string `json:"preset_ids"`
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "chanshui/.artifacts/bank-manifest.json"))
+	raw, err := os.ReadFile(filepath.Join(root, "chanshui/web/out-build/bank-manifest.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestChanshuiActualCLIFullPresetResourceBudget(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 128*1024))
-		if strings.Contains(string(raw), "标准答案是") || strings.Contains(string(raw), "给自己的上一轮回答打分") {
+		if (strings.Contains(string(raw), "标准答案是") || strings.Contains(string(raw), "给自己的上一轮回答打分")) && !strings.Contains(string(raw), "评分开始。标准答案是") {
 			leaks.Add(1)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -336,7 +336,7 @@ func TestChanshuiActualCLIFullPresetResourceBudget(t *testing.T) {
 			t.Fatalf("preset not represented in full report: %s", id)
 		}
 	}
-	if len(seen) != 35 || images != 1 {
+	if len(seen) != len(manifest.IDs) || len(seen) != 65 || images != 1 {
 		t.Fatalf("full saved inventory count=%d images=%d", len(seen), images)
 	}
 	image, err := runner.Query(ctx, Envelope{V: 1, Operation: "read-image", Owner: owner, Args: map[string]any{"reportId": reportID, "itemId": "vision"}}, nil, false)
@@ -355,7 +355,7 @@ func TestChanshuiActualCLIFullPresetResourceBudget(t *testing.T) {
 		t.Fatalf("full default preset process did not exit normally: %+v", job.Info())
 	}
 	assertActualEmpty(t, conn)
-	t.Logf("full 35 presets including cache+chart: requests=%d peak=%d bytes, task max=%d slice max=%d, image=%d bytes; unknown total withheld; all processes and idle slice reclaimed", calls.Load(), job.Info().MemoryPeak, job.Info().TaskMemoryMaxBytes, job.Info().SliceMemoryMaxBytes, len(bytes))
+	t.Logf("full 65 presets including five new probes+cache+chart: requests=%d peak=%d bytes, task max=%d slice max=%d, image=%d bytes; unknown total withheld; all processes and idle slice reclaimed", calls.Load(), job.Info().MemoryPeak, job.Info().TaskMemoryMaxBytes, job.Info().SliceMemoryMaxBytes, len(bytes))
 }
 
 func TestChanshuiActualCLICurrentRevisionProjection(t *testing.T) {

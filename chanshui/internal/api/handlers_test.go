@@ -5,9 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/kiss-kedaya/chanshui/internal/gateway"
-	"github.com/kiss-kedaya/chanshui/internal/history"
-	"github.com/kiss-kedaya/chanshui/internal/iq"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -15,12 +12,32 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/iq"
 )
+
+// Use the exact generated answer for the already registered task. This
+// keeps task-authorization tests independent of the stochastic IQ instances.
+func fixtureQuestion(s *Server, prompt string) (iq.Question, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, task := range s.tasks {
+		for _, question := range task.questions {
+			if question.ID != "vision" && question.Prompt == prompt {
+				return question, true
+			}
+		}
+	}
+	return iq.Question{}, false
+}
 
 func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.Int32) {
 	t.Helper()
 	fail := &atomic.Bool{}
 	calls := &atomic.Int32{}
+	var s *Server
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.URL.Path == "/v1/models" {
@@ -28,35 +45,77 @@ func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.I
 			return
 		}
 		var q struct {
-			Messages []struct{ Content string }
+			Messages []struct {
+				Role    string
+				Content json.RawMessage
+			}
+			System []struct {
+				Text         string
+				CacheControl *struct{ Type string } `json:"cache_control"`
+			}
 			Thinking any
 			Stream   bool
 		}
-		json.NewDecoder(r.Body).Decode(&q)
-		prompt := ""
-		if len(q.Messages) > 0 {
-			prompt = q.Messages[0].Content
-		}
-		if fail.Load() && strings.Contains(prompt, "医嘱") {
-			w.WriteHeader(503)
-			fmt.Fprint(w, `{"error":{"type":"busy","message":"busy"}}`)
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Errorf("decode fixture request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		prompt := ""
+		for i := len(q.Messages) - 1; i >= 0; i-- {
+			message := q.Messages[i]
+			if message.Role != "user" {
+				continue
+			}
+			if json.Unmarshal(message.Content, &prompt) != nil {
+				var blocks []struct{ Type, Text string }
+				if err := json.Unmarshal(message.Content, &blocks); err != nil {
+					t.Errorf("decode fixture message content: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				for _, block := range blocks {
+					if block.Type == "text" {
+						prompt += block.Text
+					}
+				}
+			}
+			break
+		}
 		answer := "ok"
-		input := 44 + int(.738*float64(len(prompt))+.5)
 		if q.Thinking != nil {
 			answer = "7417"
-			switch {
-			case strings.Contains(prompt, "医嘱"):
-				answer = "最终答案: 不叫醒，暂缓给药"
-			case strings.Contains(prompt, "亲生"):
-				answer = "最终答案: 非亲生"
-			case strings.Contains(prompt, "糖果"):
-				var ca, ct, cm, sa, st, sm int
-				fmt.Sscanf(prompt, "一盒糖果中，圆形的有苹果味 %d 颗、桃子味 %d 颗、西瓜味 %d 颗；星形的有苹果味 %d 颗、桃子味 %d 颗、西瓜味 %d 颗。", &ca, &ct, &cm, &sa, &st, &sm)
-				answer = fmt.Sprintf("最终答案: %d", iq.SolveCandy([3]int{ca, ct, cm}, [3]int{sa, st, sm}))
-			case strings.Contains(prompt, "袜子"):
-				answer = "最终答案: 6"
+		}
+		if question, found := fixtureQuestion(s, prompt); found {
+			if question.ID == "Q1" {
+				decoded, err := iq.DecodePrompt(prompt)
+				if err != nil || !strings.HasSuffix(decoded, "Who is the thief?") {
+					t.Errorf("fixture did not receive the generated encoded Q1: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if fail.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{"error":{"type":"busy","message":"busy"}}`)
+					return
+				}
+			}
+			answer = "最终答案: " + question.Answer
+		}
+		usage := map[string]int{"input_tokens": 44 + int(.738*float64(len(prompt))+.5), "output_tokens": 50}
+		for _, block := range q.System {
+			if block.CacheControl == nil || block.CacheControl.Type != "ephemeral" || !strings.HasPrefix(block.Text, "cache threshold probe ") {
+				continue
+			}
+			// The Claude injection check needs a first write above a realistic
+			// prefix size. Keep all other probes on the regular response.
+			tokens := len(block.Text) / 4
+			usage["input_tokens"] = tokens + 11
+			usage["cache_read_input_tokens"] = 0
+			usage["cache_creation_input_tokens"] = 0
+			if len(block.Text) >= 1600 {
+				usage["input_tokens"] = 11
+				usage["cache_creation_input_tokens"] = tokens
 			}
 		}
 		if strings.Contains(prompt, "1 到 355") {
@@ -71,7 +130,7 @@ func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.I
 		if q.Thinking != nil {
 			content = append([]any{map[string]string{"type": "thinking", "thinking": "逐项推导并核验", "signature": "fixture-signature"}}, content...)
 		}
-		resp := map[string]any{"content": content, "usage": map[string]int{"input_tokens": input, "output_tokens": 50}, "stop_reason": "end_turn"}
+		resp := map[string]any{"content": content, "usage": usage, "stop_reason": "end_turn"}
 		if q.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			start := map[string]any{"type": "message_start", "message": resp}
@@ -87,7 +146,7 @@ func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.I
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { db.Close() })
-	s, e := New(db, Options{AllowPrivate: true, HTTP: up.Client()})
+	s, e = New(db, Options{AllowPrivate: true, HTTP: up.Client()})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -137,10 +196,14 @@ func TestDetectHistoryIsolationRetry(t *testing.T) {
 	if task.Status != "partial" || task.HistoryID == 0 {
 		t.Fatalf("bad status %s", task.Status)
 	}
+	var failed []string
 	for _, p := range task.Probes {
-		if p.ID == "Q1" && p.Status != "error" {
-			t.Fatal("failure not isolated")
+		if p.Status == "error" || p.Status == "cancelled" {
+			failed = append(failed, p.ID)
 		}
+	}
+	if strings.Join(failed, ",") != "Q1" {
+		t.Fatalf("expected only the encoded Q1 to fail, got %v", failed)
 	}
 	rec, e := s.store.Get(task.HistoryID)
 	if e != nil || strings.Contains(string(rec.Verdict), q.Key) {

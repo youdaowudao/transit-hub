@@ -47,7 +47,7 @@ func TestConcurrentSaveFailureStopsWaitingQuestionsAndKeepsSavedAnswer(t *testin
 	}
 	id := strings.Repeat("f", 32)
 	c := Credential{BaseURL: "https://fixture.invalid", Key: "isolated-save-fixture-key", Protocol: "chat"}
-	if _, err = s.CreateReport(ctx, o, store.CreateRequest{ReportID: id, TargetID: "isolated", Model: "fixture", SelectedQuestionIDs: ids, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+	if _, err = s.CreateReport(ctx, o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "isolated", Model: "fixture", SelectedQuestionIDs: ids, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", path)

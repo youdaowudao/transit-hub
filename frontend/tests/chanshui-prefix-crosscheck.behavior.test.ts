@@ -62,6 +62,7 @@ function sample(suffix = '0b', old = false) {
     reportId: row.reportId, accountName: row.accountName, model: row.model, status: row.status, createdAtMs: row.createdAtMs,
     updatedAtMs: row.updatedAtMs, processExited: true, summary: structuredClone(row.summary),
   } as HubReport
+  report.summary={...report.summary,verdict:{scoring_version:'2026-12-05-v11-hub',...((report.summary as any)?.verdict??{})}}
   const items = row.items.map(item => ({
     itemId: item.itemId, orderIndex: item.order, status: 'done', result: structuredClone(item.result),
     prompt: item.prompt, imageAvailable: item.imageAvailable,

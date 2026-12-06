@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/rand"
 	"net/http"
 	"strings"
 	"testing"
@@ -38,11 +39,42 @@ func TestHubOriginalLowScoreCallsSelfGrade(t *testing.T) {
 			sse := "data: " + string(start) + "\n\ndata: {\"type\":\"message_stop\"}\n\n"
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse)), Request: r}, nil
 		})}}
-	result, err := (&Server{}).askQuestion(context.Background(), g, Request{Model: "fixture", Timeout: 10}, iq.GenCarWash())
+	result, err := (&Server{}).askQuestion(context.Background(), g, Request{Model: "fixture", Timeout: 10}, iq.GenSchedule(rand.New(rand.NewSource(1))))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 || !leaked || result.Earned != 5 || len(result.Tags) != 1 || result.Tags[0] != "自评" {
 		t.Fatalf("original low-score self-grade changed: calls=%d leaked=%v earned=%d", calls, leaked, result.Earned)
+	}
+}
+
+func TestReviewPreflightRecognizesErrorCodeWithoutGuessingForbiddenCause(t *testing.T) {
+	for _, protocol := range []string{"chat", "anthropic"} {
+		t.Run(protocol, func(t *testing.T) {
+			for _, test := range []struct {
+				name, body, reason string
+				confirmed          bool
+			}{
+				{"OpenAI error code", `{"error":{"type":"upstream_error","code":"invalid_api_key","message":"Account key could not be validated; synthetic-exact-key"}}`, "Account key could not be validated", true},
+				{"documented type only", `{"error":{"type":"authentication_error","message":"Credential was rejected; synthetic-exact-key"}}`, "Credential was rejected", true},
+				{"ordinary forbidden", `{"error":{"type":"gateway_rule","code":"request_shape","message":"R-17 refused the low-token preflight shape; synthetic-exact-key"}}`, "R-17 refused the low-token preflight shape", false},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					transport := hubGradeTransport(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(test.body)), Request: r}, nil
+					})
+					client := gateway.Client{BaseURL: "https://fixture.invalid", Mode: protocol, Key: "synthetic-exact-key", HTTP: &http.Client{Transport: transport}, NoRetry: true, PreserveErrorReason: true}
+					blocked, note := (&Server{}).preflight(t.Context(), client, Request{Model: "fixture", Timeout: 1})
+					if (blocked != "") != test.confirmed || (note != "") == test.confirmed {
+						t.Fatalf("unexpected preflight classification: blocked=%q note=%q", blocked, note)
+					}
+					detail := blocked + note
+					if !strings.Contains(detail, test.reason) || strings.Contains(detail, client.Key) || strings.Contains(detail, "余额") ||
+						!test.confirmed && strings.Contains(detail, "拒绝鉴权") {
+						t.Fatalf("classification lost specific reason or guessed: %q", detail)
+					}
+				})
+			}
+		})
 	}
 }

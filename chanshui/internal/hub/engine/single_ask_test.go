@@ -40,7 +40,7 @@ func TestSingleAskUsesOriginalRequestAndOnePrivateRecordWithoutEditingBank(t *te
 				t.Fatal(err)
 			}
 			id := strings.Repeat("b", 32)
-			if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "claude-opus-5-5", SelectedQuestionIDs: []string{"Q2"}, SingleAsk: &input, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+			if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "claude-opus-5-5", SelectedQuestionIDs: []string{"Q2"}, SingleAsk: &input, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 				t.Fatal(err)
 			}
 			if err = RunOne(t.Context(), s, o, id, c, Config{DisableBankSync: true, Transport: transport(1)}); err != nil {
@@ -83,7 +83,7 @@ func TestSingleAskFailureRetriesInSameRecordWithOriginalThinking(t *testing.T) {
 	s, o, _, c := setup(t, []string{"Q2"}, "anthropic")
 	id := strings.Repeat("b", 32)
 	input := api.SingleAskInput{Prompt: "只发送本题", Thinking: &gateway.ThinkingConfig{Type: "enabled", BudgetTokens: 4096}, Effort: "high"}
-	if _, err := s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "claude-opus-5-5", SingleAsk: &input, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+	if _, err := s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "claude-opus-5-5", SingleAsk: &input, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -126,4 +126,46 @@ func TestSingleAskFailureRetriesInSameRecordWithOriginalThinking(t *testing.T) {
 	if err != nil || r.Status != "done" {
 		t.Fatal(r, err)
 	}
+}
+
+func TestReviewNewSingleAskKeepsPublicVersionDuringProgressAndRetry(t *testing.T) {
+	s, owner, _, credential := setup(t, []string{"Q2"}, "chat")
+	id := strings.Repeat("b", 32)
+	credential.Key = "2023" // Synthetic short key also appears in the public upstream release hash.
+	req := store.CreateRequest{
+		ReportID: id, TargetID: "1", Model: "fixture",
+		SingleAsk: &api.SingleAskInput{Prompt: "fixture question"},
+		Target:    store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol},
+	}
+	if _, err := s.CreateReport(t.Context(), owner, req); err != nil {
+		t.Fatal(err)
+	}
+	assertVersion := func(wantStatus string) {
+		t.Helper()
+		report, err := s.Report(t.Context(), owner, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary := asMapValue(report.Summary.Summary)
+		if summary["singleAsk"] != true || summary["upstreamVersion"] != api.UpstreamVersion || report.Status != wantStatus {
+			t.Fatalf("single question public metadata during %s: %+v, status %s", wantStatus, summary, report.Status)
+		}
+	}
+	assertVersion("queued")
+	tr := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		assertVersion("running")
+		return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"isolated failure"}}`)), Request: r}, nil
+	})
+	if err := RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: tr, Notify: func(event string, _ map[string]any) {
+		if event == "item-saved" {
+			assertVersion("running")
+		}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assertVersion("partial")
+	if _, err := s.RetryReport(t.Context(), owner, store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{"custom:" + id}}); err != nil {
+		t.Fatal(err)
+	}
+	assertVersion("queued")
 }

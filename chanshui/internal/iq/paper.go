@@ -5,7 +5,7 @@ import "math/rand"
 // Paper preserves the original order and one shared random source.
 func Paper(rng *rand.Rand) []Question { return paper(rng, true) }
 func paper(rng *rand.Rand, chart bool) []Question {
-	out := []Question{GenPill(), GenCarWash(), GenBatBall(), GenColorBlind(rng), GenAnchor(), GenCandyClassic(rng), GenCandyVariant(rng), GenSocks(rng), GenBridge()}
+	out := GenerateBattery(rng)
 	if chart {
 		out = append(out, GenChart(rng))
 	}

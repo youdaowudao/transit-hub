@@ -101,7 +101,7 @@ func TestChanshuiActualHTTPSettingsQuestionsAndImagePreview(t *testing.T) {
 			break
 		}
 	}
-	if len(seen) != 35 {
+	if len(seen) != 65 {
 		t.Fatalf("HTTP omitted preset definitions: %d", len(seen))
 	}
 	question := call("GET", "/questions/Q1", nil)
@@ -123,5 +123,5 @@ func TestChanshuiActualHTTPSettingsQuestionsAndImagePreview(t *testing.T) {
 	if err != nil || len(png) < 10000 || !bytes.Equal(png[:8], []byte{137, 80, 78, 71, 13, 10, 26, 10}) {
 		t.Fatal("image preview was truncated or changed", err)
 	}
-	t.Logf("actual HTTP/CLI: 35 presets paginated, settings and question persisted, PNG preview %d bytes, cleanup confirmed before every completed response", len(png))
+	t.Logf("actual HTTP/CLI: 65 presets paginated, settings and question persisted, PNG preview %d bytes, cleanup confirmed before every completed response", len(png))
 }

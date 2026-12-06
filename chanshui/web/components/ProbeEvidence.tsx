@@ -59,6 +59,7 @@ export function HubProbeEvidence({ item, verifiedCache = false, previous = false
   const judgment = object(item.result?.judgment);
   const judgmentStatus = typeof item.result?.judgment === 'string' ? item.result.judgment : text(judgment.status);
   if (['not_asked', 'not_applicable'].includes(judgmentStatus)) return null;
+  if (e.status === 'blocked') return <div><div className="metric-line"><strong>未发送请求</strong></div><p className="muted">命中上游作假名单，本项未执行检测。{text(e.reason)}</p><p className="muted">名单域名：{text(e.domain)} · 名单来源：{text(e.source)}</p></div>;
   const has = Object.keys(e).length > 0;
   if ((item.status === 'queued' || item.status === 'running') && !(verifiedCache && previous)) return <p className="muted">{item.status === 'queued' ? '本项尚未执行；当前没有结果。' : '本项正在检测，等待上游结果。'}</p>;
   if (!has) return ['iq', 'vision', 'fingerprint_behavior'].includes(kind) ? null : <p className="muted">本项尚无可确认的检测证据，请查看本项错误或报告状态。</p>;

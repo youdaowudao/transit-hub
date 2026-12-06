@@ -2,7 +2,7 @@ import type { HubItem, HubReport } from '../../../chanshui/web/lib/hub-types'
 
 export const restorationSettings = { timeoutSeconds: 120, totalTimeoutSeconds: 600, concurrency: 2, maxOutputTokens: 4096, retries: 0, maxAttempts: 128, memoryLimitMiB: 256, revision: 1 }
 export function restorationReport(overrides: Partial<HubReport> = {}): HubReport {
-  return {
+  const report:HubReport = {
     reportId: 'a'.repeat(32), targetId: 'account-a', accountName: '界面回归账号', groupId: 'group-a', groupName: '本站分组',
     model: 'gpt-6.1-sol', status: 'done', processExited: true, createdAtMs: Date.now() - 330000, error: {},
     summary: { iqScore: 86, iqMax: 100, total: { score: 66, max: 100, complete: true, parts: [
@@ -13,7 +13,10 @@ export function restorationReport(overrides: Partial<HubReport> = {}): HubReport
       { key: 'tools', label: '工具调用', applicable: true, known: true, points: 1, max_points: 1, contribution: 11, coefficient: 11 },
       { key: 'web', label: '联网检测', applicable: true, known: true, points: 1, max_points: 1, contribution: 9, coefficient: 9 },
     ] } }, ...overrides,
+
   }
+  report.summary={...report.summary,verdict:{scoring_version:'2026-12-05-v11-hub',...((report.summary as any)?.verdict??{})}}
+  return report
 }
 export function restorationItems(count = 12): HubItem[] {
   return Array.from({ length: count }, (_, i) => ({

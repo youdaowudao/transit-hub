@@ -61,7 +61,7 @@ func (f *batchContractExecutor) Query(ctx context.Context, e Envelope, c *Creden
 		if f.request == nil || f.owner != e.Owner || args.BatchID != f.request.BatchID {
 			return nil, problem(404, "batch", "没有找到批次")
 		}
-		if args.Request != nil && mustJSON(args.Request) != mustJSON(f.request) {
+		if args.Request != nil && !matchesCurrentBatchFixture(args.Request, f.request) {
 			return nil, problem(409, "idempotency", "同号请求不同")
 		}
 	case "interrupt-batch-unstarted":

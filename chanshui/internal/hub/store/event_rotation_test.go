@@ -348,8 +348,8 @@ func TestEventRotationPreservesCustomizationAndFrozenQueue(t *testing.T) {
 	if q, err := upgraded.Question(t.Context(), edited, changeID); err != nil || q.Title != "已编辑的旧事件" {
 		t.Fatal("edited knowledge definition changed", err)
 	}
-	if q, err := upgraded.Question(t.Context(), testOwner, "Q2"); err != nil || q.Title != iq.Title || q.Revision != 2 {
-		t.Fatal("non-knowledge change was rewritten", err)
+	if q, err := upgraded.Question(t.Context(), testOwner, "Q2"); err != nil || q.Title != mustPresetTitle("Q2") || q.Revision != 3 {
+		t.Fatal("v9 must replace the edited built-in once", err)
 	}
 	if _, err = upgraded.Question(t.Context(), testOwner, changeID); err == nil {
 		t.Fatal("retired question still available in default scope")
@@ -409,3 +409,5 @@ func TestEventRotationRollsBackPartialWritesAndCanRetry(t *testing.T) {
 		t.Fatal("upgrade did not succeed on retry", version, err)
 	}
 }
+
+func mustPresetTitle(id string) string { q, _ := questions.Preset(id); return q.Title }

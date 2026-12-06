@@ -10,6 +10,10 @@ export interface DetectRequest {
   concurrency?: number;
   timeout?: number;
   cache?: boolean;
+  conversation?: boolean;
+  claude_deep?: boolean;
+  force_cache?: boolean;
+  iq_vision_only?: boolean;
 }
 export interface Metrics {
   Status: number;
@@ -157,15 +161,169 @@ export interface VisionVerdict {
   note?: string;
   error?: string;
 }
+export interface ConversationTurn {
+ read_reported?:boolean;write_reported?:boolean;input_reported?:boolean;output_reported?:boolean;
+  index: number;
+  kind: "opener" | "question" | "smalltalk";
+  id?: string;
+  title?: string;
+  read: number;
+  write: number;
+  input: number;
+  output: number;
+  hit_rate: number | null;
+  expected?: number | null;
+  dropped: boolean;
+  ms: number;
+  error?: string;
+}
+export interface ConversationVerdict {
+  rounds: number;
+  hits: number;
+  drops: number;
+  status: "pass" | "mismatch" | "unknown";
+  pass: boolean | null;
+  reason: string;
+  turns: ConversationTurn[];
+}
+export interface AntiCheatSignal {
+  code: string;
+  section: string;
+  severity: string;
+  title: string;
+  detail: string;
+}
+export interface AntiCheatVerdict {
+  detected: boolean;
+  confirmed_count: number;
+  penalized_parts?: string[];
+  signals: AntiCheatSignal[];
+  summary?: string;
+}
+export interface TokenInflationRound {
+  index: number;
+  range: string;
+  target_input: number;
+  target_output: number;
+  input_chars: number;
+  estimated_input: number;
+  reported_input: number;
+  input_reported: boolean;
+  input_ratio: number | null;
+  input_inflation_pct: number | null;
+  delta_estimated_input?: number;
+  delta_reported_input?: number;
+  delta_input_inflation_pct?: number | null;
+  output_chars: number;
+  estimated_output: number;
+  reported_output: number;
+  output_reported: boolean;
+  thinking_tokens?: number;
+  hidden_reasoning?: boolean;
+  output_ratio: number | null;
+  output_inflation_pct: number | null;
+  cache_read?: number;
+  cache_write?: number;
+  ms: number;
+  error?: string;
+}
+export interface TokenInflationVerdict {
+  status: "normal" | "elevated" | "inflated" | "unknown" | "blocked" | string;
+  reason: string;
+  method?: string;
+  formula?: string;
+  protocol?: string;
+  total_estimated_input: number;
+  total_reported_input: number;
+  input_inflation_pct: number | null;
+  delta_input_inflation_pct?: number | null;
+  total_estimated_output: number;
+  total_reported_output: number;
+  output_inflation_pct: number | null;
+  max_input_inflation_pct?: number | null;
+  max_output_inflation_pct?: number | null;
+  rounds: TokenInflationRound[];
+  note?: string;
+  error?: string;
+}
+export interface UsageSummary {
+ known_requests?:number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  total_tokens: number;
+  requests: number;
+}
+export interface DeepSeekOfficialCheck {
+  name: string;
+  title: string;
+  status?: number;
+  pass: boolean;
+  skipped?: boolean;
+  soft?: boolean;
+  detail?: string;
+}
+export interface DeepSeekOfficialVerdict {
+  status: "official" | "suspicious" | "unofficial" | "unknown" | string;
+  official: boolean | null;
+  passed: number;
+  total: number;
+  hard_passed: number;
+  hard_total: number;
+  softland_detected?: boolean;
+  system_fingerprint?: string;
+  expected_fingerprint?: string;
+  tool_call_id?: string;
+  reason: string;
+  note?: string;
+  checks: DeepSeekOfficialCheck[];
+  error?: string;
+}
+export interface KimiKVVCheck {
+  name: string;
+  title: string;
+  status?: number;
+  pass: boolean;
+  skipped?: boolean;
+  soft?: boolean;
+  detail?: string;
+}
+export interface KimiKVVVerdict {
+  status: "verified" | "suspicious" | "failed" | "unknown" | string;
+  verified: boolean | null;
+  model_generation?: string;
+  vendor_mode?: string;
+  passed: number;
+  total: number;
+  hard_passed: number;
+  hard_total: number;
+  softland_detected?: boolean;
+  prompt_tokens_observed?: number;
+  prompt_tokens_expected?: number;
+  tool_call_id?: string;
+  reason: string;
+  note?: string;
+  checks: KimiKVVCheck[];
+  error?: string;
+}
 export interface DetectVerdict {
+  blacklist?: { domain?: string; reason?: string; confirmed_at?: string };
   scoring_version?: string;
   timing?: { started_at: string; finished_at?: string; total_ms: number; last_run_ms: number; runs: number };
+  usage?: UsageSummary | null;
   protocol?: string;
+  sections?: string[];
   tools?: CapabilityResult | null;
   web?: CapabilityResult | null;
+  deepseek_official?: DeepSeekOfficialVerdict | null;
+  kimi_kvv?: KimiKVVVerdict | null;
   knowledge?: KnowledgeVerdict | null;
+  token_inflation?: TokenInflationVerdict | null;
   vision?: VisionVerdict | null;
+  conversation?: ConversationVerdict | null;
   integrity?: IntegrityVerdict | null;
+  anticheat?: AntiCheatVerdict | null;
   total?: TotalVerdict | null;
   cache?: {
     samples?: CacheSample[];
@@ -203,6 +361,9 @@ export interface DetectVerdict {
     reliable: boolean;
     score: number | null;
     max_score: number;
+    mode?: string;
+    threshold?: number;
+    nominal?: number;
     note: string;
     points: {
       round?: number;
@@ -213,6 +374,7 @@ export interface DetectVerdict {
       cc?: number;
       cr?: number;
       total: number;
+      write?: number;
     }[];
     cache_header: string;
     probe?: {
@@ -291,11 +453,53 @@ export interface DetectVerdict {
     }[];
     error?: string;
   } | null;
+  claude_deep?: {
+    checks: { name: string; title: string; pass: boolean; skipped?: boolean; status?: number; detail?: string }[];
+    note: string;
+    error?: string;
+  } | null;
+  force_cache?: {
+    steps: { key: string; label: string; status: number; input: number; write_5m: number; write_1h: number; read: number }[];
+    forced?: boolean;
+    tier_5m?: boolean;
+    tier_1h?: boolean;
+    conclusion: string;
+    note: string;
+    error?: string;
+  } | null;
   thinking: {
     pass: boolean;
     score?: number;
     summary_score?: number;
     signature_score?: number;
+    replay_score?: number;
+    tamper_score?: number;
+    temperature_score?: number;
+    max_score?: number;
+    signature_present?: boolean;
+    signed_model?: string;
+    signed_model_match?: boolean;
+    sig_class?: string;
+    sig_field_count?: number;
+    sig_infra?: string;
+    sig_timestamp?: number;
+    sig_age_seconds?: number;
+    sig_fresh?: boolean;
+    strictness?: { name: string; title?: string; status: number; pass: boolean; skipped?: boolean; detail?: string }[];
+    source?: string;
+    original_replay?: boolean;
+    tamper_rejected?: boolean;
+    tamper_status?: number;
+    tamper_error?: string;
+    self_report?: string;
+    family_consistent?: boolean;
+    temperature_rejected?: boolean;
+    temperature_error?: string;
+    aws_b?: boolean;
+    aws_b_detail?: string;
+    sig_forged?: boolean;
+    sig_forge_reason?: string;
+    replay_confessed?: boolean;
     think_len: number;
     sig_len: number;
     reason: string;
@@ -310,6 +514,8 @@ export interface DetectVerdict {
     max: number;
     paper_max: number;
     complete: boolean;
+    done_count?: number;
+    total_questions?: number;
     per_question: Question[];
     note: string;
     error?: string;
@@ -343,6 +549,16 @@ export interface BankStats {
   numeric_families: string[];
   source?: { commit: string; synced_at: string; built_at: string };
 }
+export interface SiteStats {
+  today: number;
+  total: number;
+  today_web: number;
+  today_api: number;
+  total_web: number;
+  total_api: number;
+  day: string;
+  timezone: string;
+}
 export interface HistorySummary {
   report_id: string;
   id: number;
@@ -353,8 +569,77 @@ export interface HistorySummary {
   status?: string;
   family: string | null;
   thinking_pass: boolean | null;
+  anticheat_detected?: boolean;
+  total_tokens?: number | null;
 }
 const readSnapshots = new Map<string, { etag: string; data: unknown }>();
+let pageUnloading = false;
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    pageUnloading = true;
+  });
+  window.addEventListener("pageshow", () => {
+    pageUnloading = false;
+  });
+}
+
+export function isTransientNetworkError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: string; message?: string; transient?: boolean };
+  if (err.transient) return true;
+  const msg = (err.message || "").toLowerCase();
+  return (
+    err.name === "TypeError" ||
+    msg.includes("networkerror") ||
+    msg.includes("failed to fetch") ||
+    msg.includes("load failed") ||
+    msg.includes("网络连接中断或超时")
+  );
+}
+
+export function friendlyFetchError(error: unknown): Error {
+  if (isTransientNetworkError(error)) {
+    const out = new Error("网络连接中断或超时，请稍后重试") as Error & { transient?: boolean };
+    out.transient = true;
+    return out;
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+async function fetchOnce(url: string, init: RequestInit, callerSignal?: AbortSignal, timeoutMs = 15000): Promise<Response> {
+  if (typeof AbortController !== "function") {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (callerSignal?.aborted) throw error;
+    if (timedOut) {
+      const err = new Error("网络连接中断或超时，请稍后重试") as Error & { transient?: boolean };
+      err.transient = true;
+      throw err;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
+  }
+}
+
 async function request<T>(
   path: string,
   body?: unknown,
@@ -362,47 +647,71 @@ async function request<T>(
   signal?: AbortSignal,
   retried = false,
 ): Promise<T> {
-  const publicRead = body === undefined && /^\/api\/(detect\/|reports\/|history(?:\?|\/))/.test(path);
-  // Report and history reads carry validators and explicit cache headers.
-  // Polling endpoints stay uncached so progress never comes from a stale
-  // browser entry.
-  const httpCacheable = body === undefined && /^\/api\/(reports\/|history(?:\?|\/))/.test(path);
-  // A capability-bearing read is private. Keep its validator separate from
-  // the public snapshot so a 304 can never substitute an unmasked payload
-  // into an anonymous response (or vice versa).
+  const isGet = body === undefined;
+  const publicRead = isGet && /^\/api\/(detect\/|reports\/|history(?:\?|\/|$)|bank\/stats|stats(?:\?|$))/.test(path);
+  // Report, history and stats reads carry validators and explicit cache headers.
+  // Polling endpoints stay uncached so progress never comes from a stale browser entry.
+  const httpCacheable = isGet && /^\/api\/(reports\/|history(?:\?|\/|$)|bank\/stats|stats(?:\?|$))/.test(path);
   const cacheableRead = publicRead;
   const snapshotKey = token ? path + "::authorized" : path;
   const snapshot = cacheableRead ? readSnapshots.get(snapshotKey) : undefined;
-  // 访客标识随每次请求发送，服务端据此判断“这个任务是不是这台浏览器提交的”。
-  // 它不是凭据：不含密钥，只用来把任务绑定到浏览器。
   const visitor = visitorID();
   const readHeaders: Record<string, string> = {
     ...(token ? { "X-Job-Token": token } : {}),
     ...(visitor ? { "X-Visitor-ID": visitor } : {}),
     ...(snapshot ? { "If-None-Match": snapshot.etag } : {}),
   };
-  const res = await fetch(
-    API_BASE + path,
-    body === undefined
-      ? { cache: httpCacheable ? "default" : "no-store", signal, headers: readHeaders }
-      : {
-          method: "POST",
-          redirect: "error",
-          headers: {
-            "content-type": "application/json",
-            ...(token ? { "X-Job-Token": token } : {}),
-            ...(visitor ? { "X-Visitor-ID": visitor } : {}),
-          },
-          body: await sealJSON(API_BASE, body),
-          signal,
-        },
-  );
+  let init: RequestInit;
+  if (isGet) {
+    init = { cache: httpCacheable ? "default" : "no-store", headers: readHeaders };
+  } else {
+    let sealedBody: string;
+    try {
+      sealedBody = await sealJSON(API_BASE, body);
+    } catch (error) {
+      throw friendlyFetchError(error);
+    }
+    init = {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { "X-Job-Token": token } : {}),
+        ...(visitor ? { "X-Visitor-ID": visitor } : {}),
+      },
+      body: sealedBody,
+    };
+  }
+  const retryDelays = isGet ? [0, 350, 900] : [0];
+  let res: Response | null = null;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+    if (retryDelays[attempt] > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    }
+    try {
+      res = await fetchOnce(API_BASE + path, init, signal, isGet ? 15000 : 30000);
+      break;
+    } catch (error) {
+      if (signal?.aborted || pageUnloading) {
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      lastError = error;
+      if (!isGet || !isTransientNetworkError(error) || attempt === retryDelays.length - 1) {
+        throw friendlyFetchError(error);
+      }
+    }
+  }
+  if (!res) throw friendlyFetchError(lastError);
   if (res.status === 304 && snapshot) return snapshot.data as T;
   let data;
   try {
     data = await res.json();
   } catch {
-    throw Error("服务返回了非 JSON 响应，请检查本地服务");
+    throw Error("服务返回了非 JSON 响应，请检查网络或稍后重试");
   }
   if (!res.ok) {
     if (cacheableRead) readSnapshots.delete(snapshotKey);
@@ -416,7 +725,7 @@ async function request<T>(
   if (cacheableRead && etag) {
     readSnapshots.delete(snapshotKey);
     readSnapshots.set(snapshotKey, { etag, data });
-    if (readSnapshots.size > 8) readSnapshots.delete(readSnapshots.keys().next().value!);
+    if (readSnapshots.size > 12) readSnapshots.delete(readSnapshots.keys().next().value!);
   }
   return data as T;
 }
@@ -429,10 +738,16 @@ export const startDetect = (q: DetectRequest) =>
   }>("/api/detect", q);
 export const getDetect = (id: string, signal?: AbortSignal, token?: string) =>
   request<DetectTask>("/api/detect/" + encodeURIComponent(id), undefined, token, signal);
-export const getBankStats = () => request<BankStats>("/api/bank/stats");
-export const getHistory = (limit = 10, before?: number) =>
+export const getBankStats = (signal?: AbortSignal) =>
+  request<BankStats>("/api/bank/stats", undefined, undefined, signal);
+export const getSiteStats = (signal?: AbortSignal) =>
+  request<SiteStats>("/api/stats", undefined, undefined, signal);
+export const getHistory = (limit = 10, before?: number, signal?: AbortSignal) =>
   request<HistorySummary[]>(
     "/api/history?limit=" + limit + (before ? "&before=" + before : ""),
+    undefined,
+    undefined,
+    signal,
   );
 export interface SavedReport {
   status: string;

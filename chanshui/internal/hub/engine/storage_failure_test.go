@@ -26,7 +26,7 @@ func TestStorageFailureNeverClaimsPersistedOrRepeatsModel(t *testing.T) {
 			o := store.Owner{UserID: "storage-fixture", WorkspaceID: "storage-workspace"}
 			id := strings.Repeat("d", 32)
 			c := Credential{BaseURL: "https://fixture.invalid", Key: "isolated-storage-fixture-key", Protocol: "chat"}
-			_, err = s.CreateReport(ctx, o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{"Q2"}, Target: store.Target{AccountID: "1", AccountName: "存储故障隔离验收", BaseURL: c.BaseURL, Protocol: c.Protocol}})
+			_, err = s.CreateReport(ctx, o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{"Q2"}, Target: store.Target{AccountID: "1", AccountName: "存储故障隔离验收", BaseURL: c.BaseURL, Protocol: c.Protocol}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -45,7 +45,7 @@ func TestStorageFailureNeverClaimsPersistedOrRepeatsModel(t *testing.T) {
 			calls, events := 0, []string{}
 			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				return fixtureResponse(r, "最终答案: 开车去"), nil
+				return fixtureResponse(r, "最终答案: "+frozenIQAnswer(t, s, o, id, "Q2")), nil
 			})
 			err = RunOne(ctx, s, o, id, c, Config{DisableBankSync: true, Transport: fake, Notify: func(event string, _ map[string]any) { events = append(events, event) }})
 			if err == nil || !strings.Contains(err.Error(), "storage write unavailable") || calls != 1 || strings.Contains(strings.Join(events, ","), "persisted") {

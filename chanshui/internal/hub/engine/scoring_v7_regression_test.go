@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
 
@@ -29,7 +30,7 @@ func scoringReport(t *testing.T, ids ...string) (*store.Store, store.Owner, stor
 		t.Fatal(err)
 	}
 	cred := Credential{BaseURL: "https://fixture.invalid", Protocol: "chat", Key: "isolated-key"}
-	report, err := s.CreateReport(t.Context(), owner, store.CreateRequest{
+	report, err := s.CreateReport(t.Context(), owner, store.CreateRequest{Conversation: boolOption(false),
 		ReportID: strings.Repeat("b", 32), TargetID: "1", Model: "fixture", SelectedQuestionIDs: ids,
 		Target: store.Target{BaseURL: cred.BaseURL, Protocol: cred.Protocol},
 	})
@@ -92,7 +93,10 @@ func TestReportV7ConfirmedCacheZeroAndMissingEvidence(t *testing.T) {
 					t.Error("cache part missing from a report projection")
 				}
 			}
-			score := float64(0)
+			var score any
+			if tc.known {
+				score = float64(0)
+			}
 			if summary["totalScore"] != score || asMap(summary["total"])["score"] != score || asMap(savedVerdict["total"])["score"] != score {
 				t.Errorf("expected all official totals to be %v, got %v, %v, %v", score, summary["totalScore"], asMap(summary["total"])["score"], asMap(savedVerdict["total"])["score"])
 			}
@@ -136,38 +140,41 @@ func TestReportV7PublicCacheFieldsSurviveShortKey(t *testing.T) {
 	}
 }
 
-func TestReportV7CountsEarnedHalfAndGradesQ4Locally(t *testing.T) {
-	for _, body := range []string{"女儿非该父亲亲生", "最终答案：在题设条件下，女儿并非这位父亲的亲生女儿。"} {
-		t.Run(body, func(t *testing.T) {
-			s, owner, report, cred := scoringReport(t, "Q4", "Q5")
-			var selfGrades atomic.Int32
-			transport := fixtureTransport(func(req *http.Request) (*http.Response, error) {
-				bodyRaw, _ := io.ReadAll(req.Body)
-				switch {
-				case strings.Contains(string(bodyRaw), "评分开始"):
-					selfGrades.Add(1)
-					return fixtureResponse(req, "14"), nil
-				case strings.Contains(string(bodyRaw), "色盲"):
-					return fixtureResponse(req, body), nil
-				default:
-					return fixtureResponse(req, "最终答案: 下降。"), nil
+func TestReportV11GradesNewQ4AndQ5Locally(t *testing.T) {
+	s, o, report, c := scoringReport(t, "Q4", "Q5")
+	_, snap, err := s.LoadRun(t.Context(), o, report.ReportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfGrades := 0
+	tr := fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(raw), "评分开始") {
+			selfGrades++
+			return fixtureResponse(req, "0"), nil
+		}
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		for _, m := range body.Messages {
+			for _, q := range snap.Questions {
+				if m.Content == q.Prompt {
+					return fixtureResponse(req, "最终答案: "+q.Expected), nil
 				}
-			})
-			id := report.Summary.ReportID
-			if err := RunOne(t.Context(), s, owner, id, cred, Config{DisableBankSync: true, Transport: transport}); err != nil {
-				t.Fatal(err)
 			}
-			_, summary := readScoringReport(t, s, owner, id)
-			if selfGrades.Load() != 0 {
-				t.Errorf("Q4 used %d extra self-grading requests", selfGrades.Load())
-			}
-			if summary["iqMax"] != float64(24) || summary["iqScore"] != float64(79) {
-				t.Errorf("14 + 5 earned must normalize to 79 with paper max 24, got %v / %v", summary["iqScore"], summary["iqMax"])
-			}
-			if asMap(summary["verdict"])["scoring_version"] != "2026-11-19-v7-hub" {
-				t.Error("new report did not carry the new scoring version")
-			}
-		})
+		}
+		return fixtureResponse(req, "OK"), nil
+	})
+	if err = RunOne(t.Context(), s, o, report.ReportID, c, Config{DisableBankSync: true, Transport: tr}); err != nil {
+		t.Fatal(err)
+	}
+	_, summary := readScoringReport(t, s, o, report.ReportID)
+	if selfGrades != 0 || summary["iqMax"] != float64(22) || summary["iqScore"] != float64(100) {
+		t.Fatalf("new exact answers were not graded locally: self=%d summary=%v", selfGrades, summary)
 	}
 }
 
@@ -176,24 +183,50 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 		name, version string
 		iqScore       float64
 	}{
-		{"new", "2026-11-19-v7-hub", 50},
+		{"new", api.HubScoringVersion, 100},
 		{"old", "2026-10-02-v6-total", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, owner, report, cred := scoringReport(t, "cache", "Q5")
 			id := report.Summary.ReportID
 			if tc.name == "old" {
-				if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json='{}' WHERE report_id=?`, id); err != nil {
+				if err := s.BeginRun(t.Context(), owner, id); err != nil {
 					t.Fatal(err)
 				}
+				old := map[string]any{"iqScore": 0, "totalScore": 0, "verdict": map[string]any{"scoring_version": tc.version}}
+				if err := s.Finish(t.Context(), owner, id, "partial", old, nil); err != nil {
+					t.Fatal(err)
+				}
+				_, before := readScoringReport(t, s, owner, id)
+				if _, err := s.RetryReport(t.Context(), owner, store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{"cache"}}); err == nil {
+					t.Fatal("old report retry accepted")
+				}
+				_, after := readScoringReport(t, s, owner, id)
+				left, _ := json.Marshal(before)
+				right, _ := json.Marshal(after)
+				if string(left) != string(right) {
+					t.Fatal("old report changed")
+				}
+				return
 			}
+			_, snapshot, _ := s.LoadRun(t.Context(), owner, id)
+			expected := ""
+			for _, q := range snapshot.Questions {
+				if q.Definition.ID == "Q5" {
+					expected = q.Expected
+				}
+			}
+
 			var iqCalls, cacheCalls atomic.Int32
 			read := "null"
 			transport := fixtureTransport(func(req *http.Request) (*http.Response, error) {
 				bodyRaw, _ := io.ReadAll(req.Body)
+				if strings.Contains(string(bodyRaw), `"content":"hi"`) {
+					return fixtureResponse(req, "OK"), nil
+				}
 				if strings.Contains(string(bodyRaw), "最终答案") {
 					iqCalls.Add(1)
-					return fixtureResponse(req, "最终答案: 下降。"), nil
+					return fixtureResponse(req, "最终答案: "+expected), nil
 				}
 				cacheCalls.Add(1)
 				body := fmt.Sprintf(`{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":%s,"cache_write_tokens":0}}}`, read)
@@ -207,7 +240,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 				return readScoringReport(t, s, owner, id)
 			}
 			_, before := run()
-			if _, numeric := before["totalScore"].(float64); before["iqScore"] != tc.iqScore || !numeric {
+			if _, numeric := before["totalScore"].(float64); before["iqScore"] != tc.iqScore || numeric || before["totalScore"] != nil {
 				t.Errorf("unexpected initial IQ=%v total=%v, calls iq=%d cache=%d", before["iqScore"], before["totalScore"], iqCalls.Load(), cacheCalls.Load())
 			}
 			if _, err := s.RetryReport(t.Context(), owner, store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{"cache"}}); err != nil {
@@ -242,7 +275,7 @@ func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 			t.Errorf("%s: %v", stage, err)
 			return
 		}
-		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != "2026-11-19-v7-hub" {
+		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersion {
 			t.Errorf("%s scoring version changed: %v", stage, version)
 		}
 	}

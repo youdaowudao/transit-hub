@@ -92,6 +92,7 @@ type Target struct {
 	Protocol    string `json:"protocol"`
 }
 type CreateRequest struct {
+	Conversation        *bool               `json:"conversation,omitempty"`
 	SingleAsk           *api.SingleAskInput `json:"singleAsk,omitempty"`
 	Request             json.RawMessage     `json:"request,omitempty"`
 	ReportID            string              `json:"reportId"`
@@ -109,6 +110,7 @@ type CreateRequest struct {
 	Protocol            string              `json:"protocol,omitempty"`
 }
 type Snapshot struct {
+	Conversation    bool                  `json:"conversation"`
 	SingleAsk       *api.SingleAskInput   `json:"singleAsk,omitempty"`
 	Retry           *Retry                `json:"retry,omitempty"`
 	Settings        Settings              `json:"settings"`

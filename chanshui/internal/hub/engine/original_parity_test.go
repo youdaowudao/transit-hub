@@ -148,7 +148,7 @@ func TestOriginalQuestionBudgetSystemEffortAndEmptyAnswerFallback(t *testing.T) 
 		if calls == 1 {
 			return fixtureResponse(r, ""), nil
 		}
-		return fixtureResponse(r, "最终答案: 开车去"), nil
+		return fixtureResponse(r, "最终答案: "+frozenIQAnswer(t, s, o, id, "Q2")), nil
 	})
 	if err := RunOne(context.Background(), s, o, id, c, Config{DisableBankSync: true, Transport: fake}); err != nil {
 		t.Fatal(err)
@@ -184,7 +184,7 @@ func TestOriginalAutoCompatibilityDoesNotChangeAccountProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("b", 32)
-	if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "gpt-6.1-sol", SelectedQuestionIDs: []string{"Q2"}, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+	if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "gpt-6.1-sol", SelectedQuestionIDs: []string{"Q2"}, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
 	paths := []string{}
@@ -193,7 +193,7 @@ func TestOriginalAutoCompatibilityDoesNotChangeAccountProtocol(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/responses") {
 			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"isolated missing endpoint"}}`)), Request: r}, nil
 		}
-		return fixtureResponse(r, "最终答案: 开车去"), nil
+		return fixtureResponse(r, "最终答案: "+frozenIQAnswer(t, s, o, id, "Q2")), nil
 	})
 	if err = RunOne(t.Context(), s, o, id, c, Config{DisableBankSync: true, Transport: fake}); err != nil {
 		t.Fatal(err)
@@ -210,7 +210,7 @@ func TestOriginalAutoCompatibilityDoesNotChangeAccountProtocol(t *testing.T) {
 func TestOriginalNumericBatchKeepsSuccessfulSamplesAfterOneRequestFails(t *testing.T) {
 	s, o, _, c := setup(t, []string{"fingerprint:numeric"}, "chat")
 	id := strings.Repeat("b", 32)
-	if _, err := s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "gpt-6.1-sol", SelectedQuestionIDs: []string{"fingerprint:numeric"}, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+	if _, err := s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "gpt-6.1-sol", SelectedQuestionIDs: []string{"fingerprint:numeric"}, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
 	var calls, active, peak atomic.Int32
@@ -268,18 +268,19 @@ func TestOriginalNumericBatchKeepsSuccessfulSamplesAfterOneRequestFails(t *testi
 
 func TestOriginalLargeQuestionDTOIsSavedAndReadWithoutDuplicateBody(t *testing.T) {
 	s, o, id, c := setup(t, []string{"Q2", "Q3"}, "chat")
-	large := strings.Repeat("x", 7<<20) + "\n最终答案: 开车去"
+	large := strings.Repeat("x", 7<<20) + "\n最终答案: " + frozenIQAnswer(t, s, o, id, "Q2")
 	fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		prompt, _ := requestPrompt(t, r)
-		if strings.Contains(prompt, "洗车店") {
+		_, snap, _ := s.LoadRun(t.Context(), o, id)
+		if prompt == snap.Questions[0].Prompt {
 			return fixtureResponse(r, large), nil
 		}
-		return fixtureResponse(r, "最终答案: 0.05"), nil
+		return fixtureResponse(r, "最终答案: "+frozenIQAnswer(t, s, o, id, "Q3")), nil
 	})
 	if err := RunOne(t.Context(), s, o, id, c, Config{DisableBankSync: true, Transport: fake}); err != nil {
 		t.Fatal(err)
 	}
-	first, err := s.ListItems(t.Context(), o, id, store.Filters{Limit: 5})
+	first, err := s.ListItems(t.Context(), o, id, store.Filters{Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

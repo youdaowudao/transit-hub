@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
@@ -165,7 +166,7 @@ func assertCumulativeKnowledgeRetry(t *testing.T, s *store.Store, o store.Owner,
 			t.Fatal(err)
 		}
 	}
-	if err = s.Finish(t.Context(), o, id, "partial", map[string]any{"attempts": 3, "knowledge": knowledge.FromRows(rows, "chat", 3)}, map[string]any{}); err != nil {
+	if err = s.Finish(t.Context(), o, id, "partial", map[string]any{"verdict": map[string]any{"scoring_version": api.HubScoringVersion}, "attempts": 3, "knowledge": knowledge.FromRows(rows, "chat", 3)}, map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.RetryReport(t.Context(), o, store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{snap.Questions[0].Definition.ID}}); err != nil {

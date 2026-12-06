@@ -56,7 +56,7 @@ test("thinking card does not render delivery status summaries", () => {
   assert.doesNotMatch(html, /已回传|未回传|思考待定|摘要已回传|摘要未回传/);
 });
 
-test("mismatched fingerprint scores zero and stamps the card", () => {
+test("mismatched fingerprint keeps stored scores and stamps the card", () => {
   const ResultCards = loadModule("../components/ResultCards.tsx", {
     "@/components/AnimatedNumber": { default: ({ value }) => value },
     "@/components/ResultSkeleton": { default: () => null },
@@ -94,8 +94,9 @@ test("mismatched fingerprint scores zero and stamps the card", () => {
   assert.match(html, /实际/);
   assert.match(html, /gpt-5\.6-luna/);
   assert.match(html, /fake-seal/);
-  assert.match(html, /0\/32/);
-  assert.match(html, />53</);
+  assert.match(html, /32\/32/);
+  assert.match(html, />85</);
+  assert.doesNotMatch(html, />53</);
   assert.match(html, /aria-label="注入估计说明"/);
   const head = html.slice(html.indexOf("注入大小") - 80, html.indexOf("注入大小") + 220);
   assert.match(head, /rc-title[\s\S]*注入大小[\s\S]*注入估计说明/);

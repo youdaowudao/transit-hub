@@ -56,7 +56,7 @@ func setupReport(t *testing.T, selected []string, protocol string, seed func(*st
 	}
 	id := strings.Repeat("a", 32)
 	c := Credential{BaseURL: "https://fixture.invalid", Key: "test-secret-do-not-persist", Protocol: protocol, AnthropicAuth: "bearer"}
-	_, e = s.CreateReport(context.Background(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: selected, Target: store.Target{AccountID: "1", AccountName: "隔离测试账号", BaseURL: c.BaseURL, Protocol: protocol}})
+	_, e = s.CreateReport(context.Background(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: selected, Target: store.Target{AccountID: "1", AccountName: "隔离测试账号", BaseURL: c.BaseURL, Protocol: protocol}})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -214,7 +214,7 @@ func TestAddedQuestionIsExecutedAndOldSnapshotUnaffected(t *testing.T) {
 	}
 	id := strings.Repeat("b", 32)
 	c := Credential{BaseURL: "https://fixture.invalid", Key: "unused-fixture", Protocol: "chat"}
-	_, e = s.CreateReport(context.Background(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{q.ID}, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}})
+	_, e = s.CreateReport(context.Background(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{q.ID}, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -290,7 +290,7 @@ func configuredReport(t *testing.T, defs []questions.Definition, model string) (
 	}
 	id := strings.Repeat("d", 32)
 	c := Credential{BaseURL: "https://fixture.invalid", Key: "configured-key-fixture", Protocol: "chat"}
-	if _, e = s.CreateReport(context.Background(), o, store.CreateRequest{ReportID: id, TargetID: "target-1", Model: model, SelectedQuestionIDs: ids, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); e != nil {
+	if _, e = s.CreateReport(context.Background(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "target-1", Model: model, SelectedQuestionIDs: ids, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); e != nil {
 		t.Fatal(e)
 	}
 	return s, o, id, c
@@ -393,14 +393,14 @@ func TestConfiguredCachePrefixAndTurnTemplatesActuallyUsedAcrossSixTurns(t *test
 	r, _ := s.Report(context.Background(), o, id)
 	var summary map[string]any
 	json.Unmarshal(r.Summary.Summary, &summary)
-	if _, ok := summary["totalScore"].(float64); !ok {
-		t.Errorf("unknown cache should publish a numeric total: %v", summary["totalScore"])
+	if summary["totalScore"] != nil {
+		t.Errorf("unknown cache must keep total unconfirmed: %v", summary["totalScore"])
 	}
 	part := cacheScorePart(t, summary)
 	if part["known"] != false || part["contribution"] != float64(0) {
 		t.Errorf("unknown cache should contribute zero points: %v", part)
 	}
-	const pendingReason = "缓存读写尚未确认，这一项暂按 0 分计入总分；详情见下方「缓存读写验证」，确认后总分会更新。"
+	const pendingReason = "缓存读写尚未确认，总分暂不公布；详情见下方「缓存读写验证」，确认后总分会更新。"
 	if reason := asMap(summary["total"])["reason"]; reason != pendingReason {
 		t.Errorf("unexpected pending cache total reason: %v", reason)
 	}
@@ -436,4 +436,19 @@ func TestDeepSeekUnknownKeepsOriginalNetworkApplicability(t *testing.T) {
 			t.Fatal("changed original unknown web applicability", p)
 		}
 	}
+}
+
+func frozenIQAnswer(t *testing.T, s *store.Store, o store.Owner, id, itemID string) string {
+	t.Helper()
+	_, snap, err := s.LoadRun(t.Context(), o, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range snap.Questions {
+		if q.Definition.ID == itemID {
+			return q.Expected
+		}
+	}
+	t.Fatal("missing frozen question", itemID)
+	return ""
 }

@@ -203,6 +203,7 @@ func checkedCredential(c connection_health.AuditContext) (Credential, error) {
 }
 
 type StartInput struct {
+	Conversation        *bool           `json:"conversation,omitempty"`
 	SingleAsk           json.RawMessage `json:"singleAsk,omitempty"`
 	RetryID             string          `json:"-"`
 	ReportID            string          `json:"reportId"`

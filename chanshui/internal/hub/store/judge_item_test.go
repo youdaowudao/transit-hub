@@ -46,7 +46,7 @@ func TestJudgeItemRejectsIneligibleReportsAndRollsBackOnWriteFailure(t *testing.
 					t.Fatal(err)
 				}
 			}
-			const beforeSummary = `{"complete":false,"attempts":3,"marker":"原汇总"}`
+			beforeSummary := fmt.Sprintf(`{"complete":false,"attempts":3,"marker":"原汇总","verdict":{"scoring_version":%q}}`, api.HubScoringVersion)
 			if _, err := s.db.Exec(`UPDATE hub_reports SET status=?,summary_json=? WHERE report_id=?`, tc.status, beforeSummary, id); err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func TestJudgeCacheItemEligibilityAndState(t *testing.T) {
 		want                                                            int
 	}{
 		{"v7 unknown", api.HubScoringVersion, "partial", "done", "unknown", "", 200},
-		{"v6 unknown", api.DefaultScoringVersion, "partial", "done", "unknown", "", 422},
+		{"v6 unknown", api.DefaultScoringVersion, "partial", "done", "unknown", "", 409},
 		{"automatic pass", api.HubScoringVersion, "done", "done", "known", "", 422},
 		{"request failed", api.HubScoringVersion, "partial", "error", "unknown", "隔离缓存请求失败", 422},
 		{"another item running", api.HubScoringVersion, "running", "done", "unknown", "", 409},
@@ -102,7 +102,7 @@ func TestJudgeCacheItemEligibilityAndState(t *testing.T) {
 				SelectedQuestionIDs: []string{"cache", "Q5"}, Target: Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}}); err != nil {
 				t.Fatal(err)
 			}
-			beforeItem := fmt.Sprintf(`{"error":%q,"judgment":{"status":%q,"max":0,"earned":1,"reason":"原判原因"},"evidence":{"reason":"原检测记录"}}`, tc.requestError, tc.judgment)
+			beforeItem := fmt.Sprintf(`{"error":%q,"judgment":{"status":%q,"max":0,"earned":1,"reason":"原判原因"},"evidence":{"reason":"原检测记录","samples":[{},{},{},{},{},{}]}}`, tc.requestError, tc.judgment)
 			if _, err := s.db.Exec(`UPDATE hub_items SET result_json=?,status=?,attempts=6 WHERE report_id=? AND item_id='cache'`, beforeItem, tc.itemStatus, id); err != nil {
 				t.Fatal(err)
 			}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -116,7 +117,7 @@ func (s *Store) ListQuestions(ctx context.Context, o Owner, f Filters) (Page[Que
 
 const summaryCols = `report_id,target_id,account_id,account_name,group_id,group_name,base_url,protocol,model,created_at_ms,updated_at_ms,status,summary_json,error_json,coalesce(batch_id,'')`
 
-const historySummaryCols = `report_id,target_id,account_id,account_name,group_id,group_name,base_url,protocol,model,created_at_ms,updated_at_ms,status,json_object('iqScore',json_extract(summary_json,'$.iqScore'),'totalScore',json_extract(summary_json,'$.totalScore'),'complete',json_extract(summary_json,'$.complete'),'verdict',json_object('scoring_version',json_extract(summary_json,'$.verdict.scoring_version'))),json_object('message',substr(json_extract(error_json,'$.message'),1,512),'step',json_extract(error_json,'$.step')),coalesce(batch_id,'')`
+const historySummaryCols = `report_id,target_id,account_id,account_name,group_id,group_name,base_url,protocol,model,created_at_ms,updated_at_ms,status,json_object('iqScore',json_extract(summary_json,'$.iqScore'),'totalScore',json_extract(summary_json,'$.totalScore'),'complete',json_extract(summary_json,'$.complete'),'usage',json_extract(summary_json,'$.usage'),'singleAsk',json_extract(summary_json,'$.singleAsk'),'upstreamVersion',json_extract(summary_json,'$.upstreamVersion'),'blacklist',json_extract(summary_json,'$.blacklist'),'verdict',json_object('scoring_version',json_extract(summary_json,'$.verdict.scoring_version'),'usage',json_extract(summary_json,'$.verdict.usage'))),json_object('message',substr(json_extract(error_json,'$.message'),1,512),'step',json_extract(error_json,'$.step')),coalesce(batch_id,'')`
 
 func scanSummary(row interface{ Scan(...any) error }) (Summary, error) {
 	v := Summary{}
@@ -295,6 +296,7 @@ func readReport(ctx context.Context, reader reportReader, o Owner, id string) (R
 		summary = map[string]any{}
 	}
 	summary["attempts"] = attempts
+	usageProjectionRepair(summary, snapshot, attempts)
 	out.Summary.Summary, _ = json.Marshal(summary)
 	if snapshot.Retry != nil {
 		ids, _ := json.Marshal(snapshot.Retry.ItemIDs)
@@ -432,7 +434,7 @@ func (s *Store) Image(ctx context.Context, o Owner, id, itemID string) ([]byte, 
 	}
 	return b, e
 }
-func (s *Store) Exists(ctx context.Context, o Owner, id string, request []byte) (bool, error) {
+func (s *Store) exists(ctx context.Context, o Owner, id string, request []byte, allowLegacy bool) (bool, error) {
 	var u, w, raw, batchID string
 	e := s.db.QueryRowContext(ctx, `SELECT user_id,workspace_id,request_json,coalesce(batch_id,'') FROM hub_reports WHERE report_id=?`, id).Scan(&u, &w, &raw, &batchID)
 	if e == sql.ErrNoRows {
@@ -447,10 +449,33 @@ func (s *Store) Exists(ctx context.Context, o Owner, id string, request []byte) 
 	if request != nil && batchID != "" {
 		return true, Fail(409, "这是已保存批次中的报告，请按批次编号查看受理结果，不会将其再次作为单次检测发送", "create")
 	}
-	if request != nil && strings.TrimSpace(raw) != string(request) {
+	if request != nil && !matchesFrozenRequest(raw, request, allowLegacy) {
 		return true, Fail(409, "相同报告编号的检测选择已改变，请保留原任务或明确新建检测", "create")
 	}
 	return true, nil
+}
+
+// Old canonical requests omitted conversation. The caller must also have
+// omitted the option before normalization. Compare every other field as saved.
+func matchesFrozenRequest(saved string, canonical []byte, allowLegacy bool) bool {
+	if strings.TrimSpace(saved) == string(canonical) {
+		return true
+	}
+	if !allowLegacy {
+		return false
+	}
+	var old, current map[string]json.RawMessage
+	if json.Unmarshal([]byte(saved), &old) != nil || old == nil || old["conversation"] != nil ||
+		json.Unmarshal(canonical, &current) != nil || len(current) != len(old)+1 {
+		return false
+	}
+	delete(current, "conversation")
+	oldJSON, err := json.Marshal(old)
+	if err != nil {
+		return false
+	}
+	currentJSON, err := json.Marshal(current)
+	return err == nil && bytes.Equal(oldJSON, currentJSON)
 }
 
 // CheckRequest compares inside the short-lived helper. Hub never needs to read
@@ -460,11 +485,21 @@ func (s *Store) CheckRequest(ctx context.Context, o Owner, id string, request js
 	if e := json.Unmarshal(request, &value); e != nil {
 		return Fail(422, "原检测选择不是有效JSON，请重新打开新建页面", "create")
 	}
+	allowLegacy := false
+	if payload, ok := value.(map[string]any); ok {
+		_, explicit := payload["conversation"]
+		allowLegacy = !explicit
+		if choice, ok := payload["conversation"].(bool); ok {
+			payload["conversation"] = conversationEnabled(&choice, payload["singleAsk"] != nil)
+		} else if !explicit {
+			payload["conversation"] = conversationEnabled(nil, payload["singleAsk"] != nil)
+		}
+	}
 	canonical, e := json.Marshal(value)
 	if e != nil {
 		return e
 	}
-	exists, e := s.Exists(ctx, o, id, canonical)
+	exists, e := s.exists(ctx, o, id, canonical, allowLegacy)
 	if e != nil {
 		return e
 	}

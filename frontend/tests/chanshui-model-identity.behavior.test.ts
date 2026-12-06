@@ -20,7 +20,7 @@ function fixture(known: boolean, earned = 5) {
  const part = { key: 'iq', label: '推理表现', applicable: true, known, points: known ? earned === 5 ? 100 : 95 : 0, max_points: 100, contribution: known ? earned === 5 ? 100 : 95 : 0, coefficient: 100 }
  const note = '模型自报检查尚未确认，请展开查看回答，点「人工判为通过」或「人工判为不通过」，也可以补测此项；其他题的已保存分数保留，暂不公布推理分和总分。'
  const total = { score: part.contribution, max: 100, parts: [part], reason: known ? '原评分理由' : note }
- const report = { reportId: '1'.repeat(32), targetId: 'fixture', accountName: '隔离自报验收', model: 'gpt-6.2-sol', status: known ? 'done' : 'partial', processExited: true, createdAtMs: Date.now(), summary: { iqScore: known ? part.points : null, totalScore: known ? part.contribution : null, total, verdict: { total, iq: { score: known ? part.points : null, max: 100, paper_max: 105, complete: known, per_question: [], note: known ? '原评分理由' : note } } } } as unknown as HubReport
+ const report = { reportId: '1'.repeat(32), targetId: 'fixture', accountName: '隔离自报验收', model: 'gpt-6.2-sol', status: known ? 'done' : 'partial', processExited: true, createdAtMs: Date.now(), summary: { iqScore: known ? part.points : null, totalScore: known ? part.contribution : null, total, verdict: { scoring_version:"2026-12-05-v11-hub", total, iq: { score: known ? part.points : null, max: 100, paper_max: 105, complete: known, per_question: [], note: known ? '原评分理由' : note } } } } as unknown as HubReport
  const item: HubItem = { itemId: 'Q10', sectionId: 'iq', status: 'done', definition: structuredClone(question), prompt: question.template, expected: '检测端自报规则', result: { answer: known ? earned ? '我是GPT-6。' : '我是GPT-5。' : '我是一个AI助手。', judgment: { status: known ? 'known' : 'unknown', max: 5, ...(known ? { earned } : {}), reason: known ? earned ? '未发现自报型号异常' : '自报型号异常' : note } } }
  return { report, item }
 }
@@ -30,7 +30,7 @@ describe('模型自报计分在原报告中的展示', () => {
  it('原版报告未确认时遮蔽总分与两处IQ贡献，保留原话和补测', async () => {
   const { report, item } = fixture(false), retry = vi.fn()
   await act(() => root.render(React.createElement(HubReportContent, { report, items: [item], complete: true, call: vi.fn(), onRetry: retry }))); await settle()
-  const total = container.querySelector('.total-card')!
+  const total = container.querySelector('.score-hero, .total-card')!
   expect(total.textContent).toContain('总分尚未确认'); expect(total.textContent).not.toContain('0 / 100'); expect(total.textContent).not.toContain('0/100')
   const iq = [...container.querySelectorAll('.result-card')].find(x => x.querySelector('h3')?.textContent === '推理表现')!
   expect(iq.querySelector('.rc-score')?.textContent).toContain('尚未确认'); expect(iq.textContent).not.toContain('0/100')
@@ -63,13 +63,13 @@ describe('模型自报计分在原报告中的展示', () => {
  it.each([0, 5])('确定结果%d分参与原推理折算并继续折叠', async earned => {
   const { report, item } = fixture(true, earned)
   await act(() => root.render(React.createElement(HubReportContent, { report, items: [item], complete: true, call: vi.fn() }))); await settle()
-  expect(container.querySelector('.total-card')?.textContent).toContain(`${earned ? 100 : 95} / 100`)
+  expect(container.querySelector('.score-hero .sr-only')?.textContent).toBe(String(earned ? 100 : 95))
   expect(container.querySelector('details[data-item-id="Q10"] summary')?.textContent).toContain(`${earned} / 5`)
   expect(container.textContent).not.toContain('旧版未保存的原诊断不能补回')
  })
  it('新题规则不改变旧原版IQ失败展示，补测中标签仍优先', () => {
   const { report, item } = fixture(false)
-  const v = (report.summary as any).verdict; v.iq.score = 95; v.total.parts[0].known = true
+  const v = (report.summary as any).verdict; v.iq.score = 95; v.total.parts[0].known = true; v.total.score=95; (report.summary as any).totalScore=95
   expect(hubReportView(report, [item], true).totalLabel).toBe('')
   v.iq.score = null; v.total.parts[0].known = false; report.status = 'queued'; report.retry = { id: 'retry', itemIds: ['Q10'] } as any
   expect(hubReportView(report, [item], true).totalLabel).toBe('补测中')
@@ -131,7 +131,7 @@ describe('报告中的人工自报判定', () => {
   await show(report, item, call, onRefresh)
   await click(fail)
   expect(container.textContent).toContain('人工判定没有保存：检测数据库暂时无法写入。本题分数和报告总分保持不变，可刷新报告后重试。')
-  expect(container.querySelector('.total-card')?.textContent).toContain('总分尚未确认')
+  expect(container.querySelector('.score-hero, .total-card')?.textContent).toContain('总分尚未确认')
   expect(container.querySelector('details[data-item-id="Q10"] summary')?.textContent).not.toContain('人工判定')
   expect(button(fail)?.disabled).toBe(false)
   expect(onRefresh).not.toHaveBeenCalled()

@@ -57,6 +57,8 @@ func TestLoginWithUserKeyNewAPIUsesBearerAndUserID(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":{"default":1}}`))
 		case "/api/pricing":
 			_, _ = w.Write([]byte(`{"data":[]}`))
+		case "/api/subscription/self":
+			_, _ = w.Write([]byte(`{"data":{"subscriptions":[]}}`))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}

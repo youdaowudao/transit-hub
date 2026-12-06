@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 	"github.com/kiss-kedaya/chanshui/internal/hub/wire"
 )
@@ -117,7 +118,7 @@ func TestRetryUpdatesOriginalReportAndLeavesSuccessfulAnswersUntouched(t *testin
 	if err = s.SaveItem(ctx, owner, id, "Q2", "error", map[string]any{"error": "fixture failure", "judgment": map[string]any{"status": "unknown"}}, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, owner, id, "partial", map[string]any{"complete": false}, nil); err != nil {
+	if err = s.Finish(ctx, owner, id, "partial", map[string]any{"complete": false, "verdict": map[string]any{"scoring_version": api.HubScoringVersion}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := s.ListItems(ctx, owner, id, store.Filters{Limit: 5})

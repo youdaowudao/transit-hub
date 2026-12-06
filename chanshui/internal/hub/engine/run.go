@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kiss-kedaya/chanshui/internal/api"
+	"github.com/kiss-kedaya/chanshui/internal/blacklist"
 	"github.com/kiss-kedaya/chanshui/internal/cachecheck"
 	"github.com/kiss-kedaya/chanshui/internal/capability"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
@@ -27,21 +28,25 @@ type Config struct {
 	DisableBankSync bool
 	runner          *api.ProbeRunner
 	singleAsk       *api.SingleAskInput
+	conversation    *conversationState
+	dependencies    *dependencyState
+	isRetry         bool
 	Deployment      Deployment
 	Transport       http.RoundTripper
 	Notify          func(string, map[string]any)
 }
 type itemResult struct {
-	Recognized     bool               `json:"recognized,omitempty"`
-	Answer         string             `json:"answer,omitempty"`
-	ThinkingText   string             `json:"thinkingText,omitempty"`
-	Error          string             `json:"error,omitempty"`
-	Judgment       questions.Judgment `json:"judgment"`
-	ManualJudgment bool               `json:"-"`
-	Metrics        *gateway.Metrics   `json:"metrics,omitempty"`
-	Evidence       any                `json:"evidence,omitempty"`
-	Attempts       int                `json:"attempts"`
-	Ms             int64              `json:"ms"`
+	AntiCheat      api.HubAntiCheatEvidence `json:"anticheat,omitempty"`
+	Recognized     bool                     `json:"recognized,omitempty"`
+	Answer         string                   `json:"answer,omitempty"`
+	ThinkingText   string                   `json:"thinkingText,omitempty"`
+	Error          string                   `json:"error,omitempty"`
+	Judgment       questions.Judgment       `json:"judgment"`
+	ManualJudgment bool                     `json:"-"`
+	Metrics        *gateway.Metrics         `json:"metrics,omitempty"`
+	Evidence       any                      `json:"evidence,omitempty"`
+	Attempts       int                      `json:"attempts"`
+	Ms             int64                    `json:"ms"`
 }
 
 func clean(value any, secrets ...string) any {
@@ -53,28 +58,48 @@ func clean(value any, secrets ...string) any {
 	if e = json.Unmarshal(raw, &v); e != nil {
 		return nil
 	}
-	var visit func(any) any
-	visit = func(v any) any {
+	redact := func(text string) string {
+		for _, secret := range secrets {
+			if secret != "" {
+				text = strings.ReplaceAll(text, secret, "[密钥已隐藏]")
+			}
+		}
+		return text
+	}
+	var visit func(any, bool) any
+	visit = func(v any, dynamicKeys bool) any {
 		switch x := v.(type) {
 		case string:
-			for _, secret := range secrets {
-				if secret != "" {
-					x = strings.ReplaceAll(x, secret, "[密钥已隐藏]")
-				}
-			}
-			return x
+			return redact(x)
 		case map[string]any:
-			for k, v := range x {
-				x[k] = visit(v)
+			out := make(map[string]any, len(x))
+			for key, value := range x {
+				safeKey := key
+				if dynamicKeys {
+					safeKey = redact(key)
+					if safeKey != key {
+						// The replacement must not overwrite another observed field.
+						if _, collision := x[safeKey]; collision {
+							continue
+						}
+						if _, collision := out[safeKey]; collision {
+							continue
+						}
+					}
+				}
+				// Saved evidence uses service-generated field names. A tool's
+				// argument object comes from the upstream, including its keys.
+				out[safeKey] = visit(value, dynamicKeys || key == "arguments")
 			}
+			return out
 		case []any:
-			for i, v := range x {
-				x[i] = visit(v)
+			for i, value := range x {
+				x[i] = visit(value, dynamicKeys)
 			}
 		}
 		return v
 	}
-	return visit(v)
+	return visit(v, false)
 }
 
 func cleanRunItem(result itemResult, key, scoringVersion string) any {
@@ -112,11 +137,30 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		return store.Fail(409, "本次报告已受理或结束，不会重复调用模型", "run")
 	}
 	cfg.singleAsk = snap.SingleAsk
+	cfg.isRetry = snap.Retry != nil
 	if cfg.singleAsk != nil && (len(snap.Questions) != 1 || snap.Questions[0].Definition.ID != "custom:"+id) {
 		return fmt.Errorf("单问单答快照不完整，未发送请求，请核查此记录")
 	}
 	if err := snap.Settings.Validate(); err != nil {
 		return fmt.Errorf("本次报告的运行设置无效，未发送检测请求：%w", err)
+	}
+	var version struct {
+		Verdict struct {
+			Version string `json:"scoring_version"`
+		} `json:"verdict"`
+	}
+	_ = json.Unmarshal(report.Summary.Summary, &version)
+	current := version.Verdict.Version == api.HubScoringVersion
+	if snap.SingleAsk != nil {
+		current = snap.UpstreamVersion == api.UpstreamVersion
+	}
+	if !current {
+		return s.FinishInterrupted(ctx, o, id, map[string]any{"message": "这是升级前排队的报告，已保留原题和原分数并停止执行；请新建新版检测。", "step": "run", "operationResult": "not_started"})
+	}
+	if snap.SingleAsk == nil {
+		if entry, blocked := blacklist.MatchHost(c.BaseURL); blocked {
+			return blockedRun(ctx, s, o, id, report.Model, snap, entry)
+		}
 	}
 	runStarted := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(snap.Settings.TotalTimeoutSeconds)*time.Second)
@@ -144,6 +188,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	t, tr := NewTransport(snap.Settings.Concurrency, snap.Settings.MaxAttempts, cfg.Deployment.AllowPrivateTargets, cfg.Transport)
 	defer tr.CloseIdleConnections()
 	g := client(c, t, snap.Settings.Retries)
+	g.Usage = &gateway.UsageTracker{}
 	if snap.Settings.Protocol != "" {
 		g.Mode = snap.Settings.Protocol
 	}
@@ -159,14 +204,18 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	previousSummary := map[string]any{}
 	_ = json.Unmarshal(report.Summary.Summary, &previousSummary)
 	previousVerdict := asMap(previousSummary["verdict"])
+	baseUsage := savedUsage(previousSummary)
 	scoringVersion, _ := previousVerdict["scoring_version"].(string)
 	if scoringVersion == "" {
 		scoringVersion = api.DefaultScoringVersion
 	}
 	cleanSummary := func(summary map[string]any) any {
 		cleaned := clean(summary, c.Key)
+		root, _ := cleaned.(map[string]any)
+		if snap.UpstreamVersion == api.UpstreamVersion {
+			root["upstreamVersion"] = api.UpstreamVersion
+		}
 		if cfg.singleAsk == nil && (scoringVersion == api.HubScoringVersion || scoringVersion == api.DefaultScoringVersion) {
-			root, _ := cleaned.(map[string]any)
 			restoreModelSummary(summary, root)
 			if verdict, ok := root["verdict"].(map[string]any); ok {
 				// Public rule identifiers are generated by this service, and must
@@ -208,6 +257,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		}
 		return v
 	}
+	cfg.dependencies = &dependencyState{answers: map[string]api.QuestionResult{}}
 	if snap.Retry != nil {
 		for _, itemID := range snap.Retry.ItemIDs {
 			allowed[itemID] = true
@@ -230,6 +280,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 					result.Answer, result.Error, result.Evidence = "", "", nil
 				}
 				result.Attempts = item.Attempts
+				if item.Status == "done" && !allowed[item.ItemID] {
+					cfg.dependencies.observe(questions.Generated{Definition: item.Definition, Prompt: item.Prompt, Expected: item.Expected, Seed: item.Seed}, result)
+				}
 				itemResults[item.ItemID] = compactResult(item.Definition.Kind, result)
 			}
 			if page.NextCursor == "" {
@@ -267,6 +320,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			summary["iqScore"] = nil
 			summary["total"] = nil
 		}
+		attachUsage(summary, addUsage(baseUsage, g.Usage.Snapshot(), int(t.Attempts.Load())), cfg.singleAsk != nil)
 		summary["upstreamVersion"] = snap.UpstreamVersion
 		summary["attempts"] = t.Attempts.Load()
 		if snap.Retry != nil {
@@ -305,6 +359,26 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		item.Count.Add(1)
 		return nil
 	}
+	var preflightOnce sync.Once
+	preflightError, preflightNote := "", ""
+	kinds := map[string]bool{}
+	for _, q := range snap.Questions {
+		kinds[q.Definition.Kind] = true
+	}
+	if snap.Conversation {
+		cfg.conversation = &conversationState{valid: true, runID: "initial"}
+		if snap.Retry != nil {
+			cfg.conversation.runID = snap.Retry.ID
+		}
+		for _, q := range snap.Questions {
+			if isConversationQuestion(q.Definition, report.Model) && (snap.Retry == nil || allowed[q.Definition.ID]) {
+				cfg.conversation.expected = append(cfg.conversation.expected, q.Definition.ID)
+			}
+		}
+		if len(cfg.conversation.expected) == 0 {
+			cfg.conversation = nil
+		}
+	}
 	execute := func(q questions.Generated) (itemResult, error) {
 		if err := ctx.Err(); err != nil {
 			return itemResult{}, err
@@ -323,7 +397,20 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			noRetries := 0
 			itemGateway.RetryLimit = &noRetries
 		}
-		result, err := runItem(itemCtx, s, o, id, report.Model, q, itemGateway, cfg, scoringVersion, modelGroup)
+		var result itemResult
+		var err error
+		if snap.Retry == nil && cfg.singleAsk == nil && len(kinds) > 1 &&
+			(q.Definition.Kind != "iq" || isConversationQuestion(q.Definition, report.Model)) {
+			preflightOnce.Do(func() {
+				preflightError, preflightNote = cfg.runner.Preflight(itemCtx, itemGateway, api.Request{Model: report.Model, Timeout: snap.Settings.TimeoutSeconds})
+			})
+			if preflightError != "" {
+				err = fmt.Errorf("%s", preflightError)
+			}
+		}
+		if err == nil {
+			result, err = runItem(itemCtx, s, o, id, report.Model, q, itemGateway, cfg, scoringVersion, modelGroup)
+		}
 		saveMu.Lock()
 		defer saveMu.Unlock()
 		result.Ms = time.Since(started).Milliseconds()
@@ -341,6 +428,18 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			result.Evidence = ev
 			result.Judgment = questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore, Reason: "本项未完成，请人工查看已保存的错误"}
 		}
+		if result.Error == "" {
+			answer, thought, signature := result.Answer, result.ThinkingText, ""
+			metrics := result.Metrics
+			if questions.IsOriginalQuestion(q.Definition) {
+				raw, _ := json.Marshal(result.Evidence)
+				var native api.QuestionResult
+				_ = json.Unmarshal(raw, &native)
+				answer, thought, signature, metrics = native.Answer, native.ThinkingText, native.Signature, &native.Metrics
+			}
+			result.AntiCheat = api.ObserveHubAntiCheat(q.Definition.Kind, result.Evidence, answer, thought, signature, metrics, report.Model)
+		}
+		cfg.dependencies.observe(q, result)
 		if questions.IsOriginalQuestion(q.Definition) {
 			// The complete original QuestionResult already owns these bodies.
 			// Do not duplicate multi-megabyte answers in the Hub projection.
@@ -392,6 +491,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	}
 	knowledgeDefs := []questions.Generated{}
 	work := []func() error{}
+	dependent := []func() error{}
+	finalWork := []func() error{}
+	conversationWork := []questions.Generated{}
 	for _, q := range snap.Questions {
 		if snap.Retry != nil && !allowed[q.Definition.ID] {
 			continue
@@ -415,9 +517,33 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 				continue
 			}
 		}
-		work = append(work, func() error { _, err := execute(q); return err })
+		job := func() error { _, err := execute(q); return err }
+		switch q.Definition.Kind {
+		case "iq":
+			if cfg.conversation != nil && isConversationQuestion(q.Definition, report.Model) {
+				conversationWork = append(conversationWork, q)
+			} else {
+				work = append(work, job)
+			}
+		case "thinking", "deepseek_official":
+			dependent = append(dependent, job)
+		case "claude_deep", "cache":
+			finalWork = append(finalWork, job)
+		default:
+			work = append(work, job)
+		}
 	}
 
+	if len(conversationWork) > 0 {
+		work = append([]func() error{func() error {
+			for _, q := range conversationWork {
+				if _, err := execute(q); err != nil {
+					return err
+				}
+			}
+			return nil
+		}}, work...)
+	}
 	if len(knowledgeDefs) > 0 {
 		work = append(work, func() error {
 			value, err := originalKnowledge(ctx, s, o, id, knowledgeDefs, snap.Questions, previousKnowledge, crossYear, previousCrossYear, g, snap.Settings.TimeoutSeconds, report.Model, snap.Retry, execute, itemResults, &resultMu, failStorage, notify)
@@ -432,35 +558,37 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			return err
 		})
 	}
-	jobs := make(chan func() error)
-	var workers sync.WaitGroup
-	for i := 0; i < min(len(work), snap.Settings.Concurrency); i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for job := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := job(); err != nil {
-					if ctx.Err() == nil {
-						failStorage(err)
+	for _, work := range [][]func() error{work, dependent, finalWork} {
+		jobs := make(chan func() error)
+		var workers sync.WaitGroup
+		for i := 0; i < min(len(work), snap.Settings.Concurrency); i++ {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				for job := range jobs {
+					if ctx.Err() != nil {
+						return
 					}
-					return
+					if err := job(); err != nil {
+						if ctx.Err() == nil {
+							failStorage(err)
+						}
+						return
+					}
 				}
-			}
-		}()
-	}
-dispatch:
-	for _, job := range work {
-		select {
-		case jobs <- job:
-		case <-ctx.Done():
-			break dispatch
+			}()
 		}
+	dispatch:
+		for _, job := range work {
+			select {
+			case jobs <- job:
+			case <-ctx.Done():
+				break dispatch
+			}
+		}
+		close(jobs)
+		workers.Wait()
 	}
-	close(jobs)
-	workers.Wait()
 	var pa prefixcheck.Analysis
 	if cfg.singleAsk == nil {
 		pa = prefixSummary(ctx, s, o, id)
@@ -497,6 +625,7 @@ dispatch:
 	if snap.Retry != nil && cfg.singleAsk == nil {
 		addBehaviorSummary(summary, snap.Questions, itemResults)
 	}
+	attachUsage(summary, addUsage(baseUsage, g.Usage.Snapshot(), int(t.Attempts.Load())), cfg.singleAsk != nil)
 	if fatalStorage != nil {
 		return fmt.Errorf("部分结果保存失败，已停止新模型请求：%w；已保存范围可按报告编号查询", fatalStorage)
 	}
@@ -520,8 +649,13 @@ dispatch:
 				v["knowledge"] = knowledgeSummary
 			}
 		}
-	} else if summary["complete"] == false {
-		status = "partial"
+	} else {
+		if summary["complete"] == false {
+			status = "partial"
+		}
+		if preflightNote != "" {
+			detail = map[string]any{"message": preflightNote, "step": "preflight"}
+		}
 	}
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 11*time.Second)
 	defer finishCancel()
@@ -572,6 +706,9 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 	if def.Judge.Type == questions.ModelIdentityJudge && !questions.ModelIdentityApplies(model) {
 		out.Judgment = questions.Judgment{Status: "not_applicable", Reason: "本题只检查选测GPT-6系列时的自报矛盾；当前模型不适用，未发送请求，不计入卷面。"}
 		return out, nil
+	}
+	if def.Kind == "iq" && cfg.conversation != nil {
+		return cfg.conversation.question(ctx, g, reqOriginal, q, cfg)
 	}
 	if questions.IsOriginalQuestion(def) {
 		item := q.IQ()
@@ -693,6 +830,9 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 		out.Judgment = boolJudgment(v.Pass, v.Reason)
 		return out, e
 	case "cache":
+		if cfg.conversation != nil && !cfg.isRetry {
+			return cfg.conversation.cache(g.ProtocolFor(model)), nil
+		}
 		var templates *cachecheck.HubTemplates
 		if !questions.Compatible(def) {
 			templates = &cachecheck.HubTemplates{Heading: questions.Text(def.Parameters, "prefixHeading"), Line: questions.Text(def.Parameters, "prefixLineTemplate"), Turn: questions.Text(def.Parameters, "turnTemplate")}
@@ -714,13 +854,11 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 		out.Judgment = boolJudgment(col.Result.Pass, col.Result.Reason)
 		return out, e
 	case "injection":
+		template := def.Template
 		if questions.Compatible(def) {
-			v, e := inject.Measure(ctx, g, model, timeout)
-			out.Evidence = v
-			out.Judgment.Status = "reference"
-			return out, e
+			template = "{{sample}}"
 		}
-		v, e := inject.MeasureWithTemplate(ctx, g, model, def.Template, timeout)
+		v, e := inject.MeasureWithTemplate(ctx, g, model, template, timeout)
 		out.Evidence = v
 		out.Judgment = questions.Judgment{Status: "unknown", Max: 10, Reason: v.Note}
 		if v.Reliable && v.Score != nil {
@@ -754,15 +892,34 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 			return out, nil
 		}
 		if questions.Compatible(def) {
-			v, e := cfg.runner.Thinking(ctx, g, reqOriginal)
+			v, e := cfg.runner.ThinkingWithSeed(ctx, g, reqOriginal, cfg.dependencies.seed())
 			out.Evidence = v
 			out.Judgment.Status = "reference"
+			if api.HubSpecialUnknown("thinking", v, model) {
+				out.Judgment.Status = "unknown"
+			}
 			return out, e
 		}
+		g.Mode = "anthropic"
 		v, e := thinking.CheckWithPrompt(ctx, thinkAdapter{g: g, timeout: timeout}, model, def.Template)
 		out.Evidence = v
 		out.Judgment = questions.Judgment{Status: "known", Max: 5, Earned: &v.Score, Reason: v.Reason}
 		return out, e
+	case "claude_deep", "cache_force", "deepseek_official", "kimi_kvv", "token_inflation":
+		applies := def.Kind == "token_inflation" || ((def.Kind == "claude_deep" || def.Kind == "cache_force") && gateway.IsClaude(model)) || (def.Kind == "deepseek_official" && gateway.IsDeepSeek(model)) || (def.Kind == "kimi_kvv" && gateway.IsKimi(model))
+		if !applies {
+			out.Judgment = questions.Judgment{Status: "not_applicable", Reason: "当前模型不适用此系列专项检查，未发送专项请求。"}
+			out.Evidence = map[string]any{"status": "not_applicable", "reason": out.Judgment.Reason}
+			return out, nil
+		}
+		deep, ds := cfg.dependencies.options()
+		v, err := cfg.runner.Special(ctx, g, reqOriginal, def.Kind, deep, ds)
+		out.Evidence = v
+		out.Judgment = questions.Judgment{Status: "reference", Reason: "检查结果保存在本项明细中；暂时失败或证据不足时总分未确认，可补测此项。"}
+		if api.HubSpecialUnknown(def.Kind, v, model) {
+			out.Judgment.Status = "unknown"
+		}
+		return out, err
 	case "fingerprint_numeric":
 		return numeric(ctx, g, model, timeout, q)
 	}
@@ -783,7 +940,7 @@ func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) 
 		req.Thinking = &gateway.ThinkingConfig{Type: q.Thinking.Type, Display: q.Thinking.Display}
 	}
 	m, e := a.g.CallMessages(ctx, req)
-	return thinking.Metrics{Status: m.Status, Ms: m.Ms, Err: m.Err, Answer: m.Answer, ThinkingText: m.ThinkingText, Signature: m.Signature, ThinkLen: len(m.ThinkingText), SigLen: len(m.Signature), ThinkingTokens: m.ThinkingTokens}, e
+	return thinking.Metrics{ReceivedAtMs: m.ReceivedAtMs, Status: m.Status, Ms: m.Ms, Err: m.Err, Answer: m.Answer, ThinkingText: m.ThinkingText, Signature: m.Signature, ThinkLen: len(m.ThinkingText), SigLen: len(m.Signature), ThinkingTokens: m.ThinkingTokens}, e
 }
 
 // Compact aggregation retains original scoring fields, never duplicated bodies.
@@ -825,16 +982,17 @@ func compactResult(kind string, r itemResult) itemResult {
 // large evidence bodies here; aggregation only needs these persisted fields.
 func savedResult(raw json.RawMessage) (itemResult, error) {
 	var saved struct {
-		Answer     string          `json:"answer"`
-		Error      string          `json:"error"`
-		Recognized bool            `json:"recognized"`
-		Evidence   json.RawMessage `json:"evidence"`
-		Judgment   json.RawMessage `json:"judgment"`
+		AntiCheat  api.HubAntiCheatEvidence `json:"anticheat"`
+		Answer     string                   `json:"answer"`
+		Error      string                   `json:"error"`
+		Recognized bool                     `json:"recognized"`
+		Evidence   json.RawMessage          `json:"evidence"`
+		Judgment   json.RawMessage          `json:"judgment"`
 	}
 	if e := json.Unmarshal(raw, &saved); e != nil {
 		return itemResult{}, e
 	}
-	out := itemResult{Answer: saved.Answer, Error: saved.Error, Recognized: saved.Recognized}
+	out := itemResult{AntiCheat: saved.AntiCheat, Answer: saved.Answer, Error: saved.Error, Recognized: saved.Recognized}
 	if len(saved.Evidence) > 0 {
 		_ = json.Unmarshal(saved.Evidence, &out.Evidence)
 	}
@@ -855,4 +1013,13 @@ func savedResult(raw json.RawMessage) (itemResult, error) {
 		}
 	}
 	return out, nil
+}
+
+func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []thinking.StrictnessCheck {
+	checks := a.g.ProbeStrictness(ctx, model, a.timeout)
+	out := make([]thinking.StrictnessCheck, 0, len(checks))
+	for _, check := range checks {
+		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, Detail: check.Detail})
+	}
+	return out
 }

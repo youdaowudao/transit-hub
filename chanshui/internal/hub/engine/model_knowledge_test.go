@@ -367,7 +367,7 @@ func TestCustomizedSectionDoesNotAskInsertedDefaults(t *testing.T) {
 	}
 	id := strings.Repeat("9", 32)
 	credential := Credential{BaseURL: "https://fixture.invalid", Key: "fixture-secret", Protocol: "chat"}
-	_, err = s.CreateReport(t.Context(), owner, store.CreateRequest{ReportID: id, TargetID: "fixture", Model: "fixture", SelectedSectionIDs: []string{"knowledge"}, Target: store.Target{BaseURL: credential.BaseURL, Protocol: "chat"}})
+	_, err = s.CreateReport(t.Context(), owner, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "fixture", Model: "fixture", SelectedSectionIDs: []string{"knowledge"}, Target: store.Target{BaseURL: credential.BaseURL, Protocol: "chat"}})
 	if err != nil {
 		t.Fatal(err)
 	}

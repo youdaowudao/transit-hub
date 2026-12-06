@@ -20,7 +20,7 @@ func ModelFamily(model string) string {
 		return "deepseek"
 	case strings.HasPrefix(m, "grok"):
 		return "grok"
-	case strings.HasPrefix(m, "kimi"):
+	case strings.HasPrefix(m, "kimi") || strings.HasPrefix(m, "moonshot-") || strings.HasPrefix(m, "moonshot."):
 		return "kimi"
 	case strings.HasPrefix(m, "glm"):
 		return "glm"
@@ -92,6 +92,18 @@ const (
 	FingerprintFake        = "fake"
 )
 
+func isEightDigitDate(s string) bool {
+	if len(s) != 8 || s[0] != '2' || s[1] != '0' {
+		return false
+	}
+	for i := 0; i < 8; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func overlappingGPTFingerprint(model string) bool {
 	return model == "gpt6astra" || model == "gpt61sol"
 }
@@ -101,6 +113,7 @@ func GPTFingerprintOverlap(requested, actual string) bool {
 }
 
 func FingerprintState(requested, family, topModel string, numericEvidence ...bool) string {
+
 	claimed := CanonModel(requested)
 	actual := CanonModel(topModel)
 	want, got := ModelFamily(requested), FingerprintFamily(family)
@@ -121,6 +134,14 @@ func FingerprintState(requested, family, topModel string, numericEvidence ...boo
 		// same-family name stays suspicious instead of fake.
 		if claimed == "deepseekv41flash" && strings.HasPrefix(actual, "deepseekv41flash") {
 			return FingerprintMatch
+		}
+		if want == "claude" {
+			if strings.HasPrefix(claimed, actual) && isEightDigitDate(claimed[len(actual):]) {
+				return FingerprintMatch
+			}
+			if strings.HasPrefix(actual, claimed) && isEightDigitDate(actual[len(claimed):]) {
+				return FingerprintMatch
+			}
 		}
 		return FingerprintSuspicious
 	}

@@ -57,7 +57,7 @@ for (const scenario of ['start-response-lost', 'retry-response-lost'] as const) 
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
   const node = document.createElement('div'); document.body.append(node); const root = createRoot(node)
   const starts: any[] = [], retries: any[] = []; let checks = 0, reportId = '', failed = scenario === 'retry-response-lost'
-  const report = () => ({ reportId, targetId: 'a', accountName: '原账号', groupName: 'Claude', model: 'claude-opus-5-5', status: failed ? 'partial' : 'done', processExited: true, createdAtMs: Date.now(), updatedAtMs: failed ? 1 : 2, summary: { singleAsk: true } })
+  const report = () => ({ reportId, targetId: 'a', accountName: '原账号', groupName: 'Claude', model: 'claude-opus-5-5', status: failed ? 'partial' : 'done', processExited: true, createdAtMs: Date.now(), updatedAtMs: failed ? 1 : 2, summary: { singleAsk: true, upstreamVersion:"2023b9ea39b9b10f965d32f236d8a8d461164956" } })
   const respond = (data: unknown) => window.dispatchEvent(new MessageEvent('message', { source: window, origin: location.origin, data }))
   const catalog = { workspaceId: 'w', groups: [{ id: 'g', name: 'Claude', accounts: [{ targetId: 'a', accountId: '1', accountName: '原账号', models: 'claude-opus-5-5', protocol: 'anthropic' }] }] }
   const server = (event: MessageEvent) => {

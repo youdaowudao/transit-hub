@@ -70,6 +70,9 @@ func DeepSeekSearchWithQuery(ctx context.Context, c gateway.Client, timeout int,
 		return r, nil
 	}
 	defer resp.Body.Close()
+	if c.Usage != nil {
+		c.Usage.Record(0, 0, 0, 0)
+	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	switch resp.StatusCode {
 	case http.StatusNotFound, http.StatusMethodNotAllowed:

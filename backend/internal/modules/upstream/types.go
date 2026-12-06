@@ -149,8 +149,10 @@ type Metrics struct {
 	TodayConsume          MetricValue            `json:"todayConsume"`
 	TotalConsume          MetricValue            `json:"totalConsume"`
 	HistoryRecharge       MetricValue            `json:"historyRecharge"`
-	Group                 GroupInfo              `json:"group"`
-	Groups                []GroupInfo            `json:"groups"`
+	// SubscriptionExpireAt 是 New API 有效订阅中最近的到期时间；没有订阅时为空。
+	SubscriptionExpireAt *time.Time  `json:"subscriptionExpireAt,omitempty"`
+	Group                GroupInfo   `json:"group"`
+	Groups               []GroupInfo `json:"groups"`
 	// TodayConsumeDate 是 TodayConsume 对应的新加坡业务日期（"2006-01-02"）。
 	// 同步时由上游同步入口统一写入，用于日期归属校验。空字符串表示尚未记录。
 	TodayConsumeDate        string `json:"todayConsumeDate,omitempty"`

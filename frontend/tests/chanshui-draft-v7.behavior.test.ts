@@ -19,7 +19,7 @@ const groups: HubCatalog['groups'] = [
   { id: 'z', name: 'Z', accounts: [{ targetId: 'first', accountId: '13', accountName: '较优先账号', priority: 0, models: 'local-model', protocol: 'chat' }] },
   { id: 'a', name: 'A', accounts: [] },
 ]
-const prefKey = 'transithub.chanshui.sections.v1:workspace-v7-fixture'
+const prefKey = 'transithub.chanshui.sections.v11:workspace-v7-fixture'
 let root: ReturnType<typeof createRoot>
 let node: HTMLDivElement
 let removeServer: () => void
@@ -119,7 +119,7 @@ async function boot(catalog: HubCatalog = { workspaceId: 'workspace-v7-fixture',
 it('从工作区恢复全部取消，勾选后当场保存', async () => {
   localStorage.setItem(prefKey, '[]')
   await boot()
-  const sections = [...node.querySelectorAll<HTMLInputElement>('.hub-checkbox input')]
+  const sections = [...node.querySelectorAll<HTMLInputElement>('.hub-sections .hub-checkbox input')]
   expect(sections.length).toBeGreaterThan(0)
   expect(sections.every(box => !box.checked)).toBe(true)
   await act(() => sections[0].click())

@@ -29,13 +29,19 @@ func (r Result) ReportEvidence() any {
 }
 
 func fromVerifiedMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retriesObserved bool) Result {
+	return fromVerifiedTurns(metrics, prefixHash, protocol, retriesObserved, cacheTurns)
+}
+
+// ConversationEvidence projects the samples for the existing cache detail.
+// The conversation uses its own adjacent-turn verdict for both views.
+func ConversationEvidence(samples []Sample, protocol string) Result {
+	return verifiedEvidence(samples, "", protocol, false)
+}
+
+func verifiedEvidence(samples []Sample, prefixHash, protocol string, retriesObserved bool) Result {
 	r := Result{Status: "unknown", Protocol: protocol, PrefixHash: prefixHash, RetriesObserved: retriesObserved,
-		Samples: make([]Sample, len(metrics)), Transitions: []Transition{}}
-	complete := len(metrics) == cacheTurns
-	for i, m := range metrics {
-		s := verifiedSample(m, i+1)
-		r.Samples[i] = s
-		complete = complete && s.Error == ""
+		Samples: samples, Transitions: []Transition{}}
+	for _, s := range samples {
 		if s.ReadReported && !r.omitTotalRead {
 			var ok bool
 			r.TotalRead, ok = gateway.AddCacheCounts(r.TotalRead, s.Read)
@@ -43,6 +49,18 @@ func fromVerifiedMetrics(metrics []gateway.Metrics, prefixHash, protocol string,
 		}
 		r.TotalOutput += s.Output
 	}
+	return r
+}
+
+func fromVerifiedTurns(metrics []gateway.Metrics, prefixHash, protocol string, retriesObserved bool, expected int) Result {
+	samples := make([]Sample, 0, len(metrics))
+	complete := len(metrics) == expected && len(metrics) >= 2
+	for i, m := range metrics {
+		s := VerifiedSample(m, i+1)
+		samples = append(samples, s)
+		complete = complete && s.Error == ""
+	}
+	r := verifiedEvidence(samples, prefixHash, protocol, retriesObserved)
 	readOnly := complete && prepareVerifiedReadOnly(metrics, r.Samples)
 	for i := range r.Samples {
 		s := &r.Samples[i]
@@ -57,8 +75,8 @@ func fromVerifiedMetrics(metrics []gateway.Metrics, prefixHash, protocol string,
 		r.Reason = "尚未完成六轮缓存请求。请查看本项的已完成轮次和错误提示，核对后补测。"
 		return r
 	}
-	last := r.Samples[cacheTurns-1]
-	link := r.Transitions[cacheTurns-2]
+	last := r.Samples[len(r.Samples)-1]
+	link := r.Transitions[len(r.Transitions)-1]
 	r.Expected, r.Actual, r.Delta = link.Expected, link.Actual, link.Delta
 	r.ThirdReadBaseline = link.Expected
 	if readOnly {
@@ -81,7 +99,8 @@ func fromVerifiedMetrics(metrics []gateway.Metrics, prefixHash, protocol string,
 	return r
 }
 
-func verifiedSample(m gateway.Metrics, index int) Sample {
+// VerifiedSample applies the protocol-specific checks for one cache observation.
+func VerifiedSample(m gateway.Metrics, index int) Sample {
 	s := Sample{Index: index, Output: m.OutputTokens, OutputReported: m.OutputReported, Attempts: m.Attempts, Error: m.Err}
 	if m.Err != "" || m.CacheUsage == nil {
 		return s
@@ -196,7 +215,7 @@ func verifiedTransition(from, to Sample, readOnly bool) Transition {
 }
 
 func allWritesZero(samples []Sample) bool {
-	if len(samples) != cacheTurns {
+	if len(samples) < 2 {
 		return false
 	}
 	for _, sample := range samples {
@@ -238,7 +257,7 @@ func (r *Result) judgeVerifiedChain(last Sample, link Transition) {
 		r.setVerifiedOutcome(false, "六轮请求均已完成，接口明确回传的缓存读取和写入都为 0。本次缓存未通过。")
 		return
 	}
-	middle := r.Samples[1 : cacheTurns-1]
+	middle := r.Samples[1 : len(r.Samples)-1]
 	for _, s := range middle {
 		if s.ReadReported && s.WriteReported && s.Read == 0 && s.Write > cacheSlack {
 			r.setVerifiedOutcome(false, fmt.Sprintf("第%d轮缓存读取为 0，接口重新写入了缓存前缀。本次缓存未通过。", s.Index))

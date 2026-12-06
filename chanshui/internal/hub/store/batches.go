@@ -28,6 +28,7 @@ type BatchTask struct {
 	ExpectedContext BatchExpectedContext `json:"expectedContext"`
 }
 type BatchRequest struct {
+	Conversation        *bool       `json:"conversation,omitempty"`
 	BatchID             string      `json:"batchId"`
 	SettingsRevision    int         `json:"settingsRevision"`
 	SelectedSectionIDs  []string    `json:"selectedSectionIds"`
@@ -63,6 +64,7 @@ type BatchMemberState struct {
 }
 
 var batchSectionNames = map[string]string{
+	"claude_deep": "Claude 深度体检", "cache_force": "强制缓存", "token_inflation": "Token 膨胀", "deepseek_official": "DeepSeek 渠道校验", "kimi_kvv": "Kimi 渠道校验",
 	"iq": "推理题", "vision": "识图", "knowledge": "知识事件", "tools": "工具调用",
 	"cache": "缓存读写", "injection": "注入大小", "web": "联网", "thinking": "思维摘要",
 	"fingerprint": "模型指纹", "fingerprint_numeric": "数字指纹", "fingerprint_behavior": "行为指纹",
@@ -77,6 +79,10 @@ func normalizeBatchRequest(r BatchRequest) (BatchRequest, []byte, error) {
 	}
 	if len(r.Tasks) < 1 || len(r.Tasks) > 32 {
 		return fail("一批必须选择1～32份报告")
+	}
+	if r.Conversation == nil {
+		v := true
+		r.Conversation = &v
 	}
 	r.SelectedSectionIDs = sortedBatchIDs(r.SelectedSectionIDs)
 	r.SelectedQuestionIDs = sortedBatchIDs(r.SelectedQuestionIDs)
@@ -177,7 +183,7 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 	}
 	// The idempotency check precedes new settings and target checks. Existing
 	// batches are not changed because names or settings subsequently changed.
-	if existing, err := s.CheckBatchRequest(ctx, o, r.BatchID, r); err == nil {
+	if existing, err := s.CheckBatchRequest(ctx, o, r.BatchID, request); err == nil {
 		return existing, nil
 	} else if typed, ok := err.(*Error); !ok || typed.Status != 404 {
 		return out, err
@@ -225,7 +231,7 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 		// creator even when not called through the serialized parent helper.
 		m, err := readBatchMeta(ctx, tx, o, r.BatchID)
 		if err == nil {
-			if string(canonical) != m.canonical {
+			if !matchesFrozenRequest(m.canonical, canonical, request.Conversation == nil) {
 				return Fail(409, "相同批次编号的检测清单已改变，请使用原清单或明确新建批次", "create-batch")
 			}
 			out, err = readBatchAccepted(ctx, tx, o, m)
@@ -245,7 +251,7 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 			return err
 		}
 
-		template := CreateRequest{SelectedSectionIDs: r.SelectedSectionIDs, SelectedQuestionIDs: r.SelectedQuestionIDs}
+		template := CreateRequest{Conversation: r.Conversation, SelectedSectionIDs: r.SelectedSectionIDs, SelectedQuestionIDs: r.SelectedQuestionIDs}
 		settings, defs, err := prepareReport(ctx, tx, o, template, r.SettingsRevision)
 		if err != nil {
 			return err
@@ -276,8 +282,10 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 				BatchTask
 				SelectedSectionIDs  []string `json:"selectedSectionIds"`
 				SelectedQuestionIDs []string `json:"selectedQuestionIds"`
-			}{t, r.SelectedSectionIDs, r.SelectedQuestionIDs})
-			if err = createReportTx(ctx, tx, o, report, canonicalRequest(report), settings, defs, r.BatchID, createdAt); err != nil {
+				Conversation        *bool    `json:"conversation"`
+			}{t, r.SelectedSectionIDs, r.SelectedQuestionIDs, r.Conversation})
+			canonicalReport, _ := canonicalRequest(report)
+			if err = createReportTx(ctx, tx, o, report, canonicalReport, settings, defs, r.BatchID, createdAt); err != nil {
 				return err
 			}
 			accepted.ReportIDs = append(accepted.ReportIDs, t.ReportID)
@@ -294,6 +302,7 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 // CheckBatchRequest only checks the frozen request; it never creates or queues.
 func (s *Store) CheckBatchRequest(ctx context.Context, o Owner, id string, r BatchRequest) (BatchAccepted, error) {
 	var out BatchAccepted
+	allowLegacy := r.Conversation == nil
 	r, canonical, err := normalizeBatchRequest(r)
 	if err != nil {
 		return out, err
@@ -310,7 +319,7 @@ func (s *Store) CheckBatchRequest(ctx context.Context, o Owner, id string, r Bat
 	if err != nil {
 		return out, err
 	}
-	if string(canonical) != meta.canonical {
+	if !matchesFrozenRequest(meta.canonical, canonical, allowLegacy) {
 		return out, Fail(409, "相同批次编号的检测清单已改变，请使用原清单或明确新建批次", "create-batch")
 	}
 	out, err = readBatchAccepted(ctx, tx, o, meta)
@@ -681,7 +690,7 @@ const batchTimingProjection = `CASE WHEN json_type(r.summary_json,'$.verdict.tim
 	'last_run_ms',json_extract(r.summary_json,'$.verdict.timing.last_run_ms'),
 	'runs',json_extract(r.summary_json,'$.verdict.timing.runs')) ELSE 'null' END`
 const batchResultProjection = `json_object(
-	'iqScore',json_extract(r.summary_json,'$.iqScore'),'iqMax',json_extract(r.summary_json,'$.iqMax'),'totalScore',json_extract(r.summary_json,'$.totalScore'),
+	'usage',json_extract(r.summary_json,'$.verdict.usage'),'blacklist',json_extract(r.summary_json,'$.blacklist'),'verdict',json_object('scoring_version',json_extract(r.summary_json,'$.verdict.scoring_version'),'usage',json_extract(r.summary_json,'$.verdict.usage')),'iqScore',json_extract(r.summary_json,'$.iqScore'),'iqMax',json_extract(r.summary_json,'$.iqMax'),'totalScore',json_extract(r.summary_json,'$.totalScore'),
 	'total',CASE WHEN json_type(r.summary_json,'$.total')='object' THEN json_object(
 		'complete',r.summary_json->'$.total.complete','reason',substr(json_extract(r.summary_json,'$.total.reason'),1,256),
 		'parts',CASE WHEN json_type(r.summary_json,'$.total.parts')='array' THEN

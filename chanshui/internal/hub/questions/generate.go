@@ -53,6 +53,10 @@ func Generate(q Definition, seed int64) (Generated, error) {
 		}
 		return g, nil
 	}
+	if description, ok := map[string]string{"claude_deep": "检查Claude的签名、提示词透传和高级能力；使用Messages，会发送额外请求。", "cache_force": "分别不带缓存参数、指定5分钟和1小时，检查缓存参数处理，会发送额外请求。", "token_inflation": "比较三档三轮用量与文本估算；估算有误差且不计总分。", "deepseek_official": "检查DeepSeek系列接口行为与渠道特征；不适用时不发送专项请求。", "kimi_kvv": "检查Kimi系列接口行为与渠道特征；按代数和部署方式跳过不适用项。"}[q.Kind]; ok {
+		g.Prompt = description
+		return g, nil
+	}
 	r := rand.New(rand.NewSource(seed))
 	values := map[string]string{}
 	generatedExpected := ""
@@ -309,8 +313,10 @@ func originalGeneration(q Definition, seed int64) (iq.Question, bool) {
 	if (q.Kind != "iq" && q.Kind != "vision") || !Compatible(q) {
 		return iq.Question{}, false
 	}
-	if _, ok := Preset(q.ID); !ok {
-		return iq.Question{}, false
+	for _, preset := range Presets() {
+		if preset.Kind == q.Kind && sameGeneratorInput(q, preset) {
+			return iq.PaperQuestion(rand.New(rand.NewSource(seed)), preset.ID)
+		}
 	}
-	return iq.PaperQuestion(rand.New(rand.NewSource(seed)), q.ID)
+	return iq.Question{}, false
 }

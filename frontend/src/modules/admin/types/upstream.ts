@@ -74,6 +74,8 @@ export interface UpstreamMetrics {
   todayConsumeHTTPStatus?: number
   todayConsumeFailedAt?: string
   historyRecharge: UpstreamMetricValue
+  // New API 有效订阅中最近的到期时间；订阅剩余额度已合并进 balance。
+  subscriptionExpireAt?: string
   group: UpstreamGroupInfo
   groups: UpstreamGroupInfo[]
   rateNoticeObservation?: { confirmed: boolean; observedAt: string; reason?: string }

@@ -25,11 +25,15 @@ type Total struct {
 	Reason string `json:"reason"`
 }
 
-// Raw weights. Fingerprint is a small share: the name check is weak evidence.
-// The eight weights sum to 100 when cache and thinking both apply; otherwise
-// they are rescaled.
+// Raw weights. Fingerprint is the largest single share because it is the only
+// section that can prove a substitution: a numeric baseline that pins another
+// model at 99.9% costs the whole section, anything less keeps it. At 18 a
+// confirmed swap still averaged 54 against 82 for clean reports on 282 saved
+// runs; at 36 the gap is about 40 points and every confirmed swap in that set
+// lands under 60, with no cap on the scale. Whatever applies is rescaled to
+// 100, and the Claude channel sections only exist on Claude runs.
 var sectionWeight = map[string]int{
-	"fingerprint": 18,
+	"fingerprint": 36,
 	"iq":          24,
 	"vision":      15,
 	"injection":   13,
@@ -37,6 +41,15 @@ var sectionWeight = map[string]int{
 	"web":         8,
 	"thinking":    7,
 	"cache":       5,
+	// Claude channel evidence. strictness always runs with the thinking probe;
+	// deep and forcecache exist only when the user opted in.
+	"strictness": 8,
+	"deep":       10,
+	"forcecache": 5,
+	// DeepSeek official channel verification (runs automatically on deepseek-* models).
+	"deepseek_official": 10,
+	// Kimi Vendor Verifier (KVV) contract suite (runs automatically on kimi-* / moonshot-* models).
+	"kimi_kvv": 10,
 }
 
 // Compose rescales applicable weights so they sum to 100, then scores each
@@ -85,7 +98,7 @@ func Compose(parts []Part) Total {
 		Score:  score,
 		Max:    100,
 		Parts:  out,
-		Reason: "总分 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分，其余情况不参与评分。缓存未开启、非 Claude 思维链、Chat Completions 无法核联网时，这些项不占分，其余按原权重重分配，全通过仍是 100。未完成的适用项按 0 分计入。知识截止日期只展示，不计入。",
+		Reason: "总分 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分，其余情况不参与评分。缓存未开启、非 Claude 思维链、Chat Completions 无法核联网时，这些项不占分，其余按原权重重分配，全通过仍是 100。Claude 的协议校验、深度体检、强制缓存按通过项计分，已选且适用但暂时失败或证据不足的项目保留占比，总分尚未确认。知识截止日期只展示，不计入。",
 	}
 }
 

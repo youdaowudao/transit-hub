@@ -33,6 +33,9 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	}
 	messages = append(messages, map[string]any{"role": "user", "content": userWireContent(q, protocol)})
 	body := map[string]any{"model": q.Model, "stream": q.Stream}
+	if q.Temperature != nil {
+		body["temperature"] = *q.Temperature
+	}
 	path := "/chat/completions"
 	if protocol == "responses" {
 		path = "/responses"
@@ -105,20 +108,22 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	}
 	defer resp.Body.Close()
 	m := Metrics{Status: resp.StatusCode, Protocol: protocol, Via: "direct", FirstByteMs: time.Since(start).Milliseconds()}
+	defer func() {
+		c.recordMetrics(finishUsage(m))
+	}()
 	if resp.StatusCode != 200 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
 			m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
-			return m, nil
+			return finishUsage(m), nil
 		}
-		var apiErr struct {
-			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
+		var apiErr apiErrorBody
+		structured := ""
+		if json.Unmarshal(errBody, &apiErr) == nil && apiErr.Error != nil {
+			structured = apiErr.Error.detail(1200, c.Key)
 		}
-		if json.Unmarshal(errBody, &apiErr) == nil && apiErr.Error.Message != "" {
-			m.Err = fmt.Sprintf("HTTP %d %s %s", resp.StatusCode, apiErr.Error.Type, Redact(apiErr.Error.Message))
+		if structured != "" {
+			m.Err = fmt.Sprintf("HTTP %d %s", resp.StatusCode, structured)
 		} else if c.PreserveErrorReason {
 			var detail struct {
 				Message string          `json:"message"`
@@ -144,191 +149,138 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 			if message == "" {
 				message = "上游没有提供可读取的具体错误原因，请检查上游请求日志后补测"
 			}
-			if c.Key != "" {
-				message = strings.ReplaceAll(message, c.Key, "[密钥已隐藏]")
-			}
-			m.Err = fmt.Sprintf("HTTP %d：%s", resp.StatusCode, trunc(Redact(message), 1200))
+			m.Err = fmt.Sprintf("HTTP %d：%s", resp.StatusCode, trunc(Redact(redactKey(message, c.Key)), 1200))
 		} else {
 			m.Err = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return m, nil
+		return finishUsage(m), nil
 	}
-	if q.CaptureCacheUsage {
-		m.CacheUsage = &CacheUsage{}
-	}
+	m.CacheUsage = &CacheUsage{}
+	m.StreamExpected = q.Stream && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
+	m.CacheRequired = q.CaptureCacheUsage
 	if q.Stream && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		err = parseCompatibleStreamWithOptions(resp.Body, protocol, &m, c.DiscardSSEFrames)
+		err = parseCompatibleEvents(resp.Body, protocol, &m, c.DiscardSSEFrames, nil, c.Key)
 	} else {
-		raw, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		raw, err = readResponseBody(resp.Body)
 		if err == nil {
-			err = parseCompatibleJSON(raw, protocol, &m)
+			err = parseCompatibleReply(raw, protocol, &m, c.Key, "")
 		}
 	}
 	if err != nil {
 		m.Err = Redact(err.Error())
 	}
 	m.Ms = time.Since(start).Milliseconds()
-	return m, nil
+	return finishUsage(m), nil
 }
 func compatibleUsage(u map[string]json.RawMessage, m *Metrics) {
 	if len(u) == 0 {
 		return
 	}
-	present := func(v json.RawMessage) bool {
-		return len(v) > 0 && string(v) != "null"
-	}
-	readInt := func(k string) int {
-		var n int
-		json.Unmarshal(u[k], &n)
-		return n
-	}
-	nonNegRaw := func(v json.RawMessage) (int, bool) {
-		if len(v) == 0 {
-			return 0, false
-		}
-		if string(v) == "null" {
-			return 0, true
-		}
-		var n int
-		if json.Unmarshal(v, &n) != nil {
-			return 0, false
-		}
-		if n < 0 {
-			n = 0
-		}
-		return n, true
-	}
-	_, hasInput := u["input_tokens"]
-	_, hasPrompt := u["prompt_tokens"]
-	m.UsagePresent = (hasInput && present(u["input_tokens"])) || (hasPrompt && present(u["prompt_tokens"]))
-	m.InputTokens = readInt("input_tokens")
-	if present(u["prompt_tokens"]) {
-		m.InputTokens = readInt("prompt_tokens")
-	}
-	m.OutputTokens = readInt("output_tokens")
-	m.OutputReported = present(u["output_tokens"])
-	if present(u["completion_tokens"]) {
-		m.OutputTokens = readInt("completion_tokens")
-		m.OutputReported = true
-	}
 	var inputDetails, promptDetails map[string]json.RawMessage
 	json.Unmarshal(u["input_tokens_details"], &inputDetails)
 	json.Unmarshal(u["prompt_tokens_details"], &promptDetails)
-	if m.CacheUsage != nil {
-		m.CacheUsage.merge(compatibleCacheUsage(u, inputDetails, promptDetails), false)
+	next := compatibleCacheUsage(u, inputDetails, promptDetails)
+	var split json.RawMessage
+	if compatibleNestedWrite(inputDetails, promptDetails).State == CacheCountMissing {
+		split = u["cache_creation"]
 	}
-	// Nested keys win even when they are zero or null. Positive top-level
-	// aliases are only a fallback. This is the sub2api responses/chat order.
-	switch {
-	case len(inputDetails["cached_tokens"]) > 0:
-		m.CacheRead, m.CacheReadReported = nonNegRaw(inputDetails["cached_tokens"])
-	case len(promptDetails["cached_tokens"]) > 0:
-		m.CacheRead, m.CacheReadReported = nonNegRaw(promptDetails["cached_tokens"])
-	case present(u["cache_read_input_tokens"]):
-		m.CacheRead, m.CacheReadReported = nonNegRaw(u["cache_read_input_tokens"])
-	case present(u["cache_read_tokens"]):
-		m.CacheRead, m.CacheReadReported = nonNegRaw(u["cache_read_tokens"])
-	case present(u["cached_tokens"]):
-		m.CacheRead, m.CacheReadReported = nonNegRaw(u["cached_tokens"])
-	case present(u["prompt_cache_hit_tokens"]):
-		m.CacheRead, m.CacheReadReported = nonNegRaw(u["prompt_cache_hit_tokens"])
-	}
-	nestedWrite := false
-	switch {
-	case len(inputDetails["cache_write_tokens"]) > 0:
-		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(inputDetails["cache_write_tokens"])
-		nestedWrite = m.CacheWriteReported
-	case len(promptDetails["cache_write_tokens"]) > 0:
-		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(promptDetails["cache_write_tokens"])
-		nestedWrite = m.CacheWriteReported
-	case len(inputDetails["cache_creation_tokens"]) > 0:
-		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(inputDetails["cache_creation_tokens"])
-		nestedWrite = m.CacheWriteReported
-	case len(promptDetails["cache_creation_tokens"]) > 0:
-		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(promptDetails["cache_creation_tokens"])
-		nestedWrite = m.CacheWriteReported
-	}
-	if nestedWrite {
-		m.CacheCreation1h = 0
-	} else {
-		switch {
-		case present(u["cache_write_tokens"]) && readInt("cache_write_tokens") > 0:
-			m.CacheCreation5m = readInt("cache_write_tokens")
-			m.CacheWriteReported = true
-		case present(u["cache_creation_input_tokens"]) && readInt("cache_creation_input_tokens") > 0:
-			m.CacheCreation5m = readInt("cache_creation_input_tokens")
-			m.CacheWriteReported = true
-		case present(u["cache_write_input_tokens"]) && readInt("cache_write_input_tokens") > 0:
-			m.CacheCreation5m = readInt("cache_write_input_tokens")
-			m.CacheWriteReported = true
-		case present(u["cache_creation_tokens"]) && readInt("cache_creation_tokens") > 0:
-			m.CacheCreation5m = readInt("cache_creation_tokens")
-			m.CacheWriteReported = true
-		}
-		var creation struct {
-			Five *int `json:"ephemeral_5m_input_tokens"`
-			Hour *int `json:"ephemeral_1h_input_tokens"`
-		}
-		if json.Unmarshal(u["cache_creation"], &creation) == nil && (creation.Five != nil || creation.Hour != nil) {
-			aggregate := m.CacheCreation5m
-			m.CacheCreation5m, m.CacheCreation1h = 0, 0
-			if creation.Five != nil {
-				m.CacheCreation5m = *creation.Five
-			}
-			if creation.Hour != nil {
-				m.CacheCreation1h = *creation.Hour
-			}
-			if aggregate > m.CacheCreation5m+m.CacheCreation1h {
-				m.CacheCreation5m = aggregate - m.CacheCreation1h
-			}
-			m.CacheWriteReported = true
-		}
-		if !m.CacheWriteReported && present(u["prompt_cache_miss_tokens"]) {
-			m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(u["prompt_cache_miss_tokens"])
-		}
-	}
-	// Compatible APIs count cached tokens inside input/prompt_tokens.
-	m.InputTokens -= m.CacheRead + m.CacheCreation5m + m.CacheCreation1h
-	if m.InputTokens < 0 {
-		m.InputTokens = 0
-	}
-	var outputDetails struct {
-		Thinking  int `json:"thinking_tokens"`
-		Reasoning int `json:"reasoning_tokens"`
-	}
-	outputRaw := u["output_tokens_details"]
-	if outputRaw == nil {
-		outputRaw = u["completion_tokens_details"]
-	}
-	if json.Unmarshal(outputRaw, &outputDetails) == nil {
-		m.ThinkingTokens = outputDetails.Thinking
-		if outputDetails.Reasoning > m.ThinkingTokens {
-			m.ThinkingTokens = outputDetails.Reasoning
-		}
-	}
+	m.applyUsage(u, next, split, true, false)
 }
+
+type compatibleContent struct {
+	Content          string
+	Role             string
+	ReasoningContent string          `json:"reasoning_content"`
+	ToolCalls        json.RawMessage `json:"tool_calls"`
+}
+
+type compatibleChoice struct {
+	Usage        map[string]json.RawMessage
+	Message      compatibleContent
+	Delta        compatibleContent
+	FinishReason *string `json:"finish_reason"`
+	Logprobs     json.RawMessage
+}
+
+func (c compatibleChoice) hasSample() bool {
+	if c.FinishReason != nil && *c.FinishReason != "" {
+		return true
+	}
+	if len(c.Logprobs) > 0 {
+		var logprobs map[string]json.RawMessage
+		if json.Unmarshal(c.Logprobs, &logprobs) == nil && len(logprobs) > 0 {
+			return true
+		}
+	}
+	for _, content := range [...]compatibleContent{c.Message, c.Delta} {
+		if content.Content != "" || content.ReasoningContent != "" || content.Role == "assistant" {
+			return true
+		}
+		if len(content.ToolCalls) > 0 {
+			var calls []struct {
+				ID       string
+				Function struct{ Name, Arguments string }
+			}
+			if json.Unmarshal(content.ToolCalls, &calls) == nil {
+				for _, call := range calls {
+					if call.ID != "" || call.Function.Name != "" || call.Function.Arguments != "" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func compatibleErrorDetail(raw, nested json.RawMessage, topLevel bool, key string) string {
+	detail := apiErrorDetail(nested, 1200, key)
+	if detail == "" && topLevel {
+		detail = apiErrorDetail(raw, 1200, key)
+	}
+	return detail
+}
+
 func parseCompatibleJSON(raw []byte, protocol string, m *Metrics) error {
-	extractToolEvidence(raw, protocol, m)
-	var d struct {
-		Error  json.RawMessage
-		Status string
-		Usage  map[string]json.RawMessage
-		Output []struct {
+	return parseCompatibleReply(raw, protocol, m, "", "")
+}
+
+func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath string) error {
+	m.Protocol = protocol
+	var d *struct {
+		ID          string
+		Type        string
+		Error       json.RawMessage
+		Status      string
+		Fingerprint string `json:"system_fingerprint"`
+		Results     json.RawMessage
+		Usage       map[string]json.RawMessage
+		Output      []struct {
 			Type    string
 			Content []struct{ Type, Text string }
 		}
-		Choices []struct {
-			Message      struct{ Content string }
-			FinishReason string `json:"finish_reason"`
-		}
+		Choices []compatibleChoice
 	}
-	if err := json.Unmarshal(raw, &d); err != nil {
+	decodeErr := json.Unmarshal(raw, &d)
+	if d == nil {
 		return fmt.Errorf("invalid upstream JSON")
 	}
-	if len(d.Error) > 0 && string(d.Error) != "null" {
+	usage := d.Usage
+	if len(usage) == 0 && len(d.Choices) > 0 {
+		usage = d.Choices[0].Usage
+	}
+	compatibleUsage(usage, m)
+	if d.Type == "error" || len(d.Error) > 0 && string(d.Error) != "null" {
+		if detail := compatibleErrorDetail(raw, d.Error, d.Type == "error", key); detail != "" {
+			m.Err = detail
+			return fmt.Errorf("upstream error: %s", detail)
+		}
 		return fmt.Errorf("upstream error")
 	}
-	compatibleUsage(d.Usage, m)
+	if decodeErr != nil {
+		return fmt.Errorf("invalid upstream JSON")
+	}
+	extractToolEvidence(raw, protocol, m)
 	if protocol == "responses" {
 		if d.Output == nil {
 			return fmt.Errorf("missing response output")
@@ -345,11 +297,37 @@ func parseCompatibleJSON(raw []byte, protocol string, m *Metrics) error {
 			m.StopReason = "max_tokens"
 		}
 	} else {
+		if rawPath != "" {
+			// An explicit empty list with an ID is evidence for parameter
+			// probes. Native search uses its results array instead.
+			// A completion fingerprint without its choice list is not a
+			// well-formed completion. Usage-only objects may omit the list.
+			if rawPath == "/chat/completions" && d.Fingerprint != "" && d.Choices == nil {
+				return fmt.Errorf("missing choices")
+			}
+			sampleSeen := m.hasReportedUsage(usage) || d.Fingerprint != "" ||
+				d.ID != "" && d.Choices != nil && len(d.Choices) == 0
+			if rawPath == "/tools/search" {
+				var results []json.RawMessage
+				sampleSeen = sampleSeen || json.Unmarshal(d.Results, &results) == nil && results != nil
+			}
+			for _, choice := range d.Choices {
+				sampleSeen = sampleSeen || choice.hasSample()
+			}
+			if !sampleSeen {
+				return fmt.Errorf("upstream response has no usable content or usage")
+			}
+		}
 		if len(d.Choices) == 0 {
+			if rawPath != "" {
+				return nil
+			}
 			return fmt.Errorf("missing choices")
 		}
 		m.Answer = d.Choices[0].Message.Content
-		m.StopReason = d.Choices[0].FinishReason
+		if reason := d.Choices[0].FinishReason; reason != nil {
+			m.StopReason = *reason
+		}
 		if m.StopReason == "length" {
 			m.StopReason = "max_tokens"
 		}
@@ -360,9 +338,14 @@ func parseCompatibleStream(body io.Reader, protocol string, m *Metrics) error {
 	return parseCompatibleStreamWithOptions(body, protocol, m, false)
 }
 func parseCompatibleStreamWithOptions(body io.Reader, protocol string, m *Metrics, bounded bool) error {
-	scanner := bufio.NewScanner(io.LimitReader(body, 8<<20))
+	return parseCompatibleEvents(body, protocol, m, bounded, nil, "")
+}
+func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded bool, onFrame func(string), key string) error {
+	m.Protocol = protocol
+	scanner := bufio.NewScanner(boundedResponseReader(body))
 	scanner.Buffer(make([]byte, 65536), 4<<20)
 	var lines []string
+	sampleSeen := false
 	var answerBuilder strings.Builder
 	appendText := func(text string) {
 		if bounded {
@@ -378,40 +361,78 @@ func parseCompatibleStreamWithOptions(body io.Reader, protocol string, m *Metric
 		}
 		raw := strings.Join(lines, "\n")
 		lines = nil
+		if onFrame != nil {
+			onFrame(raw)
+		}
 		if raw == "[DONE]" {
+			if !sampleSeen {
+				return fmt.Errorf("upstream stream ended without a usable event or usage")
+			}
 			m.StreamComplete = true
 			return nil
 		}
 		var d struct {
-			Type     string
-			Delta    string
-			Response json.RawMessage
-			Usage    map[string]json.RawMessage
-			Error    json.RawMessage
-			Choices  []struct {
-				Delta        struct{ Content string }
-				FinishReason *string `json:"finish_reason"`
-			}
+			Type        string
+			Delta       string
+			Response    json.RawMessage
+			Usage       map[string]json.RawMessage
+			Error       json.RawMessage
+			Fingerprint string `json:"system_fingerprint"`
+			Choices     []compatibleChoice
 		}
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			return fmt.Errorf("invalid SSE JSON")
 		}
-		if d.Type == "error" || d.Type == "response.failed" || len(d.Error) > 0 {
+		usage := d.Usage
+		if len(usage) == 0 {
+			for _, choice := range d.Choices {
+				if len(choice.Usage) > 0 {
+					usage = choice.Usage
+					break
+				}
+			}
+		}
+		failedEvent := d.Type == "error" || d.Type == "response.failed" || len(d.Error) > 0 && string(d.Error) != "null"
+		// Responses normally reports usage in the response envelope. A
+		// standalone usage sample or explicit error may report it directly.
+		if protocol != "responses" || d.Type == "" || failedEvent {
+			compatibleUsage(usage, m)
+			sampleSeen = sampleSeen || m.hasReportedUsage(usage) || d.Fingerprint != ""
+		}
+		if failedEvent {
+			detail := compatibleErrorDetail(json.RawMessage(raw), d.Error, d.Type == "error", key)
+			if protocol == "responses" && d.Type == "response.failed" {
+				var failed struct {
+					Error json.RawMessage
+					Usage map[string]json.RawMessage
+				}
+				if json.Unmarshal(d.Response, &failed) == nil {
+					compatibleUsage(failed.Usage, m)
+					if detail == "" {
+						detail = apiErrorDetail(failed.Error, 1200, key)
+					}
+				}
+			}
+			if detail != "" {
+				return fmt.Errorf("upstream stream error: %s", detail)
+			}
 			return fmt.Errorf("upstream stream error")
 		}
 		if protocol == "responses" {
 			switch d.Type {
 			case "response.output_text.delta":
+				sampleSeen = sampleSeen || d.Delta != ""
 				appendText(d.Delta)
 			case "response.completed", "response.incomplete":
 				m.Answer = ""
-				if err := parseCompatibleJSON(d.Response, protocol, m); err != nil {
+				if err := parseCompatibleReply(d.Response, protocol, m, key, ""); err != nil {
 					return err
 				}
 				m.StreamComplete = true
 			}
 		} else {
 			for _, c := range d.Choices {
+				sampleSeen = sampleSeen || c.hasSample()
 				appendText(c.Delta.Content)
 				if c.FinishReason != nil {
 					m.StopReason = *c.FinishReason
@@ -419,9 +440,6 @@ func parseCompatibleStreamWithOptions(body io.Reader, protocol string, m *Metric
 						m.StopReason = "max_tokens"
 					}
 				}
-			}
-			if len(d.Usage) > 0 {
-				compatibleUsage(d.Usage, m)
 			}
 		}
 		return nil

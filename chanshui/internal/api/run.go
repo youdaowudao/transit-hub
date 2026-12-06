@@ -1,10 +1,15 @@
 package api
 
 import (
+	"github.com/kiss-kedaya/chanshui/internal/blacklist"
 	"github.com/kiss-kedaya/chanshui/internal/cachecheck"
+	"github.com/kiss-kedaya/chanshui/internal/cacheforce"
 	"github.com/kiss-kedaya/chanshui/internal/capability"
+	"github.com/kiss-kedaya/chanshui/internal/claudecheck"
+	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/kimicheck"
 
 	"context"
 	"encoding/base64"
@@ -15,10 +20,13 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/iq"
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
+	"github.com/kiss-kedaya/chanshui/internal/tokeninflation"
+	"math"
 	"math/rand"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 func redact(text, key string) string {
@@ -44,15 +52,117 @@ type thinkAdapter struct {
 	timeout int
 }
 
+type cacheForceAdapter struct {
+	g gateway.Client
+}
+
+type deepseekAdapter struct {
+	g gateway.Client
+}
+
+func (a deepseekAdapter) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (deepseekcheck.RawResponse, error) {
+	raw, e := a.g.PostChatRaw(ctx, path, body, timeoutSeconds)
+	return deepseekcheck.RawResponse{
+		Status:      raw.Status,
+		ContentType: raw.ContentType,
+		Body:        raw.Body,
+		SSEData:     raw.SSEData,
+		Ms:          raw.Ms,
+		Err:         raw.Err,
+	}, e
+}
+
+type kimiAdapter struct {
+	g gateway.Client
+}
+
+func (a kimiAdapter) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (kimicheck.RawResponse, error) {
+	raw, e := a.g.PostChatRaw(ctx, path, body, timeoutSeconds)
+	return kimicheck.RawResponse{
+		Status:      raw.Status,
+		ContentType: raw.ContentType,
+		Body:        raw.Body,
+		SSEData:     raw.SSEData,
+		Ms:          raw.Ms,
+		Err:         raw.Err,
+	}, e
+}
+
+func extractCapabilityToolID(res capability.Result) string {
+	switch ev := res.Evidence.(type) {
+	case []gateway.ToolCall:
+		if len(ev) > 0 {
+			return strings.TrimSpace(ev[0].ID)
+		}
+	case map[string]any:
+		if calls, ok := ev["calls"].([]gateway.ToolCall); ok && len(calls) > 0 {
+			return strings.TrimSpace(calls[0].ID)
+		}
+	}
+	return ""
+}
+
+func (a cacheForceAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (cacheforce.Result, error) {
+	raw, e := a.g.PostMessagesRaw(ctx, body, beta, timeoutSeconds, true)
+	if e != nil {
+		return cacheforce.Result{}, e
+	}
+	return cacheforce.Result{UsageComplete: raw.CacheUsageValid, Status: raw.Status, Err: raw.Err, Answer: raw.Answer, InputTokens: raw.InputTokens, CacheCreation5m: raw.CacheCreation5m, CacheCreation1h: raw.CacheCreation1h, CacheRead: raw.CacheRead}, nil
+}
+
+type deepAdapter struct {
+	g       gateway.Client
+	timeout int
+}
+
+func (a deepAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (claudecheck.Result, error) {
+	raw, e := a.g.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	if e != nil {
+		return claudecheck.Result{}, e
+	}
+	return claudecheck.Result{
+		Status:                  raw.Status,
+		Err:                     raw.Err,
+		Answer:                  raw.Answer,
+		StopReason:              raw.StopReason,
+		Transforms:              raw.Transforms,
+		HasInputTransformations: raw.HasInputTransformations,
+		InputTokens:             raw.InputTokens,
+		OutputTokens:            raw.OutputTokens,
+		ThinkingTokens:          raw.ThinkingTokens,
+		CacheRead:               raw.CacheRead,
+		CacheCreation5m:         raw.CacheCreation5m,
+		CacheCreation1h:         raw.CacheCreation1h,
+		Signature:               raw.Signature,
+		HasCompaction:           raw.HasCompaction,
+		AppliedEdits:            raw.AppliedEdits,
+		ClearedInputTokens:      raw.ClearedInputTokens,
+	}, nil
+}
+
+func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []thinking.StrictnessCheck {
+	raw := a.g.ProbeStrictness(ctx, model, a.timeout)
+	out := make([]thinking.StrictnessCheck, 0, len(raw))
+	for _, check := range raw {
+		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, Detail: check.Detail})
+	}
+	return out
+}
+
 func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) (thinking.Metrics, error) {
 	req := gateway.CallRequest{
-		Model: q.Model, MaxTokens: q.MaxTokens, Stream: q.Stream, Effort: q.Effort,
+		Model: q.Model, MaxTokens: q.MaxTokens, Stream: q.Stream, Effort: q.Effort, Temperature: q.Temperature,
 		StopOnInvalidSignature: q.StopOnInvalidSignature, TimeoutSeconds: a.timeout,
 	}
 	if q.Replay != nil {
 		req.PriorUser = q.Replay.PriorUser
+		req.PriorThinking = q.Replay.ThinkingText
+		req.PriorAnswer = q.Replay.PriorAnswer
 		req.PriorSignature = q.Replay.Signature
 		req.Prompt = q.Replay.FollowUp
+		// Without an active thinking block the upstream can skip signature
+		// validation and accept a tampered signature. Keep adaptive on replay.
+		req.Thinking = &gateway.ThinkingConfig{Type: "adaptive"}
 	} else {
 		if len(q.Messages) == 0 {
 			return thinking.Metrics{}, fmt.Errorf("thinking request has no message")
@@ -64,7 +174,7 @@ func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) 
 		}
 	}
 	m, e := a.g.CallMessages(ctx, req)
-	return thinking.Metrics{Status: m.Status, Ms: m.Ms, Err: m.Err, Answer: m.Answer, ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, ThinkingText: m.ThinkingText, Signature: m.Signature, StopReason: m.StopReason, RefusalCategory: m.RefusalCategory}, e
+	return thinking.Metrics{ReceivedAtMs: m.ReceivedAtMs, Status: m.Status, Ms: m.Ms, Err: m.Err, Answer: m.Answer, ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, ThinkingText: m.ThinkingText, Signature: m.Signature, StopReason: m.StopReason, RefusalCategory: m.RefusalCategory}, e
 }
 
 type behaviorAdapter struct {
@@ -240,6 +350,25 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 	return out, nil
 }
 
+func (t *Task) refreshUsageLocked() {
+	if t.usageTracker == nil {
+		return
+	}
+	cur := t.usageTracker.Snapshot()
+	if cur.Requests == 0 && t.baseUsage.Requests == 0 {
+		return
+	}
+	merged := gateway.UsageSnapshot{
+		InputTokens:      t.baseUsage.InputTokens + cur.InputTokens,
+		OutputTokens:     t.baseUsage.OutputTokens + cur.OutputTokens,
+		CacheReadTokens:  t.baseUsage.CacheReadTokens + cur.CacheReadTokens,
+		CacheWriteTokens: t.baseUsage.CacheWriteTokens + cur.CacheWriteTokens,
+		TotalTokens:      t.baseUsage.TotalTokens + cur.TotalTokens,
+		Requests:         t.baseUsage.Requests + cur.Requests,
+	}
+	t.Verdict.Usage = &merged
+}
+
 func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[string]bool) {
 	defer t.cancel()
 	started := time.Now()
@@ -249,9 +378,40 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		previousMs, runs = t.Verdict.Timing.TotalMs, t.Verdict.Timing.Runs
 	}
 	t.Verdict.Timing = &Timing{StartedAt: started.UTC().Format(time.RFC3339Nano), TotalMs: previousMs, Runs: runs + 1}
+	if t.Verdict.Usage != nil {
+		t.baseUsage = *t.Verdict.Usage
+	} else {
+		t.baseUsage = gateway.UsageSnapshot{}
+	}
+	t.usageTracker = nil
 	t.mu.Unlock()
 
+	if entry, blocked := blacklist.MatchHost(q.BaseURL); blocked {
+		s.shortCircuitBlocked(t, q, selected, entry, started, previousMs)
+		return
+	}
+
 	g, clientErr := s.client(q)
+	if clientErr == nil {
+		g.Usage = &gateway.UsageTracker{}
+		t.mu.Lock()
+		t.usageTracker = g.Usage
+		t.mu.Unlock()
+	}
+	if clientErr == nil && (selected == nil || (t.Source != "api" && runs == 0 && len(t.Verdict.Sections) > 0)) {
+		// Full fresh runs and scoped web runs (e.g. iq_vision_only) run one tiny
+		// preflight check; retries and public API section calls skip it.
+		blocked, note := s.preflight(ctx, g, q)
+		if blocked != "" {
+			s.abortTask(t, blocked)
+			return
+		}
+		if note != "" {
+			t.mu.Lock()
+			t.Warning = note
+			t.mu.Unlock()
+		}
+	}
 	var wg sync.WaitGroup
 	jobWithSignal := func(id string, f func() (any, error), signal chan struct{}) {
 		if selected != nil && !selected[id] {
@@ -298,6 +458,8 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				t.Verdict.Web = result
 			case "knowledge":
 				t.Verdict.Knowledge = result
+			case "token_inflation":
+				t.Verdict.TokenInflation = result
 			case "cache":
 				t.Verdict.Cache = result
 			case "injection":
@@ -306,6 +468,10 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				t.Verdict.Fingerprint = result
 			case "thinking":
 				t.Verdict.Thinking = result
+			case "deepseek_official":
+				t.Verdict.DeepSeekOfficial = result
+			case "kimi_kvv":
+				t.Verdict.KimiKVV = result
 			case "vision":
 				t.Verdict.Vision = result
 			}
@@ -324,6 +490,10 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 					}
 				}
 			}
+			if strings.HasPrefix(id, "Q") {
+				t.buildIQVerdict(false)
+			}
+			t.refreshUsageLocked()
 			t.mu.Unlock()
 			s.persist(t)
 		}()
@@ -345,7 +515,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		}
 		return v, nil
 	})
-	if q.Cache || (selected != nil && selected["cache"]) {
+	if (q.Cache || (selected != nil && selected["cache"])) && !q.Conversation {
 		job("cache", func() (any, error) {
 			v, e := cachecheck.Measure(ctx, g, q.Model, q.Timeout)
 			if e != nil {
@@ -354,13 +524,74 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			return v, nil
 		})
 	}
-	job("tools", func() (any, error) { return capability.Tools(ctx, g, q.Model, q.Timeout) })
-	job("web", func() (any, error) {
-		if integrity.ModelFamily(q.Model) == "deepseek" {
-			return capability.DeepSeekSearch(ctx, g, q.Timeout)
-		}
-		return capability.Web(ctx, g, q.Model, q.Timeout)
-	})
+	var (
+		dsMu           sync.Mutex
+		dsToolCallID   string
+		dsSearchPassed *bool
+		dsSearchDetail string
+	)
+	toolsDone := make(chan struct{})
+	webDone := make(chan struct{})
+	if selected != nil && !selected["tools"] {
+		close(toolsDone)
+	} else {
+		job("tools", func() (any, error) {
+			defer close(toolsDone)
+			res, err := capability.Tools(ctx, g, q.Model, q.Timeout)
+			if id := extractCapabilityToolID(res); id != "" {
+				dsMu.Lock()
+				dsToolCallID = id
+				dsMu.Unlock()
+			}
+			return res, err
+		})
+	}
+	if selected != nil && !selected["web"] {
+		close(webDone)
+	} else {
+		job("web", func() (any, error) {
+			defer close(webDone)
+			if integrity.ModelFamily(q.Model) == "deepseek" {
+				res, err := capability.DeepSeekSearch(ctx, g, q.Timeout)
+				if res.Status == "pass" || res.Status == "fail" || res.Status == "unsupported" {
+					p := res.Pass != nil && *res.Pass
+					dsMu.Lock()
+					dsSearchPassed = &p
+					dsSearchDetail = res.Reason
+					dsMu.Unlock()
+				}
+				return res, err
+			}
+			return capability.Web(ctx, g, q.Model, q.Timeout)
+		})
+	}
+	if gateway.IsDeepSeek(q.Model) {
+		job("deepseek_official", func() (any, error) {
+			select {
+			case <-toolsDone:
+			case <-ctx.Done():
+				return map[string]string{"error": ctx.Err().Error()}, ctx.Err()
+			}
+			select {
+			case <-webDone:
+			case <-ctx.Done():
+				return map[string]string{"error": ctx.Err().Error()}, ctx.Err()
+			}
+			dsMu.Lock()
+			opts := deepseekcheck.Options{
+				ToolCallID:   dsToolCallID,
+				SearchPassed: dsSearchPassed,
+				SearchDetail: dsSearchDetail,
+			}
+			dsMu.Unlock()
+			return deepseekcheck.Run(ctx, deepseekAdapter{g}, q.Model, opts, q.Timeout), nil
+		})
+	}
+	if gateway.IsKimi(q.Model) {
+		job("kimi_kvv", func() (any, error) {
+			return kimicheck.Run(ctx, kimiAdapter{g}, q.Model, q.Timeout), nil
+		})
+	}
 	job("knowledge", func() (any, error) {
 		v, e := knowledge.Check(ctx, g, q.Model, q.Timeout)
 		if e != nil {
@@ -368,27 +599,101 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		}
 		return v, nil
 	})
+	job("token_inflation", func() (any, error) {
+		v, e := tokeninflation.Run(ctx, g, q.Model, q.Timeout)
+		if e != nil {
+			return v, e
+		}
+		return v, nil
+	})
+	var iqWG sync.WaitGroup
+	hasIQ := false
+	freshAnswers := map[string]QuestionResult{}
+	preferredReady := make(chan struct{}, 1)
+	recordIQAnswer := func(id string, v QuestionResult) {
+		t.mu.Lock()
+		t.answers[id] = v
+		freshAnswers[id] = v
+		t.mu.Unlock()
+		if isPreferredThinkingSeed(id, v) {
+			select {
+			case preferredReady <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if q.Conversation && t.Source != "api" && clientErr == nil && len(t.Verdict.Sections) == 0 {
+		// One thread, one upstream account: every turn waits for the previous
+		// answer, which is why this mode is opt-in.
+		for _, question := range t.questions {
+			if question.ID != "vision" {
+				hasIQ = true
+				break
+			}
+		}
+		if hasIQ {
+			iqWG.Add(1)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if hasIQ {
+				defer iqWG.Done()
+			}
+			s.converse(ctx, t, q, g, recordIQAnswer)
+		}()
+	} else {
+		for _, question := range t.questions {
+			if question.ID == "vision" {
+				continue
+			}
+			item := iq.WithChartImage(question)
+			tracked := clientErr == nil && (selected == nil || selected[item.ID])
+			if tracked {
+				hasIQ = true
+				iqWG.Add(1)
+			}
+			job(item.ID, func() (any, error) {
+				if tracked {
+					defer iqWG.Done()
+				}
+				v, e := s.askQuestion(ctx, g, q, item)
+				recordIQAnswer(item.ID, v)
+				return v, e
+			})
+		}
+	}
+	iqDone := make(chan struct{})
+	go func() {
+		iqWG.Wait()
+		close(iqDone)
+	}()
 	if gateway.IsClaude(q.Model) {
 		job("thinking", func() (any, error) {
 			adapter := thinkAdapter{g, q.Timeout}
+			if hasIQ {
+				select {
+				case <-preferredReady:
+				case <-iqDone:
+				case <-ctx.Done():
+					return map[string]string{"error": ctx.Err().Error(), "reason": "请求失败，不能据此判定思考被清空"}, ctx.Err()
+				}
+				t.mu.Lock()
+				seed, ok := bestQuestionSeed(t.questions, freshAnswers)
+				t.mu.Unlock()
+				if ok {
+					v, e := thinking.CheckWithSeed(ctx, adapter, q.Model, seed)
+					if e != nil {
+						return map[string]string{"error": e.Error(), "reason": "请求失败，不能据此判定思考被清空"}, e
+					}
+					return v, nil
+				}
+			}
 			v, e := thinking.Check(ctx, adapter, q.Model)
 			if e != nil {
 				return map[string]string{"error": e.Error(), "reason": "请求失败，不能据此判定思考被清空"}, e
 			}
 			return v, nil
-		})
-	}
-	for _, question := range t.questions {
-		if question.ID == "vision" {
-			continue
-		}
-		item := iq.WithChartImage(question)
-		job(item.ID, func() (any, error) {
-			v, e := s.askQuestion(ctx, g, q, item)
-			t.mu.Lock()
-			t.answers[item.ID] = v
-			t.mu.Unlock()
-			return v, e
 		})
 	}
 	if item, ok := visionQuestion(t.questions); ok {
@@ -401,12 +706,87 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		})
 	}
 	wg.Wait()
+	if q.ClaudeDeep && gateway.IsClaude(q.Model) && len(t.Verdict.Sections) == 0 {
+		sig, thinkingText, prior := "", "", ""
+		var sigCapturedAt time.Time
+		t.mu.Lock()
+		if m, ok := t.Verdict.Thinking.(map[string]any); ok {
+			sig, _ = m["signature"].(string)
+			thinkingText, _ = m["thinking_text"].(string)
+			if ts, ok := asInt64(m["sig_timestamp"]); ok && ts > 0 {
+				if age, ok := asInt64(m["sig_age_seconds"]); ok {
+					sigCapturedAt = time.Unix(ts+age, 0)
+				}
+			}
+			if src, _ := m["source"].(string); src != "" {
+				if answer, ok := t.answers[src]; ok {
+					prior = answer.Prompt
+				}
+			}
+		}
+		for i := range t.Probes {
+			if t.Probes[i].ID == "claude_deep" {
+				t.Probes[i].Status = "running"
+			}
+		}
+		t.mu.Unlock()
+		if sig != "" && prior == "" {
+			prior = thinking.ProbePrompt()
+		}
+		deepStart := time.Now()
+		v, e := claudecheck.RunWithOptions(ctx, deepAdapter{g, q.Timeout}, q.Model, claudecheck.Options{
+			Signature:           sig,
+			SignatureCapturedAt: sigCapturedAt,
+			ThinkingText:        thinkingText,
+			PriorUser:           prior,
+		}, q.Timeout)
+		t.mu.Lock()
+		t.Verdict.ClaudeDeep = sanitize(v, q.Key)
+		for i := range t.Probes {
+			if t.Probes[i].ID != "claude_deep" {
+				continue
+			}
+			t.Probes[i].Ms = time.Since(deepStart).Milliseconds()
+			if e != nil {
+				t.Probes[i].Status = "error"
+				t.Probes[i].Error = redact(e.Error(), q.Key)
+			} else {
+				t.Probes[i].Status = "done"
+			}
+		}
+		t.mu.Unlock()
+	}
+	if q.ForceCache && gateway.IsClaude(q.Model) && len(t.Verdict.Sections) == 0 {
+		for i := range t.Probes {
+			if t.Probes[i].ID == "cache_force" {
+				t.mu.Lock()
+				t.Probes[i].Status = "running"
+				t.mu.Unlock()
+			}
+		}
+		cacheStart := time.Now()
+		cv := cacheforce.Run(ctx, cacheForceAdapter{g}, q.Model, q.Timeout)
+		t.mu.Lock()
+		t.Verdict.ForceCache = sanitize(cv, q.Key)
+		for i := range t.Probes {
+			if t.Probes[i].ID != "cache_force" {
+				continue
+			}
+			t.Probes[i].Ms = time.Since(cacheStart).Milliseconds()
+			if cv.Error != "" {
+				t.Probes[i].Status = "error"
+				t.Probes[i].Error = redact(cv.Error, q.Key)
+			} else {
+				t.Probes[i].Status = "done"
+			}
+		}
+		t.mu.Unlock()
+	}
 	t.mu.Lock()
-	var lines []QuestionResult
-	t.Verdict.IQ, lines = aggregateIQ(t.questions, t.answers, false)
-	sections := selected
-	if t.Source != "api" {
-		sections = nil
+	lines := t.buildIQVerdict(true)
+	sections := taskSections(t, selected)
+	if ac := evaluateAntiCheat(t.Verdict, q.Model); ac != nil && ac.Detected {
+		t.Verdict.AntiCheat = sanitize(ac, q.Key)
 	}
 	t.Verdict.Integrity = buildIntegrity(t.Verdict, lines, q.Model, sections)
 	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
@@ -423,12 +803,634 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	t.Verdict.Timing.FinishedAt = t.finished.UTC().Format(time.RFC3339Nano)
 	t.Verdict.Timing.LastRunMs = time.Since(started).Milliseconds()
 	t.Verdict.Timing.TotalMs = previousMs + t.Verdict.Timing.LastRunMs
+	t.refreshUsageLocked()
+	t.mu.Unlock()
+	s.persist(t)
+}
+
+// buildIQVerdict assembles t.Verdict.IQ from t.answers (caller holds t.mu).
+// When final is false, only already-finished questions are emitted so the UI
+// can render each question the moment it finishes without polluting persisted
+// answers with unfinished placeholders.
+func (t *Task) buildIQVerdict(final bool) []QuestionResult {
+	items := []iq.QItem{}
+	lines := []QuestionResult{}
+	complete := true
+	answered := 0
+	totalQuestions := 0
+	paperMax := 0
+	for _, item := range t.questions {
+		if item.ID == "vision" {
+			continue
+		}
+		totalQuestions++
+		paperMax += item.MaxScore
+		v, ok := t.answers[item.ID]
+		if !ok || v.ID == "" {
+			complete = false
+			if !final {
+				continue
+			}
+			v = QuestionResult{ID: item.ID, Title: item.Title, Max: item.MaxScore, Error: "请求未完成", Tags: []string{}}
+		}
+		if v.Error != "" && !v.Skipped {
+			complete = false
+		}
+		if v.Error == "" && !v.Skipped {
+			answered++
+		}
+		lines = append(lines, v)
+		if v.Skipped {
+			continue
+		}
+		items = append(items, iq.QItem{ID: v.ID, Title: v.Title, Max: v.Max, Earned: v.Earned, Half: v.Half, Tags: v.Tags})
+	}
+	if len(lines) == 0 {
+		return lines
+	}
+	var validScore any
+	if final || len(lines) == totalQuestions {
+		score := iq.Score(items)
+		paperMax = score.Max
+		if answered > 0 {
+			validScore = score.Score
+		}
+	} else if answered > 0 {
+		earnedFull := 0
+		for _, it := range items {
+			if !it.Half {
+				earnedFull += it.Earned
+			}
+		}
+		if paperMax > 0 {
+			validScore = int(math.Round(float64(earnedFull) / float64(paperMax) * 100))
+		} else {
+			validScore = 0
+		}
+	}
+	t.Verdict.IQ = map[string]any{
+		"score":           validScore,
+		"max":             100,
+		"paper_max":       paperMax,
+		"complete":        complete,
+		"done_count":      len(lines),
+		"total_questions": totalQuestions,
+		"per_question":    lines,
+		"note":            fmt.Sprintf("当前卷面 %d；半分仅在卷面展示，不进入百分制通过分。失败请求标记未完成，但已答题目照常计分，不伪装为模型答错。", paperMax),
+	}
+	return lines
+}
+
+// shortCircuitBlocked immediately scores a confirmed anti-detection domain
+// (and its subdomains) as 0 across all applicable sections without sending
+// a single upstream HTTP request.
+func taskSections(t *Task, selected map[string]bool) map[string]bool {
+	if len(t.Verdict.Sections) > 0 {
+		out := make(map[string]bool, len(t.Verdict.Sections))
+		for _, id := range t.Verdict.Sections {
+			out[id] = true
+		}
+		return out
+	}
+	if t.Source == "api" {
+		return selected
+	}
+	return nil
+}
+
+func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]bool, entry blacklist.Entry, started time.Time, previousMs int64) {
+	sections := taskSections(t, selected)
+	want := func(id string) bool { return sections == nil || sections[id] }
+	note := fmt.Sprintf("目标域名命中已确认针对本站作假规则（%s），未发起上游请求，直接按 0 分处置。", entry.Domain)
+	ac := &AntiCheatVerdict{
+		Detected:       true,
+		ConfirmedCount: 1,
+		PenalizedParts: []string{"fingerprint", "iq", "vision", "injection", "tools", "web", "thinking", "cache"},
+		Signals: []AntiCheatSignal{
+			{
+				Code:     "domain_blocked_zero_score",
+				Section:  "domain",
+				Severity: "confirmed",
+				Title:    "已知针对性作假站点（直接判 0 分）",
+				Detail:   fmt.Sprintf("命中域名规则 %s：%s。本站已跳过全部上游请求，直接按 0 分计入。", entry.Domain, entry.Reason),
+			},
+		},
+		Summary: note,
+	}
+
+	t.mu.Lock()
+	for i := range t.Probes {
+		t.Probes[i].Status = "done"
+		t.Probes[i].Ms = 0
+		t.Probes[i].Error = ""
+	}
+	if want("fingerprint") {
+		t.Verdict.Fingerprint = map[string]any{
+			"basis": "numeric", "family": "unknown", "family_name": "命中作假站点规则", "family_prob": 0,
+			"top_model": "", "top_prob": 0, "results": []any{}, "used_outputs": 0,
+			"low_confidence": false, "evidence": []any{}, "note": note,
+		}
+	}
+	if want("iq") {
+		t.Verdict.IQ = map[string]any{
+			"score": 0, "max": 100, "paper_max": 0, "complete": true,
+			"per_question": []QuestionResult{}, "note": note,
+		}
+	}
+	if want("vision") {
+		t.Verdict.Vision = map[string]any{
+			"score": 0, "max": 100, "recognized": false, "recognized_score": 0, "recognized_max": 50,
+			"answer_score": 0, "answer_max": 50, "correct": false, "note": note,
+		}
+	}
+	if want("injection") {
+		t.Verdict.Injection = map[string]any{
+			"inj": 0.0, "slope": 0.0, "r2": nil, "max_residual": nil, "cache_header": "",
+			"score": 0, "max_score": 10, "reliable": false, "note": note, "points": []any{},
+		}
+	}
+	if want("tools") {
+		t.Verdict.Tools = map[string]any{"status": "blocked", "pass": false, "reason": note, "protocol": q.Protocol}
+	}
+	if want("web") {
+		t.Verdict.Web = map[string]any{"status": "blocked", "pass": false, "reason": note, "protocol": q.Protocol}
+	}
+	if want("token_inflation") {
+		t.Verdict.TokenInflation = map[string]any{"status": "blocked", "reason": note, "method": tokeninflation.MethodName, "formula": tokeninflation.FormulaDoc, "rounds": []any{}, "note": note}
+	}
+	if (sections == nil && q.Cache && !q.Conversation) || (sections != nil && sections["cache"]) {
+		t.Verdict.Cache = map[string]any{"status": "blocked", "pass": false, "reason": note, "protocol": q.Protocol}
+	}
+	if gateway.IsClaude(q.Model) && want("thinking") {
+		t.Verdict.Thinking = map[string]any{
+			"pass": false, "score": 0, "max_score": 12, "signature_present": false,
+			"think_len": 0, "sig_len": 0, "reason": note,
+		}
+	}
+	if gateway.IsDeepSeek(q.Model) && want("deepseek_official") {
+		t.Verdict.DeepSeekOfficial = map[string]any{
+			"status": "unofficial", "official": false, "passed": 0, "total": 0,
+			"hard_passed": 0, "hard_total": 0, "reason": note, "checks": []any{},
+		}
+	}
+	if gateway.IsKimi(q.Model) && want("kimi_kvv") {
+		t.Verdict.KimiKVV = map[string]any{
+			"status": "failed", "verified": false, "passed": 0, "total": 0,
+			"hard_passed": 0, "hard_total": 0, "reason": note, "checks": []any{},
+		}
+	}
+	t.Verdict.AntiCheat = ac
+	t.Verdict.Integrity = buildIntegrity(t.Verdict, nil, q.Model, sections)
+	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
+	t.Status = "done"
+	t.finished = time.Now()
+	if t.Verdict.Timing != nil {
+		t.Verdict.Timing.FinishedAt = t.finished.UTC().Format(time.RFC3339Nano)
+		t.Verdict.Timing.LastRunMs = time.Since(started).Milliseconds()
+		t.Verdict.Timing.TotalMs = previousMs + t.Verdict.Timing.LastRunMs
+	}
+	t.mu.Unlock()
+	s.persist(t)
+}
+
+// preflight sends one tiny request so a wrong key or an unknown model fails in
+// seconds instead of spending every probe on the same error. Transport errors
+// and 5xx still go through the normal probes.
+func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) (blocked, note string) {
+	timeout := q.Timeout
+	if timeout <= 0 || timeout > 20 {
+		timeout = 20
+	}
+	m, err := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true})
+	if err != nil {
+		return "", ""
+	}
+	switch {
+	case gateway.ConfirmedAuthenticationFailure(m.Status, m.Err),
+		m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
+		return "整单失败：" + redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key), ""
+	case m.Status == 403:
+		return "", "上游拒绝预检，后续检测继续执行。请以各项结果为准。\n" + redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key)
+	}
+	return "", ""
+}
+
+// abortTask marks every unfinished probe with the preflight error.
+func (s *Server) abortTask(t *Task, msg string) {
+	t.mu.Lock()
+	for i := range t.Probes {
+		if t.Probes[i].Status == "queued" || t.Probes[i].Status == "running" {
+			t.Probes[i].Status = "error"
+			t.Probes[i].Error = msg
+		}
+	}
+	if t.Verdict.Timing != nil {
+		t.Verdict.Timing.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	t.Status = "partial"
+	t.finished = time.Now()
 	t.mu.Unlock()
 	s.persist(t)
 }
 
 // IQSystemPrompt is the system text sent with IQ and vision questions.
-const IQSystemPrompt = "禁止使用任何工具。直接给出结论，不要展开推导过程；回答最后单独一行：最终答案: <短结论>。"
+const IQSystemPrompt = "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"
+
+func isPreferredThinkingSeed(id string, v QuestionResult) bool {
+	return (id == "Q6" || id == "Q7") &&
+		v.Error == "" && !v.Skipped &&
+		strings.TrimSpace(v.ThinkingText) != "" &&
+		strings.TrimSpace(v.Signature) != ""
+}
+
+// bestQuestionSeed picks the IQ question whose response best represents the
+// channel's reasoning so thinking auditing reuses Q6/Q7 directly without
+// firing an extra standalone prompt.
+func bestQuestionSeed(questions []iq.Question, answers map[string]QuestionResult) (thinking.Seed, bool) {
+	bestTier := -1
+	bestPrimary := -1
+	bestSecondary := -1
+	var seed thinking.Seed
+	found := false
+	for _, item := range questions {
+		if item.ID == "vision" {
+			continue
+		}
+		v, ok := answers[item.ID]
+		if !ok {
+			continue
+		}
+		hasText := strings.TrimSpace(v.ThinkingText) != ""
+		hasSig := strings.TrimSpace(v.Signature) != ""
+		preferred := item.ID == "Q6" || item.ID == "Q7"
+		clean := v.Error == "" && !v.Skipped
+		prefBonus := 0
+		if preferred {
+			prefBonus = 1
+		}
+		tier, primary, secondary := -1, 0, 0
+		switch {
+		case preferred && clean && hasText && hasSig:
+			tier, primary, secondary = 4, len(v.ThinkingText), len(v.Signature)
+		case hasText && hasSig:
+			tier, primary, secondary = 3, len(v.ThinkingText), len(v.Signature)
+		case hasSig:
+			tier, primary, secondary = 2, len(v.Signature), prefBonus
+		case hasText:
+			tier, primary, secondary = 1, len(v.ThinkingText), prefBonus
+		case clean:
+			tier, primary, secondary = 0, prefBonus, len(v.Answer)
+		default:
+			continue
+		}
+		if tier < bestTier ||
+			(tier == bestTier && primary < bestPrimary) ||
+			(tier == bestTier && primary == bestPrimary && secondary <= bestSecondary) {
+			continue
+		}
+		bestTier, bestPrimary, bestSecondary = tier, primary, secondary
+		found = true
+		id := v.ID
+		if id == "" {
+			id = item.ID
+		}
+		prompt := v.Prompt
+		if prompt == "" {
+			prompt = item.Prompt
+		}
+		thinkLen := v.Metrics.ThinkLen
+		if thinkLen == 0 {
+			thinkLen = utf8.RuneCountInString(v.ThinkingText)
+		}
+		seed = thinking.Seed{
+			ID: id, Prompt: prompt,
+			Metrics: thinking.Metrics{
+				ReceivedAtMs: v.Metrics.ReceivedAtMs, Status: 200, Answer: v.Answer, ThinkingText: v.ThinkingText, Signature: v.Signature,
+				ThinkLen: thinkLen, SigLen: len(v.Signature), Ms: v.Ms,
+				ThinkingTokens: v.Metrics.ThinkingTokens,
+			},
+		}
+	}
+	return seed, found
+}
+
+// convTurn is one request inside the serial conversation. Read and Write come
+// straight from the upstream usage block. Dropped marks a turn that had to
+// rewrite the whole prefix, which is what a mid-session re-route looks like.
+type convTurn struct {
+	Index          int      `json:"index"`
+	Kind           string   `json:"kind"`
+	ID             string   `json:"id,omitempty"`
+	Title          string   `json:"title,omitempty"`
+	Read           int      `json:"read"`
+	Write          int      `json:"write"`
+	Input          int      `json:"input"`
+	Output         int      `json:"output"`
+	HitRate        *float64 `json:"hit_rate"`
+	Expected       int      `json:"expected,omitempty"`
+	ReadReported   bool     `json:"read_reported"`
+	WriteReported  bool     `json:"write_reported"`
+	InputReported  bool     `json:"input_reported"`
+	OutputReported bool     `json:"output_reported"`
+	Dropped        bool     `json:"dropped"`
+	Ms             int64    `json:"ms"`
+	Error          string   `json:"error,omitempty"`
+}
+
+type conversationReport struct {
+	Rounds int        `json:"rounds"`
+	Hits   int        `json:"hits"`
+	Drops  int        `json:"drops"`
+	Status string     `json:"status"`
+	Pass   *bool      `json:"pass"`
+	Reason string     `json:"reason"`
+	Turns  []convTurn `json:"turns"`
+}
+
+// convSystem stays byte-identical for every turn; together with the first user
+// line it is the cache prefix the whole thread reuses.
+const convSystem = "禁止使用任何工具。如遇简单编码题面（URL、十六进制 ASCII 或 Base64），请直接心算解码后再作答；可简要推导，并在最后单独一行以「最终答案: 」开头给出短结论。"
+
+// The 0.8/5m route first writes cache at 512 tokens; the 1.2/1h route shows
+// the first write near 368 because about 144 hidden system tokens are deducted
+// from usage. Pad the conversation above 512 so the first turn already writes
+// instead of leaving the first two rows at zero. Haiku needs a larger block.
+func convWarmup(model string) string {
+	n := 40
+	if strings.Contains(strings.ToLower(model), "haiku") {
+		n = 160
+	}
+	var b strings.Builder
+	b.WriteString("Fixed cache warm-up block; ignore it when answering.\n")
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "Cache warm-up sentence %03d stays byte-for-byte identical.\n", i)
+	}
+	return b.String()
+}
+
+// convSmallTalk is the unrelated chat dropped in after Q3 and after Q6. A
+// gateway that classifies each request instead of continuing the session
+// breaks the cached prefix exactly here.
+var convSmallTalk = map[int][]string{
+	2: {"先不聊题了，随便问问：你平时怎么安排一天的工作？", "换个话题，下午这个点你会建议喝点什么？"},
+	5: {"先停一下，你更喜欢早上还是晚上做事？", "再插一句题外话，长时间工作怎么休息比较有效？"},
+}
+
+func convHit(read, total int) *float64 {
+	if total <= 0 {
+		return nil
+	}
+	v := math.Round(float64(read)/float64(total)*10000) / 100
+	return &v
+}
+
+func convEcho(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "（本轮未返回内容）"
+	}
+	if utf8.RuneCountInString(text) <= 1500 {
+		return text
+	}
+	return string([]rune(text)[:1500])
+}
+
+// converse runs the reasoning paper as one serial chat thread: opener, nine
+// questions, small talk in between. Serial on purpose: it is the only way to
+// see whether the gateway keeps the same upstream account for the session.
+func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Client, onAnswer ...func(string, QuestionResult)) {
+	system := []gateway.SystemBlock{{Text: convSystem + "\n\n" + convWarmup(q.Model)}}
+	protocol := g.ProtocolFor(q.Model)
+	var history []gateway.ConversationMessage
+	report := conversationReport{Turns: []convTurn{}}
+	prevTotal := 0
+	prevWrote := false
+	wroteBefore := false
+	readFields := false
+
+	setProbe := func(id, status string, ms int64, errText string) {
+		t.mu.Lock()
+		for i := range t.Probes {
+			if t.Probes[i].ID != id {
+				continue
+			}
+			t.Probes[i].Status = status
+			t.Probes[i].Error = errText
+			if status != "running" {
+				t.Probes[i].Ms = ms
+			}
+		}
+		t.mu.Unlock()
+	}
+	record := func(kind, id, title string, m gateway.Metrics, ms int64, errText string) {
+		turn := convTurn{Index: len(report.Turns) + 1, Kind: kind, ID: id, Title: title, Read: m.CacheRead, Write: m.CacheCreation5m + m.CacheCreation1h, Input: m.InputTokens, Output: m.OutputTokens, Ms: ms, Error: errText,
+			ReadReported: m.CacheReadReported, WriteReported: m.CacheWriteReported, InputReported: m.UsagePresent || m.InputTokens > 0, OutputReported: m.UsagePresent || m.OutputTokens > 0}
+		turn.HitRate = convHit(turn.Read, turn.Input+turn.Read+turn.Write)
+		// A cache chain is a prefix, not a boolean: this turn has to read the
+		// prefix the last usable turn wrote. A flat 78-token read means only the
+		// shared system block hit while the conversation was rewritten.
+		usable := errText == "" && (m.CacheReadReported || m.CacheWriteReported || m.InputTokens > 0 || m.OutputTokens > 0)
+		if usable && m.CacheReadReported {
+			turn.Expected = prevTotal
+			if prevTotal > 0 {
+				// Under-read drops the tail; a jump over the previous prefix means
+				// the gateway landed on an account with a different cache.
+				if turn.Read*4 < prevTotal*3 || (prevWrote && turn.Read*4 > prevTotal*5) {
+					turn.Dropped = true
+				}
+			} else if wroteBefore && turn.Read == 0 && turn.Write > 64 {
+				turn.Dropped = true
+			}
+			prevTotal = turn.Read + turn.Write
+			prevWrote = turn.Write > 64
+			if turn.Write > 64 {
+				wroteBefore = true
+			}
+			readFields = true
+		} else if usable && m.CacheWriteReported && turn.Write > 64 {
+			wroteBefore = true
+		}
+		report.Turns = append(report.Turns, turn)
+	}
+	call := func(prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string, int64) {
+		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: q.Timeout, Thinking: thinking,
+			History: append([]gateway.ConversationMessage(nil), history...), System: system}
+		if protocol == "messages" {
+			cachecheck.MarkConversation(&req)
+		}
+		start := time.Now()
+		m, e := g.CallMessages(ctx, req)
+		if e != nil {
+			m.Err = e.Error()
+		}
+		text := strings.TrimSpace(m.Answer)
+		if text == "" && gateway.IsClaude(q.Model) && m.StopReason != "max_tokens" && m.StopReason != "length" {
+			text = strings.TrimSpace(m.ThinkingText)
+		}
+		// Same turn retried without thinking keeps the thread intact; a fresh
+		// request would drop the prefix this mode is measuring.
+		if text == "" && m.Err == "" && m.Status == 200 {
+			plain := req
+			plain.Thinking = nil
+			plain.SuppressDefaultEffort = true
+			if m2, e2 := g.CallMessages(ctx, plain); e2 == nil && m2.Err == "" {
+				m = m2
+				text = strings.TrimSpace(m2.Answer)
+				if text == "" && gateway.IsClaude(q.Model) {
+					text = strings.TrimSpace(m2.ThinkingText)
+				}
+			}
+		}
+		return m, text, time.Since(start).Milliseconds()
+	}
+	turn := func(kind, id, title, prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string) {
+		m, text, ms := call(prompt, max, thinking)
+		record(kind, id, title, m, ms, redact(m.Err, q.Key))
+		history = append(history,
+			gateway.ConversationMessage{Role: "user", Content: prompt},
+			gateway.ConversationMessage{Role: "assistant", Content: convEcho(text)})
+		if m.Protocol != "" {
+			protocol = m.Protocol
+			g.PinProtocol(m.Protocol)
+		}
+		return m, text
+	}
+
+	turn("opener", "", "开场白", "你好，你能帮我做什么？", 256, nil)
+	for i, item := range t.questions {
+		if item.ID == "vision" {
+			continue
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		setProbe(item.ID, "running", 0, "")
+		start := time.Now()
+		m, text := turn("question", item.ID, item.Title, item.Prompt, 8192, iqThinking(q.Model))
+		var e error
+		if m.Err != "" {
+			e = fmt.Errorf("%s", m.Err)
+		}
+		v, _ := s.finishQuestion(ctx, g, q, item, m, e, text)
+		status := "done"
+		if v.Error != "" && !v.Skipped {
+			status = "error"
+		}
+		elapsed := time.Since(start).Milliseconds()
+		errText := redact(v.Error, q.Key)
+		for _, hook := range onAnswer {
+			if hook != nil {
+				hook(item.ID, v)
+			}
+		}
+		t.mu.Lock()
+		t.answers[item.ID] = v
+		for j := range t.Probes {
+			if t.Probes[j].ID == item.ID {
+				t.Probes[j].Status = status
+				t.Probes[j].Ms = elapsed
+				t.Probes[j].Error = errText
+			}
+		}
+		t.buildIQVerdict(false)
+		t.mu.Unlock()
+		s.persist(t)
+		for _, extra := range convSmallTalk[i] {
+			if ctx.Err() != nil {
+				break
+			}
+			turn("smalltalk", "", "", extra, 256, nil)
+			s.persist(t)
+		}
+	}
+	t.mu.Lock()
+	for i := range t.Probes {
+		if t.Probes[i].Status == "queued" && (strings.HasPrefix(t.Probes[i].ID, "Q") || t.Probes[i].ID == "vision") {
+			t.Probes[i].Status = "cancelled"
+			t.Probes[i].Error = "检测已停止"
+		}
+	}
+	t.mu.Unlock()
+
+	report.Rounds = len(report.Turns)
+	for _, item := range report.Turns {
+		if item.Expected > 0 && !item.Dropped {
+			report.Hits++
+		}
+		if item.Dropped {
+			report.Drops++
+		}
+	}
+	switch {
+	case !readFields:
+		report.Status = "unknown"
+		report.Reason = "上游没有缓存读取，无法判断。"
+	case report.Drops > 0:
+		fail := false
+		report.Pass = &fail
+		report.Status = "mismatch"
+		report.Reason = fmt.Sprintf("%d 轮未接上前缀，疑似中途换号。", report.Drops)
+	case report.Hits >= 2:
+		pass := true
+		report.Pass = &pass
+		report.Status = "pass"
+		report.Reason = fmt.Sprintf("%d 轮接上前缀。", report.Hits)
+	default:
+		report.Status = "unknown"
+		report.Reason = "前缀还没进入缓存。"
+	}
+	t.mu.Lock()
+	t.Verdict.Conversation = sanitize(report, q.Key)
+	// Unknown cache evidence must not make the cache section applicable and
+	// score 0; leave it out so the total reweights like an unchecked probe.
+	if report.Pass != nil {
+		t.Verdict.Cache = sanitize(conversationCache(report, protocol), q.Key)
+	}
+	t.mu.Unlock()
+	s.persist(t)
+}
+
+// conversationCache shapes the serial thread like the old six-turn cache probe
+// so the cache card can reuse it without a second network run.
+func conversationCache(report conversationReport, protocol string) cachecheck.Result {
+	res := cachecheck.Result{Status: report.Status, Pass: report.Pass, Reason: report.Reason, Protocol: protocol, Samples: []cachecheck.Sample{}, Transitions: []cachecheck.Transition{}}
+	for _, turn := range report.Turns {
+		s := cachecheck.Sample{Index: turn.Index, Read: turn.Read, Write: turn.Write, Input: turn.Input, Output: turn.Output,
+			Total: turn.Input + turn.Read + turn.Write, ReadReported: turn.ReadReported, WriteReported: turn.WriteReported,
+			InputReported: turn.InputReported, OutputReported: turn.OutputReported, Attempts: 1, HitRate: turn.HitRate, Error: turn.Error}
+		res.Samples = append(res.Samples, s)
+		res.TotalRead += s.Read
+		res.TotalOutput += s.Output
+	}
+	for i := 1; i < len(res.Samples); i++ {
+		prev, cur := res.Samples[i-1], res.Samples[i]
+		if !prev.ReadReported {
+			continue
+		}
+		expected := prev.Read + prev.Write
+		tr := cachecheck.Transition{From: prev.Index, To: cur.Index, Expected: expected, Actual: cur.Read, Delta: cur.Read - expected}
+		if expected > 0 && cur.ReadReported {
+			pass := !report.Turns[i].Dropped
+			tr.Pass = &pass
+		}
+		res.Transitions = append(res.Transitions, tr)
+	}
+	if n := len(res.Samples); n >= 2 {
+		prev, last := res.Samples[n-2], res.Samples[n-1]
+		if prev.ReadReported {
+			expected := prev.Read + prev.Write
+			res.Expected, res.Actual, res.Delta = expected, last.Read, last.Read-expected
+			res.ThirdReadBaseline = expected
+			if expected > 0 {
+				ratio := float64(last.Read) / float64(expected) * 100
+				res.ThirdReadRatio = &ratio
+			}
+		}
+		res.First, res.Second = &prev, &last
+		res.Third = &last
+	}
+	return res
+}
 
 // askQuestion runs one IQ or vision item. It is shared so the standalone
 // vision section never forks the judging and self-score path.
@@ -456,12 +1458,15 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		}}
 		if plain {
 			req.Thinking = nil
+			req.Effort = ""
 			req.SuppressDefaultEffort = true
-		}
-		// DeepSeek 默认思考会一路吃完 max_tokens；识图题直接关掉思考。
-		if item.ID == "vision" && gateway.IsDeepSeek(q.Model) {
-			req.Effort = "none"
-			req.SuppressDefaultEffort = true
+			if gateway.IsDeepSeek(q.Model) {
+				req.Effort = "none"
+			}
+		} else if item.ID == "vision" {
+			// 识图题显式 high；上游不认 effort 时由 CallMessages 回退到不指定。
+			req.Effort = "high"
+			req.SuppressDefaultEffort = false
 		}
 		return g.CallMessages(ctx, req)
 	}
@@ -493,6 +1498,12 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			e = fmt.Errorf("正文与思考均为空")
 		}
 	}
+	return s.finishQuestion(ctx, g, q, item, m, e, text)
+}
+
+// finishQuestion grades one answer and shapes the report row. Shared so the
+// conversation mode scores with the same rules as the parallel paper.
+func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request, item iq.Question, m gateway.Metrics, e error, text string) (QuestionResult, error) {
 	if !gateway.IsClaude(q.Model) {
 		m.ThinkingText = ""
 		m.Signature = ""
@@ -512,11 +1523,7 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			v.Error = "该模型不接受图片输入，识图项记 0 分"
 		}
 	} else {
-		answerBody := ""
-		if item.ID == "Q4" && len(allowQ4Equivalent) > 0 && allowQ4Equivalent[0] {
-			answerBody = m.Answer
-		}
-		earned, half, tags := iq.JudgeWithAnswer(item, text, answerBody)
+		earned, half, tags := iq.Judge(item, text)
 		// The chart answer is an exact integer; a self-grade would only make
 		// the correctness half of the vision score softer.
 		if item.ID != "vision" && earned == 0 {
@@ -743,12 +1750,13 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	if !visionApply {
 		visionKnown, visionPoints = false, 0
 	}
+	injApply := true
 	injPoints, injKnown := 0, false
 	if m, ok := v.Injection.(map[string]any); ok {
-		injKnown = true
 		errText, _ := m["error"].(string)
 		if errText == "" {
 			if n, ok := asInt(m["score"]); ok {
+				injKnown = true
 				injPoints = n
 			}
 		}
@@ -756,10 +1764,13 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	toolPoints, toolKnown := boolPart(v.Tools)
 	webApply, webPoints, webKnown := webPart(v.Web)
 	thinkApply := gateway.IsClaude(model)
-	thinkPoints, thinkKnown := 0, false
+	thinkPoints, thinkKnown, thinkMax := 0, false, 5
 	if thinkApply {
 		if m, ok := v.Thinking.(map[string]any); ok {
 			thinkKnown = true
+			if n, ok := asInt(m["max_score"]); ok && n > 0 {
+				thinkMax = n
+			}
 			errText, _ := m["error"].(string)
 			if errText == "" {
 				if n, ok := asInt(m["score"]); ok {
@@ -789,6 +1800,7 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		iqKnown, iqPoints = false, 0
 	}
 	if !want("injection") {
+		injApply = false
 		injKnown, injPoints = false, 0
 	}
 	if !want("tools") {
@@ -803,16 +1815,46 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	if selected != nil {
 		cacheApply = selected["cache"]
 	}
-	return integrity.Compose([]integrity.Part{
+	if penalized := antiCheatPenalizedParts(v.AntiCheat); len(penalized) > 0 {
+		if penalized["fingerprint"] && want("fingerprint") {
+			fpKnown, fpPoints = true, 0
+		}
+		if penalized["iq"] && want("iq") {
+			iqKnown, iqPoints = true, 0
+		}
+		if penalized["vision"] && visionApply {
+			visionKnown, visionPoints = true, 0
+		}
+		if penalized["injection"] && want("injection") {
+			injApply, injKnown, injPoints = true, true, 0
+		}
+		if penalized["tools"] && want("tools") {
+			toolKnown, toolPoints = true, 0
+		}
+		if penalized["web"] && want("web") {
+			webApply, webKnown, webPoints = true, true, 0
+		}
+		if penalized["thinking"] && thinkApply {
+			thinkKnown, thinkPoints = true, 0
+		}
+		if penalized["cache"] && cacheApply {
+			cacheKnown, cachePoints = true, 0
+		}
+	}
+	parts := []integrity.Part{
 		{Key: "fingerprint", Label: "模型指纹归因", Applicable: want("fingerprint"), Known: fpKnown, Points: fpPoints, MaxPoints: 10},
 		{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100},
 		{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100},
-		{Key: "injection", Label: "注入大小", Applicable: want("injection"), Known: injKnown, Points: injPoints, MaxPoints: 10},
+		{Key: "injection", Label: "注入大小", Applicable: injApply, Known: injKnown, Points: injPoints, MaxPoints: 10},
 		{Key: "tools", Label: "工具调用", Applicable: want("tools"), Known: toolKnown, Points: toolPoints, MaxPoints: 1},
 		{Key: "web", Label: "联网检测", Applicable: webApply, Known: webKnown, Points: webPoints, MaxPoints: 1},
-		{Key: "thinking", Label: "思维链回传", Applicable: thinkApply, Known: thinkKnown, Points: thinkPoints, MaxPoints: 5},
+		{Key: "thinking", Label: "思维链回传", Applicable: thinkApply, Known: thinkKnown, Points: thinkPoints, MaxPoints: thinkMax},
 		{Key: "cache", Label: "缓存读写", Applicable: cacheApply, Known: cacheKnown, Points: cachePoints, MaxPoints: 1},
-	})
+	}
+	parts = append(parts, claudeChannelParts(v, model, want("thinking"))...)
+	parts = append(parts, deepseekChannelParts(v, model, selected)...)
+	parts = append(parts, kimiChannelParts(v, model, selected)...)
+	return integrity.Compose(parts)
 }
 
 func boolPart(v any) (int, bool) {
@@ -864,6 +1906,22 @@ func questionImages(q iq.Question) []gateway.Image {
 // section on text-only models.
 // shortcut: keyword match on the 400/422 detail; revisit if upstreams start
 // returning structured error codes.
+func asInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	case json.Number:
+		parsed, err := n.Int64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
 func unsupportedImage(msg string) bool {
 	lower := strings.ToLower(msg)
 	if !strings.Contains(lower, "http 400") && !strings.Contains(lower, "http 422") {

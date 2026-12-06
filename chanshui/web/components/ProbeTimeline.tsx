@@ -25,6 +25,7 @@ export default function ProbeTimeline({
   const finished = progress?.finished ?? probes.filter(
     (p) => !["queued", "running"].includes(p.status),
   ).length;
+  const ringR=19,ringC=2*Math.PI*ringR;
   const active = executionPhase ? ["queued", "preparing", "running", "stopping"].includes(executionPhase) : ["queued", "running"].includes(status);
   const total = progress ? progress.total : probes.length;
   const ratio = total ? Math.min(1, finished / total) : 0;
@@ -51,11 +52,34 @@ export default function ProbeTimeline({
       className={
         "timeline " + (active ? "timeline-active" : "timeline-settled")
       }
+      data-status={status}
       aria-label={tr("检测进度")}
     >
       <div className="section-heading">
         <div>
-          <span className={"timeline-symbol " + (active ? "is-working" : "")}>
+          <span className={"timeline-symbol is-round " + (active ? "is-working" : "")}>
+            <svg className="timeline-ring" viewBox="0 0 44 44" aria-hidden="true">
+              <circle
+                className="timeline-ring-track"
+                cx="22"
+                cy="22"
+                r={ringR}
+                fill="none"
+                strokeWidth="2.5"
+              />
+              <circle
+                className="timeline-ring-fill"
+                cx="22"
+                cy="22"
+                r={ringR}
+                fill="none"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeDasharray={ringC}
+                strokeDashoffset={ringC * (1 - ratio)}
+                transform="rotate(-90 22 22)"
+              />
+            </svg>
             <Icon
               name={active ? "spinner" : status === "done" && (!executionPhase || executionPhase === "ended") ? "check" : "chart"}
             />
@@ -73,7 +97,7 @@ export default function ProbeTimeline({
         </span>
       </div>
       <div
-        className="progress-track"
+        className="progress-track is-pill"
         role="progressbar"
         aria-label={tr("已完成探针")}
         aria-valuemin={0}

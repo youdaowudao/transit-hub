@@ -15,14 +15,14 @@ func TestSelectedTotalMatchesOriginalAPIIncludingPartialResults(t *testing.T) {
 	q, _ := questions.Preset("Q2")
 	tools, _ := questions.Preset("tools")
 	defs := []questions.Generated{{Definition: q}, {Definition: tools}}
-	results := map[string]itemResult{q.ID: {Judgment: questions.Judgment{Status: "known", Max: 5, Earned: points(5)}}, tools.ID: {Evidence: map[string]any{"pass": false, "status": "fail"}, Judgment: questions.Judgment{Status: "known", Max: 1, Earned: points(0)}}}
+	results := map[string]itemResult{q.ID: {Judgment: questions.Judgment{Status: "known", Max: q.MaxScore, Earned: points(q.MaxScore)}}, tools.ID: {Evidence: map[string]any{"pass": false, "status": "fail"}, Judgment: questions.Judgment{Status: "known", Max: 1, Earned: points(0)}}}
 	for _, failure := range []bool{false, true} {
 		tool := map[string]any{"pass": false, "status": "fail"}
 		if failure {
 			tool = map[string]any{"error": "isolated upstream failure"}
 			results[tools.ID] = itemResult{Error: "isolated upstream failure", Evidence: tool, Judgment: questions.Judgment{Status: "unknown"}}
 		}
-		original := api.AssembleVerdict(api.Verdict{Tools: tool}, []iq.Question{defs[0].IQ()}, map[string]api.QuestionResult{q.ID: {ID: q.ID, Title: q.Title, Max: 5, Earned: 5}}, "fixture", map[string]bool{"iq": true, "tools": true})
+		original := api.AssembleVerdict(api.Verdict{Tools: tool}, []iq.Question{defs[0].IQ()}, map[string]api.QuestionResult{q.ID: {ID: q.ID, Title: q.Title, Max: q.MaxScore, Earned: q.MaxScore}}, "fixture", map[string]bool{"iq": true, "tools": true})
 		summary := summarize(defs, results)
 		if !reflect.DeepEqual(summary["total"], asMap(original.Total)) || summary["iqScore"] != float64(100) {
 			t.Fatalf("original partial scoring diverged: got %v original %v", summary, original.Total)

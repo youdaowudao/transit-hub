@@ -48,7 +48,7 @@ func TestReportSavesPrefixForRealOrderIndex(t *testing.T) {
 	if _, err := s.RuntimeDB().ExecContext(t.Context(), "UPDATE hub_items SET order_index=26 WHERE report_id=? AND item_id='Q3'", id); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{DisableBankSync: true, Transport: fixtureTransport(prefixFixtureTransport)}
+	cfg := Config{DisableBankSync: true, Transport: prefixFixtureFor(t, s, owner, id)}
 	if err := RunOne(t.Context(), s, owner, id, credential, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestReportPersistsUnavailablePrefix(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, owner, id, credential := setup(t, []string{"Q2", "Q3"}, "chat")
-			credential.Key = "a"
+			credential.Key = "isolated-prefix-counter-key"
 			runCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			calls := 0
@@ -101,7 +101,7 @@ func TestReportPersistsUnavailablePrefix(t *testing.T) {
 				return prefixcheck.Count(text)
 			})
 			saved := 0
-			cfg := Config{DisableBankSync: true, Transport: fixtureTransport(prefixFixtureTransport), Notify: func(event string, _ map[string]any) {
+			cfg := Config{DisableBankSync: true, Transport: prefixFixtureFor(t, s, owner, id), Notify: func(event string, _ map[string]any) {
 				if event != "item-saved" {
 					return
 				}
@@ -120,7 +120,7 @@ func TestReportPersistsUnavailablePrefix(t *testing.T) {
 						return
 					}
 					query := "CREATE VIEW hub_items AS SELECT report_id,item_id,section_id,order_index,status,attempts,started_at_ms,completed_at_ms,question_json,image," +
-						"json_extract('{}','" + strings.Repeat("a", 512) + "') AS result_json FROM original_hub_items"
+						"json_extract('{}','" + credential.Key + strings.Repeat("a", 512) + "') AS result_json FROM original_hub_items"
 					if _, e := db.ExecContext(t.Context(), query); e != nil {
 						t.Error(e)
 					}
@@ -168,7 +168,7 @@ func TestPrefixLeavesShortKeysOutOfFixedFields(t *testing.T) {
 		t.Run(tc.key, func(t *testing.T) {
 			s, owner, id, credential := setup(t, tc.selected, "chat")
 			credential.Key = tc.key
-			if err := RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: fixtureTransport(prefixFixtureTransport)}); err != nil {
+			if err := RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: prefixFixtureFor(t, s, owner, id)}); err != nil {
 				t.Fatal(err)
 			}
 			r, p := readPrefix(t, s, owner, id)
@@ -306,12 +306,12 @@ func TestPrefixHandlesLargeItemsAndSkipsSingleAsk(t *testing.T) {
 	}
 	single := strings.Repeat("e", 32)
 	ask := api.SingleAskInput{Prompt: "只发一道题"}
-	_, err := s.CreateReport(t.Context(), owner, store.CreateRequest{ReportID: single, TargetID: "1", Model: "fixture", SingleAsk: &ask,
+	_, err := s.CreateReport(t.Context(), owner, store.CreateRequest{Conversation: boolOption(false), ReportID: single, TargetID: "1", Model: "fixture", SingleAsk: &ask,
 		Target: store.Target{AccountID: "1", BaseURL: credential.BaseURL, Protocol: credential.Protocol}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Transport = fixtureTransport(prefixFixtureTransport)
+	cfg.Transport = prefixFixtureFor(t, s, owner, single)
 	if err := RunOne(t.Context(), s, owner, single, credential, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +336,7 @@ func TestPrefixSkipsInvalidStoredUsageAndShortRemainingTime(t *testing.T) {
 	}
 	s, owner, id, credential := setup(t, []string{"Q2", "Q3", "injection"}, "chat")
 	saved := 0
-	cfg := Config{DisableBankSync: true, Transport: fixtureTransport(prefixFixtureTransport), Notify: func(event string, _ map[string]any) {
+	cfg := Config{DisableBankSync: true, Transport: prefixFixtureFor(t, s, owner, id), Notify: func(event string, _ map[string]any) {
 		if event != "item-saved" {
 			return
 		}
@@ -367,6 +367,14 @@ func TestPrefixDoesNotInferRoutesFromRedactedPrompts(t *testing.T) {
 	_, snapshot, err := s.LoadRun(t.Context(), owner, id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	first, second := snapshot.Questions[0].Prompt, snapshot.Questions[1].Prompt
+	for i := 0; i+8 <= len(first); i++ {
+		token := first[i : i+8]
+		if utf8.ValidString(token) && !strings.Contains(second, token) {
+			credential.Key = token
+			break
+		}
 	}
 	answers := make(map[string]string, len(snapshot.Questions))
 	for _, q := range snapshot.Questions {
@@ -404,4 +412,31 @@ func TestPrefixDoesNotInferRoutesFromRedactedPrompts(t *testing.T) {
 	if !result.PerItemChecked || len(result.Groups) != 1 || slices.Contains(result.Codes, "mixed_routes") {
 		t.Fatalf("one route was reported as multiple routes: %+v", result)
 	}
+}
+
+func prefixFixtureFor(t *testing.T, s *store.Store, o store.Owner, id string) fixtureTransport {
+	t.Helper()
+	_, snap, err := s.LoadRun(t.Context(), o, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers := map[string]string{}
+	for _, q := range snap.Questions {
+		if q.Definition.Kind == "iq" {
+			answers[q.Prompt] = q.Expected
+		}
+	}
+	return fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(strings.NewReader(string(raw)))
+		prompt, _ := requestPrompt(t, r)
+		r.Body = io.NopCloser(strings.NewReader(string(raw)))
+		if answer, ok := answers[prompt]; ok {
+			return fixtureResponse(r, "最终答案: "+answer), nil
+		}
+		return prefixFixtureTransport(r)
+	})
 }

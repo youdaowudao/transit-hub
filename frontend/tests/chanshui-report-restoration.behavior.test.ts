@@ -70,14 +70,14 @@ describe('原版报告恢复的业务回归', () => {
       result: { judgment: { status: 'known', earned: 1, max: 1 }, evidence: { ...saved, status: 'pass', pass: true, reason: '只是这道题通过' } } }
     const part = { key: 'cache', label: '缓存读写', applicable: true, known: false, points: 0, max_points: 1, contribution: 0, coefficient: 100 }
     const total = { score: null, max: 100, complete: false, parts: [part] }
-    const report = restorationReport({ status: 'partial', summary: { total, totalScore: null, verdict: { scoring_version: '2026-11-19-v7-hub', total } } })
+    const report = restorationReport({ status: 'partial', summary: { total, totalScore: null, verdict: { scoring_version: '2026-12-05-v11-hub', total } } })
     await openReport(report, [pending, passed])
     const card = container.querySelector('.cache-card')!
     expect(card.querySelector('.rc-score')?.textContent).toContain('尚未确认')
     expect(card.querySelector('.rc-score')?.textContent).not.toContain('0/100')
     expect(card.querySelectorAll('details.question')).toHaveLength(2)
     expect(card.querySelector(':scope > .cache-rates')).toBeNull()
-    expect(container.querySelector('.total-card .score-chip')?.textContent).toContain('总分尚未确认')
+    expect(container.querySelector('.score-hero')?.textContent).toContain('总分尚未确认')
     expect(card.querySelector('[data-item-id="另一道缓存题"]')?.textContent).toContain('只是这道题通过')
   })
 
@@ -98,6 +98,76 @@ describe('原版报告恢复的业务回归', () => {
     expect(rows[0].textContent).toContain('知道2026-01-01事件1实际事件')
     expect(rows[1].textContent).toContain('不知道2026-02-22事件2实际事件')
     expect([...container.querySelectorAll<HTMLDetailsElement>('details.question')].every(q => !q.open)).toBe(true)
+  })
+
+  it('未确认的对话轮次在按钮、详情和表格中不显示缓存接续', async () => {
+    const items = restorationItems(1)
+    const turn = { id: 'Q3', title: '回归题', kind: 'question', read: 40, write: 10, input: 9, output: 1, expected: 42, hit_rate: 67.8, dropped: false, ms: 4 }
+    const reported = { read_reported: true, write_reported: true, input_reported: true, output_reported: true }
+    items[0].result!.evidence = { conversation_turns: [
+      { ...turn, ...reported, index: 1, read_reported: false },
+      { ...turn, ...reported, index: 2, error: '缓存读数无效', dropped: true },
+      { ...turn, ...reported, index: 3 },
+      { ...turn, index: 4 },
+    ] }
+    const report = restorationReport({ summary: { verdict: { conversation: { rounds: 4, hits: 2, drops: 0, status: 'unknown', reason: '缓存读数无效' } } } })
+    await openReport(report, items)
+    const panel = container.querySelector('.conv-block')!
+    const [missing, failed, confirmed, legacy] = panel.querySelectorAll<HTMLButtonElement>('.conv-chain button')
+    for (const button of [missing, failed]) {
+      expect(button.getAttribute('aria-label')).toContain('未确认')
+      expect(button.classList.contains('is-ok')).toBe(false)
+      await act(() => button.click())
+      const detail = panel.querySelector('.conv-turn-detail')!
+      expect(detail.querySelector('.conv-state')?.textContent).toBe('未确认')
+      expect(detail.querySelector('.conv-state.is-ok')).toBeNull()
+    }
+    expect(confirmed.classList.contains('is-ok')).toBe(true)
+    expect(legacy.classList.contains('is-ok')).toBe(true)
+    expect(panel.querySelector('.conv-turn-err')?.textContent).toBe('缓存读数无效')
+    await act(() => panel.querySelector('details summary')!.click())
+    const table = panel.querySelector('details')!
+    expect(table.open).toBe(true)
+    const [missingRow, failedRow, validRow, legacyRow] = table.querySelectorAll('tbody tr')
+    for (const row of [missingRow, failedRow]) {
+      expect(row.children[5].textContent).toBe('—')
+      expect(row.querySelector('.conv-state')?.textContent).toBe('未确认')
+      expect(row.querySelector('.conv-state.is-ok')).toBeNull()
+    }
+    expect(validRow.children[5].textContent).toBe('-2')
+    expect(validRow.querySelector('.conv-state')?.textContent).toBe('接上')
+    expect(legacyRow.children[5].textContent).toBe('-2')
+  })
+
+  it('前一轮缺用量时保留本轮读数并将接续标为未确认', async () => {
+    const items = restorationItems(1)
+    const turn = { id: 'Q3', title: '回归题', kind: 'question', read: 0, write: 0, input: 10, output: 2, hit_rate: null, dropped: false, ms: 4,
+      read_reported: true, write_reported: true, input_reported: true, output_reported: true }
+    items[0].result!.evidence = { conversation_turns: [
+      { ...turn, index: 1, kind: 'opener', expected: 0, write: 100 },
+      { ...turn, index: 2, expected: 100, read_reported: false },
+      { ...turn, index: 3, expected: null, read: 100, hit_rate: 90.9 },
+      { ...turn, index: 4, expected: 100, read: 100 },
+    ] }
+    const report = restorationReport({ summary: { verdict: { conversation: { rounds: 4, hits: 1, drops: 0, status: 'unknown', reason: '上轮用量未确认' } } } })
+    await openReport(report, items)
+    const panel = container.querySelector('.conv-block')!
+    const [first, , afterGap, next] = panel.querySelectorAll<HTMLButtonElement>('.conv-chain button')
+    expect(first.classList.contains('is-base')).toBe(true)
+    expect(afterGap.getAttribute('aria-label')).toContain('读 100 / 应读 —')
+    expect(afterGap.getAttribute('aria-label')).toContain('未确认')
+    expect(afterGap.classList.contains('is-ok')).toBe(false)
+    expect(next.classList.contains('is-ok')).toBe(true)
+    await act(() => afterGap.click())
+    const detail = panel.querySelector('.conv-turn-detail')!
+    expect(detail.querySelector('.conv-state')?.textContent).toBe('未确认')
+    expect(detail.querySelector('.conv-turn-metrics')?.textContent).toContain('读 100应读 —')
+    await act(() => panel.querySelector('details summary')!.click())
+    const row = panel.querySelectorAll('tbody tr')[2]
+    expect(row.children[2].textContent).toBe('100')
+    expect(row.children[4].textContent).toBe('—')
+    expect(row.children[5].textContent).toBe('—')
+    expect(row.querySelector('.conv-state')?.textContent).toBe('未确认')
   })
 
   it('单项补测使用原报告编号，成功结果保留且不创建新报告', async () => {
@@ -148,9 +218,9 @@ describe('原版报告恢复的业务回归', () => {
   })
   it('接回原版卡片并保留66分与0指纹贡献，正常空错误不显示红字', async () => {
     const calls = await openReport()
-    expect(container.querySelector('.results > .total-card')).toBeTruthy()
-    expect(container.querySelector('.total-card')?.textContent).toContain('66')
-    expect(container.querySelector('.integrity-signals')?.textContent).toContain('0/21')
+    expect(container.querySelector('.score-hero')).toBeTruthy()
+    expect(container.querySelector('.score-hero, .total-card')?.textContent).toContain('66')
+    expect(container.querySelector('.sh-parts, .integrity-signals')?.textContent).toContain('0/21')
     expect(container.textContent).not.toContain('报告已记录异常')
     expect(container.querySelector('.total-card table')).toBeNull()
     expect(calls.some(c => c.op === 'start')).toBe(false)
@@ -225,10 +295,10 @@ describe('原版报告恢复的业务回归', () => {
     expect(reportError({})).toBe(''); expect(reportError({ step: 'persist' })).toContain('未提供具体原因')
     const report = restorationReport({ summary: { total: { score: null, complete: false, parts: [{ key: 'iq', label: '推理表现', applicable: true, known: false, points: 0, contribution: 0, coefficient: 100 }] } } })
     await openReport(report)
-    expect(container.querySelector('.total-card')?.textContent).toContain('总分尚未确认')
-    expect(container.querySelector('.total-card')?.textContent).toContain('未知不当0分')
-    expect(container.querySelector('.total-card')?.textContent).not.toContain('0 / 100')
-    expect(container.querySelector('.integrity-signals')?.textContent).toContain('尚未确认')
+    expect(container.querySelector('.score-hero, .total-card')?.textContent).toContain('总分尚未确认')
+    expect(container.querySelector('.score-hero, .total-card')?.textContent).toContain('未知不当作通过')
+    expect(container.querySelector('.score-hero, .total-card')?.textContent).not.toContain('0 / 100')
+    expect(container.querySelector('.sh-parts, .integrity-signals')?.textContent).toContain('尚未确认')
     const empty = hubReportView(restorationReport({ itemCounts: undefined }), restorationItems(5), false)
     expect(empty.progress.total).toBeNull()
   })

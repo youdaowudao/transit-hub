@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -145,7 +146,7 @@ func TestRetryKeepsOriginalDetectionProtocolAfterSettingsChange(t *testing.T) {
 			if err = s.SaveItem(t.Context(), testOwner, id, "Q2", "error", map[string]any{"error": "isolated unavailable", "judgment": "unknown"}, 1); err != nil {
 				t.Fatal(err)
 			}
-			if err = s.Finish(t.Context(), testOwner, id, "partial", map[string]any{}, map[string]any{}); err != nil {
+			if err = s.Finish(t.Context(), testOwner, id, "partial", map[string]any{"verdict": map[string]any{"scoring_version": api.HubScoringVersion}}, map[string]any{}); err != nil {
 				t.Fatal(err)
 			}
 			settings, err = s.Settings(t.Context(), testOwner)
@@ -200,8 +201,8 @@ func TestOriginalCacheCheckboxExecutesUntouchedDefaultAndRespectsExplicitDisable
 		}
 		return false
 	}
-	if hasCache(create(strings.Repeat("a", 32), nil)) {
-		t.Fatal("cache no longer defaults off")
+	if !hasCache(create(strings.Repeat("a", 32), nil)) {
+		t.Fatal("cache must default on")
 	}
 	if !hasCache(create(strings.Repeat("b", 32), []string{"iq", "cache"})) {
 		t.Fatal("original homepage cache checkbox is ineffective")

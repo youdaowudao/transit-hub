@@ -1,6 +1,9 @@
 package gateway
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 // Redact hides upstream hosts, IPs and bare domains in error text so reports
 // never reveal someone else's gateway address.
@@ -15,4 +18,11 @@ func Redact(text string) string {
 	text = urlHost.ReplaceAllString(text, "${1}*****.***")
 	text = bareHost.ReplaceAllString(text, "*****.***")
 	return ipv4Host.ReplaceAllString(text, "*****.***")
+}
+
+func redactKey(text, key string) string {
+	if key == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, key, "[密钥已隐藏]")
 }

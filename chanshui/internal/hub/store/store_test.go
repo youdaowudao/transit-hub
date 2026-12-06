@@ -176,7 +176,7 @@ func TestReportSnapshotOwnerIdempotenceAndSingleActivity(t *testing.T) {
 		t.Fatal(e)
 	}
 	items, e := s.ListItems(ctx, testOwner, r.ReportID, Filters{})
-	if e != nil || len(items.Items) != 1 || items.Items[0].Definition.Title != "洗车路径" {
+	if e != nil || len(items.Items) != 1 || items.Items[0].Definition.Title != "并行调度" {
 		t.Fatal("deletion damaged old snapshot", e)
 	}
 	next := createRequest(strings.Repeat("b", 32))
@@ -392,7 +392,7 @@ func TestLargeRequestComparedInsideHelperNeverReturnedInReportView(t *testing.T)
 	}
 	view := ReportView(r)
 	raw, _ := json.Marshal(view)
-	if len(raw) > 64<<10 || strings.Contains(string(raw), "request") || strings.Contains(string(raw), strings.Repeat("Q2", 100)) {
+	if len(raw) > 64<<10 || strings.Contains(string(raw), `"request":`) || strings.Contains(string(raw), strings.Repeat("Q2", 100)) {
 		t.Fatal("large original request returned", len(raw))
 	}
 	large["model"] = "changed"

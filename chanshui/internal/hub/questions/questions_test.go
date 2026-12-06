@@ -11,7 +11,7 @@ import (
 
 func TestEveryUpstreamPresetIsEditableDefinitionAndGenerates(t *testing.T) {
 	defs := Presets()
-	want := 10 + 1 + len(knowledge.ModelAnchors()) + 5 + 1 + len(fingerprint.BehaviorProbes)
+	want := 10 + 1 + len(knowledge.ModelAnchors()) + 10 + 1 + len(fingerprint.BehaviorProbes)
 	if len(defs) != want {
 		t.Fatalf("preset coverage %d want %d", len(defs), want)
 	}
@@ -217,7 +217,7 @@ func TestParameterizedLocalAnswersMatchSolver(t *testing.T) {
 				t.Fatal(e)
 			}
 			j := Grade(g, "最终答案: "+g.Expected)
-			if j.Earned == nil || *j.Earned != 16 {
+			if j.Earned == nil || *j.Earned != q.MaxScore {
 				t.Fatalf("%s seed%d expected %s: %+v", id, i, g.Expected, j)
 			}
 		}
@@ -248,6 +248,11 @@ func TestNestedParameterUnknownFieldsAreRejected(t *testing.T) {
 	for _, id := range []string{"Q4", "knowledge:olympics"} {
 		q, _ := Preset(id)
 		q = Clone(q)
+		if id == "Q4" {
+			q = custom("text")
+			q.Template = colorTemplate
+			q.Parameters = map[string]any{"generator": "color_blind_v1", "pairs": []any{map[string]any{"father": "88", "daughter": "38", "remark": "测试说明"}}}
+		}
 		key := "pairs"
 		if q.Kind == "knowledge" {
 			key = "choices"
@@ -302,7 +307,9 @@ func TestNestedParameterFieldsKeepDeclaredTypes(t *testing.T) {
 	}
 	q, _ := Preset("Q4")
 	q = Clone(q)
-	q.Parameters["pairs"].([]any)[0].(map[string]any)["remark"] = 42
+	q = custom("text")
+	q.Template = colorTemplate
+	q.Parameters = map[string]any{"generator": "color_blind_v1", "pairs": []any{map[string]any{"father": "88", "daughter": "38", "remark": 42}}}
 	if Validate(q) == nil {
 		t.Fatal("non-text remark accepted")
 	}

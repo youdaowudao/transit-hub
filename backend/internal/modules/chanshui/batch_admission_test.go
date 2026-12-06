@@ -37,7 +37,7 @@ func (f *batchAdmissionExecutor) Query(ctx context.Context, e Envelope, c *Crede
 		if f.request == nil || e.Owner != f.owner || args.BatchID != f.request.BatchID {
 			return nil, problem(404, "batch", "找不到批次")
 		}
-		if mustJSON(args.Request) != mustJSON(f.request) {
+		if !matchesCurrentBatchFixture(args.Request, f.request) {
 			return nil, problem(409, "batch", "同号请求不同")
 		}
 	} else {
@@ -68,6 +68,16 @@ func (f *batchAdmissionExecutor) Query(ctx context.Context, e Envelope, c *Crede
 		accepted["memberStates"] = states
 	}
 	return fakeResponse(accepted), nil
+}
+
+// The current store fills the missing option on comparison before testing
+// every frozen field. This fixture only models new batches.
+func matchesCurrentBatchFixture(request, saved *BatchInput) bool {
+	if request == nil || saved == nil {
+		return false
+	}
+	normalized, err := normalizeBatchInput(*request)
+	return err == nil && mustJSON(&normalized) == mustJSON(saved)
 }
 func TestBatchAdmissionReusesAccountContextAndOriginalFIFO(t *testing.T) {
 	s, base, targets := queueFixture(t)

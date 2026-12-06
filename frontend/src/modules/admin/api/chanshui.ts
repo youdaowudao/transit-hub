@@ -81,6 +81,7 @@ export function chanshuiRequestSpec(op: string, p: Params = {}): { path: string;
     case 'catalog': return { path: '/targets?catalog=1', method: 'GET' }
     case 'context': return { path: `/targets/${key(p.targetId)}/context${query({ groupId: p.groupId })}`, method: 'GET' }
     case 'models': return { path: `/targets/${key(p.targetId)}/models`, method: 'POST', body: { groupId: p.groupId, expectedContext: p.expectedContext } }
+    case 'stats': return { path: '/stats', method: 'GET' }
     case 'reports': return { path: `/reports${query(p)}`, method: 'GET' }
     case 'report': return { path: `/reports/${key(p.reportId)}`, method: 'GET' }
     case 'cross-check': return { path: `/reports/${key(p.reportId)}/cross-check`, method: 'GET' }

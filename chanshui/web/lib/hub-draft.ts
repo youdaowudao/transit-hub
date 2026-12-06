@@ -2,7 +2,7 @@ import { HUB_KINDS } from './hub-policy';
 import type { HubCatalog, HubContext, HubProtocol } from './hub-types';
 
 const allSections = HUB_KINDS.map(section => section.value);
-export const sectionsStorageKey = (workspaceId: string) => 'transithub.chanshui.sections.v1:' + workspaceId;
+export const sectionsStorageKey = (workspaceId: string) => 'transithub.chanshui.sections.v11:' + workspaceId;
 export const storageWarning = '当前选择可以使用，浏览器没能记住这次勾选。重新打开后请核对勾选项。';
 export const missingSelection = '这个分组或账号已不在当前名单。请重新选择；此时没有开始检测。';
 export const checkingContext = '正在核对所选账号和协议，尚未发送问题。';

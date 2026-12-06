@@ -737,6 +737,15 @@ const lastUpdatedDisplay = (site: UpstreamSite): string => {
   return new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Singapore' }).format(value)
 }
 
+const subscriptionExpireDisplay = (site: UpstreamSite): string | null => {
+  const raw = site.metrics.subscriptionExpireAt
+  if (!raw) return null
+  const value = new Date(raw)
+  if (Number.isNaN(value.getTime())) return null
+  const time = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Singapore' }).format(value)
+  return t('admin.upstream.fields.subscriptionExpireAt', { time })
+}
+
 const siteFailureKey = (site: UpstreamSite): string | null => {
   const syncState = siteSyncStates.value.get(site.id)
   if (syncState?.phase === 'error' && syncState.errorDetail) return syncState.errorDetail
@@ -941,6 +950,9 @@ onBeforeUnmount(() => {
               <span :class="[amountMetricDisplay(site, site.metrics.balance) ? 'text-[10px] font-medium text-primary/70 mt-0.5' : 'font-bold text-primary text-sm', 'text-center']">
                 {{ usdMetricDisplay(site.metrics.balance) }}
               </span>
+              <span v-if="subscriptionExpireDisplay(site)" class="text-[10px] text-muted-foreground mt-0.5 text-center">
+                {{ subscriptionExpireDisplay(site) }}
+              </span>
             </div>
             <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
               <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.todayConsume') }}</span>
@@ -1138,6 +1150,9 @@ onBeforeUnmount(() => {
                   </span>
                   <span :class="[amountMetricDisplay(site, site.metrics.balance) ? 'text-xs font-medium text-primary/70' : 'font-medium text-primary']">
                     {{ usdMetricDisplay(site.metrics.balance) }}
+                  </span>
+                  <span v-if="subscriptionExpireDisplay(site)" class="text-xs text-muted-foreground">
+                    {{ subscriptionExpireDisplay(site) }}
                   </span>
                 </div>
               </td>

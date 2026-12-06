@@ -22,7 +22,7 @@ import (
 func TestOriginalReportKeepsEveryProbeDTOAndCanExportBrowserFixture(t *testing.T) {
 	s, o, _, c := setup(t, []string{"Q2"}, "chat")
 	id := strings.Repeat("b", 32)
-	if _, err := s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "gpt-6.1-sol", SelectedSectionIDs: []string{"iq", "vision", "fingerprint", "injection", "tools", "web", "knowledge", "cache", "thinking"}, Target: store.Target{AccountName: "原版完整报告隔离示例", GroupName: "原版迁移验收", BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+	if _, err := s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: "gpt-6.1-sol", SelectedSectionIDs: []string{"iq", "vision", "fingerprint", "injection", "tools", "web", "knowledge", "cache", "thinking"}, Target: store.Target{AccountName: "原版完整报告隔离示例", GroupName: "原版迁移验收", BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
 	_, snap, err := s.LoadRun(t.Context(), o, id)

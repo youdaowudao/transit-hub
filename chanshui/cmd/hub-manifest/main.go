@@ -51,7 +51,7 @@ func main() {
 		"numeric_count": len(bank.Numeric.Models), "behavioral_count": len(bank.Behavioral.Models),
 		"families":         []string{"GPT", "Claude", "Gemini", "DeepSeek", "Grok", "GLM"},
 		"numeric_families": families, "source": bank.Source,
-		"upstream_sha": "308315dc9c0dd83504f042bde2a96e82e243fe73",
+		"upstream_sha": "2023b9ea39b9b10f965d32f236d8a8d461164956",
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 		"preset_count": len(presetIDs), "preset_ids": presetIDs,
 		"preset_summaries": presetSummaries, "preset_definitions": presets,

@@ -62,7 +62,10 @@ type CallRequest struct {
 	History                []ConversationMessage
 	System                 []SystemBlock
 	Thinking               *ThinkingConfig
+	Temperature            *float64
 	PriorUser              string
+	PriorThinking          string
+	PriorAnswer            string
 	PriorSignature         string
 	StopOnInvalidSignature bool
 	Stream                 bool
@@ -115,12 +118,19 @@ type ConversationMessage struct {
 }
 
 type Metrics struct {
-	ToolCalls          []ToolCall
-	WebSearchInvoked   bool
-	WebSearchCompleted bool
-	SearchURLs         []string
-	Attempts           int
-	Protocol           string
+	cacheWriteFive, cacheWriteHour CacheCount
+	reportedThinkingOrTotal        bool
+	UsageInvalid                   bool `json:"-"`
+	ReceivedAtMs                   int64
+	UsageKnown                     bool
+	StreamExpected                 bool `json:"-"`
+	CacheRequired                  bool `json:"-"`
+	ToolCalls                      []ToolCall
+	WebSearchInvoked               bool
+	WebSearchCompleted             bool
+	SearchURLs                     []string
+	Attempts                       int
+	Protocol                       string
 	// Effort is the reasoning effort actually sent on the final attempt; an
 	// empty value means the request went out without one. EffortFallback marks
 	// a retry that dropped the site default because the upstream rejected it.
@@ -139,7 +149,7 @@ type Metrics struct {
 	InputTokens        int
 	OutputTokens       int
 	OutputReported     bool
-	// ThinkingTokens comes from usage.output_tokens_details.thinking_tokens.
+	// ThinkingTokens is the reported thinking or reasoning token count.
 	ThinkingTokens  int
 	CacheCreation5m int
 	CacheCreation1h int
@@ -182,6 +192,7 @@ type Client struct {
 	Key           string
 	HTTP          *http.Client
 	UA            string
+	Usage         *UsageTracker
 }
 
 func apiBase(raw string) string {
@@ -211,6 +222,7 @@ type wireThinking struct {
 }
 
 type wireRequest struct {
+	Temperature  *float64          `json:"temperature,omitempty"`
 	Tools        []any             `json:"tools,omitempty"`
 	ToolChoice   any               `json:"tool_choice,omitempty"`
 	OutputConfig map[string]string `json:"output_config,omitempty"`
@@ -257,11 +269,15 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		wire.Messages = append(wire.Messages, wireMessage{Role: message.Role, Content: messageContent(message.Content, message.CacheControl)})
 	}
 	if req.PriorSignature != "" {
+		priorText := strings.TrimSpace(req.PriorAnswer)
+		if priorText == "" {
+			priorText = "Done."
+		}
 		wire.Messages = append(wire.Messages,
 			wireMessage{Role: "user", Content: req.PriorUser},
 			wireMessage{Role: "assistant", Content: []any{
-				map[string]any{"type": "thinking", "thinking": "", "signature": req.PriorSignature},
-				map[string]any{"type": "text", "text": "Done."},
+				map[string]any{"type": "thinking", "thinking": req.PriorThinking, "signature": req.PriorSignature},
+				map[string]any{"type": "text", "text": priorText},
 			}},
 		)
 	}
@@ -291,6 +307,7 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 			BudgetTokens: req.Thinking.BudgetTokens,
 		}
 	}
+	wire.Temperature = req.Temperature
 	wire.Tools, wire.ToolChoice = toolWire(req, "messages")
 	body, err := json.Marshal(wire)
 	if err != nil {
@@ -332,20 +349,24 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		Ms:  time.Since(start).Milliseconds(),
 		Via: "direct",
 	}
-	if req.CaptureCacheUsage {
-		m.CacheUsage = &CacheUsage{}
-	}
+	m.CacheUsage = &CacheUsage{}
+	m.StreamExpected = req.Stream && strings.Contains(httpResp.Header.Get("Content-Type"), "text/event-stream")
+	m.CacheRequired = req.CaptureCacheUsage
+	defer func() {
+		c.recordMetrics(finishUsage(m))
+	}()
 	m.CacheHeader = firstNonEmpty(httpResp.Header.Get("x-cache"), httpResp.Header.Get("cf-cache-status"))
 
 	readErr := func() error {
 		if req.Stream && httpResp.StatusCode == 200 && strings.Contains(httpResp.Header.Get("Content-Type"), "text/event-stream") {
 			return c.readStream(httpResp.Body, &m)
 		}
-		raw, err := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
+		raw, err := readResponseBody(httpResp.Body)
 		if err != nil {
 			return err
 		}
-		return parseMessagesBody(raw, &m)
+		_, err = parseMessagesJSON(raw, &m, nil, c.Key)
+		return err
 	}()
 	if httpResp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(httpResp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(httpResp.Header.Get("server")), "cloudflare") {
 		m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
@@ -354,14 +375,14 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 	m.Ms = time.Since(start).Milliseconds()
 	if readErr != nil {
 		if m.Err == "" {
-			m.Err = "HTTP " + itoa(httpResp.StatusCode) + " read: " + trunc(Redact(readErr.Error()), 200)
+			m.Err = "HTTP " + itoa(httpResp.StatusCode) + " read: " + trunc(Redact(redactKey(readErr.Error(), c.Key)), 200)
 		}
-		return m, nil
+		return finishUsage(m), nil
 	}
 	if m.Err == "" && httpResp.StatusCode != 200 {
 		m.Err = "HTTP " + itoa(httpResp.StatusCode)
 	}
-	return m, nil
+	return finishUsage(m), nil
 }
 
 func messageContent(text string, cache *CacheControl) any {
@@ -417,12 +438,10 @@ func userPlain(q CallRequest) string {
 	return b.String()
 }
 
-// readStream consumes an SSE body: every `data: ` payload is kept verbatim in
-// Metrics.SSEFrames until the [DONE] sentinel or EOF. The [DONE] sentinel
-// itself is not recorded. Non-`data:` lines (event names, blank separators,
-// comments) are skipped.
+// readStream consumes Messages events and optionally retains decoded frames
+// up to the terminal event. Error frames are returned as a redacted reason.
 func (c *Client) readStream(body io.Reader, m *Metrics) error {
-	return parseStreamWithOptions(body, m, !c.DiscardSSEFrames)
+	return parseMessagesStream(body, m, !c.DiscardSSEFrames, nil, c.Key)
 }
 
 type apiErrorBody struct {
@@ -432,7 +451,34 @@ type apiErrorBody struct {
 
 type apiErrorInner struct {
 	Type    string `json:"type"`
+	Code    any    `json:"code"`
 	Message string `json:"message"`
+}
+
+func (e apiErrorInner) detail(limit int, key string) string {
+	code, _ := e.Code.(string)
+	category := strings.TrimSpace(e.Type)
+	if code != "" && code != category {
+		// Delimit the protocol code so a value like invalid_api_key
+		// cannot be mistaken for an authorization label in the message.
+		category = strings.TrimSpace(category + " (" + code + ")")
+	}
+	message := trunc(Redact(redactKey(e.Message, key)), limit)
+	for _, suffix := range [...]string{"api_key", "api-key", "apikey"} {
+		if strings.HasSuffix(strings.ToLower(category), suffix) {
+			category = "(" + category + ")"
+			break
+		}
+	}
+	return strings.TrimSpace(Redact(redactKey(category, key)) + " " + message)
+}
+
+func apiErrorDetail(raw json.RawMessage, limit int, key string) string {
+	var detail apiErrorInner
+	if json.Unmarshal(raw, &detail) != nil {
+		return ""
+	}
+	return detail.detail(limit, key)
 }
 
 type messagesResponse struct {
@@ -456,6 +502,8 @@ type contentBlock struct {
 	Signature string          `json:"signature"`
 }
 
+// usageBlock preserves Messages wire-type validation before acting on
+// counters. Reported values are projected only by the shared usage accumulator.
 type usageBlock struct {
 	InputTokens   int `json:"input_tokens"`
 	OutputTokens  int `json:"output_tokens"`
@@ -473,48 +521,46 @@ type usageBlock struct {
 // parseMessagesBody fills Metrics from a Messages API JSON body, handling
 // both success payloads and {"error":{...}} error bodies.
 func parseMessagesBody(raw []byte, m *Metrics) error {
-	var apiErr apiErrorBody
-	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != nil {
-		m.Err = fmt.Sprintf("HTTP %s %s %s", itoa(m.Status), apiErr.Error.Type, trunc(Redact(apiErr.Error.Message), 200))
-	}
-	extractToolEvidence(raw, "messages", m)
+	_, err := parseMessagesJSON(raw, m, nil, "")
+	return err
+}
+
+func parseMessagesJSON(raw []byte, m *Metrics, evidence *rawMessagesEvidence, key string) (bool, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
-		return err
+		return false, err
 	}
-	if _, ok := obj["content"]; !ok && m.Err == "" {
-		return fmt.Errorf("invalid Messages response: content missing")
-	}
-	_, m.UsagePresent = obj["usage"]
 	var usageFields map[string]json.RawMessage
 	json.Unmarshal(obj["usage"], &usageFields)
-	_, m.CacheReadReported = usageFields["cache_read_input_tokens"]
-	_, m.CacheWriteReported = usageFields["cache_creation_input_tokens"]
-	if string(usageFields["cache_creation_input_tokens"]) == "null" {
-		m.CacheWriteReported = false
-	}
-	if string(usageFields["cache_read_input_tokens"]) == "null" {
-		m.CacheReadReported = false
-	}
-	if string(usageFields["input_tokens"]) == "null" || usageFields["input_tokens"] == nil {
-		m.UsagePresent = false
-	}
-	m.OutputReported = usageFields["output_tokens"] != nil && string(usageFields["output_tokens"]) != "null"
-	var creationFields map[string]json.RawMessage
-	if json.Unmarshal(usageFields["cache_creation"], &creationFields) == nil {
-		for _, field := range []string{"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
-			if v := creationFields[field]; v != nil && string(v) != "null" {
-				m.CacheWriteReported = true
-			}
+	messagesUsage(usageFields, m, false)
+	if details := obj["error"]; string(obj["type"]) == `"error"` || len(details) > 0 && string(details) != "null" {
+		reason := apiErrorDetail(details, 200, key)
+		if reason == "" {
+			reason = "上游 Messages 返回错误"
 		}
+		m.Err = fmt.Sprintf("HTTP %d %s", m.Status, reason)
+		return false, nil
+	}
+	if content := obj["content"]; (len(content) == 0 || string(content) == "null") && !m.StreamExpected && evidence == nil {
+		return false, fmt.Errorf("invalid Messages response: content missing")
 	}
 	var resp messagesResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		if m.Err != "" {
-			return nil
-		}
-		return err
+		return false, err
 	}
+	sampleSeen := m.hasReportedUsage(usageFields) || resp.StopReason != ""
+	for _, block := range resp.Content {
+		sampleSeen = sampleSeen || block.Type != ""
+	}
+	if evidence != nil {
+		evidence.StopReason = resp.StopReason
+		evidence.readMessagesFields(obj, resp.Content)
+		if sampleSeen || evidence.HasInputTransformations || evidence.AppliedEdits > 0 {
+			return true, nil
+		}
+		return false, fmt.Errorf("Messages response has no usable content or usage")
+	}
+	extractToolEvidence(raw, "messages", m)
 	for _, b := range resp.Content {
 		m.Blocks = append(m.Blocks, b.Type)
 		switch b.Type {
@@ -535,23 +581,8 @@ func parseMessagesBody(raw []byte, m *Metrics) error {
 			m.RefusalCategory = "refusal"
 		}
 	}
-	m.InputTokens = resp.Usage.InputTokens
-	m.OutputTokens = resp.Usage.OutputTokens
-	if resp.Usage.CacheCreation != nil {
-		m.CacheCreation5m = resp.Usage.CacheCreation.Ephemeral5m
-		m.CacheCreation1h = resp.Usage.CacheCreation.Ephemeral1h
-	}
-	if resp.Usage.CacheCreationInputTokens > m.CacheCreation5m+m.CacheCreation1h {
-		m.CacheCreation5m = resp.Usage.CacheCreationInputTokens - m.CacheCreation1h
-	}
-	m.CacheRead = resp.Usage.CacheReadInputTokens
-	if resp.Usage.OutputTokensDetails != nil {
-		m.ThinkingTokens = resp.Usage.OutputTokensDetails.ThinkingTokens
-	}
-	if m.CacheUsage != nil {
-		m.CacheUsage.merge(messagesCacheUsage(usageFields), false)
-	}
-	return nil
+	// A real message_start may carry only its normal message metadata.
+	return sampleSeen || string(obj["type"]) == `"message"` || resp.Model != "", nil
 }
 
 func firstNonEmpty(vals ...string) string {

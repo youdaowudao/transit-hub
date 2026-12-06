@@ -3,7 +3,10 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import HubApp from '../../chanshui/web/components/HubApp'
+import HubStats from '../../chanshui/web/components/HubStats'
+import { I18nProvider, translate, type Lang } from '../../chanshui/web/lib/i18n'
 import { reportPollDecision } from '../../chanshui/web/lib/hub-policy'
+import { isWritableHubReport } from '../../chanshui/web/lib/hub-report-view'
 import { restorationReport, restorationItems } from './fixtures/chanshui-report-restoration'
 import { resultCell, memberTimes, validBatchCounts } from '../../chanshui/web/lib/hub-batch-view'
 import type { HubCatalog, HubBatchDetail, HubBatchMember } from '../../chanshui/web/lib/hub-types'
@@ -20,7 +23,7 @@ const choose = async (label: string, value: string) => {
   const trigger = field?.querySelector<HTMLButtonElement>('[role=combobox]'); expect(trigger, label).toBeTruthy();
   await act(() => trigger!.click()); await settle();
   const group = catalog.groups.find(g => g.id === value), account = catalog.groups.flatMap(g => g.accounts).find(a=>a.targetId===value);
-  const name = label.includes('分组') ? group?.name : `${account?.accountName} #${account?.accountId}`;
+  const name = (label.includes('分组') || label === 'Batch group') ? group?.name : `${account?.accountName} #${account?.accountId}`;
   const option = [...field.querySelectorAll<HTMLButtonElement>('[role=option]')].find(o => o.querySelector('span')?.textContent===name);
   expect(option, `下拉项应精确显示${name}，不能带逗号`).toBeTruthy(); await act(()=> option!.click()); await settle();
 }
@@ -44,10 +47,10 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('requestAnimationFrame', () => 0); vi.stubGlobal('cancelAnimationFrame', () => undefined)
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
-  localStorage.removeItem('transithub.chanshui.sections.v1:batch-fixture'); calls = []; sent = []; generation = 1; hideBeforeGuard = false; success = false; created = null; reportSaved = null; oldReport=null; queryPages = false; historyPaged=false; runtimeOverride = null; holdCancel = false; releaseCancel = undefined
+  localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); calls = []; sent = []; generation = 1; hideBeforeGuard = false; success = false; created = null; reportSaved = null; oldReport=null; queryPages = false; historyPaged=false; runtimeOverride = null; holdCancel = false; releaseCancel = undefined
 })
-afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); localStorage.removeItem('transithub.chanshui.sections.v1:batch-fixture'); vi.restoreAllMocks(); vi.unstubAllGlobals() })
-async function boot() {
+afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+async function boot(lang?: Lang) {
   const listener = (event: MessageEvent) => {
     const m = event.data
     if (m?.kind === 'chanshui.READY') { reply({ kind: 'chanshui.BOOT', v: 1, generation, workspaceId: catalog.workspaceId, target: {}, visible: true, catalog }); return }
@@ -90,7 +93,8 @@ async function boot() {
     respond(values[m.op] ?? {})
   }
   window.addEventListener('message', listener); dispose = () => window.removeEventListener('message', listener)
-  await act(() => root.render(React.createElement(HubApp))); await settle()
+  const app = React.createElement(HubApp)
+  await act(() => root.render(lang ? React.createElement(I18nProvider, { fixedLang: lang }, app) : app)); await settle()
 }
 async function selectBatch() {
   await click('批量检测'); await choose('批量分组', 'g')
@@ -280,3 +284,143 @@ it('R1 未确认首轮结束的服务投影不宣称首次完成；已确认首�
   detail.firstFinishedAtMs=detail.createdAtMs+1000; detail.counts={...detail.counts,retrying:1};
   await click('核查运行状态'); expect(container.textContent).toContain('首轮已结束，首次历时'); expect(container.textContent).toContain('当前补测1份');
 });
+
+
+it('shows localized batch confirmation and recovery actions and localized authenticated API guidance', async () => {
+  await boot('en')
+  await click('Batch audit')
+  await choose('Batch group', 'g')
+  await check('账号甲 #a')
+  await check('Model-X', container.querySelector('[data-batch-account]')!)
+  expect(container.textContent).toContain('Models loaded: 2.')
+  await click('Review audit list')
+  expect(container.textContent).toContain('Reports to create: 1')
+  expect(container.textContent).not.toContain('请重新核对')
+  expect(sent).toHaveLength(0)
+  await click('Start batch audit')
+  expect(sent).toHaveLength(1)
+  expect(container.textContent).toContain('Batch acceptance is unconfirmed.')
+  expect(container.textContent).toContain(sent[0].batchId)
+  expect(button('Check batch acceptance')).toBeTruthy()
+  expect(button('Retry with original batch ID')).toBeTruthy()
+
+  await click(translate('en', '接口文档'))
+  expect(container.textContent).toContain('Model audit API reference')
+  expect(container.textContent).toContain('Authorization: Bearer <Transit Hub access token>')
+  expect(container.textContent).toContain('X-Chanshui-Workspace')
+  expect(container.textContent).toContain('pass the returned expectedContext unchanged')
+  expect(container.textContent).toContain('Retry failed or unfinished itemIds')
+  expect(container.textContent).not.toContain('调度站登录令牌')
+  expect(sent).toHaveLength(1)
+})
+
+it('has translations for core batch and API guidance in all six supported languages', () => {
+  const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
+    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数',
+    '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。',
+    '新报告显式补测失败/未完成 itemIds；使用 retryId、expectedRetryId，不重问成功项；缓存补测独立六轮。']
+  for (const key of keys) {
+    const labels = (['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const).map(lang => translate(lang, key))
+    expect(labels.every(Boolean)).toBe(true)
+    for (const label of labels.slice(2)) expect(label).not.toBe(key)
+  }
+})
+
+it('merges an in-flight statistics read and preserves values after a failed refresh', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(1000)
+  let hidden = false
+  const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden')
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+  let finish!: (value: { today: number; total: number }) => void
+  const call = vi.fn()
+    .mockResolvedValueOnce({ today: 4, total: 9 })
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockRejectedValueOnce(new Error('synthetic statistics failure'))
+  const render = (refreshKey: string) => React.act(() =>
+    root.render(React.createElement(HubStats, { call, active: true, refreshKey })),
+  )
+  try {
+    await render('initial')
+    await React.act(() => vi.advanceTimersByTimeAsync(15_000))
+    await render('first-creation')
+    await render('second-creation')
+    expect(call).toHaveBeenCalledTimes(2)
+    const inFlightSignal = call.mock.calls[1][3].signal as AbortSignal
+    await React.act(() => {
+      hidden = true
+      document.dispatchEvent(new Event('visibilitychange'))
+      finish({ today: 44, total: 99 })
+    })
+    expect(inFlightSignal.aborted).toBe(true)
+    expect(container.textContent).toContain('今日检测 4 · 累计检测 9')
+    expect(container.textContent).not.toContain('累计检测 99')
+    await React.act(() => vi.advanceTimersByTimeAsync(20_000))
+    expect(call).toHaveBeenCalledTimes(2)
+    await React.act(() => {
+      hidden = false
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(call).toHaveBeenCalledTimes(3)
+    expect(container.textContent).toContain('今日检测 4 · 累计检测 9')
+    expect(container.textContent).toContain('synthetic statistics failure')
+  } finally {
+    if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden)
+    else Reflect.deleteProperty(document, 'hidden')
+    vi.useRealTimers()
+  }
+})
+
+it('checks single-question write eligibility from the public source version even if a stored score tag is present', () => {
+  const original = restorationReport()
+  const legacy = { ...original, summary: { singleAsk: true, upstreamVersion: 'older',
+    verdict: { scoring_version: '2026-12-05-v11-hub' } } }
+  expect(isWritableHubReport(legacy)).toBe(false)
+  const current = { ...legacy, summary: { singleAsk: true, upstreamVersion: '2023b9ea39b9b10f965d32f236d8a8d461164956' } }
+  expect(isWritableHubReport(current)).toBe(true)
+})
+
+
+it('localizes available and queued audit actions and keeps batch filter values and counts intact', async () => {
+  await boot('en')
+  await choose('分组', 'g')
+  await choose('账号', 'a')
+  const start = translate('en', '开始检测')
+  expect(start).toBe('Start audit')
+  expect(button(start)?.disabled).toBe(false)
+  runtimeOverride = { enabled: true, available: true, busy: true, active: null }
+  reply({ kind: 'chanshui.VISIBILITY', v: 1, generation, visible: false })
+  await settle()
+  reply({ kind: 'chanshui.VISIBILITY', v: 1, generation, visible: true })
+  await settle()
+  const queue = translate('en', '加入等待队列')
+  expect(button(queue)?.disabled).toBe(false)
+  expect(button(start)).toBeUndefined()
+
+  success = true
+  await click('Batch audit')
+  await choose('Batch group', 'g')
+  await check('账号甲 #a')
+  await check('账号乙 #b')
+  const accounts = [...container.querySelectorAll('[data-batch-account]')]
+  await check('Model-X', accounts[0])
+  await check('model-y', accounts[1])
+  await click('Review audit list')
+  await click('Start batch audit')
+  expect(container.textContent).toContain('Finished 1/2 · Remaining 1')
+  expect(container.textContent).toContain('Total tasks')
+  expect(container.textContent).toContain('Filter by account')
+  expect(container.textContent).toContain('All phases')
+  expect(container.textContent).not.toContain('模型筛选')
+  const model = container.querySelector<HTMLInputElement>('input[name=model]')!
+  expect(model.placeholder).toBe('Enter the exact model name')
+  await setInput(model, 'Model-X')
+  await click('Apply filters')
+  expect(calls.filter(c => c.op === 'batch').at(-1)?.params.model).toBe('Model-X')
+  expect(container.querySelectorAll('[data-batch-report-id]')).toHaveLength(1)
+  expect(container.textContent).toContain('Finished 1/2 · Remaining 1')
+  expect(container.textContent).toContain('账号甲 #a')
+  await click('Clear filters')
+  expect(container.querySelectorAll('[data-batch-report-id]')).toHaveLength(2)
+  expect(sent).toHaveLength(1)
+})

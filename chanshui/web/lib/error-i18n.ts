@@ -1,0 +1,356 @@
+type Translator = (source: string, vars?: Record<string, string | number>) => string;
+
+/**
+ * Translates backend-generated Chinese error messages, nested wrappers,
+ * FriendlyError summaries, and Claude strictness/deep check details into
+ * the active locale while leaving raw upstream English payloads untouched.
+ */
+export function translateError(text: string, tr: Translator): string {
+  if (!text) return "";
+  const trimmed = text.trim();
+  if (!trimmed) return text;
+
+  const direct = tr(trimmed);
+  if (direct !== trimmed) return direct;
+
+  // Recursive wrappers
+  const abort = trimmed.match(/^整单失败：([\s\S]+)$/);
+  if (abort) return tr("整单失败：{detail}", { detail: translateError(abort[1], tr) });
+
+  const behav = trimmed.match(/^行为探针失败：([\s\S]+)$/);
+  if (behav) return tr("行为探针失败：") + translateError(behav[1], tr);
+
+  const fpInc = trimmed.match(/^指纹采样未完成（有效样本 (\d+)\/(\d+)）：([\s\S]+)$/);
+  if (fpInc) {
+    return tr("指纹采样未完成（有效样本 {a}/{b}）：{detail}", {
+      a: fpInc[1],
+      b: fpInc[2],
+      detail: translateError(fpInc[3], tr),
+    });
+  }
+
+  const injInc = trimmed.match(/^注入采样不足：(\d+)\/2 有效；([\s\S]+)$/);
+  if (injInc) {
+    return tr("注入采样不足：{n}/2 有效；{detail}", {
+      n: injInc[1],
+      detail: translateError(injInc[2], tr),
+    });
+  }
+
+  const cacheStep = trimmed.match(/^第(\d+)次缓存请求：([\s\S]+)$/);
+  if (cacheStep) {
+    return tr("第 {n} 次缓存请求：{detail}", {
+      n: cacheStep[1],
+      detail: translateError(cacheStep[2], tr),
+    });
+  }
+
+  const inflStep = trimmed.match(/^第 (\d+) 轮（([^）]+)）：([\s\S]+)$/);
+  if (inflStep) {
+    return tr("第 {n} 轮（{range}）：{detail}", {
+      n: inflStep[1],
+      range: inflStep[2],
+      detail: translateError(inflStep[3], tr),
+    });
+  }
+
+  // Claude cache first-write threshold error (reported in English UI screenshot)
+  const claudePrefix = trimmed.match(/^Claude 缓存首写未建立：前缀已到 (\d+) 字符$/);
+  if (claudePrefix) {
+    return tr("Claude 缓存首写未建立：前缀已到 {n} 字符", { n: claudePrefix[1] });
+  }
+
+  // FriendlyError prefix followed by raw upstream detail on the same line
+  const friendlyTail = trimmed.match(/^([^\n]+?；已尝试 \d+ 次)\s+([\s\S]+)$/);
+  if (friendlyTail) {
+    const head = translateError(friendlyTail[1], tr);
+    if (head !== friendlyTail[1]) {
+      return `${head} ${translateRedactedTokens(friendlyTail[2], tr)}`;
+    }
+  }
+
+  // gateway.FriendlyError summary: "<msg>（HTTP <status>）；已尝试 <n> 次"
+  const friendly = trimmed.match(/^(.+?)(?:（HTTP (\d+)）)?(?:；已尝试 (\d+) 次)?$/);
+  if (friendly && (friendly[2] || friendly[3])) {
+    const base = tr(friendly[1]);
+    if (base !== friendly[1] || !/[\u4e00-\u9fff]/.test(friendly[1])) {
+      if (friendly[2] && friendly[3]) {
+        return tr("{msg}（HTTP {status}）；已尝试 {n} 次", {
+          msg: base,
+          status: friendly[2],
+          n: friendly[3],
+        });
+      }
+      if (friendly[2]) {
+        return tr("{msg}（HTTP {status}）", { msg: base, status: friendly[2] });
+      }
+      if (friendly[3]) {
+        return tr("{msg}；已尝试 {n} 次", { msg: base, n: friendly[3] });
+      }
+    }
+  }
+
+  // Strictness & Claude deep check details
+  const unavail = trimmed.match(/^上游不可用\/限流（HTTP (\d+)），按不定处理$/);
+  if (unavail) return tr("上游不可用/限流（HTTP {status}），按不定处理", { status: unavail[1] });
+
+  const httpUncertain = trimmed.match(/^HTTP (\d+)，按不定处理$/);
+  if (httpUncertain) return tr("HTTP {status}，按不定处理", { status: httpUncertain[1] });
+
+  const httpSkip = trimmed.match(/^HTTP (\d+)，跳过$/);
+  if (httpSkip) return tr("HTTP {status}，跳过", { status: httpSkip[1] });
+
+  const httpRole = trimmed.match(/^HTTP (\d+)，未校验 role$/);
+  if (httpRole) return tr("HTTP {status}，未校验 role", { status: httpRole[1] });
+
+  const beta400 = trimmed.match(/^非法 beta 未返回 400（HTTP (\d+)）$/);
+  if (beta400) return tr("非法 beta 未返回 400（HTTP {status}）", { status: beta400[1] });
+
+  const compact = trimmed.match(/^stop_reason=compaction（输入 (\d+) tokens）$/);
+  if (compact) return tr("stop_reason=compaction（输入 {n} tokens）", { n: compact[1] });
+
+  const compactBlock = trimmed.match(/^返回 compaction 块（输入 (\d+) tokens）$/);
+  if (compactBlock) return tr("返回 compaction 块（输入 {n} tokens）", { n: compactBlock[1] });
+
+  const badImg = trimmed.match(/^坏图返回 HTTP (\d+)，未校验图片结构$/);
+  if (badImg) return tr("坏图返回 HTTP {status}，未校验图片结构", { status: badImg[1] });
+
+  const cacheLim = trimmed.match(/^5 个 cache_control 返回 HTTP (\d+)（官方上限 4）$/);
+  if (cacheLim) return tr("5 个 cache_control 返回 HTTP {status}（官方上限 4）", { status: cacheLim[1] });
+
+  const tempRange = trimmed.match(/^temperature=2\.5 返回 HTTP (\d+)（官方上限 1\.0）$/);
+  if (tempRange) return tr("temperature=2.5 返回 HTTP {status}（官方上限 1.0）", { status: tempRange[1] });
+
+  const prefill = trimmed.match(/^assistant 预填返回 HTTP (\d+)，未按新模型规范拦截$/);
+  if (prefill) return tr("assistant 预填返回 HTTP {status}，未按新模型规范拦截", { status: prefill[1] });
+
+  const randSig = trimmed.match(/^随机乱码签名返回 HTTP (\d+)，未校验 thinking 签名$/);
+  if (randSig) return tr("随机乱码签名返回 HTTP {status}，未校验 thinking 签名", { status: randSig[1] });
+
+  const respOk = trimmed.match(/^id=(.+)，字段符合官方形态$/);
+  if (respOk) return tr("id={id}，字段符合官方形态", { id: respOk[1] });
+
+  const badId = trimmed.match(/^message id 非 msg_ 形态：([^；\n]+)$/);
+  if (badId) return tr("message id 非 msg_ 形态：{id}", { id: badId[1] });
+
+  const usageMiss = trimmed.match(/^usage 缺官方字段：([^；\n]+)$/);
+  if (usageMiss) return tr("usage 缺官方字段：{fields}", { fields: usageMiss[1] });
+
+  const cnErr = trimmed.match(/^报错含中文，疑似网关改写：([\s\S]+)$/);
+  if (cnErr) return tr("报错含中文，疑似网关改写：{detail}", { detail: cnErr[1] });
+
+  const badJson = trimmed.match(/^返回非严格 JSON：([\s\S]+)$/);
+  if (badJson) return tr("返回非严格 JSON：{detail}", { detail: badJson[1] });
+
+  const badSchema = trimmed.match(/^JSON 内容不符合 schema：([\s\S]+)$/);
+  if (badSchema) return tr("JSON 内容不符合 schema：{detail}", { detail: badSchema[1] });
+
+  const okJson = trimmed.match(/^严格 JSON 解析通过：([\s\S]+)$/);
+  if (okJson) return tr("严格 JSON 解析通过：{detail}", { detail: okJson[1] });
+
+  const effortOk = trimmed.match(/^low=(\d+) high=(\d+) tokens，effort 档位生效$/);
+  if (effortOk) return tr("low={low} high={high} tokens，effort 档位生效", { low: effortOk[1], high: effortOk[2] });
+
+  const effortFlat = trimmed.match(/^low=(\d+) high=(\d+) tokens，高档未显著增加思考\/输出$/);
+  if (effortFlat) return tr("low={low} high={high} tokens，高档未显著增加思考/输出", { low: effortFlat[1], high: effortFlat[2] });
+
+  const cmCleared = trimmed.match(/^applied_edits=(\d+)，清理 (\d+) tokens（输入 (\d+)）$/);
+  if (cmCleared) return tr("applied_edits={n}，清理 {cleared} tokens（输入 {inTok}）", { n: cmCleared[1], cleared: cmCleared[2], inTok: cmCleared[3] });
+
+  const cmOk = trimmed.match(/^applied_edits=(\d+)（输入 (\d+) tokens）$/);
+  if (cmOk) return tr("applied_edits={n}（输入 {inTok} tokens）", { n: cmOk[1], inTok: cmOk[2] });
+
+  const cmSilent = trimmed.match(/^HTTP 200 但 applied_edits=0（输入 (\d+) tokens），疑似静默失效$/);
+  if (cmSilent) return tr("HTTP 200 但 applied_edits=0（输入 {inTok} tokens），疑似静默失效", { inTok: cmSilent[1] });
+
+  const pdfOk = trimmed.match(/^input_tokens=(\d+)（按页计费，符合官方基线）$/);
+  if (pdfOk) return tr("input_tokens={n}（按页计费，符合官方基线）", { n: pdfOk[1] });
+
+  const pdfLow = trimmed.match(/^input_tokens=(\d+) 远低于单页基线，疑似 PDF 被抽成纯文本$/);
+  if (pdfLow) return tr("input_tokens={n} 远低于单页基线，疑似 PDF 被抽成纯文本", { n: pdfLow[1] });
+
+  const noRef = trimmed.match(/^没有该型号的官方参考值（in=(\d+)）$/);
+  if (noRef) return tr("没有该型号的官方参考值（in={n}）", { n: noRef[1] });
+
+  const hiCacheHuge = trimmed.match(/^总输入=(\d+)（in=(\d+), cache_read=(\d+), cache_write=(\d+)）远超单句 hi 正常用量，判定存在注入$/);
+  if (hiCacheHuge) {
+    return tr("总输入={total}（in={inTok}, cache_read={cr}, cache_write={cw}）远超单句 hi 正常用量，判定存在注入", {
+      total: hiCacheHuge[1],
+      inTok: hiCacheHuge[2],
+      cr: hiCacheHuge[3],
+      cw: hiCacheHuge[4],
+    });
+  }
+
+  const hiHuge = trimmed.match(/^input_tokens=(\d+) 远超单句 hi 正常用量，判定存在注入$/);
+  if (hiHuge) return tr("input_tokens={n} 远超单句 hi 正常用量，判定存在注入", { n: hiHuge[1] });
+
+  const hiCacheRef = trimmed.match(/^总输入=(\d+)（in=(\d+), cache_read=(\d+), cache_write=(\d+)）高于参考 (\d+)，疑似注入$/);
+  if (hiCacheRef) {
+    return tr("总输入={total}（in={inTok}, cache_read={cr}, cache_write={cw}）高于参考 {ref}，疑似注入", {
+      total: hiCacheRef[1],
+      inTok: hiCacheRef[2],
+      cr: hiCacheRef[3],
+      cw: hiCacheRef[4],
+      ref: hiCacheRef[5],
+    });
+  }
+
+  const refEq = trimmed.match(/^input_tokens=(\d+)，参考 (\d+)$/);
+  if (refEq) return tr("input_tokens={a}，参考 {b}", { a: refEq[1], b: refEq[2] });
+
+  const refHi = trimmed.match(/^input_tokens=(\d+) 高于参考 (\d+)，疑似注入$/);
+  if (refHi) return tr("input_tokens={a} 高于参考 {b}，疑似注入", { a: refHi[1], b: refHi[2] });
+
+  const refLo = trimmed.match(/^input_tokens=(\d+) 低于参考 (\d+)，不能单独证明 0 注入$/);
+  if (refLo) return tr("input_tokens={a} 低于参考 {b}，不能单独证明 0 注入", { a: refLo[1], b: refLo[2] });
+
+  const sigDiff = trimmed.match(/^两次签名不同（(\d+) \/ (\d+) 字节）$/);
+  if (sigDiff) return tr("两次签名不同（{a} / {b} 字节）", { a: sigDiff[1], b: sigDiff[2] });
+
+  const sigStalePool = trimmed.match(/^历史\/缓存复签（([^，]+)，([^，]+)，ch\.f21=(\d+)；两次签名不同仍属旧签池复用）$/);
+  if (sigStalePool) {
+    return tr("历史/缓存复签（{time}，{age}，ch.f21={ts}；两次签名不同仍属旧签池复用）", {
+      time: sigStalePool[1],
+      age: translateError(sigStalePool[2], tr),
+      ts: sigStalePool[3],
+    });
+  }
+
+  const sigSameStale = trimmed.match(/^历史\/缓存复签（([^，]+)，([^，]+)，ch\.f21=(\d+)；两次签名完全相同）$/);
+  if (sigSameStale) {
+    return tr("历史/缓存复签（{time}，{age}，ch.f21={ts}；两次签名完全相同）", {
+      time: sigSameStale[1],
+      age: translateError(sigSameStale[2], tr),
+      ts: sigSameStale[3],
+    });
+  }
+
+  const sigStale = trimmed.match(/^历史\/缓存复签（([^，]+)，([^，]+)，ch\.f21=(\d+)）$/);
+  if (sigStale) {
+    return tr("历史/缓存复签（{time}，{age}，ch.f21={ts}）", {
+      time: sigStale[1],
+      age: translateError(sigStale[2], tr),
+      ts: sigStale[3],
+    });
+  }
+
+  const sigFreshBoth = trimmed.match(/^解析 ch\.f21 均为现签（([^，]+)，偏 (-?\d+)s \/ (-?\d+)s；两次签名不同 (\d+) \/ (\d+) 字节）$/);
+  if (sigFreshBoth) {
+    return tr("解析 ch.f21 均为现签（{time}，偏 {s1}s / {s2}s；两次签名不同 {a} / {b} 字节）", {
+      time: sigFreshBoth[1],
+      s1: sigFreshBoth[2],
+      s2: sigFreshBoth[3],
+      a: sigFreshBoth[4],
+      b: sigFreshBoth[5],
+    });
+  }
+
+  const sigFreshOne = trimmed.match(/^解析 ch\.f21 为现签（([^，]+)，偏 (-?\d+)s）$/);
+  if (sigFreshOne) {
+    return tr("解析 ch.f21 为现签（{time}，偏 {skew}s）", {
+      time: sigFreshOne[1],
+      skew: sigFreshOne[2],
+    });
+  }
+
+  const sigV4NoTs = trimmed.match(/^标准 v(\d+) 加密信封无明文 ch\.f21 时间戳，无法按时间验证现签（仅确认两次签名不同 (\d+) \/ (\d+) 字节）$/);
+  if (sigV4NoTs) {
+    return tr("标准 v{ver} 加密信封无明文 ch.f21 时间戳，无法按时间验证现签（仅确认两次签名不同 {a} / {b} 字节）", {
+      ver: sigV4NoTs[1],
+      a: sigV4NoTs[2],
+      b: sigV4NoTs[3],
+    });
+  }
+
+  const sigNoTs = trimmed.match(/^签名未解析出 ch\.f21 时间戳，无法按时间验证现签（两次签名长度 (\d+) \/ (\d+) 字节）$/);
+  if (sigNoTs) {
+    return tr("签名未解析出 ch.f21 时间戳，无法按时间验证现签（两次签名长度 {a} / {b} 字节）", {
+      a: sigNoTs[1],
+      b: sigNoTs[2],
+    });
+  }
+
+  const thinkEn = trimmed.match(/^thinking\.enabled 未被拒绝（HTTP (\d+)），无法检查报错文本$/);
+  if (thinkEn) return tr("thinking.enabled 未被拒绝（HTTP {status}），无法检查报错文本", { status: thinkEn[1] });
+
+  const maskParam = trimmed.match(/^报错里的参数名被打码：([\s\S]+)$/);
+  if (maskParam) return tr("报错里的参数名被打码：{detail}", { detail: maskParam[1] });
+
+  const noParam = trimmed.match(/^报错里没有参数名可供判断：([\s\S]+)$/);
+  if (noParam) return tr("报错里没有参数名可供判断：{detail}", { detail: noParam[1] });
+
+  const noMarker = trimmed.match(/^没有回显 marker，system 可能被剥掉或改写：([\s\S]+)$/);
+  if (noMarker) return tr("没有回显 marker，system 可能被剥掉或改写：{detail}", { detail: noMarker[1] });
+
+  const extCtx = trimmed.match(/^疑似注入请求外的上下文：([\s\S]+)$/);
+  if (extCtx) return tr("疑似注入请求外的上下文：{detail}", { detail: extCtx[1] });
+
+  const noDrop = trimmed.match(/^响应有 input_transformations 但没有 thinking_dropped：([\s\S]+)$/);
+  if (noDrop) return tr("响应有 input_transformations 但没有 thinking_dropped：{detail}", { detail: noDrop[1] });
+
+  const unkSec = trimmed.match(/^未知检测板块:\s*(.+)$/);
+  if (unkSec) return tr("未知检测板块: {name}", { name: unkSec[1] });
+
+  const detHit = trimmed.match(/^检出 ([^；\n]+)$/);
+  if (detHit) return tr("检出 {items}", { items: detHit[1] });
+
+  const fourRej = trimmed.match(/^四问都被上游拒绝，按不定处理：([\s\S]*)$/);
+  if (fourRej) return tr("四问都被上游拒绝，按不定处理：{detail}", { detail: fourRej[1] });
+
+  const kvvPass = trimmed.match(/^核心 KVV 校验 (\d+)\/(\d+) 全通过(（[^）]+）)?，符合 Moonshot Kimi Vendor Verifier API 合约标准。$/);
+  if (kvvPass) {
+    return tr("核心 KVV 校验 {a}/{b} 全通过{mode}，符合 Moonshot Kimi Vendor Verifier API 合约标准。", {
+      a: kvvPass[1],
+      b: kvvPass[2],
+      mode: kvvPass[3] ? tr(kvvPass[3]) : "",
+    });
+  }
+
+  const kvvSus = trimmed.match(/^核心 KVV 校验通过 (\d+)\/(\d+)，存在 1 项协议\/推理实现偏离(（[^）]+）)?，建议核查下方明细。$/);
+  if (kvvSus) {
+    return tr("核心 KVV 校验通过 {a}/{b}，存在 1 项协议/推理实现偏离{mode}，建议核查下方明细。", {
+      a: kvvSus[1],
+      b: kvvSus[2],
+      mode: kvvSus[3] ? tr(kvvSus[3]) : "",
+    });
+  }
+
+  const kvvFail = trimmed.match(/^核心 KVV 校验仅通过 (\d+)\/(\d+)（(\d+) 项不达标），接口实现或后端模型偏离 Kimi 官方标准。$/);
+  if (kvvFail) {
+    return tr("核心 KVV 校验仅通过 {a}/{b}（{n} 项不达标），接口实现或后端模型偏离 Kimi 官方标准。", {
+      a: kvvFail[1],
+      b: kvvFail[2],
+      n: kvvFail[3],
+    });
+  }
+
+  const kvvSoft = trimmed.match(/^检测到非法参数 HTTP 200 软着陆放行，核心 KVV 校验仅通过 (\d+)\/(\d+)，未通过 Kimi 供应商合规校验。$/);
+  if (kvvSoft) {
+    return tr("检测到非法参数 HTTP 200 软着陆放行，核心 KVV 校验仅通过 {a}/{b}，未通过 Kimi 供应商合规校验。", {
+      a: kvvSoft[1],
+      b: kvvSoft[2],
+    });
+  }
+
+  const kvvUnk = trimmed.match(/^有效核心 KVV 样本不足（(\d+) 项），上游限流或超时，暂无法判定。$/);
+  if (kvvUnk) {
+    return tr("有效核心 KVV 样本不足（{n} 项），上游限流或超时，暂无法判定。", { n: kvvUnk[1] });
+  }
+
+  if (trimmed.includes("；") && !trimmed.includes("\n")) {
+    const parts = trimmed.split("；");
+    const mapped = parts.map((p) => translateError(p, tr));
+    if (mapped.some((m, idx) => m !== parts[idx])) {
+      return mapped.join("; ");
+    }
+  }
+
+  return translateRedactedTokens(trimmed, tr);
+}
+
+function translateRedactedTokens(text: string, tr: Translator): string {
+  return text
+    .replace(/\[密钥已隐藏\]/g, tr("[密钥已隐藏]"))
+    .replace(/\[已隐藏\]/g, tr("[已隐藏]"));
+}

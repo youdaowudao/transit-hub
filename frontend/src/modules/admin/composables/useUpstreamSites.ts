@@ -64,6 +64,7 @@ const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | unde
     todayConsume: usable ? metrics!.todayConsume : emptyMetric(),
     totalConsume: metrics?.totalConsume ?? emptyMetric(),
     historyRecharge: metrics?.historyRecharge ?? emptyMetric(),
+    subscriptionExpireAt: metrics?.subscriptionExpireAt,
     group: metrics?.group ?? { id: '', name: '-', platform: null, multiplier: null, multiplierDisplay: '-' },
     groups: Array.isArray(metrics?.groups) ? metrics.groups : [],
   }

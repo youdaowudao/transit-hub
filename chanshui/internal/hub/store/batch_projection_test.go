@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/kiss-kedaya/chanshui/internal/api"
 )
 
 func batchFixture(t *testing.T, s *Store, n int) (BatchRequest, []BatchTarget) {
@@ -279,7 +282,7 @@ func TestBatchV7MigrationRollbackAndConcurrentOpen(t *testing.T) {
 			if err == nil {
 				var got int
 				err = upgraded.db.QueryRow("PRAGMA user_version").Scan(&got)
-				if err == nil && got != 8 {
+				if err == nil && got != schemaVersion {
 					err = fmt.Errorf("concurrent migration opened version %d", got)
 				}
 				upgraded.Close()
@@ -457,5 +460,118 @@ func TestBatchListByteLimitAndStartupRecovery(t *testing.T) {
 	}
 	if len(seen) != batches || pages < 2 {
 		t.Fatalf("list lost records or failed byte limit: batches=%d pages=%d", len(seen), pages)
+	}
+}
+
+func TestReviewLegacyBatchReplayRequiresOriginalSelectionsAndOwner(t *testing.T) {
+	s := memoryStore(t)
+	ctx := t.Context()
+	request, targets := batchFixture(t, s, 2)
+	want, err := s.CreateBatch(ctx, testOwner, request, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.db.Exec("UPDATE hub_batches SET request_json=json_remove(request_json,'$.conversation') WHERE batch_id=?", request.BatchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := func() [2]string {
+		t.Helper()
+		var result [2]string
+		if err := s.db.QueryRow("SELECT request_json, created_at_ms FROM hub_batches WHERE batch_id=?", request.BatchID).Scan(&result[0], &result[1]); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	before := saved()
+	lookup, err := s.CheckBatchRequest(ctx, testOwner, request.BatchID, request)
+	if err != nil || !reflect.DeepEqual(lookup.ReportIDs, want.ReportIDs) {
+		t.Fatalf("read replay: %+v, %v", lookup, err)
+	}
+	replayed, err := s.CreateBatch(ctx, testOwner, request, nil)
+	if err != nil || !reflect.DeepEqual(replayed.ReportIDs, want.ReportIDs) {
+		t.Fatalf("create replay: %+v, %v", replayed, err)
+	}
+	if _, err := s.CheckBatchRequest(ctx, Owner{UserID: testOwner.UserID, WorkspaceID: "other"}, request.BatchID, request); err == nil || err.(*Error).Status != 404 {
+		t.Fatalf("cross-workspace replay: %v", err)
+	}
+	changed := request
+	changed.SelectedQuestionIDs = []string{"Q3"}
+	if _, err := s.CheckBatchRequest(ctx, testOwner, request.BatchID, changed); err == nil {
+		t.Fatal("changed selections replayed")
+	}
+	value := false
+	changed = request
+	changed.Conversation = &value
+	if _, err := s.CheckBatchRequest(ctx, testOwner, request.BatchID, changed); err == nil {
+		t.Fatal("added option replayed against legacy")
+	}
+	if after := saved(); after != before {
+		t.Fatal("legacy canonical request was modified")
+	}
+}
+
+func TestReviewLegacySingleAskReplayAndNewConversationGate(t *testing.T) {
+	s := memoryStore(t)
+	ctx := t.Context()
+	request := createRequest(strings.Repeat("1", 32))
+	request.SingleAsk = &api.SingleAskInput{Prompt: "Synthetic single question"}
+	explicit := true
+	request.Conversation = &explicit
+	request.Request = json.RawMessage(`{"conversation":true,"model":"fixture","singleAsk":{"prompt":"Synthetic single question"}}`)
+	if _, err := s.CreateReport(ctx, testOwner, request); err != nil {
+		t.Fatal(err)
+	}
+	_, snap, err := s.LoadRun(ctx, testOwner, request.ReportID)
+	if err != nil || snap.Conversation {
+		t.Fatalf("single question enabled conversation: %+v %v", snap.Conversation, err)
+	}
+	if err := s.CheckRequest(ctx, testOwner, request.ReportID, request.Request); err != nil {
+		t.Fatalf("explicit single ask could not replay the same effective mode: %v", err)
+	}
+	old := json.RawMessage(`{"model":"fixture","singleAsk":{"prompt":"Synthetic single question"}}`)
+	if err := s.CheckRequest(ctx, testOwner, request.ReportID, old); err != nil {
+		t.Fatalf("new single ask could not replay with omitted effective mode: %v", err)
+	}
+	changed := json.RawMessage(`{"conversation":true,"model":"fixture","singleAsk":{"prompt":"Different question"}}`)
+	if err := s.CheckRequest(ctx, testOwner, request.ReportID, changed); err == nil {
+		t.Fatal("changed question accepted for current single question")
+	}
+	if err := s.CheckRequest(ctx, Owner{UserID: testOwner.UserID, WorkspaceID: "other"}, request.ReportID, request.Request); err == nil {
+		t.Fatal("another workspace replayed the single question")
+	}
+	_, err = s.db.Exec("UPDATE hub_reports SET request_json=?, snapshot_json=json_remove(snapshot_json,'$.conversation','$.upstreamVersion') WHERE report_id=?", string(old), request.ReportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckRequest(ctx, testOwner, request.ReportID, request.Request); err == nil {
+		t.Fatal("explicit option accepted against a legacy request that omitted it")
+	}
+	if err := s.CheckRequest(ctx, testOwner, request.ReportID, old); err != nil {
+		t.Fatalf("original single ask did not replay: %v", err)
+	}
+	request.Conversation = nil
+	if _, err := s.CreateReport(ctx, testOwner, request); err == nil {
+		t.Fatal("create replay ignored explicit option present in legacy wire payload")
+	}
+	request.Request = old
+	replayed, err := s.CreateReport(ctx, testOwner, request)
+	if err != nil || string(replayed.Request) != string(request.Request) {
+		t.Fatalf("old single ask changed: %+v, %v", replayed, err)
+	}
+	if _, err := s.RetryReport(ctx, testOwner, RetryRequest{ReportID: request.ReportID, RetryID: strings.Repeat("2", 32), ItemIDs: []string{"custom:" + request.ReportID}}); err == nil {
+		t.Fatal("older single question became writable")
+	}
+}
+
+func TestReviewNormalReportStillRejectsChangedConversation(t *testing.T) {
+	s := memoryStore(t)
+	request := createRequest(strings.Repeat("1", 32))
+	request.Request = json.RawMessage(`{"model":"fixture"}`)
+	if _, err := s.CreateReport(t.Context(), testOwner, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckRequest(t.Context(), testOwner, request.ReportID, json.RawMessage(`{"conversation":false,"model":"fixture"}`)); err == nil {
+		t.Fatal("ordinary report accepted changed mode")
 	}
 }

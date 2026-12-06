@@ -43,7 +43,7 @@ func TestConcurrencyRefillsSlotBeforeSlowAnswerCompletes(t *testing.T) {
 	}
 	id := strings.Repeat("c", 32)
 	c := Credential{BaseURL: "https://fixture.invalid", Key: "isolated-only", Protocol: "chat"}
-	if _, err = s.CreateReport(ctx, o, store.CreateRequest{ReportID: id, TargetID: "isolated", Model: "fixture", SelectedQuestionIDs: ids, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
+	if _, err = s.CreateReport(ctx, o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "isolated", Model: "fixture", SelectedQuestionIDs: ids, Target: store.Target{BaseURL: c.BaseURL, Protocol: c.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
 	slowStarted, thirdStarted, releaseSlow := make(chan struct{}), make(chan struct{}), make(chan struct{})

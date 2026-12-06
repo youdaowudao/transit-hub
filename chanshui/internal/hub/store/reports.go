@@ -17,12 +17,24 @@ import (
 
 var reportPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-func canonicalRequest(r CreateRequest) []byte {
+func conversationEnabled(choice *bool, singleAsk bool) bool {
+	return !singleAsk && (choice == nil || *choice)
+}
+
+func canonicalRequest(r CreateRequest) ([]byte, bool) {
+	allowLegacy := r.Conversation == nil
+	conversation := conversationEnabled(r.Conversation, r.SingleAsk != nil)
+	r.Conversation = &conversation
 	if len(r.Request) > 0 {
 		var value any
 		if json.Unmarshal(r.Request, &value) == nil {
+			if request, ok := value.(map[string]any); ok {
+				_, supplied := request["conversation"]
+				allowLegacy = allowLegacy && !supplied
+				request["conversation"] = conversation
+			}
 			b, _ := json.Marshal(value)
-			return b
+			return b, allowLegacy
 		}
 	}
 	r.Target = Target{}
@@ -32,7 +44,7 @@ func canonicalRequest(r CreateRequest) []byte {
 	r.BaseURL = ""
 	r.Protocol = ""
 	b, _ := json.Marshal(r)
-	return b
+	return b, allowLegacy
 }
 func (s *Store) CreateReport(ctx context.Context, o Owner, r CreateRequest) (Report, error) {
 	if e := o.Validate(); e != nil {
@@ -58,8 +70,8 @@ func (s *Store) CreateReport(ctx context.Context, o Owner, r CreateRequest) (Rep
 			return Report{}, Fail(422, err.Error()+"；本次没有创建记录或发送请求", "ask")
 		}
 	}
-	req := canonicalRequest(r)
-	exists, e := s.Exists(ctx, o, r.ReportID, req)
+	req, allowLegacy := canonicalRequest(r)
+	exists, e := s.exists(ctx, o, r.ReportID, req, allowLegacy)
 	if e != nil {
 		return Report{}, e
 	}
@@ -120,7 +132,7 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 	for _, id := range r.SelectedQuestionIDs {
 		ids[id] = true
 	}
-	rows, e := tx.QueryContext(ctx, `SELECT definition_json,revision FROM hub_questions WHERE user_id=? AND workspace_id=? AND (json_extract(definition_json,'$.enabled')=1 OR (question_id='cache' AND revision=1 AND json_extract(definition_json,'$.enabled')=0)) ORDER BY json_extract(definition_json,'$.order'),question_id`, o.UserID, o.WorkspaceID)
+	rows, e := tx.QueryContext(ctx, `SELECT definition_json,revision FROM hub_questions WHERE user_id=? AND workspace_id=? AND json_extract(definition_json,'$.enabled')=1 ORDER BY json_extract(definition_json,'$.order'),question_id`, o.UserID, o.WorkspaceID)
 	if e != nil {
 		return Settings{}, nil, e
 	}
@@ -139,9 +151,7 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 			return Settings{}, nil, e
 		}
 		q.Revision = revision
-		// The untouched original cache default means the homepage checkbox
-		// starts it only for this report. Explicit edits/deletion stay final.
-		if !q.Enabled && !(q.ID == "cache" && revision == 1 && questions.Compatible(q) && (sections["cache"] || ids["cache"])) {
+		if !q.Enabled {
 			continue
 		}
 		if settingsRevision > 0 {
@@ -207,7 +217,7 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 // generated until this paper's snapshot and items have been saved.
 func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, req []byte, settings Settings, defs []questions.Definition, batchID string, createdAt int64) error {
 	var e error
-	snap := Snapshot{SingleAsk: r.SingleAsk, Settings: settings, Questions: []questions.Generated{}, UpstreamVersion: "308315dc9c0dd83504f042bde2a96e82e243fe73"}
+	snap := Snapshot{SingleAsk: r.SingleAsk, Settings: settings, Questions: []questions.Generated{}, UpstreamVersion: api.UpstreamVersion, Conversation: conversationEnabled(r.Conversation, r.SingleAsk != nil)}
 	counts := map[string]int{}
 	var paperSeedBytes [8]byte
 	if _, e = rand.Read(paperSeedBytes[:]); e != nil {
@@ -277,7 +287,7 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 	}
 	unasked := map[string]bool{}
 	if r.SingleAsk != nil {
-		if _, err := tx.ExecContext(ctx, `UPDATE hub_reports SET summary_json='{"singleAsk":true}' WHERE report_id=?`, r.ReportID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE hub_reports SET summary_json=json_object('singleAsk',json('true'),'upstreamVersion',?) WHERE report_id=?`, api.UpstreamVersion, r.ReportID); err != nil {
 			return err
 		}
 	} else {
@@ -419,9 +429,6 @@ func (s *Store) FinishInterrupted(ctx context.Context, o Owner, id string, detai
 		summary = map[string]any{}
 	}
 	summary["complete"] = false
-	if r.BatchID == "" || len(mayFinalizeBatch) == 0 || !mayFinalizeBatch[0] {
-		return s.Finish(ctx, o, id, "interrupted", summary, detail)
-	}
 	raw, _ := json.Marshal(summary)
 	d, _ := json.Marshal(detail)
 	return retryWrite(ctx, func() error {
@@ -436,7 +443,12 @@ func (s *Store) FinishInterrupted(ctx context.Context, o Owner, id string, detai
 		}
 		// A normally finished report is also finalized only here, after its
 		// executor confirmed exit. Never overwrite its actual result.
-		if err = FinalizeBatchFirstRun(ctx, tx, o, r.BatchID); err != nil {
+		if r.BatchID != "" && len(mayFinalizeBatch) > 0 && mayFinalizeBatch[0] {
+			if err = FinalizeBatchFirstRun(ctx, tx, o, r.BatchID); err != nil {
+				return err
+			}
+		}
+		if err = repairUsageRequests(ctx, tx, "report_id=?", id); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -523,6 +535,9 @@ func (s *Store) Recover(ctx context.Context) error {
 		defer tx.Rollback()
 		_, err = tx.ExecContext(ctx, `UPDATE hub_reports SET status='interrupted',updated_at_ms=?,error_json='{"message":"检测服务已重启，已停止旧任务；已保存结果仍可查看，不会自动重新调用模型","step":"recover","operationResult":"unknown"}' WHERE status IN('queued','running')`, Now().UnixMilli())
 		if err != nil {
+			return err
+		}
+		if err = repairUsageRequests(ctx, tx, "status='interrupted'"); err != nil {
 			return err
 		}
 		// Startup calls Recover only after the executor confirmed all old units

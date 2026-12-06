@@ -19,7 +19,7 @@ import type { HubCall, HubItem, HubPrefixPrompt } from '../lib/hub-types';
 
 type PromptRead = { phase: 'loading' } | { phase: 'ok'; data: HubPrefixPrompt } | { phase: 'error'; error: string };
 
-export default function HubInjectionDetail({ item, cross, model, call }: {
+function OriginalInjectionDetail({ item, cross, model, call }: {
   item: HubItem;
   cross: CrossView;
   model: string;
@@ -78,4 +78,10 @@ export default function HubInjectionDetail({ item, cross, model, call }: {
       <p className="muted">{text.scoring}</p>
     </details>
   </>;
+}
+
+export default function HubInjectionDetail(props:Parameters<typeof OriginalInjectionDetail>[0]) {
+ const ev=object(props.item.result?.evidence);
+ if(ev.mode==='cache_threshold' || ev.mode==='visible_injection') return <section className="hub-note"><h3>首写门槛与可见计费用量</h3><p>这是Claude专项扫描结果；根据各次回包估计额外输入。缺字段、纯缓存读取或异常样本不会当作零注入满分。扫描不会修改主站设置。</p><p>{String(ev.note??'请查看各扫描点与字段来源。')}</p><details className="fold"><summary>展开扫描点和原始依据</summary><pre>{JSON.stringify(ev,null,2)}</pre></details></section>;
+ return <OriginalInjectionDetail {...props}/>;
 }

@@ -12,9 +12,14 @@ import (
 func parseStream(body io.Reader, m *Metrics) error { return parseStreamWithOptions(body, m, true) }
 
 func parseStreamWithOptions(body io.Reader, m *Metrics, retain bool) error {
-	sc := bufio.NewScanner(io.LimitReader(body, 8<<20))
+	return parseMessagesStream(body, m, retain, nil, "")
+}
+
+func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessagesEvidence, key string) error {
+	sc := bufio.NewScanner(boundedResponseReader(body))
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var parts []string
+	sampleSeen := false
 	var answerBuilder, thinkingBuilder, signatureBuilder strings.Builder
 	buildersReady := false
 	appendText := func(answer, thinking, signature string) {
@@ -54,11 +59,11 @@ func parseStreamWithOptions(body io.Reader, m *Metrics, retain bool) error {
 			return nil
 		}
 		if payload == "[DONE]" {
+			if !sampleSeen {
+				return fmt.Errorf("Messages stream ended without a usable event or usage")
+			}
 			m.StreamComplete = true
 			return nil
-		}
-		if retain {
-			m.SSEFrames = append(m.SSEFrames, payload)
 		}
 		var e struct {
 			Index        int
@@ -70,25 +75,51 @@ func parseStreamWithOptions(body io.Reader, m *Metrics, retain bool) error {
 				PartialJSON                     string `json:"partial_json"`
 				StopReason                      string `json:"stop_reason"`
 			}
-			Usage map[string]json.RawMessage
-			Error *apiErrorInner
+			Usage             json.RawMessage
+			ContextManagement json.RawMessage `json:"context_management"`
+			Error             json.RawMessage
 		}
 		if err := json.Unmarshal([]byte(payload), &e); err != nil {
 			return fmt.Errorf("invalid SSE JSON")
 		}
 		switch e.Type {
 		case "message_start":
-			if err := parseMessagesBody(e.Message, m); err != nil {
+			observed, err := parseMessagesJSON(e.Message, m, nil, key)
+			if err != nil {
 				return err
 			}
+			if m.Err != "" {
+				return fmt.Errorf("%s", m.Err)
+			}
+			sampleSeen = sampleSeen || observed
 		case "content_block_start":
+			sampleSeen = sampleSeen || e.ContentBlock.Type != ""
 			m.Blocks = append(m.Blocks, e.ContentBlock.Type)
-			appendText(e.ContentBlock.Text, e.ContentBlock.Thinking, e.ContentBlock.Signature)
+			if raw == nil {
+				appendText(e.ContentBlock.Text, e.ContentBlock.Thinking, e.ContentBlock.Signature)
+			} else if e.ContentBlock.Type == "compaction" {
+				raw.HasCompaction = true
+			}
 			if e.ContentBlock.Type == "tool_use" {
 				tools[e.Index] = &toolBuffer{id: e.ContentBlock.ID, name: e.ContentBlock.Name, fallback: e.ContentBlock.Input}
 			}
 		case "content_block_delta":
-			appendText(e.Delta.Text, e.Delta.Thinking, e.Delta.Signature)
+			sampleSeen = sampleSeen || e.Delta.Text != "" || e.Delta.Thinking != "" || e.Delta.Signature != ""
+			if raw == nil {
+				appendText(e.Delta.Text, e.Delta.Thinking, e.Delta.Signature)
+			} else {
+				switch e.Delta.Type {
+				case "text_delta":
+					answerBuilder.WriteString(e.Delta.Text)
+				case "thinking_delta":
+					answerBuilder.WriteString(e.Delta.Thinking)
+				case "signature_delta":
+					if e.Delta.Signature != "" {
+						raw.Signature = e.Delta.Signature
+					}
+				}
+				raw.Answer = answerBuilder.String()
+			}
 			if e.Delta.Type == "input_json_delta" {
 				if tool := tools[e.Index]; tool != nil {
 					tool.args.WriteString(e.Delta.PartialJSON)
@@ -107,79 +138,42 @@ func parseStreamWithOptions(body io.Reader, m *Metrics, retain bool) error {
 			}
 		case "message_delta":
 			m.StopReason = e.Delta.StopReason
-		case "message_stop":
-			m.StreamComplete = true
-		case "error":
+			sampleSeen = sampleSeen || m.StopReason != ""
+			if raw != nil {
+				if e.Delta.StopReason != "" {
+					raw.StopReason = e.Delta.StopReason
+				}
+				raw.readContextManagement(e.ContextManagement)
+				sampleSeen = sampleSeen || raw.AppliedEdits > 0
+			}
+		}
+		var usageErr error
+		if len(e.Usage) > 0 {
+			var fields map[string]json.RawMessage
+			if usageErr = json.Unmarshal(e.Usage, &fields); usageErr == nil {
+				messagesUsage(fields, m, e.Type == "message_delta")
+				sampleSeen = sampleSeen || m.hasReportedUsage(fields)
+				var typed usageBlock
+				usageErr = json.Unmarshal(e.Usage, &typed)
+			}
+		}
+		if e.Type == "error" || len(e.Error) > 0 && string(e.Error) != "null" {
+			if detail := apiErrorDetail(e.Error, 1200, key); detail != "" {
+				return fmt.Errorf("upstream SSE error: %s", detail)
+			}
 			return fmt.Errorf("upstream SSE error")
 		}
-		if e.Error != nil {
-			return fmt.Errorf("upstream SSE error: %s", e.Error.Type)
+		if usageErr != nil {
+			return usageErr
 		}
-		skipCacheReset := false
-		if raw, ok := e.Usage["cache_read_input_tokens"]; ok && string(raw) != "null" && m.CacheRead > 0 {
-			var next int
-			if json.Unmarshal(raw, &next) == nil && next == 0 {
-				skipCacheReset = true
+		if e.Type == "message_stop" {
+			if !sampleSeen {
+				return fmt.Errorf("Messages stream ended without a usable event or usage")
 			}
+			m.StreamComplete = true
 		}
-		for k, v := range e.Usage {
-			if string(v) == "null" {
-				continue
-			}
-			if skipCacheReset && (k == "cache_read_input_tokens" || k == "cache_creation" || k == "cache_creation_input_tokens") {
-				continue
-			}
-			switch k {
-			case "input_tokens":
-				if err := json.Unmarshal(v, &m.InputTokens); err != nil {
-					return err
-				}
-				m.UsagePresent = true
-			case "output_tokens":
-				if err := json.Unmarshal(v, &m.OutputTokens); err != nil {
-					return err
-				}
-				m.OutputReported = true
-			case "cache_read_input_tokens":
-				m.CacheReadReported = true
-				if err := json.Unmarshal(v, &m.CacheRead); err != nil {
-					return err
-				}
-			case "cache_creation":
-				var cache struct {
-					Five int `json:"ephemeral_5m_input_tokens"`
-					Hour int `json:"ephemeral_1h_input_tokens"`
-				}
-				if err := json.Unmarshal(v, &cache); err != nil {
-					return err
-				}
-				m.CacheCreation5m = cache.Five
-				m.CacheCreation1h = cache.Hour
-				m.CacheWriteReported = true
-			case "cache_creation_input_tokens":
-				m.CacheWriteReported = true
-				var n int
-				if err := json.Unmarshal(v, &n); err != nil {
-					return err
-				}
-				if _, ok := e.Usage["cache_creation"]; !ok {
-					m.CacheCreation5m = n - m.CacheCreation1h
-					if m.CacheCreation5m < 0 {
-						m.CacheCreation5m = 0
-					}
-				}
-			case "output_tokens_details":
-				var d struct {
-					Thinking int `json:"thinking_tokens"`
-				}
-				if err := json.Unmarshal(v, &d); err != nil {
-					return err
-				}
-				m.ThinkingTokens = d.Thinking
-			}
-		}
-		if m.CacheUsage != nil && len(e.Usage) > 0 {
-			m.CacheUsage.merge(messagesCacheUsage(e.Usage), e.Type == "message_delta")
+		if retain {
+			m.SSEFrames = append(m.SSEFrames, payload)
 		}
 		m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
 		m.SigLen = len(m.Signature)

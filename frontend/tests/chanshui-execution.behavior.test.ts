@@ -20,7 +20,7 @@ beforeEach(() => {
   vi.stubGlobal('React', React); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('requestAnimationFrame', () => 0); vi.stubGlobal('cancelAnimationFrame', () => undefined)
-  localStorage.removeItem('transithub.chanshui.sections.v1:workspace-a')
+  localStorage.removeItem('transithub.chanshui.sections.v11:workspace-a')
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
 })
 afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -110,7 +110,7 @@ describe('检测执行入口与停止后的结果保持', () => {
     await act(() => button('开始检测').click()); await settle()
     const request = s.calls.find(c => c.op === 'start')!
     expect(request).toBeTruthy(); expect(request.params.selectedSectionIds.includes('cache')).toBe(selected)
-    expect(container.querySelector('.total-card')).toBeTruthy()
+    expect(container.querySelector('.score-hero, .total-card')).toBeTruthy()
   })
   it('首次请求的 503 明确未开始时清除待确认，下一次使用新编号重新核验', async () => {
     const s = await boot({ targetId: 'account-a', groupId: 'group-a' })
@@ -143,7 +143,7 @@ describe('检测执行入口与停止后的结果保持', () => {
     expect(s.calls.filter(c => c.op === 'start')).toHaveLength(1)
     expect(s.calls.filter(c => c.op === 'context')).toHaveLength(selectionChecks + 1)
     expect(s.calls.some(c => c.op === 'report' && c.params.reportId === id)).toBe(true)
-    expect(container.querySelector('.total-card')).toBeTruthy()
+    expect(container.querySelector('.score-hero, .total-card')).toBeTruthy()
   })
   it.each([false, true])('发出首次 POST 后切换账号，再切回原账号=%s，迟到的成功回执不丢失当前草稿', async switchBack => {
     const s = await boot({ targetId: 'account-a', groupId: 'group-a' })
@@ -213,7 +213,7 @@ describe('检测执行入口与停止后的结果保持', () => {
     await act(() => fold.querySelector('summary')!.click()); expect(fold.open).toBe(true)
     s.failAfterCancel = true
     await act(() => button('停止检测').click()); await settle()
-    expect(container.querySelector('.total-card')).toBeTruthy()
+    expect(container.querySelector('.score-hero, .total-card')).toBeTruthy()
     expect(container.textContent).toContain('已保存回答1')
     expect(container.querySelector<HTMLDetailsElement>('details.question')?.open).toBe(true)
     expect(s.calls.filter(c => c.op === 'cancel')).toHaveLength(1)
@@ -226,7 +226,7 @@ describe('检测执行入口与停止后的结果保持', () => {
     expect(lookup.value).toBe(''); expect(lookup.closest('details')?.open).toBe(false)
     await act(() => { lookup.closest('details')!.open = true; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(lookup, s.report.reportId); lookup.dispatchEvent(new Event('input', {bubbles:true})); });
     await act(() => (container.querySelector('form.report-lookup') as HTMLFormElement).requestSubmit()); await settle()
-    expect(container.querySelector('.total-card')).toBeTruthy()
+    expect(container.querySelector('.score-hero, .total-card')).toBeTruthy()
     expect(container.textContent).toContain('已保存回答1')
     expect(container.textContent).toContain('另一个检测查询正在处理')
   })

@@ -21,7 +21,7 @@ export interface HubBatchProtocol { targetId: string; groupId: string; protocol?
 export interface HubCallOptions { approveBatch?: (protocols: HubBatchProtocol[]) => boolean; signal?: AbortSignal; afterStop?: boolean }
 export type HubCall = <T = unknown>(op: string, params?: Record<string, unknown>, approveStart?: HubStartApproval, options?: HubCallOptions) => Promise<T>;
 export interface HubBatchTask { reportId: string; targetId: string; groupId: string; model: string; expectedContext: Record<string, string> }
-export interface HubBatchRequest { batchId: string; settingsRevision: number; selectedSectionIds: string[]; selectedQuestionIds: string[]; tasks: HubBatchTask[] }
+export interface HubBatchRequest { conversation?: boolean; batchId: string; settingsRevision: number; selectedSectionIds: string[]; selectedQuestionIds: string[]; tasks: HubBatchTask[] }
 export interface HubBatchCounts { total: number; active: number; waiting: number; ended: number; unconfirmed: number; complete: number; partial: number; abnormal: number; cancelled: number; retrying: number }
 export type HubBatchState = 'ended' | 'running' | 'unknown' | 'saving_end' | 'paused' | 'queued';
 export interface HubBatchMember { reportId: string; status: string; retryId?: string; retryAcceptedAtMs?: number; timing?: Record<string, unknown>; totalTimeoutSeconds?: number; etaKey?: string; summaryComplete?: boolean; phase: HubPhase; finishConfirmed: boolean }

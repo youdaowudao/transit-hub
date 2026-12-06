@@ -78,6 +78,9 @@ func (s *Store) RetryReport(ctx context.Context, o Owner, r RetryRequest) (Repor
 		if e != nil {
 			return e
 		}
+		if !writableReportVersion(snapshotRaw, summaryRaw) {
+			return Fail(409, readOnlyReportMessage(summaryRaw), "retry")
+		}
 		var snap Snapshot
 		if e = json.Unmarshal([]byte(snapshotRaw), &snap); e != nil {
 			return e
@@ -173,6 +176,9 @@ func (s *Store) RetryReport(ctx context.Context, o Owner, r RetryRequest) (Repor
 						kind = "fingerprint"
 					}
 					kinds[kind] = true
+					for _, part := range api.HubItemParts(kind) {
+						kinds[part] = true
+					}
 				}
 			}
 		}
@@ -188,6 +194,7 @@ func (s *Store) RetryReport(ctx context.Context, o Owner, r RetryRequest) (Repor
 			summary = map[string]any{}
 		}
 		summary["complete"] = false
+		clearRetryScoreParts(summary, kinds)
 		summary["attempts"] = attempts
 		if kinds["knowledge"] {
 			k, ok := summary["knowledge"].(map[string]any)

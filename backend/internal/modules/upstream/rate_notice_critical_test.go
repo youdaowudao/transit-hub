@@ -345,6 +345,8 @@ func TestRateNoticeCriticalPartialDirectoryAutoAndCorruptConversionPostgres(t *t
 				payload["total"] = 1
 			}
 			return 200, payload
+		case "/api/subscription/self":
+			return http.StatusNotFound, map[string]any{"success": false}
 		default:
 			t.Errorf("NewAPI通知新增请求%s", r.URL.Path)
 			return 500, map[string]any{}

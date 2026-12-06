@@ -1887,6 +1887,12 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	groups := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload)
 	groupRatio := newAPIGroupRatio(groupName, groups)
 	quota := firstNumber(selfData, []string{"quota", "balance"})
+	// 订阅直接付款购买、不经过钱包，剩余额度和钱包余额合并为上游余额。
+	subscription := s.fetchNewAPISubscriptionBalance(session, cookieOptions)
+	if quota != nil && subscription.RemainingQuota > 0 {
+		total := *quota + subscription.RemainingQuota
+		quota = &total
+	}
 	usedQuota := firstNumber(selfData, []string{"used_quota", "usedQuota", "used"})
 	estimatedGranted := quota
 	if quota != nil && usedQuota != nil {
@@ -1899,14 +1905,15 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	}
 	qpu := session.QuotaPerUnit
 	metrics := Metrics{
-		Balance:            metric(quotaToUSDWithUnit(quota, qpu)),
-		TodayConsume:       metric(todayCost),
-		TotalConsume:       metric(quotaToUSDWithUnit(usedQuota, qpu)),
-		TodayConsumeDate:   date,
-		HistoryRecharge:    metric(quotaToUSDWithUnit(estimatedGranted, qpu)),
-		Group:              group,
-		Groups:             groups,
-		GroupSnapshotAudit: auditNewAPIGroups(groupsPayload.Payload, pricingPayload.Payload, groupsErr, pricingErr, groups, cookieOptions),
+		Balance:              metric(quotaToUSDWithUnit(quota, qpu)),
+		TodayConsume:         metric(todayCost),
+		TotalConsume:         metric(quotaToUSDWithUnit(usedQuota, qpu)),
+		TodayConsumeDate:     date,
+		HistoryRecharge:      metric(quotaToUSDWithUnit(estimatedGranted, qpu)),
+		SubscriptionExpireAt: subscription.ExpireAt,
+		Group:                group,
+		Groups:               groups,
+		GroupSnapshotAudit:   auditNewAPIGroups(groupsPayload.Payload, pricingPayload.Payload, groupsErr, pricingErr, groups, cookieOptions),
 	}
 	metrics.RateNoticeObservation = observationFromGroupAudit(metrics.GroupSnapshotAudit, s.keyUsageNow())
 	if costFailure != nil {

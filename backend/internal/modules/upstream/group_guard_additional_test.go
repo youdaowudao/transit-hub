@@ -102,6 +102,8 @@ func groupGuardFixturePlatform(t *testing.T, onGroups func()) *PlatformService {
 			return 200, map[string]any{"data": map[string]any{"a": map[string]any{"ratio": 1}}}
 		case "/api/pricing":
 			return 200, map[string]any{"group_ratio": map[string]any{"a": 1}, "usable_group": map[string]any{"a": "a"}}
+		case "/api/subscription/self":
+			return http.StatusNotFound, map[string]any{"success": false}
 		default:
 			t.Errorf("unexpected group guard request path %s", r.URL.Path)
 			return 500, map[string]any{}

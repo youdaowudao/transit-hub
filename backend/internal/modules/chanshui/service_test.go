@@ -244,12 +244,15 @@ func fixture(t *testing.T) (*Service, *fakeExecutor, *fakeTargets) {
 	return s, executor, targets
 }
 func startInput() StartInput {
-	return StartInput{ReportID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TargetID: "account-a", GroupID: "group-a", Model: "model-a", SelectedSectionIDs: []string{"iq"}, ExpectedContext: ExpectedContext{"workspace-a", "account-a", "group-a", "https://fixture.invalid", "chat"}}
+	conversation := true
+	return StartInput{Conversation: &conversation, ReportID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TargetID: "account-a", GroupID: "group-a", Model: "model-a", SelectedSectionIDs: []string{"iq"}, ExpectedContext: ExpectedContext{"workspace-a", "account-a", "group-a", "https://fixture.invalid", "chat"}}
 }
 func TestStartSameIDReplayDoesNotResolveCredentialsOrRunAgain(t *testing.T) {
 	s, f, targets := fixture(t)
 	input := startInput()
 	saved := input
+	conversation := true
+	saved.Conversation = &conversation
 	f.fn = func(e Envelope) (any, error) {
 		if e.Operation == "read-report" {
 			request, ok := e.Args.(map[string]any)["request"].(StartInput)

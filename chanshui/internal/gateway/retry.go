@@ -30,6 +30,17 @@ func IsClaude(model string) bool {
 func IsDeepSeek(model string) bool {
 	return strings.HasPrefix(modelWithoutProvider(model), "deepseek")
 }
+
+// IsKimi matches Kimi / Moonshot model names (including multi-segment provider
+// prefixes such as Pro/moonshotai/Kimi-K2.5 or accounts/fireworks/models/kimi-k3).
+func IsKimi(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
+		m = m[i+1:]
+	}
+	return strings.HasPrefix(m, "kimi") || strings.HasPrefix(m, "moonshot-") || strings.HasPrefix(m, "moonshot.")
+}
+
 func Protocol(model string) string {
 	m := modelWithoutProvider(model)
 	if IsClaude(m) {
@@ -38,7 +49,7 @@ func Protocol(model string) string {
 	if strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") {
 		return "responses"
 	}
-	if strings.HasPrefix(m, "gemini-") || strings.HasPrefix(m, "deepseek-") || strings.HasPrefix(m, "grok-") || strings.HasPrefix(m, "glm-") || strings.HasPrefix(m, "kimi-") {
+	if strings.HasPrefix(m, "gemini-") || strings.HasPrefix(m, "deepseek-") || strings.HasPrefix(m, "grok-") || strings.HasPrefix(m, "glm-") || IsKimi(model) {
 		return "chat"
 	}
 	return "messages"
@@ -126,7 +137,7 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// 只回退一次，后续仍按普通参数错误处理。
 		// "none" is only sent to switch thinking off; an upstream that does not
 		// know it should get the same no-effort retry as the host default.
-		if !adapted && (autoEffort || q.Effort == "none") && q.Effort != "" && (m.Status == 400 || m.Status == 422) {
+		if !adapted && (autoEffort || q.Effort == "none" || q.Effort == "high") && q.Effort != "" && (m.Status == 400 || m.Status == 422) {
 			q.Effort = ""
 			effortFallback = true
 			adapted = true
@@ -226,6 +237,24 @@ func (c *Client) retries() int {
 	return RetryCount
 }
 
+// A forbidden status alone cannot distinguish authentication from rejection
+// of the request shape or an upstream policy.
+func ConfirmedAuthenticationFailure(status int, reason string) bool {
+	if status == 401 {
+		return true
+	}
+	if status != 403 {
+		return false
+	}
+	lower := strings.ToLower(reason)
+	for _, marker := range []string{"authentication_error", "invalid_api_key", "invalid_api_token", "invalid api key", "incorrect api key", "invalid bearer token", "invalid access token", "missing api key", "api key is invalid", "密钥无效", "密钥错误"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // FriendlyError never includes upstream raw payloads, addresses or credentials.
 func FriendlyError(status int, reason string, attempts int) string {
 	message := "上游请求未完成，请稍后重试"
@@ -241,8 +270,10 @@ func FriendlyError(status int, reason string, attempts int) string {
 		message = "上游响应流被提前中断（连接在传输中途结束），可重试"
 	case strings.Contains(lower, "不允许访问"):
 		message = "目标地址不可用于公网检测"
-	case status == 401 || status == 403:
+	case ConfirmedAuthenticationFailure(status, reason):
 		message = "上游拒绝鉴权，请检查密钥与模型权限"
+	case status == 403:
+		message = "上游拒绝此请求，具体原因以返回内容为准；请核对接口参数和上游请求日志后重试"
 	case status == 429:
 		message = "上游请求频率或额度受限"
 	case status == 402:

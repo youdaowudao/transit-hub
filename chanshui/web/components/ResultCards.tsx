@@ -69,14 +69,14 @@ export default function ResultCards({
   model,
   loading = false,
   showCache = false,
-  savedScore = false, preserveTotalScore = false, totalLabel = "", questions, sectionContent, questionExtra, onQuestionOpen, collapseVision = false, questionTail, knowledgeExtra,
+  savedScore = false, preserveTotalScore = false,hideTotal=false, totalLabel = "", questions, sectionContent, questionExtra, onQuestionOpen, collapseVision = false, questionTail, knowledgeExtra,
   injectionNote, injectionDetail, knowledgeAskLimit,
 }: {
   verdict: DetectVerdict;
   model?: string;
   loading?: boolean;
   showCache?: boolean;
-  savedScore?: boolean;
+  savedScore?: boolean;hideTotal?:boolean;
   preserveTotalScore?: boolean;
   totalLabel?: string;
   questions?: Partial<Record<string, ReactNode>>;
@@ -160,22 +160,14 @@ export default function ResultCards({
     Number.isInteger(f.used_outputs) && f.used_outputs > 0;
   const astraUnconfirmed = unconfirmed && canonModel(model || "") === "gpt6astra";
   const unknownCache = verifiedHub && v.total?.parts.some(part => part.key === 'cache' && part.applicable && !part.known);
-  const scored: DetectVerdict = v.total && typeof v.total.score === 'number' && !savedScore && !unknownCache && !preserveTotalScore
-    ? {
-        ...v,
-        total: {
-          ...v.total,
-          ...presentedTotal(v.total.score, v.total.parts, fpState),
-        },
-      }
-    : v;
+  const scored: DetectVerdict = v;
   const score = scored.total?.score;
   const totalText = totalLabel || (score === null ? tr("总分尚未确认") : "");
   return (
     <div
       className={"results " + (loading ? "results-loading" : "results-settled")}
     >
-      {scored.total && (
+      {!hideTotal && scored.total && (
         <section className="result-card total-card">
           <div className="rc-head">
             <h3>{tr("总分")}</h3>
@@ -357,9 +349,9 @@ export default function ResultCards({
                 {tr("斜率")} <b>{a.slope?.toFixed(3) ?? "—"}</b>
               </span>
               <span>
-                {tr("复用采样")} <b>{tr("{n} 次", { n: a.points.length })}</b>
+                {tr("复用采样")} <b>{tr("{n} 次", { n: (a.points ?? []).length })}</b>
               </span>
-              {a.points.length > 2 && a.max_residual != null && (
+              {(a.points ?? []).length > 2 && a.max_residual != null && (
                 <span>
                   {tr("最大残差")} <b>{a.max_residual.toFixed(1)}</b>
                 </span>

@@ -1,0 +1,189 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestProbeStrictnessStrictUpstream(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := new(strings.Builder)
+		buf := make([]byte, 1<<16)
+		for {
+			n, err := r.Body.Read(buf)
+			raw.Write(buf[:n])
+			if err != nil {
+				break
+			}
+		}
+		body := raw.String()
+		if strings.HasSuffix(r.URL.Path, "/messages/count_tokens") {
+			w.WriteHeader(200)
+			fmt.Fprint(w, `{"input_tokens":14}`)
+			return
+		}
+		if r.Header.Get("anthropic-beta") == "invalid-beta-flag-9999" {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "invalid beta header: consult https://docs.anthropic.com/docs")
+			return
+		}
+		var parsed struct {
+			MaxTokens   *int     `json:"max_tokens"`
+			Temperature *float64 `json:"temperature"`
+			Messages    []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		json.Unmarshal([]byte(body), &parsed)
+		if strings.Contains(body, "chanshui-invalid-random-sig") {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "messages.1.content.0: Invalid `signature` in `thinking` block")
+			return
+		}
+		if strings.Contains(body, "\"thinking\"") {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "thinking.type.enabled is not supported for this model")
+			return
+		}
+		if strings.Contains(body, "bm90LWEtdmFsaWQtcG5nLWltYWdl") {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "Could not process image")
+			return
+		}
+		if strings.Count(body, `"cache_control"`) > 4 {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "A maximum of 4 blocks with cache_control may be provided")
+			return
+		}
+		if parsed.Temperature != nil && *parsed.Temperature > 1 {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "temperature: Input should be less than or equal to 1")
+			return
+		}
+		if len(parsed.Messages) > 0 && parsed.Messages[len(parsed.Messages)-1].Role == "assistant" {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "This model does not support assistant message prefill.")
+			return
+		}
+		malformed := strings.Contains(body, "foo_unknown_field") || parsed.MaxTokens == nil || *parsed.MaxTokens == 0
+		for _, m := range parsed.Messages {
+			if m.Role == "system" {
+				malformed = true
+			}
+		}
+		if malformed {
+			w.WriteHeader(400)
+			fmt.Fprint(w, "invalid request")
+			return
+		}
+		w.WriteHeader(200)
+		fmt.Fprint(w, `{"id":"msg_01ChanshuiTest","type":"message","role":"assistant","content":[{"type":"text","text":"NONE"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":4}}`)
+	}))
+	defer up.Close()
+	client := Client{BaseURL: up.URL, Key: "k"}
+	checks := client.ProbeStrictness(context.Background(), "claude-opus-5", 10)
+	if len(checks) != 17 {
+		t.Fatalf("checks = %d, want 17", len(checks))
+	}
+	for _, check := range checks {
+		if !check.Pass || check.Skipped {
+			t.Fatalf("%s did not pass: %+v", check.Name, check)
+		}
+	}
+}
+
+func TestProbeStrictnessLaxUpstream(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/messages/count_tokens") {
+			w.WriteHeader(404)
+			fmt.Fprint(w, "not found")
+			return
+		}
+		w.WriteHeader(200)
+		fmt.Fprint(w, `{"id":"chatcmpl-123","diagnostics":null,"input_transformations":[],"content":[{"type":"text","text":"BANANA"}]}`)
+	}))
+	defer up.Close()
+	client := Client{BaseURL: up.URL, Key: "k"}
+	byName := map[string]StrictnessCheck{}
+	for _, check := range client.ProbeStrictness(context.Background(), "claude-opus-5", 10) {
+		byName[check.Name] = check
+	}
+	for _, wantFail := range []string{
+		"system_role", "bad_image", "cache_breakpoints_limit",
+		"temperature_range", "assistant_prefill", "random_thinking_sig",
+		"count_tokens", "response_fields", "beta_docs_link", "context_injection",
+	} {
+		check := byName[wantFail]
+		if check.Pass || check.Skipped {
+			t.Fatalf("%s should fail on lax upstream: %+v", wantFail, check)
+		}
+	}
+	if !byName["error_language"].Skipped {
+		t.Fatalf("error_language should skip when no 400 collected: %+v", byName["error_language"])
+	}
+}
+
+func TestProbeStrictnessSkipsPrefillOnOlderModelsAndFlagsChineseErrors(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/messages/count_tokens") {
+			w.WriteHeader(200)
+			fmt.Fprint(w, `{"input_tokens":8}`)
+			return
+		}
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"error":{"message":"参数无效：缺少必填字段"}}`)
+	}))
+	defer up.Close()
+	client := Client{BaseURL: up.URL, Key: "k"}
+	byName := map[string]StrictnessCheck{}
+	for _, check := range client.ProbeStrictness(context.Background(), "claude-sonnet-4-5", 10) {
+		byName[check.Name] = check
+	}
+	if !byName["assistant_prefill"].Skipped {
+		t.Fatalf("older model should skip assistant_prefill: %+v", byName["assistant_prefill"])
+	}
+	if byName["error_language"].Pass || byName["error_language"].Skipped {
+		t.Fatalf("chinese 400 error should fail error_language: %+v", byName["error_language"])
+	}
+}
+
+func TestProbeStrictnessSkipsOn503Outage(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		fmt.Fprint(w, "service unavailable")
+	}))
+	defer up.Close()
+	client := Client{BaseURL: up.URL, Key: "k"}
+	for _, check := range client.ProbeStrictness(context.Background(), "claude-opus-4-8", 10) {
+		if !check.Skipped || check.Pass {
+			t.Fatalf("%s should skip on 503 outage: %+v", check.Name, check)
+		}
+	}
+}
+
+func TestPostMessagesRawParsesCompactionAndAppliedEdits(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		fmt.Fprint(w, `{
+			"id":"msg_01ctx",
+			"stop_reason":"end_turn",
+			"content":[{"type":"compaction","content":"summary"},{"type":"text","text":"OK"}],
+			"usage":{"input_tokens":3233,"output_tokens":12,"output_tokens_details":{"thinking_tokens":8}},
+			"context_management":{"applied_edits":[{"type":"clear_tool_uses_20250919","cleared_tool_uses":1,"cleared_input_tokens":2478}]}
+		}`)
+	}))
+	defer up.Close()
+	client := Client{BaseURL: up.URL, Key: "k"}
+	res, err := client.PostMessagesRaw(context.Background(), map[string]any{"model": "claude-opus-4-8", "max_tokens": 16, "messages": []any{}}, "context-management-2025-06-27", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.HasCompaction || res.AppliedEdits != 1 || res.ClearedInputTokens != 2478 || res.ThinkingTokens != 8 {
+		t.Fatalf("unexpected raw parsed fields: %+v", res)
+	}
+}

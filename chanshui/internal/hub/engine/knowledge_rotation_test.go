@@ -16,6 +16,7 @@ import (
 
 	"modernc.org/sqlite"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
@@ -142,7 +143,7 @@ func TestV5CrossYearReportRetainsItsMethodOnRunAndRetry(t *testing.T) {
 		ids = append(ids, q.ID)
 	}
 	s, owner, id, cred := setupReport(t, ids, "chat", func(s *store.Store, owner store.Owner) { seedV5Knowledge(t, s, owner, bank) })
-	marker := `{"knowledge":{"boundary_review":{"method":"cross_year","reason":"no_anchor"}}}`
+	marker := fmt.Sprintf(`{"verdict":{"scoring_version":%q},"knowledge":{"boundary_review":{"method":"cross_year","reason":"no_anchor"}}}`, api.HubScoringVersion)
 	if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=? WHERE report_id=?`, marker, id); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +245,7 @@ func testRotatedKnowledgeSerial(t *testing.T, legacy, oversized bool) {
 	})
 	if legacy {
 		// A report created before the change has a frozen bank but no method marker.
-		if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json='{}' WHERE report_id=?`, id); err != nil {
+		if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=? WHERE report_id=?`, fmt.Sprintf(`{"verdict":{"scoring_version":%q}}`, api.HubScoringVersion), id); err != nil {
 			t.Fatal(err)
 		}
 	}

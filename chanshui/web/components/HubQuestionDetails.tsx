@@ -4,16 +4,21 @@ import { useI18n } from '../lib/i18n';
 import { HubProbeEvidence } from './ProbeEvidence';
 import { HubRequestError } from '../lib/hub-bridge';
 import type { HubCall, HubItem } from '../lib/hub-types';
-import { canRetryHubItem, itemJudgment, itemLabel, itemPoints, object } from '../lib/hub-report-view';
+import { canRetryHubItem, itemJudgment, itemLabel, itemPoints, object, isBlockedHubItem } from '../lib/hub-report-view';
 
-export default function HubQuestionDetails({ item, call, reportId, reportStatus = '', number, onRetry, retryDisabled, onJudged, previous, bodyOnly = false, verifiedScoring = false, cacheEvidenceInline = false, modelGroup = false }: { item: HubItem; call: HubCall; reportId: string; reportStatus?: string; number?: number; onRetry?: (ids: string[]) => void; retryDisabled?: boolean; onJudged?: () => Promise<void>; previous?: boolean; bodyOnly?: boolean; verifiedScoring?: boolean; cacheEvidenceInline?: boolean; modelGroup?: boolean }) {
+export default function HubQuestionDetails({ item, call, reportId, reportStatus = '', number, onRetry, retryDisabled, onJudged, previous, bodyOnly = false, verifiedScoring = false,readOnly=false, cacheEvidenceInline = false, modelGroup = false }: { item: HubItem; call: HubCall; reportId: string; reportStatus?: string; number?: number; onRetry?: (ids: string[]) => void; retryDisabled?: boolean; onJudged?: () => Promise<void>; previous?: boolean; bodyOnly?: boolean; verifiedScoring?: boolean;readOnly?:boolean; cacheEvidenceInline?: boolean; modelGroup?: boolean }) {
   const { t: tr } = useI18n();
   const [image, setImage] = useState(''), [error, setError] = useState('');
   const label = itemLabel(item, reportStatus), points = label === '完成' ? itemPoints(item) : '', result = item.result ?? {}, judgment = itemJudgment(item);
   const earned = result.earned ?? judgment.earned, max = result.max ?? judgment.max ?? item.definition.maxScore;
   const full = Boolean(points) && judgment.status === 'known' && typeof earned === 'number' && earned === max && !result.half && !judgment.half;
   const knowledge = item.definition.kind === 'knowledge';
+  const blocked = isBlockedHubItem(item);
   const verifiedCache = verifiedScoring && item.definition.kind === 'cache';
+  const cacheEvidence=object(result.evidence),cacheSamples=Array.isArray(cacheEvidence.samples)?cacheEvidence.samples:[];
+  const completeCache=cacheEvidence.source==='conversation'
+    ? cacheEvidence.complete===true && Array.isArray(cacheEvidence.expected_ids) && cacheEvidence.expected_ids.length>0 && cacheSamples.length>=cacheEvidence.expected_ids.length+1 && cacheSamples.every((s:any)=>!s.error)
+    : cacheSamples.length===6 && cacheSamples.every((s:any)=>!s.error);
   const observation = object(object(result.evidence).row);
   const extract = typeof observation.answer === 'string' ? observation.answer : '';
   const hasAnswer = typeof result.answer === 'string' && Boolean(result.answer.trim());
@@ -21,7 +26,7 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
   const manual = judgment.source === 'manual';
   const detectionActive = reportStatus === 'queued' || reportStatus === 'running';
   const identityJudge = item.definition.judge.type === 'model_identity' && hasAnswer;
-  const canJudge = Boolean(onJudged) && (identityJudge || verifiedCache) && !result.error &&
+  const canJudge = !blocked && !readOnly && Boolean(onJudged) && (identityJudge || verifiedCache && completeCache) && !result.error &&
     (item.status === 'done' || detectionActive && ['queued', 'running'].includes(item.status)) && (judgment.status === 'unknown' || manual);
   const currentVerdict = manual ? judgment.earned === 0 ? 'fail' : 'pass' : '';
   const judgeItem = async (verdict: 'pass' | 'fail') => {
@@ -46,21 +51,21 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
       setJudging(false);
     }
   };
-  const retry = onRetry && canRetryHubItem(item) && <><button type="button" className="btn-secondary" disabled={retryDisabled || judging} onClick={() => onRetry([item.itemId])}>补测此项</button><p className="muted">只重新提问此失败或未完成项，成功结果保留；可能产生请求费用，结果更新到本报告，不修改主站。</p></>;
-  const showKnowledgeAnswer = knowledge && (hasAnswer || extract || item.status === 'done' && judgment.status === 'reference');
+  const retry = onRetry && canRetryHubItem(item) && <><button type="button" className="btn-secondary" disabled={retryDisabled || judging} onClick={() => onRetry([item.itemId])}>{tr('补测此项')}</button><p className="muted">{tr('只重新提问此失败或未完成项，成功结果保留；可能产生请求费用，结果更新到本报告，不修改主站。')}</p></>;
+  const showKnowledgeAnswer = !blocked && knowledge && (hasAnswer || extract || item.status === 'done' && judgment.status === 'reference');
   const eventDate = knowledge ? String(item.definition.parameters?.date ?? '') : '';
   const body=<>
-    {previous && <p className="muted">正在补测；下面保留的是上次结果，当前结果尚未确认。</p>}
+    {previous && <p className="muted">{tr('正在补测；下面保留的是上次结果，当前结果尚未确认。')}</p>}
     {!canJudge && retry}
-    <h4>本次实际题目</h4><pre>{(result.evidence && typeof result.evidence==='object' && 'prompt' in result.evidence ? String((result.evidence as {prompt:string}).prompt) : item.prompt) || (item.imageAvailable ? '题面在图片中' : '使用本项固定检测流程')}</pre>
+    <h4>{blocked ? '本次保存的题目（未发送）' : '本次实际题目'}</h4><pre>{(result.evidence && typeof result.evidence==='object' && 'prompt' in result.evidence ? String((result.evidence as {prompt:string}).prompt) : item.prompt) || (item.imageAvailable ? '题面在图片中' : '使用本项固定检测流程')}</pre>
     {item.imageAvailable && <><button type="button" className="btn-secondary" onClick={async () => { try { const data = await call<{ dataURL: string }>('image', { reportId, itemId: item.itemId }); setImage(data.dataURL); setError(''); } catch (e) { setError(e instanceof Error ? e.message : '读取已保存图片时中断，请重试读取；不会重新检测。'); } }}>查看题目图片</button><p className="muted">只读取本次已保存图片，不重新检测。</p>{image && <img className="question-image" src={image} alt="本次检测实际使用的题目图片" />}</>}
     {showKnowledgeAnswer && <>
       <h4>模型原始回答</h4>
       {hasAnswer ? <pre>{result.answer}</pre> : <p className="muted">这份报告没有保存模型原话。</p>}
       {!hasAnswer && extract && <><h4>已保存的判定摘录</h4><pre>{extract}</pre></>}
     </>}
-    {!knowledge && typeof result.answer === 'string' && <><h4>模型回答</h4><pre>{result.answer || '尚未返回正文'}</pre></>}
-    {item.expected && <><h4>检测端参考答案</h4><p className="muted">{item.definition.judge.type === 'model_identity' ? '本题按检测端规则计分，不调用模型自评。' : knowledge ? modelGroup ? '这道事件题用于核对型号表现，不计入总分。' : '这道知识事件题用于判断日期范围，不计入总分。' : '原版推理题先按本地规则判分，零分时可能调用被测模型自评；识图和自定义题按各自规则处理。'}</p><pre>{item.expected}</pre></>}
+    {!blocked && !knowledge && typeof result.answer === 'string' && <><h4>模型回答</h4><pre>{result.answer || '尚未返回正文'}</pre></>}
+    {!blocked && item.expected && <><h4>检测端参考答案</h4><p className="muted">{item.definition.judge.type === 'model_identity' ? '本题按检测端规则计分，不调用模型自评。' : knowledge ? modelGroup ? '这道事件题用于核对型号表现，不计入总分。' : '这道知识事件题用于判断日期范围，不计入总分。' : '原版推理题先按本地规则判分，零分时可能调用被测模型自评；识图和自定义题按各自规则处理。'}</p><pre>{item.expected}</pre></>}
     {label === '待人工查看' && <p className="muted">此题只供人工查看，不参与自动得分。</p>}
     {(result.half || judgment.half) && <p className="muted">{verifiedScoring && item.definition.kind === 'iq' ? '本题实际获得的分数计入推理百分制。' : '本题半分只展示卷面，不进入推理通过分子。'}</p>}
     {judgment.reason && <p className="muted">{judgment.reason}</p>}

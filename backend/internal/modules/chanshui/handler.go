@@ -420,6 +420,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	operation := ""
 	switch {
+	case path == "stats" && r.Method == http.MethodGet:
+		operation = "audit-stats"
 	case path == "reports" && r.Method == http.MethodGet:
 		operation = "list-reports"
 		if v, ok := args["reportType"]; ok && v != "all" && v != "single" {

@@ -39,6 +39,8 @@ func TestAccountConsumptionUsesExistingSyncResponses(t *testing.T) {
 						return 200, map[string]any{"data": map[string]any{"a": 1}}
 					case "/api/pricing":
 						return 200, map[string]any{"data": []any{}}
+					case "/api/subscription/self":
+						return 404, map[string]any{"success": false}
 					default:
 						t.Errorf("unexpected amount request: %s", r.URL.Path)
 						return 500, map[string]any{}
@@ -68,7 +70,7 @@ func TestAccountConsumptionUsesExistingSyncResponses(t *testing.T) {
 				}
 				expected := map[string]int{"/api/v1/auth/me": 1, "/api/v1/usage/dashboard/stats": 1, "/api/v1/usage/stats": 1, "/api/v1/groups/available": 1, "/api/v1/groups/rates": 1}
 				if platform == PlatformNewAPI {
-					expected = map[string]int{"/api/user/self": 1, "/api/log/self/stat": 1, "/api/user/self/groups": 1, "/api/pricing": 1}
+					expected = map[string]int{"/api/user/self": 1, "/api/log/self/stat": 1, "/api/user/self/groups": 1, "/api/pricing": 1, "/api/subscription/self": 1}
 				}
 				if !reflect.DeepEqual(calls, expected) {
 					t.Fatalf("sync added requests: %v", calls)

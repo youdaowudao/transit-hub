@@ -2564,6 +2564,7 @@ export default {
         connected: '已对接',
         disconnected: '未对接',
         lastUpdated: '更新时间',
+        subscriptionExpireAt: '含订阅，{time} 到期',
         notSynced: '暂未同步'
       },
       status: {

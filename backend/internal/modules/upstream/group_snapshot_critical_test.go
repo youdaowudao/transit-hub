@@ -181,6 +181,8 @@ func TestGroupSnapshotCriticalNewAPIRawEligibility(t *testing.T) {
 					return 200, groupPayload
 				case "/api/pricing":
 					return 200, pricePayload
+				case "/api/subscription/self":
+					return 404, map[string]any{"success": false}
 				default:
 					t.Errorf("unexpected raw fixture request %s", r.URL.Path)
 					return 500, map[string]any{}

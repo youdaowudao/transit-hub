@@ -34,6 +34,7 @@ func (r *ProbeRunner) ThinkingWithSeed(ctx context.Context, g gateway.Client, q 
 func (r *ProbeRunner) Special(ctx context.Context, g gateway.Client, q Request, kind string, opts claudecheck.Options, ds deepseekcheck.Options) (any, error) {
 	switch kind {
 	case "claude_deep":
+		opts.EffortMaxTokens = q.OutputTokens
 		return claudecheck.RunWithOptions(ctx, deepAdapter{g, q.Timeout}, q.Model, opts, q.Timeout)
 	case "cache_force":
 		return cacheforce.Run(ctx, cacheForceAdapter{g}, q.Model, q.Timeout), nil

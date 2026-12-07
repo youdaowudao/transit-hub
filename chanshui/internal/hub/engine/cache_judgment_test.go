@@ -374,6 +374,73 @@ func TestReviewConversationMatchesVerifiedUsageAndApplicableQuestions(t *testing
 	}
 }
 
+func TestReviewConversationSeparatesEmptyCompletionFromTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		stop, answer string
+		want         []string
+		exclude      string
+		attempts     int
+	}{
+		{"stop", "", []string{"空正文", "HTTP 200", "结束标记：stop", "报告输出121 token", "未判分"}, "截断", 2},
+		{"length", "尚未完成的回答", []string{"截断", "输出长度上限", "未判分"}, "空正文", 1},
+	} {
+		t.Run(tc.stop, func(t *testing.T) {
+			s, owner, _, credential := setup(t, []string{"Q4"}, "chat")
+			id := strings.Repeat("b", 32)
+			_, err := s.CreateReport(t.Context(), owner, store.CreateRequest{
+				Conversation: boolOption(true), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{"Q4"},
+				Target: store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, snapshot, err := s.LoadRun(t.Context(), owner, id)
+			if err != nil || len(snapshot.Questions) != 1 {
+				t.Fatalf("expected one frozen question: %v", err)
+			}
+			var questionCalls, otherCalls int
+			tr := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+				prompt, _ := requestPrompt(t, r)
+				if prompt != snapshot.Questions[0].Prompt {
+					otherCalls++
+					return fixtureResponse(r, "你好"), nil
+				}
+				questionCalls++
+				event, marshalErr := json.Marshal(map[string]any{
+					"choices": []any{map[string]any{"delta": map[string]string{"content": tc.answer}, "finish_reason": tc.stop}},
+					"usage":   map[string]int{"prompt_tokens": 100, "completion_tokens": 121},
+				})
+				if marshalErr != nil {
+					return nil, marshalErr
+				}
+				raw := "data: " + string(event) + "\n\ndata: [DONE]\n\n"
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(raw)), Request: r}, nil
+			})
+			if err = RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: tr}); err != nil {
+				t.Fatal(err)
+			}
+			page, err := s.ListItems(t.Context(), owner, id, store.Filters{})
+			if err != nil || len(page.Items) != 1 {
+				t.Fatalf("expected one saved question: %v", err)
+			}
+			item := page.Items[0]
+			result := asMapValue(item.Result)
+			message, _ := result["error"].(string)
+			for _, part := range tc.want {
+				if !strings.Contains(message, part) {
+					t.Errorf("Q4 error %q does not contain %q", message, part)
+				}
+			}
+			if item.Status != "error" || asMap(result["judgment"])["status"] != "unknown" || strings.Contains(message, tc.exclude) {
+				t.Errorf("Q4 incorrectly graded or diagnosed: status=%s judgment=%v error=%q", item.Status, result["judgment"], message)
+			}
+			if questionCalls != tc.attempts || otherCalls != 1 || item.Attempts != tc.attempts+1 {
+				t.Errorf("requests for Q4=%d other=%d and saved=%d; want Q4=%d plus opener only", questionCalls, otherCalls, item.Attempts, tc.attempts)
+			}
+		})
+	}
+}
+
 func TestReviewConversationRecordsEachUnsentSmalltalkWhenStopped(t *testing.T) {
 	for _, tt := range []struct {
 		id    string

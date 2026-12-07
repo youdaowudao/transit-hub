@@ -2,21 +2,25 @@ package engine
 
 import (
 	"encoding/json"
+	"strings"
+	"sync"
+
 	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/claudecheck"
 	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/iq"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
-	"sync"
 )
 
 type dependencyState struct {
-	mu      sync.Mutex
-	paper   []iq.Question
-	answers map[string]api.QuestionResult
-	deep    claudecheck.Options
-	ds      deepseekcheck.Options
+	mu        sync.Mutex
+	paper     []iq.Question
+	answers   map[string]api.QuestionResult
+	deep      claudecheck.Options
+	ds        deepseekcheck.Options
+	seedFixed bool
+	fixedSeed *thinking.Seed
 }
 
 func (d *dependencyState) observe(q questions.Generated, r itemResult) {
@@ -66,11 +70,42 @@ func (d *dependencyState) seed() *thinking.Seed {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.seedFixed {
+		return d.fixedSeed
+	}
 	s, ok := api.HubThinkingSeed(d.paper, d.answers)
 	if !ok {
 		return nil
 	}
 	return &s
+}
+
+func (d *dependencyState) fixSeed(preferredPending, otherPending, shareWithDeep bool) (ready, deepReady bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if preferredPending {
+		return false, false
+	}
+	seed, present := api.HubThinkingSeed(d.paper, d.answers)
+	preferred := present && (seed.ID == "Q6" || seed.ID == "Q7") &&
+		strings.TrimSpace(seed.Metrics.ThinkingText) != "" && strings.TrimSpace(seed.Metrics.Signature) != ""
+	if otherPending && !preferred {
+		return false, false
+	}
+	d.seedFixed = true
+	if present {
+		d.fixedSeed = &seed
+	}
+	if present && shareWithDeep {
+		// These are the same fields CheckWithSeed copies into its verdict
+		// before any of the replay or protocol checks run.
+		d.deep = api.HubDeepOptions(thinking.Verdict{
+			Signature: seed.Metrics.Signature, ThinkingText: seed.Metrics.ThinkingText,
+			PriorUser: seed.Prompt, ReceivedAtMs: seed.Metrics.ReceivedAtMs,
+		})
+		return true, true
+	}
+	return true, false
 }
 func (d *dependencyState) options() (claudecheck.Options, deepseekcheck.Options) {
 	if d == nil {

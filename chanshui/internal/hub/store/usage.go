@@ -13,8 +13,11 @@ func repairUsageRequests(ctx context.Context, tx *sql.Tx, where string, args ...
 	query := `UPDATE hub_reports SET summary_json=json_set(summary_json,
  CASE WHEN json_type(snapshot_json,'$.singleAsk')='object' THEN '$.usage.requests' ELSE '$.verdict.usage.requests' END,
  MAX(COALESCE(json_extract(summary_json,CASE WHEN json_type(snapshot_json,'$.singleAsk')='object' THEN '$.usage.requests' ELSE '$.verdict.usage.requests' END),0),(SELECT coalesce(sum(attempts),0) FROM hub_items WHERE hub_items.report_id=hub_reports.report_id)))
- WHERE (` + where + `) AND (json_extract(summary_json,'$.verdict.scoring_version')=? OR (json_type(snapshot_json,'$.singleAsk')='object' AND json_extract(snapshot_json,'$.upstreamVersion')=?))`
-	args = append(args, api.HubScoringVersion, api.UpstreamVersion)
+ WHERE (` + where + `) AND (
+  (coalesce(json_type(snapshot_json,'$.singleAsk'),'null')!='object' AND json_extract(summary_json,'$.verdict.scoring_version')=?) OR
+  (json_type(snapshot_json,'$.singleAsk')='object' AND json_extract(snapshot_json,'$.upstreamVersion') IN (?,?))
+ )`
+	args = append(args, api.HubScoringVersion, api.UpstreamVersion, api.PreviousUpstreamVersion)
 	_, err := tx.ExecContext(ctx, query, args...)
 	return err
 }
@@ -26,7 +29,7 @@ func usageProjectionRepair(summary map[string]any, snapshot Snapshot, attempts i
 	}
 	parent := v
 	if snapshot.SingleAsk != nil {
-		current = snapshot.UpstreamVersion == api.UpstreamVersion
+		current = api.SupportsSingleAskVersion(snapshot.UpstreamVersion)
 		parent = summary
 	}
 	if !current {

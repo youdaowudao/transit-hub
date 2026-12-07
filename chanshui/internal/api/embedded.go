@@ -11,7 +11,14 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
 
-const UpstreamVersion = "2023b9ea39b9b10f965d32f236d8a8d461164956"
+const (
+	UpstreamVersion         = "360b505a4f4e35473288371e04592206db391d22"
+	PreviousUpstreamVersion = "2023b9ea39b9b10f965d32f236d8a8d461164956"
+)
+
+func SupportsSingleAskVersion(version string) bool {
+	return version == UpstreamVersion || version == PreviousUpstreamVersion
+}
 
 const (
 	DefaultScoringVersion     = "2026-10-02-v6-total"

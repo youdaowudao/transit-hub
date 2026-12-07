@@ -397,13 +397,13 @@ func TestStructuredOutputFallbackAndInvalidJSON(t *testing.T) {
 
 func TestEffortScalingFailAndUnsupportedSkip(t *testing.T) {
 	flat := &fakeCaller{result: Result{Status: 200, OutputTokens: 120}}
-	check := effortScaling(context.Background(), flat, "claude-opus-4-8", 10)
+	check := effortScaling(context.Background(), flat, "claude-opus-4-8", 10, 0)
 	if check.Pass || check.Skipped {
 		t.Fatalf("identical low/high output should fail effort_scaling: %+v", check)
 	}
 
 	unsupported := &fakeCaller{result: Result{Status: 400, Err: "output_config.effort is not supported for this model"}}
-	skipped := effortScaling(context.Background(), unsupported, "claude-3-5-sonnet", 10)
+	skipped := effortScaling(context.Background(), unsupported, "claude-3-5-sonnet", 10, 0)
 	if !skipped.Skipped || skipped.Pass {
 		t.Fatalf("unsupported model should skip effort_scaling: %+v", skipped)
 	}

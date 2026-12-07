@@ -21,6 +21,7 @@ type Result struct {
 	InputTokens             int
 	OutputTokens            int
 	ThinkingTokens          int
+	ThinkingLen             int
 	CacheRead               int
 	CacheCreation5m         int
 	CacheCreation1h         int
@@ -58,6 +59,7 @@ type Options struct {
 	SignatureCapturedAt time.Time
 	ThinkingText        string
 	PriorUser           string
+	EffortMaxTokens     int
 }
 
 const (
@@ -88,7 +90,7 @@ func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, t
 		func() Check { return signatureFresh(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return systemPassthrough(ctx, c, model, timeoutSeconds) },
 		func() Check { return structuredOutput(ctx, c, model, timeoutSeconds) },
-		func() Check { return effortScaling(ctx, c, model, timeoutSeconds) },
+		func() Check { return effortScaling(ctx, c, model, timeoutSeconds, opts.EffortMaxTokens) },
 		func() Check { return contextManagement(ctx, c, model, timeoutSeconds) },
 		func() Check { return pdfBilling(ctx, c, model, timeoutSeconds) },
 		func() Check { return binding(ctx, c, model, opts, timeoutSeconds) },

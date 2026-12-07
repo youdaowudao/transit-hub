@@ -154,6 +154,8 @@ func TestLateConfirmedManualStopReclaimsOriginalResourcesAndStartsNext(t *testin
 	p.name = "late-stop-owned.service"
 	p.done = make(chan struct{})
 	p.monitored = true
+	p.startKnown = true
+	p.startJob = "/job/1"
 	manager, connection := managerFixture(t)
 	p.manager = manager
 	s, f, _ := queueFixture(t)

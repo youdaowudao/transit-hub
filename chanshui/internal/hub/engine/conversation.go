@@ -86,7 +86,7 @@ func (c *conversationState) turn(ctx context.Context, g gateway.Client, model st
 		err = fmt.Errorf("%s", m.Err)
 	}
 	if err == nil && (m.StopReason == "length" || m.StopReason == "max_tokens" || text == "") {
-		err = fmt.Errorf("本段对话的%s没有返回完整正文，请查看响应记录后补测", kind)
+		err = conversationBodyError(kind, m)
 	}
 	m.Answer = text
 	if err != nil {
@@ -108,6 +108,29 @@ func (c *conversationState) turn(ctx context.Context, g gateway.Client, model st
 	}
 	return m, err
 }
+
+func conversationBodyError(kind string, m gateway.Metrics) error {
+	step := "正式题目"
+	switch kind {
+	case "opener":
+		step = "开场"
+	case "smalltalk":
+		step = "题间对话"
+	}
+	if m.StopReason == "length" || m.StopReason == "max_tokens" {
+		return fmt.Errorf("多轮对话的%s达到输出长度上限，回答被截断，本次未判分。请核对响应记录和输出预算后补测", step)
+	}
+	stop := m.StopReason
+	if stop == "" {
+		stop = "未提供"
+	}
+	usage := "未报告输出用量"
+	if m.OutputReported {
+		usage = fmt.Sprintf("报告输出%d token", m.OutputTokens)
+	}
+	return fmt.Errorf("多轮对话的%s返回空正文（HTTP %d，结束标记：%s，%s），本次未判分。请核对响应记录后补测", step, m.Status, stop, usage)
+}
+
 func conversationText(m gateway.Metrics, model string) string {
 	text := strings.TrimSpace(m.Answer)
 	if text == "" && gateway.IsClaude(model) && m.StopReason != "length" && m.StopReason != "max_tokens" {

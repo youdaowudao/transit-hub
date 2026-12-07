@@ -62,8 +62,9 @@ func serviceProps(group string, peak *uint64) map[string]dbus.Variant {
 func inspectWith(t *testing.T, group string, peak *uint64) ExitInfo {
 	t.Helper()
 	m, f := managerFixture(t)
-	f.exists = true
-	f.unit = serviceProps(group, peak)
+	f.workerName = peakUnit
+	f.worker = serviceProps(group, peak)
+	f.workerUnit = map[string]dbus.Variant{"ActiveState": dbus.MakeVariant("inactive"), "Job": dbus.MakeVariant([]any{uint32(0), dbus.ObjectPath("/")})}
 	info, err := m.inspect(t.Context(), peakUnit)
 	if err != nil {
 		t.Fatal(err)

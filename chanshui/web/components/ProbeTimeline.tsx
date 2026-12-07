@@ -12,10 +12,12 @@ export default function ProbeTimeline({
   timing,
   progress,
   executionPhase,
+  pendingLabel,
 }: {
   probes: Probe[];
   status: string;
   executionPhase?: string;
+  pendingLabel?: string;
   children?: ReactNode;
   timing?: DetectionTiming;
   progress?: { total: number | null; finished: number; statusTexts: Record<string, string>; unfinished: number; hasRequestFailure?: boolean; unconfirmedSelfReport?: boolean };
@@ -107,8 +109,11 @@ export default function ProbeTimeline({
         <div style={{ transform: "scaleX(" + ratio + ")" }} />
       </div>
       <div className="probe-grid">
-        {probes.map((p, i) => (
-          <div key={p.id} className={"probe probe-" + p.status}>
+        {probes.map((p, i) => {
+          const savedLabel = progress?.statusTexts[p.id];
+          const pending = pendingLabel && (['queued', 'running', 'cancelled'].includes(p.status) || savedLabel === '未完成' || savedLabel === '本次未执行') && !['本次未提问', '不适用', '未发送请求'].includes(savedLabel ?? '');
+          return (
+          <div key={p.id} className={"probe probe-" + (pending ? 'queued' : p.status)}>
             <span className="probe-index">
               {String(i + 1).padStart(2, "0")}
             </span>
@@ -122,7 +127,7 @@ export default function ProbeTimeline({
             </span>
             <small className="probe-state">
               <span className="probe-dot" />
-              {(progress?.statusTexts[p.id] ? tr(progress.statusTexts[p.id]) : undefined) ?? (p.status === "queued"
+              {pending ? pendingLabel : savedLabel ? tr(savedLabel) : (p.status === "queued"
                 ? tr("等待中")
                 : p.status === "running"
                   ? tr("检测中")
@@ -134,7 +139,8 @@ export default function ProbeTimeline({
             </small>
             {p.error && <ErrorFold text={p.error} compact />}
           </div>
-        ))}
+          );
+        })}
       </div>
       <span className="sr-only" role="status">
         {progress ? total === null ? "正在读取项目总数" : `${title}，已处理${finished}项，共${total}项` : tr("{title}，已完成 {done} 项，共 {total} 项", { title, done: finished, total: probes.length })}

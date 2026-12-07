@@ -59,7 +59,9 @@ export function reportError(value: unknown): string {
   if (!Object.keys(e).length) return '';
   return Array.from(new Set([e.message, e.detail].filter(v => typeof v === 'string' && v.trim()))).join('。') || '报告有异常记录，但未提供具体原因；请核查运行状态和逐项结果。';
 }
-export const reportVersion = (report: HubReport) => `${report.updatedAtMs ?? ''}:${report.status}:${JSON.stringify(report.itemCounts ?? {})}`;
+export const reportVersion = (report: HubReport) => JSON.stringify([
+  report.reportId, report.retry?.id ?? report.retryId ?? '', report.updatedAtMs, report.status, report.itemCounts ?? {},
+]);
 
 /** Only adapt saved observations to the upstream presentation shape. */
 function legacyHubReportView(report: HubReport, items: HubItem[], complete: boolean, verified: boolean) {
@@ -165,7 +167,10 @@ function legacyHubReportView(report: HubReport, items: HubItem[], complete: bool
     const status = ['not_asked', 'not_applicable'].includes(j.status ?? '') ? 'queued' : label === '未完成' ? 'cancelled' : label === '请求失败' ? 'error' : item.status;
     return { id: item.itemId, name: item.definition.title, status, ms: typeof item.result?.ms === 'number' ? item.result.ms : Math.max(0, (item.completedAtMs ?? 0) - (item.startedAtMs ?? 0)), error: item.result?.error };
   });
-  const statusTexts = Object.fromEntries(items.map(item => [item.itemId, itemLabel(item, report.status)]));
+  const statusTexts = Object.fromEntries(items.map(item => {
+    const label = itemLabel(item, report.status);
+    return [item.itemId, label === '未完成' && item.status === 'queued' ? '本次未执行' : label];
+  }));
   const counts = report.itemCounts;
   const totalCount = counts ? Object.values(counts).reduce((n, count) => n + count, 0) : complete ? items.length : null;
   const finished = counts ? (counts.done ?? 0) + (counts.error ?? 0) : items.filter(i => ['done', 'error'].includes(i.status)).length;
@@ -238,8 +243,10 @@ export function hubReportView(report: HubReport, items: HubItem[], complete: boo
    case 'vision': if('question' in e) v.vision=e as any;break;
    case 'fingerprint_numeric': if('basis' in e) {
     const pending=report.retry?.itemIds.includes(item.itemId) && ['queued','running'].includes(item.status);
+    const running=!report.processExited && (report.executionPhase ? report.executionPhase === 'running' : report.status === 'running');
+    const previous=running ? '正在补测，下面保留的是上次回答。' : '下面保留的是上次回答。';
     v.fingerprint={...e} as any;
-    const failure=item.result?.error || e.error || (pending ? '正在补测，下面保留的是上次回答。' : '');
+    const failure=item.result?.error || e.error || (pending ? previous : '');
     if (failure && v.fingerprint) v.fingerprint.error=String(failure);
    }break;
    case 'injection': v.injection=e as any;break;
@@ -287,13 +294,13 @@ export function hubReportView(report: HubReport, items: HubItem[], complete: boo
   const observed=rows.some(x=>['done','error'].includes(x.status) && !(kind === 'knowledge' && modelBank && ['not_asked','not_applicable'].includes(itemJudgment(x).status ?? '')));
   const failed=rows.some(x=>x.status==='error'||x.result?.error) || kind==='knowledge' && object(v.knowledge).status==='error';
   if (blocked || rows.every(isBlockedHubItem)) statusTexts[individual?item.itemId:kind] = '未发送请求';
+  else if (ended && pending) statusTexts[individual ? item.itemId : kind] = rows.every(row => row.status === 'queued') ? '本次未执行' : '未完成';
   else if (isUnconfirmedSelfReport(item)) statusTexts[item.itemId] = '尚未确认';
   const status=pending&&!ended?(observed||rows.some(x=>x.status==='running')?'running':'queued'):failed?'error':pending?'cancelled':'done';
   nativeProbes.push({id:individual?item.itemId:kind,name:individual?item.definition.title:(sectionNames[kind]??item.definition.title),status,ms:rows.reduce((sum,x)=>sum+(Number(x.result?.ms)||0),0),error:failed?rows.find(x=>x.result?.error)?.result?.error:undefined});
  }
- const finished=nativeProbes.filter(x=>['done','error','cancelled'].includes(x.status)).length;
  const totalLabel=report.retry && !isHubTerminal(report.status) ? '补测中' : hasUnconfirmedIQ(v) || verified && v.total?.score === null ? isHubTerminal(report.status) ? '总分尚未确认' : '尚未完成' : '';
- return {...view,verdict:v,totalLabel,messages,native:true,cacheView,probes:nativeProbes,progress:{...view.progress,total:complete?nativeProbes.length:null,finished,statusTexts,unfinished:isHubTerminal(report.status)?nativeProbes.filter(x=>x.status==='cancelled').length:0}};
+ return {...view,verdict:v,totalLabel,messages,native:true,cacheView,probes:nativeProbes,progress:{...view.progress,statusTexts}};
 
 }
 

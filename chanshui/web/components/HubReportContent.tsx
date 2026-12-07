@@ -29,17 +29,21 @@ const crossBackoff = [1000, 2000, 4000] as const;
 
 export default function HubReportContent({
   report, items, complete, readFailed, call, onRetry, retryDisabled,
-  itemsReadVersion, retryHold, readHold, onRefresh,
+  itemsReadVersion, retryHold, readHold, onRefresh, statusUnconfirmed = false, itemReadFailed = false, mayJudge,
 }: {
   report: HubReport; items: HubItem[]; complete: boolean; readFailed?: boolean; call: HubCall;
   onRetry?: (ids: string[]) => void; retryDisabled?: boolean;
-  itemsReadVersion: string; retryHold: boolean; readHold: boolean; onRefresh: (expectedReportId?: string) => Promise<void>;
+  itemsReadVersion: string; retryHold: boolean; readHold: boolean; onRefresh: (expectedReportId: string) => Promise<void>;
+  statusUnconfirmed?: boolean; itemReadFailed?: boolean; mayJudge?: (version: string) => boolean;
 }) {
   const { t: tr } = useI18n();
   // An old persisted terminal status is not confirmation that this round exited or saved.
   const confirmed = report.executionPhase ? reportFinishConfirmed(report) : isHubTerminal(report.status);
   const presentationStatus = !confirmed && isHubTerminal(report.status) ? 'running' : report.status;
-  const view = hubReportView({...report, status: presentationStatus}, items, complete, readFailed);
+  const displayPhase = statusUnconfirmed || !confirmed && (report.executionPhase === 'ended' || !report.executionPhase && report.processExited) ? 'unknown' : report.executionPhase;
+  const view = hubReportView({...report, status: presentationStatus, executionPhase: displayPhase}, items, complete, readFailed);
+  const collecting = !confirmed && !report.processExited && (displayPhase ? displayPhase === 'running' : report.status === 'running');
+  const retryRunning = collecting || displayPhase === 'queued' || displayPhase === 'preparing' || !displayPhase && report.status === 'queued';
   const verified = isVerifiedHubReport(report);
   const currentReport = isCurrentHubReport(report);
   const blocked = Boolean(view.verdict.blacklist);
@@ -51,6 +55,11 @@ export default function HubReportContent({
   const singleAsk = object(report.summary).singleAsk === true;
   const retryActive = Boolean(report.retry) && ['queued', 'running'].includes(report.status);
   const itemsReady = complete && itemsReadVersion === currentVersion;
+  const progress = !report.itemCounts && !itemsReady ? { ...view.progress, total: null, unfinished: 0 } : view.progress;
+  const pendingLabel = displayPhase === 'unknown' || ['paused', 'saving_end', 'saving_cancel', 'stopping'].includes(displayPhase ?? '')
+    ? '检测状态待确认'
+    : confirmed && !itemsReady ? itemReadFailed ? '本题最新状态尚未读齐，请继续读取回答。' : '正在读取本题最新状态' : undefined;
+  const readyToJudge = itemsReady && reportFinishConfirmed(report) && !retryActive && !retryHold && !readHold && !statusUnconfirmed;
   // The saved total can arrive before the item judgments for this report version.
   const preserveTotalScore = Boolean(view.cacheView?.part?.applicable &&
     (!itemsReady || view.groups.cache?.some(item => itemJudgment(item).source === 'manual')));
@@ -64,8 +73,15 @@ export default function HubReportContent({
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
-  const live = useRef({ version: currentVersion, crossReady });
-  live.current = { version: currentVersion, crossReady };
+  const live = useRef({ version: currentVersion, crossReady, readyToJudge });
+  live.current = { version: currentVersion, crossReady, readyToJudge };
+  const questionState = {
+    reportStatus: presentationStatus,
+    pendingLabel,
+    judgeDisabled: !readyToJudge,
+    mayJudge: () => alive.current && live.current.version === currentVersion && live.current.readyToJudge && (mayJudge?.(currentVersion) ?? true),
+  };
+  const refreshReport = () => onRefresh(report.reportId);
   const [wake, setWake] = useState(0);
   const [manualRefresh, setManualRefresh] = useState(false);
   const effective = cross.version === currentVersion ? cross : { state: 'idle' as const, attempts: 0 };
@@ -122,7 +138,7 @@ export default function HubReportContent({
     const pressed = currentVersion;
     setManualRefresh(true);
     try {
-      await onRefresh();
+      await refreshReport();
     } catch {
       // The existing report flow displays its own refresh error.
     } finally {
@@ -158,14 +174,13 @@ export default function HubReportContent({
   if(view.native && originalVerdict.iq) originalVerdict.iq={...originalVerdict.iq,per_question:originalVerdict.iq.per_question.map(q=>({...q,image:images[q.id]}))};
   if(view.native && originalVerdict.vision?.question) originalVerdict.vision={...originalVerdict.vision,question:{...originalVerdict.vision.question,image:images.vision}};
   const extras=(id:string) => {const item=items.find(x=>x.itemId===id);return <>
-    {item && report.retry?.itemIds.includes(id) && ['queued','running'].includes(item.status) && <p className="muted">{tr('正在补测，下面保留的是上次回答。')}</p>}
+    {item && report.retry?.itemIds.includes(id) && ['queued','running'].includes(item.status) && <p className="muted">{tr(retryRunning ? '正在补测，下面保留的是上次回答。' : '下面保留的是上次回答。')}</p>}
     {onRetry && item && canRetryHubItem(item) && <><button type="button" className="btn-secondary" disabled={retryDisabled} onClick={()=>onRetry([id])}>{tr('补测此项')}</button><p className="muted">{tr('只重新提问此失败项，成功回答保留；可能产生费用，结果更新到本报告，不修改主站。')}</p></>}
     {loadingImages[id] && <p className="muted">正在读取本次已保存图片，不重新检测。</p>}
     {imageErrors[id] && <p className="error-box" role="alert">{imageErrors[id]}</p>}
   </>};
-  const knowledgeDetail=(id:string)=>{const item=items.find(x=>x.itemId===id || x.itemId==='knowledge:'+id);return item ? <HubQuestionDetails bodyOnly modelGroup={view.verdict.knowledge?.boundary_review?.method === 'model_group'} item={item} call={call} reportId={report.reportId} reportStatus={presentationStatus} onRetry={onRetry} retryDisabled={retryDisabled} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId)&&['queued','running'].includes(item.status))}/> : complete ? undefined : <p className="muted">正在读取本题已保存的详细结果，请稍候；不会重新检测。</p>};
+  const knowledgeDetail=(id:string)=>{const item=items.find(x=>x.itemId===id || x.itemId==='knowledge:'+id);return item ? <HubQuestionDetails bodyOnly modelGroup={view.verdict.knowledge?.boundary_review?.method === 'model_group'} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId)&&['queued','running'].includes(item.status))}/> : complete ? undefined : <p className="muted">正在读取本题已保存的详细结果，请稍候；不会重新检测。</p>};
   const questions: Record<string, ReactNode> = {};
-  const retryRunning = ['queued','running'].includes(report.status);
   const activeKnowledgeRetry = retryRunning &&
     Boolean(view.groups.knowledge?.some(item => report.retry?.itemIds.includes(item.itemId)));
   const knowledgeReview = view.verdict.knowledge?.boundary_review;
@@ -210,8 +225,8 @@ export default function HubReportContent({
         <div className="question-list">{rows.map(item => {
           const samples = object(item.result?.evidence).samples;
           const previous = report.retry?.itemIds.includes(item.itemId) && ['queued', 'running'].includes(item.status) && Array.isArray(samples) && samples.length > 0;
-          return <HubQuestionDetails key={item.itemId} item={item} reportId={report.reportId} reportStatus={presentationStatus}
-            call={call} onRetry={onRetry} onJudged={() => onRefresh(report.reportId)} retryDisabled={retryDisabled} readOnly={readOnly} previous={previous} verifiedScoring cacheEvidenceInline={item === inlineItem} />;
+          return <HubQuestionDetails key={item.itemId} item={item} reportId={report.reportId} {...questionState}
+            call={call} onRetry={onRetry} onJudged={refreshReport} retryDisabled={retryDisabled} readOnly={readOnly} previous={previous} verifiedScoring cacheEvidenceInline={item === inlineItem} />;
         })}</div>
       </>;
       continue;
@@ -241,7 +256,7 @@ export default function HubReportContent({
         {pendingKnowledge && complete && !activeKnowledgeRetry && extra.some(item => ['queued', 'running'].includes(item.status)) &&
           <p className="muted">下面保留的是停止前保存的结果，未完成题目可按状态补测。</p>}
         {extra.map(item => <HubQuestionDetails key={item.itemId} item={item} modelGroup={modelGroup} call={call} reportId={report.reportId}
-          reportStatus={presentationStatus} onRetry={onRetry} retryDisabled={retryDisabled}
+          {...questionState} onRetry={onRetry} retryDisabled={retryDisabled}
           previous={activeKnowledgeRetry && Boolean(report.retry?.itemIds.includes(item.itemId) && ['queued', 'running'].includes(item.status))} />)}
         {waiting.length > 0 && <p className="muted">{modelGroup ? `另有 ${waiting.length} 道事件题等待处理，本轮只提问该型号的固定题组。` : `另有 ${waiting.length} 道候选事件题，检测会按回答决定是否提问，答完后显示在这里。`}</p>}
         {skipped.length > 0 && <details className="fold">
@@ -249,7 +264,7 @@ export default function HubReportContent({
           {skippedExplanation && <p className="muted">{skippedExplanation}</p>}
           <div className="question-list">
             {skipped.map(item => <HubQuestionDetails key={item.itemId} item={item} modelGroup={modelGroup} call={call}
-              reportId={report.reportId} reportStatus={presentationStatus} />)}
+              reportId={report.reportId} {...questionState} />)}
           </div>
         </details>}
       </>;
@@ -260,16 +275,16 @@ export default function HubReportContent({
       const compatible=rows.filter(item=>!hasOriginalItemDTO(item)&&!['not_asked','not_applicable'].includes(itemJudgment(item).status??''));
       const failed=rows.filter(item=>hasOriginalItemDTO(item)&&canRetryHubItem(item));
       questions[kind]=compatible.length > 0 || (onRetry && failed.length > 0) ? <div className="question-list">
-        {compatible.map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} reportStatus={presentationStatus} onRetry={onRetry} retryDisabled={retryDisabled} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId)&&['queued','running'].includes(item.status))}/>)}
+        {compatible.map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId)&&['queued','running'].includes(item.status))}/>)}
         {onRetry && failed.map(item=><div key={item.itemId}><button type="button" className="btn-secondary" disabled={retryDisabled} onClick={()=>onRetry([item.itemId])}>{tr('补测此项')}</button><p className="muted">{tr('只补测此失败项，成功结果保留；可能产生费用，结果更新到本报告，不修改主站。')}</p></div>)}
       </div> : null;
       continue;
     }
 
-    const folds = rows.map((item, index) => <HubQuestionDetails key={report.reportId + ':' + item.itemId} item={item} reportId={report.reportId} reportStatus={presentationStatus} call={call} number={kind === 'iq' ? index + 1 : undefined} onRetry={onRetry} retryDisabled={retryDisabled} onJudged={onRefresh} verifiedScoring={verified} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId) && ['queued', 'running'].includes(item.status))} />);
+    const folds = rows.map((item, index) => <HubQuestionDetails key={report.reportId + ':' + item.itemId} item={item} reportId={report.reportId} {...questionState} call={call} number={kind === 'iq' ? index + 1 : undefined} onRetry={onRetry} retryDisabled={retryDisabled} onJudged={refreshReport} verifiedScoring={verified} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId) && ['queued', 'running'].includes(item.status))} />);
     const originalQuestionItems = view.native && ['iq','vision'].includes(kind) && rows.every(item => typeof (item.result?.evidence as Record<string,unknown> | undefined)?.[kind==='vision'?'question':'id'] !== 'undefined');
     if(originalQuestionItems) continue;
-    if(view.native && kind==='iq' && view.verdict.iq) {customIQ=<>{rows.filter(item=>!('id' in ((item.result?.evidence as Record<string,unknown>)||{}))).map(item=><HubQuestionDetails key={item.itemId} item={item} reportId={report.reportId} reportStatus={presentationStatus} call={call} onRetry={onRetry} retryDisabled={retryDisabled} onJudged={onRefresh} verifiedScoring={verified} readOnly={readOnly} />)}</>;continue;}
+    if(view.native && kind==='iq' && view.verdict.iq) {customIQ=<>{rows.filter(item=>!('id' in ((item.result?.evidence as Record<string,unknown>)||{}))).map(item=><HubQuestionDetails key={item.itemId} item={item} reportId={report.reportId} {...questionState} call={call} onRetry={onRetry} retryDisabled={retryDisabled} onJudged={refreshReport} verifiedScoring={verified} readOnly={readOnly} />)}</>;continue;}
     questions[kind] = kind === 'iq'  ? <><p className="muted">点击题目查看本次题面、回答和判定；默认收起，不会重新检测或修改主站。</p>{folds}</> : <div className="question-list">{folds}</div>;
   }
   if (knowledgeComparison || sharedDate) {
@@ -284,7 +299,9 @@ export default function HubReportContent({
     if (totalVisible) {
       cacheUnconfirmed = ended
         ? '缓存尚未确认，总分暂不公布。请展开下面的缓存项查看原因：本段对话或独立六轮都已完整结束的，可以人工判为通过或不通过；请求失败或未完成的，可以补测。'
-        : '检测还在进行，缓存和总分尚未确认；检测结束后这里会显示缓存结果和可用的处理办法。';
+        : collecting
+          ? '检测还在进行，缓存和总分尚未确认；检测结束后这里会显示缓存结果和可用的处理办法。'
+          : '缓存和总分尚未确认，请查看本次检测状态。';
     }
     sectionContent.cache = <>
       <div className="metric-line"><strong className={part?.known && part.points === 1 ? 'good' : undefined}>
@@ -303,8 +320,8 @@ export default function HubReportContent({
     {!currentReport && <p className="hub-note">{tr('这是升级前的记录，保留原问题与回答；如需再次请求，请新建单问单答。')}</p>}
     <HubUsage usage={object(object(report.summary).usage)}/>
     <section className="result-card"><h3>单问单答</h3><p className="muted">{tr('这是当前账号的一次独立问答，不计推理或总分；展开查看原问题、完整回答和用量，新版记录失败可在本记录补测。')}</p>
-    {item && <details className="question" data-item-id={item.itemId}><summary><span>本次问题与回答</span><b>{item.status==='error'?'请求失败':ended?'已结束':'等待回答'}</b></summary><pre>{item.prompt}</pre>{item.result?.error && <p className="error-box" role="alert">{item.result.error}</p>}<SingleAnswer model={report.model} answer={Object.keys(raw).length?raw as Metrics:null} />{extras(item.itemId)}</details>}
-    </section><ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={report.executionPhase} timing={view.verdict.timing||timing} progress={view.progress}/></>;
+    {item && <details className="question" data-item-id={item.itemId}><summary><span>本次问题与回答</span><b>{item.status === 'error' ? '请求失败' : pendingLabel && ['queued', 'running'].includes(item.status) ? pendingLabel : ended ? item.status === 'queued' ? '本次未执行' : item.status === 'running' ? '未完成' : '已结束' : '等待回答'}</b></summary><pre>{item.prompt}</pre>{item.result?.error && <p className="error-box" role="alert">{item.result.error}</p>}<SingleAnswer model={report.model} answer={Object.keys(raw).length?raw as Metrics:null} />{extras(item.itemId)}</details>}
+    </section><ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel} timing={view.verdict.timing||timing} progress={progress}/></>;
   }
   return <>
     {view.native && items.some(item=>item.status==='done'&&!isBlockedHubItem(item)&&item.definition.judge.type!=='model_identity'&&!hasOriginalItemDTO(item)&&!['not_asked','not_applicable'].includes(itemJudgment(item).status??'')) && <p className="muted">本报告含自定义或旧格式结果，已保存回答可逐项展开；旧版未保存的原诊断不能补回，成功结果不会重新提问。</p>}
@@ -312,14 +329,14 @@ export default function HubReportContent({
     {!currentReport && <p className="hub-note">{tr('这是升级前的报告，保留原题和原分数；如需新版检测，请新建一份。')}</p>}
     {blocked && <p className="error-box">名单判零、未发检测请求。此地址命中上游项目列出的作假名单；来源与原因可在逐题明细查看。</p>}
     <HubUsage usage={object(singleAsk?object(report.summary).usage:object(object(report.summary).verdict).usage)} />
-    {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={!confirmed} progress={{done:view.progress.finished,total:view.progress.total??items.length}}/>}
+    {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={collecting} progress={{done:progress.finished,total:progress.total}}/>}
     {verified && originalVerdict.conversation && <ConversationPanel data={originalVerdict.conversation}/>}
-    {verified && <HubSpecialCards verdict={originalVerdict} model={report.model} loading={!confirmed}/>}
-    {(verified || blocked) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','token_inflation'].flatMap(kind=>(view.groups[kind]??[]).map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} reportStatus={presentationStatus} onRetry={onRetry} retryDisabled={retryDisabled} verifiedScoring readOnly={readOnly}/>))}
+    {verified && <HubSpecialCards verdict={originalVerdict} model={report.model} loading={collecting}/>}
+    {(verified || blocked) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','token_inflation'].flatMap(kind=>(view.groups[kind]??[]).map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} verifiedScoring readOnly={readOnly}/>))}
     {!blocked && <HubCrossCheckCard cross={crossView} items={items} onRetry={retryCross} onRefresh={() => void refreshCross()} refreshing={manualRefresh} />}
-    <ResultCards hideTotal={verified} verdict={view.native ? originalVerdict : view.verdict} model={report.model} loading={!ended} showCache={view.cacheView?.visible ?? Boolean(view.groups.cache)} savedScore={!currentReport || !view.native} preserveTotalScore={!currentReport || preserveTotalScore} totalLabel={view.totalLabel} questions={questions} sectionContent={sectionContent} questionExtra={view.native ? extras : undefined} onQuestionOpen={view.native ? id=>void openQuestion(id) : undefined} collapseVision={view.native} questionTail={customIQ} knowledgeExtra={knowledgeDetail} knowledgeAskLimit={knowledgeAskLimit}
+    <ResultCards hideTotal={verified} verdict={view.native ? originalVerdict : view.verdict} model={report.model} loading={collecting} showCache={view.cacheView?.visible ?? Boolean(view.groups.cache)} savedScore={!currentReport || !view.native} preserveTotalScore={!currentReport || preserveTotalScore} totalLabel={view.totalLabel === '补测中' && !retryRunning ? '总分尚未确认' : view.totalLabel} questions={questions} sectionContent={sectionContent} questionExtra={view.native ? extras : undefined} onQuestionOpen={view.native ? id=>void openQuestion(id) : undefined} collapseVision={view.native} questionTail={customIQ} knowledgeExtra={knowledgeDetail} knowledgeAskLimit={knowledgeAskLimit}
       injectionNote={injection ? ['cache_threshold','visible_injection'].includes(object(injection.result?.evidence).mode) ? '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本保持未确认，不套用旧的两个样本说明。' : INJECTION_NOTE : undefined} injectionDetail={injection ? <HubInjectionDetail item={injection} cross={crossView} model={report.model} call={call} /> : undefined} />
-    <ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={report.executionPhase} timing={view.native ? view.verdict.timing || timing : timing} progress={view.progress}>
+    <ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel} timing={view.native ? view.verdict.timing || timing : timing} progress={progress}>
       {!report.model.toLowerCase().startsWith('claude-') && questions.thinking}
     </ProbeTimeline>
   </>;

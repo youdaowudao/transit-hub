@@ -53,7 +53,7 @@ export default function ScoreHero({
   fp: FingerprintState;
   claude: boolean;
   loading: boolean;
-  progress?: { done: number; total: number };
+  progress?: { done: number; total: number | null };
 }) {
   const { t: tr, lang, locale } = useI18n();
   const blocked = Boolean(verdict.blacklist);
@@ -64,16 +64,14 @@ export default function ScoreHero({
     if (!loading) return null;
     // Keep the slot (no layout jump when the verdict lands) and show how far
     // the audit is, so progress is visible without scrolling to the timeline.
-    const pendingRatio =
-      progress && progress.total > 0
-        ? Math.min(1, Math.max(0, progress.done / progress.total))
-        : 0;
+    const totalItems = progress?.total ?? 0;
+    const pendingRatio = progress && totalItems > 0 ? Math.min(1, Math.max(0, progress.done / totalItems)) : 0;
     const pendingR = 14;
     const pendingC = 2 * Math.PI * pendingR;
     return (
       <section className="result-card score-hero is-pending" aria-busy="true">
         <h2 className="sh-kicker">{tr("检测结论")}</h2>
-        {progress && progress.total > 0 ? (
+        {progress && totalItems > 0 ? (
           <>
             <div className="sh-pending-head">
               <svg className="sh-pending-ring" viewBox="0 0 36 36" aria-hidden="true">
@@ -101,7 +99,7 @@ export default function ScoreHero({
               <p className="sh-headline">
                 {tr("正在收集证据")}
                 <span className="sh-count">
-                  {progress.done} / {progress.total}
+                  {progress.done} / {totalItems} 项已处理
                 </span>
               </p>
             </div>
@@ -110,13 +108,15 @@ export default function ScoreHero({
               role="progressbar"
               aria-label={tr("已完成探针")}
               aria-valuemin={0}
-              aria-valuemax={progress.total}
+              aria-valuemax={totalItems}
               aria-valuenow={progress.done}
             >
-              <div style={{ transform: "scaleX(" + Math.min(1, progress.done / progress.total) + ")" }} />
+              <div style={{ transform: "scaleX(" + pendingRatio + ")" }} />
             </div>
             <p className="sh-lede">{tr("检测完成后在这里给出结论")}</p>
           </>
+        ) : progress && progress.total === null ? (
+          <p className="sh-lede">正在读取项目总数</p>
         ) : (
           <ResultSkeleton label={tr("检测完成后在这里给出结论")} />
         )}

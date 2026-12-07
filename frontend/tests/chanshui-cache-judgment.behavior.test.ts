@@ -43,9 +43,9 @@ function fixture({ score = 93, known = false, fingerprintPending = false }: { sc
   return { report, item }
 }
 
-async function show(report: HubReport, item?: HubItem, call = vi.fn(), onRefresh = vi.fn(), itemsReadVersion = reportVersion(report)) {
+async function show(report: HubReport, item?: HubItem, call = vi.fn(), onRefresh = vi.fn(), itemsReadVersion = reportVersion(report), mayJudge?: (version: string) => boolean) {
   await React.act(async () => root.render(React.createElement(HubReportContent, {
-    key: report.reportId, report, items: item ? [item] : [], complete: Boolean(item), call, onRefresh, onRetry: vi.fn(), itemsReadVersion, retryHold: false, readHold: false,
+    key: report.reportId, report, items: item ? [item] : [], complete: Boolean(item), call, onRefresh, onRetry: vi.fn(), itemsReadVersion, retryHold: false, readHold: false, mayJudge,
   })))
 }
 
@@ -120,6 +120,7 @@ describe('模型检测报告的缓存人工判定和总分', () => {
   it('补测运行中遮住数字，保留后端总分理由和缓存区块原句', async () => {
     const { report, item } = fixture()
     report.status = 'running'
+    report.processExited = false
     report.retry = { id: 'retry', expectedRetryId: '', itemIds: ['cache'], attemptsBefore: 6, acceptedAtMs: 3 }
     await show(report, { ...item, status: 'running' })
     expect(totalCard().textContent).toContain('总分尚未确认')
@@ -161,7 +162,7 @@ describe('模型检测报告的缓存人工判定和总分', () => {
   it('检测运行中未确认缓存的人工按钮禁用', async () => {
     const { report, item } = fixture()
     const call = vi.fn()
-    await show({ ...report, status: 'running' }, item, call)
+    await show({ ...report, status: 'running', processExited: false }, item, call)
     expect(button(pass)?.disabled).toBe(true)
     expect(button(fail)?.disabled).toBe(true)
     expect(cacheItem().textContent).toContain('检测或补测进行中，结束后才能人工判定。')
@@ -169,9 +170,52 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     expect(call).not.toHaveBeenCalled()
   })
 
+  it('终态先于最终明细到达时不能根据旧缓存回答判分，读齐后恢复原操作', async () => {
+    const { report, item } = fixture()
+    const call = vi.fn().mockResolvedValue({})
+    const refresh = vi.fn().mockResolvedValue(undefined)
+    await show(report, item, call, refresh, reportVersion({ ...report, updatedAtMs: 1 }))
+    expect(button(pass)?.disabled ?? true).toBe(true)
+    await React.act(async () => button(pass)?.click())
+    expect(call.mock.calls.some(([op]) => op === 'judge-item')).toBe(false)
+    await show(report, item, call, refresh)
+    await React.act(async () => button(pass)!.click())
+    expect(call).toHaveBeenCalledWith('judge-item', { reportId: report.reportId, itemId: item.itemId, verdict: 'pass' })
+  })
+
+  it('按钮渲染后切换轮次，即使旧按钮仍能触发点击也不提交人工判定', async () => {
+    const { report, item } = fixture()
+    const call = vi.fn(), refresh = vi.fn(), version = reportVersion(report)
+    let selectedVersion = version
+    await show(report, item, call, refresh, version, candidate => candidate === selectedVersion)
+    const previousButton = button(pass)!
+    expect(previousButton.disabled).toBe(false)
+    selectedVersion = reportVersion({ ...report, retryId: 'next-round' })
+    await React.act(async () => previousButton.click())
+    expect(call.mock.calls.some(([op]) => op === 'judge-item')).toBe(false)
+    expect(cacheItem().textContent).toContain('没有保存人工判定')
+  })
+
+  it('原生报告按实际项目计数，未知总数和暂停不显示虚假进度', async () => {
+    const { report, item } = fixture()
+    const running: HubReport = { ...report, status: 'running', executionPhase: 'running', processExited: false, finishConfirmed: false,
+      summary: { verdict: { scoring_version: HUB_SCORING_VERSION, timing: {} } }, itemCounts: { done: 7, running: 1, queued: 57 } }
+    await show(running, item, vi.fn(), vi.fn(), '')
+    expect(container.querySelector('.score-hero [role="progressbar"]')?.getAttribute('aria-valuemax')).toBe('65')
+    expect(container.querySelector('.timeline [role="progressbar"]')?.getAttribute('aria-valuemax')).toBe('65')
+    expect(container.querySelector('.score-hero')?.textContent).toContain('7 / 65')
+    await show({ ...running, itemCounts: undefined }, item, vi.fn(), vi.fn(), '')
+    expect(container.querySelector('.score-hero')?.textContent).toContain('正在读取项目总数')
+    expect(container.querySelector('.timeline [role="progressbar"]')?.hasAttribute('aria-valuemax')).toBe(false)
+    await show({ ...running, executionPhase: 'unknown' }, { ...item, status: 'running' }, vi.fn(), vi.fn(), '')
+    expect(container.textContent).toContain('检测状态待确认')
+    expect(container.textContent).not.toContain('正在收集证据')
+    expect(container.querySelector('.probe-running')).toBeNull()
+  })
+
   it('首次检测未知项不公布总分，缓存区块只说明当前进度', async () => {
     const { report, item } = fixture()
-    await show({ ...report, status: 'running' }, { ...item, status: 'running', result: undefined })
+    await show({ ...report, status: 'running', processExited: false }, { ...item, status: 'running', result: undefined })
     expect(totalCard().textContent).not.toContain('93 / 100')
     expect(totalCard().textContent).toContain(totalReason)
     expect(cacheCard().textContent).toContain(runningReason)
@@ -180,7 +224,7 @@ describe('模型检测报告的缓存人工判定和总分', () => {
 
   it('指纹尚无结果且缓存未确认时不公布完整总分', async () => {
     const { report, item } = fixture({ score: 60, fingerprintPending: true })
-    await show({ ...report, status: 'running' }, { ...item, status: 'running', result: undefined })
+    await show({ ...report, status: 'running', processExited: false }, { ...item, status: 'running', result: undefined })
     expect(totalCard().textContent).toContain('总分尚未确认')
     expect(totalCard().textContent).not.toContain('79 / 100')
   })

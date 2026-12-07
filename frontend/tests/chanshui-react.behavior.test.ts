@@ -6,7 +6,8 @@ import HubSettings from '../../chanshui/web/components/HubSettings'
 import HubApp, { HubItemCard } from '../../chanshui/web/components/HubApp'
 import { HubProbeEvidence, HubReportSummary } from '../../chanshui/web/components/ProbeEvidence'
 import { HUB_KINDS } from '../../chanshui/web/lib/hub-policy'
-import type { HubQuestion } from '../../chanshui/web/lib/hub-types'
+import { HUB_SCORING_VERSION } from '../../chanshui/web/lib/report-view'
+import type { HubPhase, HubQuestion } from '../../chanshui/web/lib/hub-types'
 import { flushPromises, mount } from '@vue/test-utils'
 import ChanshuiHost from '../src/modules/admin/components/chanshui/ChanshuiHost.vue'
 import { chanshuiOpenEvent } from '../src/modules/admin/composables/useChanshuiLauncher'
@@ -18,6 +19,17 @@ const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/packa
 const React = require('react'), { createRoot } = require('react-dom/client')
 let root: ReturnType<typeof createRoot>, container: HTMLDivElement, cleanup: (() => void) | undefined
 const settings = { timeoutSeconds: 120, totalTimeoutSeconds: 600, concurrency: 2, maxOutputTokens: 4096, retries: 0, maxAttempts: 128, memoryLimitMiB: 256, revision: 1 }
+const judgeSummary = { verdict: { scoring_version: HUB_SCORING_VERSION } }
+const identityAnswer = (answer: string) => ({
+  itemId: 'identity', sectionId: 'iq', status: 'done', prompt: '核对模型身份', expected: '',
+  definition: { id: 'identity', title: '模型身份核对', kind: 'iq', maxScore: 0, judge: { type: 'model_identity' } },
+  result: { answer, judgment: { status: 'unknown' } },
+})
+const cacheAnswer = {
+  itemId: 'cache', sectionId: 'cache', status: 'done', prompt: '', expected: '',
+  definition: { id: 'cache', title: '缓存读写验证', kind: 'cache', maxScore: 0, judge: { type: 'manual' } },
+  result: { judgment: { status: 'unknown' }, evidence: { samples: Array.from({ length: 6 }, (_, index) => ({ index: index + 1, read: 0, write: 0, total: 200 })) } },
+}
 const run = async (work: () => unknown) => { await React.act(async () => { await work(); await new Promise(resolve => setTimeout(resolve, 0)); }) }
 const tick = async () => { await run(() => undefined); await run(() => undefined) }
 const click = async (text: string, within: ParentNode = container) => { const button = Array.from(within.querySelectorAll('button')).find(b => b.textContent?.trim() === text); if (!button) throw new Error(`Missing button ${text}`); await run(() => button.click()); await tick() }
@@ -84,6 +96,113 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
     expect(outgoing.some(m => m.op === 'start' || m.op === 'models')).toBe(false)
     await run(() => (document.querySelector('[aria-label="关闭检测页"]') as HTMLButtonElement).click()); await flushPromises()
     expect(window.confirm).not.toHaveBeenCalled(); expect(document.querySelector('iframe')).toBeNull()
+  })
+
+  it('慢明细页释放后，普通状态请求先于后续分页执行，同一时间只有一个普通 HTTP 请求', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
+    const workspaceId = 'workspace-a'
+    const catalogKey = `transithub.chanshui.catalog.v1:${workspaceId}`
+    localStorage.setItem(authTokenStorageKey, 'fixture-token')
+    localStorage.setItem(catalogKey, JSON.stringify({ workspaceId, groups: [] }))
+    const host = mount(ChanshuiHost, { attachTo: document.body, props: { workspaceId, isWorkspaceConfirmed: () => true }, global: { stubs: { Teleport: false } } })
+    cleanup = () => { host.unmount(); localStorage.removeItem(authTokenStorageKey); localStorage.removeItem(catalogKey) }
+    window.dispatchEvent(new CustomEvent(chanshuiOpenEvent, { detail: {} })); await flushPromises()
+    const frame = document.querySelector('iframe')!
+    const outbound: Array<{ kind: string; op?: string; afterStop?: boolean }> = []
+    vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(payload => {
+      window.dispatchEvent(new MessageEvent('message', { data: structuredClone(payload), source: window, origin: location.origin }))
+    })
+    vi.spyOn(window, 'postMessage').mockImplementation(payload => {
+      const message = structuredClone(payload)
+      outbound.push(message)
+      window.dispatchEvent(new MessageEvent('message', { data: message, source: frame.contentWindow, origin: location.origin }))
+    })
+    const realTimeout = globalThis.setTimeout.bind(globalThis), realClearTimeout = globalThis.clearTimeout.bind(globalThis)
+    const polls = new Map<number, () => void>()
+    let nextPollId = 0
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation((fn, delay, ...args) => {
+      if (delay === 2000 && typeof fn === 'function') {
+        const id = --nextPollId
+        polls.set(id, () => { polls.delete(id); fn(...args) })
+        return id as unknown as ReturnType<typeof setTimeout>
+      }
+      return realTimeout(fn, delay, ...args)
+    })
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementation(id => {
+      if (!polls.delete(id as unknown as number)) realClearTimeout(id)
+    })
+    const reportId = 'e'.repeat(32)
+    const createdAtMs = Date.now()
+    const running = { reportId, accountName: '隔离分页报告', model: 'first', status: 'running', executionPhase: 'running', finishConfirmed: false, createdAtMs, itemCounts: { done: 7, queued: 58 }, summary: judgeSummary }
+    const finished = { ...running, status: 'partial', executionPhase: 'ended', finishConfirmed: true, processExited: true, updatedAtMs: createdAtMs + 1, itemCounts: { done: 64, error: 1 } }
+    const items = [identityAnswer('最终身份回答'), ...Array.from({ length: 64 }, (_, index) => ({
+      itemId: `final-${index + 1}`, sectionId: 'iq', status: index === 63 ? 'error' : 'done', prompt: '隔离题面', expected: '',
+      definition: { id: `final-${index + 1}`, title: `最终第${index + 2}项`, kind: 'iq', maxScore: 0, judge: { type: 'manual' } },
+      result: index === 63 ? { error: '最终最后一项具体失败' } : { answer: `最终逐题回答 ${index + 2}` },
+    }))]
+    const reads: string[] = []
+    let inFlight = 0, highestInFlight = 0, reportReads = 0
+    let openPage: (() => void) | undefined
+    let openLastPage: (() => void) | undefined
+    const fetch = vi.fn(async (url: string) => {
+      const { pathname, searchParams } = new URL(url, location.origin)
+      if (pathname.endsWith('/runtime')) return resultResponse({ enabled: true, available: true })
+      if (pathname.endsWith('/settings')) return resultResponse(settings)
+      if (pathname.endsWith('/reports')) return resultResponse({ items: [running] })
+      if (!pathname.includes(`/reports/${reportId}`)) return resultResponse({ items: [] })
+      highestInFlight = Math.max(highestInFlight, ++inFlight)
+      try {
+        if (pathname.endsWith(`/reports/${reportId}`)) {
+          reads.push('report')
+          return resultResponse(++reportReads === 1 ? running : finished)
+        }
+        const cursor = searchParams.get('cursor') || ''
+        reads.push(`items:${cursor}`)
+        if (!openPage) {
+          await new Promise<void>(resolve => { openPage = resolve })
+          return resultResponse({ items: [identityAnswer('旧版身份回答')], nextCursor: 'old-page-two' })
+        }
+        if (cursor === 'old-page-two') throw new Error('旧游标不应执行')
+        const offset = Number(cursor || '0')
+        if (offset === 60) await new Promise<void>(resolve => { openLastPage = resolve })
+        return resultResponse({ items: items.slice(offset, offset + 5), nextCursor: offset === 60 ? '' : String(offset + 5) })
+      } finally { inFlight-- }
+    })
+    vi.stubGlobal('fetch', fetch)
+    try {
+      await run(() => root.render(React.createElement(HubApp))); await tick()
+      await run(() => container.querySelector<HTMLButtonElement>(`[data-report-id="${reportId}"]`)!.click()); await tick()
+      expect(reads).toEqual(['report', 'items:'])
+      expect(container.querySelector('.progress-count')?.textContent).toContain('65')
+      expect(polls.size).toBe(1)
+      await run(() => polls.values().next().value?.()); await tick()
+      expect(outbound.filter(message => message.op === 'report').map(message => Boolean(message.afterStop))).toEqual([false, false])
+      expect(reads).toEqual(['report', 'items:'])
+      await run(() => openPage?.())
+      for (let i = 0; i < 8 && !openLastPage; i++) await tick()
+      expect(reads.slice(0, 3)).toEqual(['report', 'items:', 'report'])
+      expect(reads.slice(3)).toEqual(['items:', ...Array.from({ length: 12 }, (_, index) => `items:${(index + 1) * 5}`)])
+      expect(highestInFlight).toBe(1)
+      expect(container.textContent).toContain('报告已生成，部分请求失败')
+      expect(container.textContent).not.toContain('正在收集证据')
+      const button = (pattern: RegExp) => Array.from(container.querySelectorAll('button')).find(node => pattern.test(node.textContent?.trim() ?? ''))!
+      const judge = () => button(/^人工判为通过$/)
+      const retry = () => button(/^补测失败项/)
+      expect(openLastPage).toBeDefined()
+      expect(judge()?.disabled).toBe(true)
+      expect(retry()?.disabled).toBe(true)
+      await run(() => { judge()?.click(); retry()?.click() })
+      expect(container.textContent).not.toContain('本次回答已读完')
+      expect(container.textContent).not.toContain('最终最后一项具体失败')
+      await run(() => openLastPage?.()); await tick()
+      expect(container.textContent).toContain('已读取65项回答；本次回答已读完')
+      expect(container.textContent).toContain('最终身份回答')
+      expect(container.textContent).toContain('最终最后一项具体失败')
+      expect(container.textContent).not.toContain('旧版身份回答')
+      expect(judge()?.disabled).toBe(false)
+      expect(retry()?.disabled).toBe(false)
+      expect(outbound.some(message => ['start', 'retry', 'judge-item'].includes(message.op ?? ''))).toBe(false)
+    } finally { openPage?.(); openLastPage?.() }
   })
 })
 
@@ -269,11 +388,11 @@ describe('不适用和未抽到的题目', () => {
       expect(container.textContent).not.toContain('本项正在检测')
     }
   })
-  it.each(['cancelled', 'partial', 'interrupted', 'done'])('报告%s后旧的queued/running项只显示未完成，保留已完成和跳过结果', async reportStatus => {
+  it.each(['cancelled', 'partial', 'interrupted', 'done'])('报告%s后区分未执行和未完成，保留已完成和跳过结果', async reportStatus => {
     const make = (status: string, judgment?: Record<string, unknown>) => ({ itemId: status, definition: { title: '检测项', kind: 'tools', maxScore: 0, judge: { type: 'manual' } }, prompt: '', expected: '', status, result: judgment ? { judgment } : undefined })
     for (const status of ['queued', 'running']) {
       await run(() => root.render(React.createElement(HubItemCard, { item: make(status), reportId: 'a'.repeat(32), reportStatus, call: async () => ({}) })))
-      expect(container.querySelector('details.question > summary')?.textContent).toContain('未完成')
+      expect(container.querySelector('details.question > summary')?.textContent).toContain(status === 'queued' ? '本次未执行' : '未完成')
       expect(container.textContent).not.toContain('准备中')
       expect(container.textContent).not.toContain('正在检测')
       expect(container.textContent).toContain(status === 'queued' ? '此项未执行' : '此项未完成')
@@ -291,6 +410,15 @@ describe('不适用和未抽到的题目', () => {
       expect(container.querySelector('details.question > summary')?.textContent).not.toContain('未完成')
     }
   })
+  it('已结束报告的补测题保留上次回答，并且不再显示正在补测', async () => {
+    const old = { ...identityAnswer('上一轮已经保存的答案'), status: 'queued' }
+    await run(() => root.render(React.createElement(HubItemCard, { item: old, reportId: 'a'.repeat(32), reportStatus: 'running', previous: true, call: async () => ({}) })))
+    expect(container.textContent).toContain('正在补测')
+    await run(() => root.render(React.createElement(HubItemCard, { item: old, reportId: 'a'.repeat(32), reportStatus: 'interrupted', previous: true, call: async () => ({}) })))
+    expect(container.textContent).toContain('上一轮已经保存的答案')
+    expect(container.textContent).toContain('下面保留的是上次回答')
+    expect(container.textContent).not.toContain('正在补测')
+  })
   it('不把不适用/未提问显示成完成检测，也不制造缺证据错误或人工总分', async () => {
     const item = { itemId: 'thinking', definition: { title: '思维摘要', kind: 'thinking', maxScore: 0, judge: { type: 'manual' } }, prompt: '', expected: '', status: 'done', result: { judgment: { status: 'not_applicable', reason: '此项仅适用Claude，本次没有发送请求' } } }
     await run(() => root.render(React.createElement(HubItemCard, { item, reportId: 'a'.repeat(32), call: async () => ({}) })))
@@ -307,7 +435,7 @@ describe('不适用和未抽到的题目', () => {
 })
 
 describe('手动运行状态核查', () => {
-  const setup = async (initialAvailable = true, initialBusy = false) => {
+  const setup = async (initialAvailable = true, initialBusy = false, judgmentKind?: 'cache' | 'identity' | 'custom') => {
     const pendingPolls: Array<{ id: number; run: () => void }> = []
     const realSetTimeout = globalThis.setTimeout.bind(globalThis)
     const realClearTimeout = globalThis.clearTimeout.bind(globalThis)
@@ -327,17 +455,23 @@ describe('手动运行状态核查', () => {
     })
     let now = Date.now()
     vi.spyOn(Date, 'now').mockImplementation(() => now)
-    const state = { phase: 'running', available: initialAvailable, busy: initialBusy, holdNextReport: false, holdNextItems: false }
+    const state = { phase: judgmentKind ? 'recovered' : 'running', available: initialAvailable, busy: initialBusy, holdNextReport: false, holdNextItems: false, holdCancel: false, holdRuntime: false, retryId: '' }
+    let executionPhase: HubPhase | undefined
     const heldReports: Array<() => void> = []
     const heldItems: Array<(error?: string) => void> = []
+    const heldControls: (() => void)[] = []
     const calls: { op: string; params: Record<string, any> }[] = []
+    const aborted: string[] = []
+    const heldItemIds: string[] = []
     const base = { reportId: 'c'.repeat(32), targetId: 'a', accountName: '核查账号', groupName: 'GPT', model: 'gpt-6.1-sol', status: 'running', processExited: false, createdAtMs: now }
+    if (judgmentKind) vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
     const respond = (data: unknown) => window.dispatchEvent(new MessageEvent('message', { data, source: window, origin: location.origin }))
     const catalog = { workspaceId: 'w', groups: [{ id: 'gpt', name: 'GPT', accounts: [{ targetId: 'a', accountId: '1', accountName: '核查账号', models: 'gpt-6.1-sol', protocol: 'chat' }] }] }
     // Replies stay in one React interaction batch, as cached/fast IPC replies
     // can in the browser. A manual check must not rely on pollId changing.
     vi.spyOn(window, 'postMessage').mockImplementation(m => {
       if (m?.kind === 'chanshui.READY') { respond({ kind: 'chanshui.BOOT', v: 1, generation: 1, workspaceId: 'w', visible: true, target: { targetId: 'a', groupId: 'gpt' }, catalog }); return }
+      if (m?.kind === 'chanshui.abort') aborted.push(m.id)
       if (m?.kind !== 'chanshui.request') return
       const p = m.params ?? {}; calls.push({ op: m.op, params: p }); let value: unknown = {}
       if (m.op === 'runtime') value = { enabled: true, available: state.available, busy: state.busy, reason: state.available ? '' : '运行状态暂时无法确认，请手动核查', active: state.busy || state.phase === 'recovered' ? null : base }
@@ -346,14 +480,16 @@ describe('手动运行状态核查', () => {
       if (m.op === 'context') { const context = { workspaceId: 'w', targetId: p.targetId, groupId: p.groupId, baseURL: 'https://safe.invalid', protocol: 'chat' }; value = { ...context, canRun: true, expectedContext: context } }
       if (m.op === 'models') value = { models: ['gpt-6.1-sol'] }
       if (m.op === 'items') value = { items: [{ itemId: p.cursor ? 'page-two' : 'page-one', sectionId: 'iq', definition: { title: p.cursor ? '第二页题' : '第一页题', kind: 'iq', maxScore: 0, judge: { type: 'manual' } }, prompt: p.cursor ? '第二页实际题干' : '第一页实际题干', expected: '', status: 'done', result: { answer: (p.reportId !== base.reportId ? '旧报告' : '当前任务') + (p.cursor ? '第二页回答' : '第一页回答'), judgment: 'unreviewed' } }], nextCursor: p.cursor ? '' : 'page-two' }
+      if (m.op === 'items' && judgmentKind && p.reportId === base.reportId) value = { items: [judgmentKind === 'cache' ? cacheAnswer : identityAnswer(state.retryId ? '这一轮的身份回答' : '原轮身份回答')] }
       if (m.op === 'report') {
         if (state.phase === 'failed') { respond({ kind: 'chanshui.response', v: 1, generation: m.generation, id: m.id, ok: false, error: { message: '夹具模拟状态读取中断，请重试读取' } }); return }
         const oldReport = p.reportId !== base.reportId
-        value = { ...base, reportId: p.reportId, accountName: oldReport ? '已结束旧报告' : base.accountName, status: oldReport || state.phase !== 'running' ? 'done' : 'running', processExited: oldReport || state.phase === 'recovered' }
+        value = { ...base, reportId: p.reportId, accountName: oldReport ? '已结束旧报告' : base.accountName, status: oldReport || state.phase !== 'running' ? 'done' : 'running', processExited: oldReport || state.phase === 'recovered', executionPhase: oldReport ? undefined : executionPhase, ...(!oldReport && judgmentKind && { retryId: state.retryId, summary: judgmentKind === 'custom' ? { verdict: { ...judgeSummary.verdict, iq: { per_question: [] } } } : judgeSummary }) }
       }
       const reply = { kind: 'chanshui.response', v: 1, generation: m.generation, id: m.id, ok: true, value }
       if (m.op === 'report' && state.holdNextReport) { state.holdNextReport = false; heldReports.push(() => respond(reply)); return }
-      if (m.op === 'items' && state.holdNextItems) { state.holdNextItems = false; heldItems.push(error => respond(error ? { ...reply, ok: false, error: { message: error } } : reply)); return }
+      if (m.op === 'items' && state.holdNextItems) { state.holdNextItems = false; heldItemIds.push(m.id); heldItems.push(error => respond(error ? { ...reply, ok: false, error: { message: error } } : reply)); return }
+      if (m.op === 'judge-item' || m.op === 'cancel' && state.holdCancel || m.op === 'runtime' && state.holdRuntime) { heldControls.push(() => respond(reply)); return }
       respond(reply)
     })
     await run(() => root.render(React.createElement(HubApp))); await tick()
@@ -363,8 +499,50 @@ describe('手动运行状态核查', () => {
       if (!next) throw new Error('Expected one pending report poll')
       await run(next.run); await tick()
     }
-    return { state, calls, pendingPolls, poll, respond, heldReports, heldItems }
+    return { reportId: base.reportId, state, calls, pendingPolls, poll, respond, heldReports, heldItems, heldItemIds, heldControls, aborted, setExecutionPhase: (phase: HubPhase) => { executionPhase = phase } }
   }
+
+  it.each(['cache', 'identity', 'custom'] as const)('原%s人工判定迟到成功不切回旧报告或重读已经切换的轮次', async kind => {
+    const { reportId, state, calls, heldControls } = await setup(true, false, kind)
+    const open = async (id: string) => {
+      await click('查找更早记录')
+      await fill('按报告编号查找', id)
+      await click('打开此报告')
+    }
+    await open(reportId)
+    const judge = Array.from(container.querySelectorAll('button')).find(button => button.textContent === '人工判为通过')
+    expect(judge?.disabled).toBe(false)
+    await click('人工判为通过')
+    expect(calls.filter(call => call.op === 'judge-item')).toHaveLength(1)
+    expect(heldControls).toHaveLength(1)
+    const selected = kind === 'identity' ? 'd'.repeat(32) : reportId
+    if (selected !== reportId) await open(selected)
+    else { state.retryId = 'next-round'; await click('核查运行状态') }
+    const before = calls.length
+    await run(heldControls[0]); await tick()
+    expect(calls.slice(before).filter(call => call.op === 'report' || call.op === 'items')).toEqual([])
+    expect(container.textContent).toContain(selected !== reportId ? '已结束旧报告' : '本站检测报告')
+    if (kind === 'custom') expect(container.textContent).toContain('这一轮的身份回答')
+  })
+
+  it.each(['停止', '运行核查'])('%s尚无结果时，不能通过当前或刚渲染过的继续读取入口发新页', async action => {
+    const { state, calls, heldItems, heldControls } = await setup()
+    state.holdNextItems = true
+    await click('查看该任务')
+    await run(() => heldItems[0]('隔离晚页读取中断')); await tick()
+    const buttons = Array.from(container.querySelectorAll('button'))
+    const resume = buttons.find(button => button.textContent?.trim() === '继续读取回答')!
+    const control = buttons.find(button => button.textContent?.trim() === (action === '停止' ? '停止检测' : '核查运行状态'))!
+    expect(resume.disabled).toBe(false)
+    if (action === '停止') state.holdCancel = true
+    else state.holdRuntime = true
+    const before = calls.length
+    await run(() => { control.click(); resume.click() }); await tick()
+    expect(heldControls).toHaveLength(1)
+    expect(calls.slice(before).filter(call => call.op === 'items')).toEqual([])
+    expect(resume.disabled).toBe(true)
+    await run(heldControls[0]); await tick()
+  })
 
   it.each(['exit-timeout', 'read-errors'])('自动核查因%s停止后，手动核查立即清掉旧阻塞和矛盾提示', async reason => {
     const { state, calls, pendingPolls, poll } = await setup()
@@ -465,6 +643,23 @@ describe('手动运行状态核查', () => {
     await run(() => heldItems[0]()); await tick()
     expect(container.textContent).toContain('旧报告第二页回答')
     expect(container.textContent).not.toContain('当前任务第一页回答')
+  })
+
+  it.each(['saving_end', 'saving_cancel', 'stopping', 'paused', 'unknown'] as const)('状态进入 %s 后取消本报告明细，不接收迟到页或继续翻页', async phase => {
+    const { state, poll, setExecutionPhase, heldItems, heldItemIds, aborted, calls } = await setup()
+    state.holdNextItems = true
+    await click('查看该任务')
+    expect(heldItems).toHaveLength(1)
+    setExecutionPhase(phase)
+    await poll(2000)
+    expect(aborted).toContain(heldItemIds[0])
+    await run(() => heldItems[0]()); await tick()
+    expect(calls.filter(call => call.op === 'report')).toHaveLength(2)
+    expect(calls.filter(call => call.op === 'items')).toHaveLength(1)
+    expect(calls.some(call => ['cancel', 'start', 'retry'].includes(call.op))).toBe(false)
+    expect(container.textContent).not.toContain('当前任务第一页回答')
+    expect(container.textContent).not.toContain('正在读取本次报告的题目与回答')
+    expect(container.textContent).not.toContain('正在收集证据')
   })
 
   it('换报告后旧任务迟到错误和finally不能污染新报告或提前结束加载', async () => {

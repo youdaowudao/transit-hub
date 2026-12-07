@@ -403,7 +403,7 @@ describe('原版报告恢复的业务回归', () => {
   it.each(['queued', 'running'])('终态旧题仍为%s时，不能把旧的已保存分数显示成已确认', async status => {
     const item = restorationItems(1)[0]; item.status = status; item.result = { judgment: { status: 'known', earned: 6, max: 6 } }
     await act(() => root.render(React.createElement(HubItemCard, { item, call: vi.fn(), reportId: 'a'.repeat(32), reportStatus: 'interrupted' })))
-    expect(container.querySelector('summary')?.textContent).toContain('未完成')
+    expect(container.querySelector('summary')?.textContent).toContain(status === 'queued' ? '本次未执行' : '未完成')
     expect(container.querySelector('summary')?.textContent).not.toContain('6 / 6')
     expect(container.querySelector('summary b')?.className).toBe('warn')
   })

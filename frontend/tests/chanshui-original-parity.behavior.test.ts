@@ -221,7 +221,25 @@ it('原生数字证据不能盖掉题目单独保存的错误和补测中状态'
   item.status='running'
   item.result!.error=undefined
   report.retry={id:'fixture',itemIds:[item.itemId]} as any
+  report.status='running'
+  report.executionPhase='running'
+  report.processExited=false
   expect(hubReportView(report,[item],false).verdict.fingerprint?.error).toContain('正在补测')
+})
+
+it.each(['ended', 'unknown', 'paused', 'saving_end', 'saving_cancel', 'stopping'] as const)('数字指纹在 %s 阶段保留上次采样，且不显示正在补测', executionPhase => {
+  const fingerprint = { basis:'numeric', family:'gpt', family_prob:1, top_model:'gpt-6-astra', used_outputs:3, top_prob:1 }
+  const item = { itemId: 'fingerprint:numeric', definition: { kind: 'fingerprint_numeric' }, status: 'running', result: { evidence: fingerprint } } as HubItem
+  const report = restorationReport({
+    status: executionPhase === 'ended' ? 'partial' : 'running', executionPhase, finishConfirmed: executionPhase === 'ended',
+    retry: { id: 'fixture', itemIds: [item.itemId], expectedRetryId: '', attemptsBefore: 0, acceptedAtMs: 1 }, summary: { verdict: { fingerprint } },
+  })
+  const previous = hubReportView(report, [item], false).verdict.fingerprint
+  expect(previous?.used_outputs).toBe(3)
+  expect(previous?.error).toBe('下面保留的是上次回答。')
+  expect(previous?.error).not.toContain('正在补测')
+  item.result!.error = '已经保存的具体指纹错误'
+  expect(hubReportView(report, [item], false).verdict.fingerprint?.error).toBe('已经保存的具体指纹错误')
 })
 
 it('知识汇总等待重算时只展示最新逐题证据，隐藏旧日期标签', async () => {
@@ -239,6 +257,7 @@ it('知识汇总等待重算时只展示最新逐题证据，隐藏旧日期标�
     expect(node.textContent).not.toContain('旧标签不应显示')
     expect(node.textContent).not.toContain('正在补测知识题')
     report.status='running'
+    report.processExited=false
     item.status='queued'
     report.retry={id:'fixture',itemIds:[item.itemId]} as any
     await React.act(async()=>root.render(React.createElement(I18nProvider,{fixedLang:'zh'},React.createElement(HubReportContent,{report,items:[item],complete:true,call:vi.fn()}))))
@@ -249,6 +268,7 @@ it('知识汇总等待重算时只展示最新逐题证据，隐藏旧日期标�
     expect(node.textContent).not.toContain('正在补测知识题')
     expect(node.textContent).not.toContain('正在补测；下面')
     report.status='interrupted'
+    report.processExited=true
     report.retry={id:'fixture',itemIds:[item.itemId]} as any
     await React.act(async()=>root.render(React.createElement(I18nProvider,{fixedLang:'zh'},React.createElement(HubReportContent,{report,items:[item],complete:true,call:vi.fn()}))))
     expect(node.textContent).not.toContain('正在补测')

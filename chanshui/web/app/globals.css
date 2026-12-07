@@ -42,7 +42,8 @@
   --press: 0.97;
 }
 
-/* ---- 1. Warm Orange + Light ---- */
+/* ---- 1. Warm Orange + Light (Default) ---- */
+:root,
 html[data-accent="orange"][data-mode="light"] {
   color-scheme: light;
   --bg: #f8f7f4;
@@ -371,8 +372,7 @@ html[data-accent="mint"][data-mode="dark"] {
   --hero-shadow: var(--shadow-card);
 }
 
-/* ---- 5. Classic Monochrome + Light (Default) ---- */
-:root,
+/* ---- 5. Classic Monochrome + Light ---- */
 html[data-accent="mono"][data-mode="light"] {
   color-scheme: light;
   --bg: #f4f4f5;
@@ -1370,6 +1370,7 @@ code {
   color: var(--muted);
   margin-bottom: 8px;
 }
+.hub-topbar .theme-description { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
 .theme-label:not(:first-child) {
   margin-top: 15px;
 }
@@ -6111,7 +6112,14 @@ html[data-mode="dark"] .api-detail pre {
   .hub-extra-nav .nav-home { position: static; width: auto; height: auto; min-height: 46px; padding: 12px 13px; gap: 12px; font-size: 14px; justify-content: flex-start; }
 }
 .hub-main { padding: 0 24px 32px; min-width: 0; }
-.hub-main .page-shell { max-width: none; width: 100%; }
+.hub-topbar { justify-content: flex-end; height: auto; min-height: 58px; padding: 8px 0; }
+.hub-topbar .topbar-tools { flex: 0 1 100%; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 1100px) {
+  .hub-topbar .topbar-tools { position: relative; }
+  .hub-topbar .theme-menu, .hub-topbar .lang-menu { position: static; }
+  .hub-topbar .theme-popover { max-width: 100%; }
+}
+.hub-main .page-shell { max-width: none; width: 100%; padding-top: 16px; }
 /* The embedded report has the host's full content area. Keep the upstream
    sections, increase legibility and let their columns use that actual width. */
 .hub-main .rc-head h3 { font-size: 18px; }
@@ -6188,7 +6196,7 @@ html[data-mode="dark"] .api-detail pre {
   .hub-sidebar .hub-history-list { max-height: 150px; }
   .hub-sidebar-nav { display: flex; flex-wrap: wrap; }
   .hub-sidebar-caption { display: none; }
-  .hub-main { margin-left: 0; padding: 0 12px 24px; }
+  .hub-main { padding: 0 12px 24px; }
   .hub-card { padding: 16px; }
   .hub-question-row { align-items: flex-start; flex-direction: column; gap: 9px; }
   .hub-array-row { flex-wrap: wrap; }
@@ -6218,7 +6226,7 @@ html[data-mode="dark"] .api-detail pre {
 .hub-batch-table { width: 100%; }
 .hub-batch-table td { min-width: 110px; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
 .hub-batch-table td:first-child, .hub-batch-table td:last-child { min-width: 160px; }
-.hub-settings-overlay { position: fixed; z-index: 30; inset: 0; background: rgba(0,0,0,.35); display: flex; justify-content: center; align-items: center; padding: 16px; }
+.hub-settings-overlay { position: fixed; z-index: var(--z-dialog); inset: 0; background: rgba(0,0,0,.35); display: flex; justify-content: center; align-items: center; padding: 16px; }
 .hub-settings-dialog { width: min(1040px, 100%); max-height: 94dvh; overflow: auto; border-radius: 14px; padding: 0 20px 20px; background: var(--bg); box-shadow: 0 16px 64px rgba(0,0,0,.2); }
 .hub-settings-dialog-head { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; background: var(--bg); z-index: 1; }
 .hub-settings-dialog .hub-card { margin: 12px 0; }

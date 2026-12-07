@@ -8,14 +8,14 @@ type Mode = "light" | "dark";
 type Theme = { accent: Accent; mode: Mode };
 
 function parseAccent(raw?: string): Accent {
-  if (raw === "orange" || raw === "mint") return raw;
-  return "mono";
+  if (raw === "mono" || raw === "mint") return raw;
+  return "orange";
 }
 
-export default function ThemeMenu() {
+export default function ThemeMenu({ describeLocalPreference = false }: { describeLocalPreference?: boolean }) {
   const { t: tr } = useI18n();
   const [theme, setTheme] = useState<Theme>({
-      accent: "mono",
+      accent: "orange",
       mode: "light",
     }),
     [open, setOpen] = useState(false);
@@ -69,6 +69,7 @@ export default function ThemeMenu() {
       </button>
       {open && (
         <div id="theme-options" className="theme-popover">
+          {describeLocalPreference && <p className="theme-description">{tr("只改变本浏览器的显示外观，不修改主站或检测结果。")}</p>}
           <span className="theme-label">{tr("配色")}</span>
           <div className="theme-choices theme-choices-3">
             <button

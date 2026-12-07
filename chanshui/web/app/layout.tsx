@@ -49,13 +49,25 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="zh-CN" suppressHydrationWarning>
+    <html lang="zh-CN" data-accent="orange" data-mode="light" suppressHydrationWarning>
       <head>
         <meta httpEquiv="Content-Type" content="text/html; charset=utf-8" />
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try{const d=document.documentElement,t=JSON.parse(localStorage.getItem('chanshui-theme')||'{}');d.dataset.accent=['orange','mint','mono'].includes(t.accent)?t.accent:'mono';d.dataset.mode=t.mode==='dark'?'dark':'light';const l=localStorage.getItem('chanshui-lang');d.dataset.lang=['zh','zh-Hant','en','ja','ko','ru'].includes(l)?l:'zh';d.lang=d.dataset.lang==='zh'?'zh-CN':d.dataset.lang}catch{}",
+              `(() => {
+                const root = document.documentElement;
+                try {
+                  const theme = JSON.parse(localStorage.getItem('chanshui-theme') || '{}');
+                  root.dataset.accent = ['orange', 'mint', 'mono'].includes(theme?.accent) ? theme.accent : 'orange';
+                  root.dataset.mode = theme?.mode === 'dark' ? 'dark' : 'light';
+                } catch {}
+                try {
+                  const language = localStorage.getItem('chanshui-lang');
+                  root.dataset.lang = ['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'].includes(language) ? language : 'zh';
+                  root.lang = root.dataset.lang === 'zh' ? 'zh-CN' : root.dataset.lang;
+                } catch {}
+              })();`,
           }}
         />
         <script

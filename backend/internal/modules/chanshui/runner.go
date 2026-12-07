@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 type RunnerConfig struct {
@@ -165,6 +167,17 @@ func (r *Runner) prepareDataDir() error {
 	return nil
 }
 func (r *Runner) Available(ctx context.Context) error {
+	if err := r.checkPaths(); err != nil {
+		return err
+	}
+	m, err := connectManager(ctx, r.cfg)
+	if err != nil {
+		return err
+	}
+	return errors.Join(m.checkSlice(ctx), m.conn.Close())
+}
+
+func (r *Runner) checkPaths() error {
 	for label, path := range map[string]string{"可执行文件": r.cfg.BinaryPath, "数据目录": r.cfg.DataDir} {
 		if !filepath.IsAbs(path) || !within(r.cfg.ProjectDir, path) {
 			return fmt.Errorf("检测%s必须位于当前项目目录内，请修正部署路径", label)
@@ -184,13 +197,7 @@ func (r *Runner) Available(ctx context.Context) error {
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || info.Mode().Perm()&0002 != 0 {
 		return fmt.Errorf("检测程序不是可执行的普通文件，或允许其他用户修改；请修正权限")
 	}
-	m, err := connectManager(ctx, r.cfg)
-	if err != nil {
-		return err
-	}
-	releaseCtx, cancel := context.WithDeadline(context.Background(), deadlineCap(ctx, 3*time.Second))
-	defer cancel()
-	return m.releaseContext(releaseCtx, "")
+	return nil
 }
 func within(root, path string) bool {
 	rel, e := filepath.Rel(root, path)
@@ -212,6 +219,8 @@ type process struct {
 	cleanupDeadline       time.Time
 	cleanupMaximum        time.Time
 	lateCleanup           func(time.Time) error
+	startKnown            bool
+	startJob              dbus.ObjectPath
 }
 
 func (p *process) info() ExitInfo { p.mu.Lock(); defer p.mu.Unlock(); return p.exit }
@@ -249,6 +258,9 @@ func (p *process) stop(ctx context.Context) error {
 	}
 	if p.info().Exited {
 		return p.finishLateStopCleanup(control)
+	}
+	if !p.waitForStart(control) {
+		return fmt.Errorf("仍未确认systemd是否受理本次检测，未能发出停止；请核查本次程序的运行状态：%w", control.Err())
 	}
 	normal, stop := context.WithDeadline(control, deadlineCap(control, time.Second))
 	defer stop()
@@ -289,21 +301,69 @@ func (p *process) finishLateStopCleanup(ctx context.Context) error {
 }
 func (p *process) awaitExit(ctx context.Context) bool {
 	for ctx.Err() == nil {
-		info, err := p.manager.inspect(ctx, p.name)
-		if err == nil && info.Exited {
-			p.setExit(info, nil)
-			return true
+		if p.checkStart(ctx) {
+			info, err := p.inspect(ctx)
+			if err == nil && info.Exited {
+				p.setExit(info, nil)
+				return true
+			}
 		}
-		if namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
-			p.setExit(ExitInfo{Exited: true}, nil)
-			return true
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(30 * time.Millisecond):
+		if !waitUnitChange(ctx) {
+			break
 		}
 	}
 	return p.info().Exited
+}
+
+func (p *process) checkStart(ctx context.Context) bool {
+	p.mu.Lock()
+	known := p.startKnown
+	p.mu.Unlock()
+	if known {
+		return true
+	}
+	job, known := p.manager.observedStart(ctx, p.name)
+	if known {
+		p.mu.Lock()
+		if !p.startKnown {
+			p.startKnown, p.startJob = true, job
+		}
+		p.mu.Unlock()
+	}
+	return known
+}
+
+func (p *process) waitForStart(ctx context.Context) bool {
+	for ctx.Err() == nil {
+		if p.checkStart(ctx) {
+			return true
+		}
+		if !waitUnitChange(ctx) {
+			break
+		}
+	}
+	return false
+}
+
+func (p *process) inspect(ctx context.Context) (ExitInfo, error) {
+	info, err := p.manager.inspect(ctx, p.name)
+	p.mu.Lock()
+	known, job := p.startKnown, p.startJob
+	p.mu.Unlock()
+	if known && namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
+		// An observed worker can only be collected after its jobs and
+		// processes are gone. A start with no positive evidence stays unknown.
+		info.Exited, err = p.manager.jobGone(ctx, job)
+		return info, err
+	}
+	if err != nil || !info.Exited {
+		return info, err
+	}
+	info.Exited = false
+	if known {
+		info.Exited, err = p.manager.jobGone(ctx, job)
+	}
+	return info, err
 }
 func (p *process) cleanupLimit() time.Time {
 	p.mu.Lock()
@@ -329,6 +389,11 @@ func (p *process) stopAndWait() {
 	}
 	stopDeadline := deadline.Add(-5 * time.Second)
 	stopCtx, stop := context.WithDeadline(context.Background(), stopDeadline)
+	if !p.waitForStart(stopCtx) {
+		stop()
+		p.setExit(ExitInfo{}, errors.New("未能确认systemd是否受理本次检测启动"))
+		return
+	}
 	_ = p.manager.stop(stopCtx, p.name)
 	exited := p.awaitExit(stopCtx)
 	stop()
@@ -362,7 +427,7 @@ func (p *process) monitor(ctx context.Context) {
 			return
 		case <-tick.C:
 			check, cancel := context.WithTimeout(context.Background(), time.Second)
-			info, err := p.manager.inspect(check, p.name)
+			info, err := p.inspect(check)
 			cancel()
 			if err != nil {
 				p.stopAndWait()
@@ -426,14 +491,27 @@ func preparationCancelled(ctx context.Context) *Problem {
 }
 
 func (p *process) failLaunch(issue error) (*process, error) {
+	_ = p.input.Close()
 	p.stopAndWait()
 	if !p.info().Exited {
 		e := asProblem(issue)
+		e.OperationResult = "unknown"
 		e.Message += "；仍无法确认准备进程退出，已暂停后续任务，请核查运行状态"
 		return p, e
 	}
 	_ = p.close()
 	return nil, issue
+}
+
+func (p *process) closeLaunchPipes() {
+	p.input.Close()
+	p.output.Close()
+	p.stderr.Close()
+}
+
+func (p *process) discardUnsubmitted(cause error) (*process, error) {
+	p.closeLaunchPipes()
+	return nil, problem(503, "startup", errors.Join(cause, p.manager.conn.Close()).Error()+"；尚未向上游发送检测请求")
 }
 
 // An unknown exit must retain its admission slot; a closed Done channel alone
@@ -490,50 +568,93 @@ func readLine(reader *bufio.Reader) ([]byte, error) {
 	return line, nil
 }
 func (r *Runner) launch(ctx context.Context, role string, env Envelope, limit uint64, seconds int) (*process, error) {
-	if err := r.Available(ctx); err != nil {
-		return nil, problem(503, "startup", err.Error()+"；尚未向上游发送检测请求")
-	}
-	m, err := connectManager(ctx, r.cfg)
-	if err != nil {
-		return nil, err
-	}
+	return r.launchWithConnector(ctx, role, env, limit, seconds, connectManager)
+}
+
+func (r *Runner) startWorker(ctx context.Context, m *systemManager, role string, limit uint64, seconds int, pipe func() (*os.File, *os.File, error)) (*process, func() bool, startSubmission, error) {
 	var nonce [16]byte
-	if _, err = rand.Read(nonce[:]); err != nil {
-		return nil, errors.Join(err, m.releaseContext(ctx, ""))
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, nil, startSubmission{}, err
 	}
 	name := "transithub-chanshui-" + role + "-" + hex.EncodeToString(nonce[:]) + ".service"
-	inR, inW, err := os.Pipe()
+	inR, inW, err := pipe()
 	if err != nil {
-		return nil, errors.Join(err, m.releaseContext(ctx, ""))
+		return nil, nil, startSubmission{}, err
 	}
-	outR, outW, err := os.Pipe()
+	outR, outW, err := pipe()
 	if err != nil {
 		inR.Close()
 		inW.Close()
-		return nil, errors.Join(err, m.releaseContext(ctx, ""))
+		return nil, nil, startSubmission{}, err
 	}
-	errR, errW, err := os.Pipe()
+	errR, errW, err := pipe()
 	if err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
 		outW.Close()
-		return nil, errors.Join(err, m.releaseContext(ctx, ""))
+		return nil, nil, startSubmission{}, err
 	}
 	p := &process{manager: m, name: name, input: inW, output: outR, stderr: errR, reader: bufio.NewReaderSize(outR, 4096), done: make(chan struct{}), cleanupMaximum: deadlineCap(ctx, 30*time.Second).Add(10 * time.Second)}
 	stopControlIO := p.interruptControlIO(ctx)
-	defer stopControlIO()
-	err = m.start(ctx, name, role, r.cfg, limit, seconds, inR, outW, errW)
+	submission, err := m.start(ctx, name, role, r.cfg, limit, seconds, inR, outW, errW)
+	p.startJob = submission.job
+	p.startKnown = submission.observed
 	inR.Close()
 	outW.Close()
 	errW.Close()
+	return p, stopControlIO, submission, err
+}
+
+func (r *Runner) launchWithConnector(ctx context.Context, role string, env Envelope, limit uint64, seconds int, connector func(context.Context, RunnerConfig) (*systemManager, error)) (*process, error) {
+	return r.launchWithResources(ctx, role, env, limit, seconds, connector, os.Pipe)
+}
+
+func (r *Runner) launchWithResources(ctx context.Context, role string, env Envelope, limit uint64, seconds int, connector func(context.Context, RunnerConfig) (*systemManager, error), pipe func() (*os.File, *os.File, error)) (*process, error) {
+	if err := r.checkPaths(); err != nil {
+		return nil, problem(503, "startup", err.Error()+"；尚未向上游发送检测请求")
+	}
+	m, err := connector(ctx, r.cfg)
 	if err != nil {
+		return nil, err
+	}
+	p, stopControlIO, submission, err := r.startWorker(ctx, m, role, limit, seconds, pipe)
+	if submission.sliceStopConflict {
+		reclaimed, cleanupErr := m.reclaimRefusedWorker(ctx, p.name)
+		if cleanupErr != nil {
+			submission = reclaimed
+			p.startKnown, p.startJob = reclaimed.observed, reclaimed.job
+			err = errors.Join(err, fmt.Errorf("无法确认首次被拒绝的检测程序已清理：%w", cleanupErr))
+		} else {
+			stopControlIO()
+			p.closeLaunchPipes()
+			// The first worker never owned the connection or received any input.
+			// Give the new worker its own name and control files on this manager.
+			if ctx.Err() != nil {
+				issue := preparationCancelled(ctx)
+				if closeErr := m.conn.Close(); closeErr != nil {
+					issue.Message += "；关闭检测连接时出错：" + closeErr.Error()
+				}
+				return nil, issue
+			}
+			p, stopControlIO, submission, err = r.startWorker(ctx, m, role, limit, seconds, pipe)
+		}
+	}
+	if p == nil {
+		return nil, problem(503, "startup", errors.Join(err, m.conn.Close()).Error()+"；尚未向上游发送检测请求")
+	}
+	defer stopControlIO()
+	if err != nil {
+		if !submission.possible {
+			stopControlIO()
+			return p.discardUnsubmitted(err)
+		}
 		return p.failLaunch(problem(503, "startup", err.Error()+"；尚未向上游发送检测请求"))
 	}
 	// Never retain stderr, which may contain arbitrary upstream text. A child
 	// violating the bounded protocol is stopped rather than blocking a pipe.
 	go func() {
-		n, _ := io.CopyN(io.Discard, errR, 8193)
+		n, _ := io.CopyN(io.Discard, p.stderr, 8193)
 		if n > 8192 {
 			p.stopAndWait()
 		}
@@ -845,6 +966,12 @@ func (r *Runner) Start(ctx context.Context, env Envelope, cred Credential, memor
 	if p == nil {
 		return nil, err
 	}
+	if err != nil {
+		// The short preparation cleanup already ran. Keep the reservation
+		// without starting a full-length monitor or delivering credentials.
+		close(p.done)
+		return &Job{ID: p.name, Done: p.done, stop: p.stop, info: p.info, ExitConfirmDeadline: p.cleanupLimit()}, err
+	}
 	runCtx, runCancel := context.WithTimeout(context.Background(), time.Duration(totalSeconds+10)*time.Second)
 	runEnd, _ := runCtx.Deadline()
 	p.mu.Lock()
@@ -853,10 +980,6 @@ func (r *Runner) Start(ctx context.Context, env Envelope, cred Credential, memor
 	p.monitored = true
 	go func() { p.monitor(runCtx); runCancel() }()
 	job := &Job{ID: p.name, Done: p.done, stop: p.stop, info: p.info, ExitConfirmDeadline: runEnd.Add(10 * time.Second)}
-	if err != nil {
-		go p.closeAfterConfirmedExit(nil)
-		return job, err
-	}
 	stopControlIO := p.interruptControlIO(startup)
 	defer stopControlIO()
 	delivered, err := continueProcess(startup, p, &cred)
@@ -938,6 +1061,9 @@ func (r *Runner) Recover(ctx context.Context) (err error) {
 	m, err := connectManager(ctx, r.cfg)
 	if err != nil {
 		return err
+	}
+	if err := m.checkSlice(ctx); err != nil {
+		return errors.Join(err, m.conn.Close())
 	}
 	defer func() {
 		release, cancel := context.WithDeadline(context.Background(), deadlineCap(ctx, 3*time.Second))

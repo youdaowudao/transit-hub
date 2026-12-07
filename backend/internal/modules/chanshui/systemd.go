@@ -48,8 +48,10 @@ type managerConnection interface {
 	Close() error
 }
 type systemManager struct {
-	conn   managerConnection
-	binary string
+	conn           managerConnection
+	binary         string
+	sliceValidated bool
+	sliceReference bool
 }
 
 func connectManager(ctx context.Context, cfg RunnerConfig) (*systemManager, error) {
@@ -74,14 +76,14 @@ func connectManager(ctx context.Context, cfg RunnerConfig) (*systemManager, erro
 		c.Close()
 		return nil, fmt.Errorf("systemd连接不支持管道传递，不能安全交付检测密钥")
 	}
-	m := &systemManager{c, cfg.BinaryPath}
+	m := &systemManager{conn: c, binary: cfg.BinaryPath}
 	if err = checkManagerVersion(m.props(ctx, managerPath, "Manager")); err != nil {
 		c.Close()
 		return nil, err
 	}
-	if err = m.checkSlice(ctx); err != nil {
+	if _, err = os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
 		c.Close()
-		return nil, err
+		return nil, fmt.Errorf("当前环境没有cgroup v2，不能启用服务器硬内存限制：%w", err)
 	}
 	return m, nil
 }
@@ -136,73 +138,169 @@ func number(v dbus.Variant) uint64 {
 	}
 	return 0
 }
-func (m *systemManager) checkSlice(ctx context.Context) (err error) {
-	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
-		return fmt.Errorf("当前环境没有cgroup v2，不能启用服务器硬内存限制")
+
+type unitJob struct {
+	ID   uint32
+	Path dbus.ObjectPath
+}
+
+func jobOf(unit map[string]dbus.Variant) (unitJob, error) {
+	var job unitJob
+	value, ok := unit["Job"]
+	if !ok {
+		return job, errors.New("systemd未返回单元的排队任务")
 	}
+	if err := dbus.Store([]any{value.Value()}, &job); err != nil {
+		return job, fmt.Errorf("无法识别systemd的排队任务：%w", err)
+	}
+	return job, nil
+}
+
+func unitMissing(err error) bool {
+	return namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") || namedBusError(err, "org.freedesktop.DBus.Error.UnknownObject")
+}
+
+func (m *systemManager) sliceUnit(ctx context.Context, load bool) (dbus.ObjectPath, map[string]dbus.Variant, error) {
+	p, err := m.path(ctx, sliceName)
+	if load && namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
+		// Loading checks for a file or drop-in without queuing a start job.
+		err = m.call(ctx, "LoadUnit", sliceName).Store(&p)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	unit, err := m.props(ctx, p, "Unit")
+	return p, unit, err
+}
+
+func syntheticSlice(unit map[string]dbus.Variant, job unitJob) bool {
+	state, _ := unit["ActiveState"].Value().(string)
+	load, _ := unit["LoadState"].Value().(string)
+	transient, transientKnown := unit["Transient"].Value().(bool)
+	fragment, fragmentKnown := unit["FragmentPath"].Value().(string)
+	source, sourceKnown := unit["SourcePath"].Value().(string)
+	dropIns, dropInsKnown := unit["DropInPaths"].Value().([]string)
+	return state == "inactive" && (load == "loaded" || load == "not-found") && job.ID == 0 &&
+		transientKnown && !transient && fragmentKnown && fragment == "" && sourceKnown && source == "" && dropInsKnown && len(dropIns) == 0
+}
+
+func (m *systemManager) validateSliceUnit(ctx context.Context, p dbus.ObjectPath, unit map[string]dbus.Variant) error {
+	props, err := m.props(ctx, p, "Slice")
+	if err != nil {
+		return err
+	}
+	return validateSlice(props, unit)
+}
+
+func (m *systemManager) checkSlice(ctx context.Context) error {
 	if err := lockContext(ctx, &unitLifecycle); err != nil {
 		return err
 	}
 	defer unitLifecycle.Unlock()
-	created := false
-	defer func() {
+	_, err := m.prepareSlice(ctx, false)
+	return err
+}
+
+// A true result means the worker transaction must supply the transient budget.
+func (m *systemManager) prepareSlice(ctx context.Context, starting bool) (bool, error) {
+	for ctx.Err() == nil {
+		p, unit, err := m.sliceUnit(ctx, true)
+		if p == "" && namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
+			return true, nil
+		}
+		if unitMissing(err) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("无法读取检测资源组配置，请核查systemd运行状态：%w", err)
+		}
+		job, err := jobOf(unit)
+		if err != nil {
+			return false, err
+		}
+		if syntheticSlice(unit, job) {
+			return true, nil
+		}
+		if state, _ := unit["LoadState"].Value().(string); state != "loaded" {
+			return false, fmt.Errorf("检测资源组配置无法使用（状态：%s），请核查原systemd配置后重试", state)
+		}
+		limits, err := m.props(ctx, p, "Slice")
 		if err == nil {
-			return
+			err = validateSlice(limits, unit)
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		if work, ok := ctx.Deadline(); ok && work.Add(10*time.Second).Before(deadline) {
-			deadline = work.Add(10 * time.Second)
-		}
-		cleanup, cancel := context.WithDeadline(context.Background(), deadline)
-		defer cancel()
-		if created {
-			err = errors.Join(err, m.stopEmptySlice(cleanup, ""))
-		}
-		_ = m.call(cleanup, "UnrefUnit", sliceName).Err
-	}()
-	p, err := m.path(ctx, sliceName)
-	if err != nil {
-		if !namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
-			return fmt.Errorf("无法确认检测专用内存限制是否存在；请检查systemd连接权限后重试：%w", err)
-		}
-		properties := []unitProperty{
-			{"Description", dbus.MakeVariant("TransitHub isolated model detection budget")},
-			// systemd (same code in v249 and v252) adds this sender reference
-			// before queuing the start job. A later RefUnit can lose the
-			// transient budget to automatic GC.
-			{"AddRef", dbus.MakeVariant(true)},
-			{"MemoryAccounting", dbus.MakeVariant(true)}, {"MemoryMax", dbus.MakeVariant(MemoryCeiling)},
-			{"MemoryHigh", dbus.MakeVariant(uint64(450000000))}, {"MemorySwapMax", dbus.MakeVariant(uint64(0))},
-			{"TasksMax", dbus.MakeVariant(uint64(64))}, {"StopWhenUnneeded", dbus.MakeVariant(true)},
-		}
-		if startErr := m.call(ctx, "StartTransientUnit", sliceName, "fail", properties, []unitAux{}).Err; startErr != nil {
-			if !namedBusError(startErr, "org.freedesktop.systemd1.UnitExists") {
-				return fmt.Errorf("无法自动建立检测专用硬内存限制；请检查systemd创建slice的权限并查看升级日志后重试：%w", startErr)
+		if err != nil {
+			if unitMissing(err) {
+				continue
 			}
-			if err = m.call(ctx, "LoadUnit", sliceName).Store(&p); err != nil {
-				return fmt.Errorf("磁盘已有检测限制配置，但无法加载；请检查原slice配置及systemd权限后重试：%w", err)
-			}
-		} else {
-			created = true
-			if p, err = m.path(ctx, sliceName); err != nil {
-				return fmt.Errorf("检测限制已建立，但无法读取运行对象；请核查systemd运行状态后重试：%w", err)
+			return false, fmt.Errorf("无法核验检测资源组限制：%w", err)
+		}
+		if !starting {
+			m.sliceValidated = true
+			return false, nil
+		}
+		state, _ := unit["ActiveState"].Value().(string)
+		var populated bool
+		if state == "inactive" || state == "failed" {
+			populated, err = slicePopulated(limits)
+			if err != nil {
+				return false, err
 			}
 		}
-	}
-	if !created {
-		if err = m.call(ctx, "RefUnit", sliceName).Err; err != nil {
-			return fmt.Errorf("无法保持检测限制供本次启动核验；请检查systemd管理权限后重试：%w", err)
+		stopping, err := m.isStopJob(ctx, job)
+		if unitMissing(err) || namedBusError(err, "org.freedesktop.systemd1.NoSuchJob") {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("无法核查检测资源组的停止任务：%w", err)
+		}
+		if !stopping && !populated && state != "deactivating" {
+			if m.sliceReference {
+				m.sliceValidated = true
+				return false, nil
+			}
+			if err = m.call(ctx, "RefUnit", sliceName).Err; err != nil {
+				if unitMissing(err) {
+					continue
+				}
+				return false, fmt.Errorf("无法保持检测资源组供本次启动，请核查systemd权限：%w", err)
+			}
+			m.sliceReference = true
+			continue // Recheck properties and jobs after holding the unit.
+		}
+		if !waitUnitChange(ctx) {
+			break
 		}
 	}
-	props, err := m.props(ctx, p, "Slice")
-	if err != nil {
-		return fmt.Errorf("无法读取检测专用内存限制：%w", err)
+	return false, fmt.Errorf("上一项检测的资源组没有在准备时限内结束：%w", ctx.Err())
+}
+
+func (m *systemManager) isStopJob(ctx context.Context, job unitJob) (bool, error) {
+	if job.ID == 0 {
+		return false, nil
 	}
-	unit, err := m.props(ctx, p, "Unit")
+	kind, err := m.jobType(ctx, job.Path)
+	return kind == "stop", err
+}
+
+func (m *systemManager) jobType(ctx context.Context, path dbus.ObjectPath) (string, error) {
+	props, err := m.props(ctx, path, "Job")
 	if err != nil {
-		return fmt.Errorf("无法读取检测进程组空闲回收设置：%w", err)
+		return "", err
 	}
-	return validateSlice(props, unit)
+	kind, ok := props["JobType"].Value().(string)
+	if !ok {
+		return "", errors.New("systemd未返回排队任务的类型")
+	}
+	return kind, nil
+}
+
+func waitUnitChange(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(20 * time.Millisecond):
+		return true
+	}
 }
 func namedBusError(err error, name string) bool {
 	var busError dbus.Error
@@ -236,16 +334,48 @@ func validateSlice(props, unit map[string]dbus.Variant) error {
 	}
 	return nil
 }
-func (m *systemManager) start(ctx context.Context, name, role string, cfg RunnerConfig, limit uint64, seconds int, in, out, stderr *os.File) error {
+
+type startSubmission struct {
+	job               dbus.ObjectPath
+	possible          bool
+	observed          bool
+	sliceStopConflict bool
+}
+
+func refusedBySliceStop(err error, worker string) bool {
+	var refusal dbus.Error
+	if !errors.As(err, &refusal) || refusal.Name != "org.freedesktop.systemd1.TransactionIsDestructive" || len(refusal.Body) != 1 {
+		return false
+	}
+	message, _ := refusal.Body[0].(string)
+	return message == fmt.Sprintf("Transaction for %s/start is destructive (%s has 'stop' job queued, but 'start' is included in transaction).", worker, sliceName)
+}
+
+func (m *systemManager) start(ctx context.Context, name, role string, cfg RunnerConfig, limit uint64, seconds int, in, out, stderr *os.File) (startSubmission, error) {
 	if seconds < 1 || seconds > maxTaskSeconds {
-		return fmt.Errorf("检测运行时限超出支持范围，未启动进程；请使用1～9223371976秒")
+		return startSubmission{}, fmt.Errorf("检测运行时限超出支持范围，未启动进程；请使用1～9223371976秒")
 	}
 	if err := lockContext(ctx, &unitLifecycle); err != nil {
-		return err
+		return startSubmission{}, err
 	}
 	defer unitLifecycle.Unlock()
+	cold, err := m.prepareSlice(ctx, true)
+	if err != nil {
+		return startSubmission{}, err
+	}
+	aux := []unitAux{}
+	if cold {
+		aux = append(aux, unitAux{sliceName, []unitProperty{
+			{"Description", dbus.MakeVariant("TransitHub isolated model detection budget")},
+			{"AddRef", dbus.MakeVariant(true)},
+			{"MemoryAccounting", dbus.MakeVariant(true)}, {"MemoryMax", dbus.MakeVariant(MemoryCeiling)},
+			{"MemoryHigh", dbus.MakeVariant(uint64(450000000))}, {"MemorySwapMax", dbus.MakeVariant(uint64(0))},
+			{"TasksMax", dbus.MakeVariant(uint64(64))}, {"StopWhenUnneeded", dbus.MakeVariant(true)},
+		}})
+	}
 	props := []unitProperty{
 		{"Description", dbus.MakeVariant("TransitHub isolated model detection")}, {"Type", dbus.MakeVariant("exec")},
+		{"AddRef", dbus.MakeVariant(true)},
 		{"Slice", dbus.MakeVariant(sliceName)}, {"MemoryAccounting", dbus.MakeVariant(true)}, {"MemoryMax", dbus.MakeVariant(limit)},
 		{"MemorySwapMax", dbus.MakeVariant(uint64(0))}, {"KillMode", dbus.MakeVariant("control-group")},
 		{"TimeoutStopUSec", dbus.MakeVariant(uint64(5000000))}, {"RuntimeMaxUSec", dbus.MakeVariant(uint64(seconds+10) * 1000000)},
@@ -260,13 +390,37 @@ func (m *systemManager) start(ctx context.Context, name, role string, cfg Runner
 	if cfg.Manager == "system" {
 		props = append(props, unitProperty{"User", dbus.MakeVariant(strconv.Itoa(os.Geteuid()))}, unitProperty{"Group", dbus.MakeVariant(strconv.Itoa(os.Getegid()))})
 	}
-	if err := m.call(ctx, "StartTransientUnit", name, "fail", props, []unitAux{}).Err; err != nil {
-		return fmt.Errorf("systemd拒绝启动受限检测程序，请检查本模块启动权限：%w", err)
+	if err := ctx.Err(); err != nil {
+		return startSubmission{}, err
 	}
-	if err := m.call(ctx, "RefUnit", name).Err; err != nil {
-		return fmt.Errorf("无法保留检测程序的退出诊断：%w", err)
+	submission := startSubmission{possible: true}
+	if err := m.call(ctx, "StartTransientUnit", name, "fail", props, aux).Store(&submission.job); err != nil {
+		switch {
+		case namedBusError(err, "org.freedesktop.systemd1.TransactionIsDestructive"):
+			return startSubmission{sliceStopConflict: !cold && refusedBySliceStop(err, name)}, fmt.Errorf("systemd的启动任务与正在处理的任务冲突，请核查检测资源组的运行状态：%w", err)
+		case namedBusError(err, "org.freedesktop.DBus.Error.AccessDenied") || namedBusError(err, "org.freedesktop.systemd1.UnitExists"):
+			return startSubmission{}, fmt.Errorf("systemd拒绝提交检测进程，请按原始原因核查启动权限或已有单元配置：%w", err)
+		default:
+			return submission, fmt.Errorf("未收到systemd的检测启动确认，请核查本次进程的运行状态：%w", err)
+		}
 	}
-	return nil
+	if submission.job == "" || submission.job == "/" {
+		return submission, errors.New("systemd未返回本次检测的启动任务编号，请核查运行状态")
+	}
+	submission.observed = true
+	m.sliceReference = true
+	// The worker has only pipes at this point. No envelope or credential
+	// can be written until both this check and its cgroup handshake pass.
+	p, unit, err := m.sliceUnit(ctx, false)
+	if err == nil {
+		err = m.validateSliceUnit(ctx, p, unit)
+	}
+	if err != nil {
+		m.sliceValidated = false
+		return submission, fmt.Errorf("检测程序已交给systemd，但无法核验资源限制：%w", err)
+	}
+	m.sliceValidated = true
+	return submission, nil
 }
 func firstExecPath(v dbus.Variant) string {
 	x := reflect.ValueOf(v.Value())
@@ -310,17 +464,115 @@ func cgroupMemoryPeak(dir string) uint64 {
 	}
 	return 0
 }
-func (m *systemManager) inspect(ctx context.Context, name string) (ExitInfo, error) {
+func (m *systemManager) workerProperties(ctx context.Context, name string) (dbus.ObjectPath, map[string]dbus.Variant, error) {
 	p, err := m.path(ctx, name)
 	if err != nil {
-		return ExitInfo{}, err
+		return "", nil, err
 	}
 	props, err := m.props(ctx, p, "Service")
 	if err != nil {
-		return ExitInfo{}, err
+		return "", nil, err
 	}
 	if s, _ := props["Slice"].Value().(string); s != sliceName || firstExecPath(props["ExecStart"]) != m.binary {
-		return ExitInfo{}, fmt.Errorf("检测程序归属与预期不符，拒绝操作不明进程")
+		return "", nil, fmt.Errorf("检测程序归属与预期不符，拒绝操作不明进程")
+	}
+	return p, props, nil
+}
+
+// The caller has a definitive refusal for this exact name. Only its own
+// transient definition can be released here, without stopping either unit.
+func (m *systemManager) reclaimRefusedWorker(ctx context.Context, name string) (startSubmission, error) {
+	if err := lockContext(ctx, &unitLifecycle); err != nil {
+		return startSubmission{}, err
+	}
+	defer unitLifecycle.Unlock()
+	path, service, err := m.workerProperties(ctx, name)
+	if namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
+		return startSubmission{}, nil
+	}
+	if err != nil {
+		return startSubmission{}, err
+	}
+	main, mainKnown := service["MainPID"].Value().(uint32)
+	control, controlKnown := service["ControlPID"].Value().(uint32)
+	if main != 0 || control != 0 {
+		return startSubmission{possible: true, observed: true}, errors.New("首次被拒绝的检测程序仍有进程，需要核查退出")
+	}
+	unit, err := m.props(ctx, path, "Unit")
+	if err != nil {
+		return startSubmission{}, err
+	}
+	job, err := jobOf(unit)
+	if err != nil {
+		return startSubmission{}, err
+	}
+	state, _ := unit["ActiveState"].Value().(string)
+	if job.ID != 0 || state != "" && state != "inactive" {
+		startJob := m.pendingStartJob(ctx, job)
+		return startSubmission{possible: true, observed: startJob != "", job: startJob}, errors.New("首次被拒绝的检测程序仍有任务或未停止，需要核查退出")
+	}
+	if _, known := service["ControlGroup"].Value().(string); !mainKnown || !controlKnown || !known || state == "" {
+		return startSubmission{}, errors.New("无法完整核对首次被拒绝的检测程序")
+	}
+	populated, err := slicePopulated(service)
+	if err != nil {
+		return startSubmission{}, err
+	}
+	if populated {
+		return startSubmission{possible: true}, errors.New("首次被拒绝的检测程序所在组仍有进程，需要核查退出")
+	}
+	if err := m.call(ctx, "UnrefUnit", name).Err; err != nil && !namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
+		return startSubmission{}, err
+	}
+	for ctx.Err() == nil {
+		if _, err := m.path(ctx, name); namedBusError(err, "org.freedesktop.systemd1.NoSuchUnit") {
+			return startSubmission{}, nil
+		} else if err != nil {
+			return startSubmission{}, err
+		}
+		if !waitUnitChange(ctx) {
+			break
+		}
+	}
+	return startSubmission{}, fmt.Errorf("首次被拒绝的检测单元没有在准备时限内卸载：%w", ctx.Err())
+}
+
+func (m *systemManager) observedStart(ctx context.Context, name string) (dbus.ObjectPath, bool) {
+	p, props, err := m.workerProperties(ctx, name)
+	if err != nil {
+		return "", false
+	}
+	hasPID := workerHasPID(props)
+	unit, err := m.props(ctx, p, "Unit")
+	if err != nil {
+		return "", hasPID
+	}
+	job, err := jobOf(unit)
+	if err != nil {
+		return "", hasPID
+	}
+	startJob := m.pendingStartJob(ctx, job)
+	return startJob, startJob != "" || hasPID
+}
+
+func (m *systemManager) pendingStartJob(ctx context.Context, job unitJob) dbus.ObjectPath {
+	if job.ID == 0 || job.Path == "" || job.Path == "/" {
+		return ""
+	}
+	if kind, err := m.jobType(ctx, job.Path); err == nil && kind == "start" {
+		return job.Path
+	}
+	return ""
+}
+
+func workerHasPID(props map[string]dbus.Variant) bool {
+	return number(props["MainPID"]) != 0 || number(props["ControlPID"]) != 0
+}
+
+func (m *systemManager) inspect(ctx context.Context, name string) (ExitInfo, error) {
+	p, props, err := m.workerProperties(ctx, name)
+	if err != nil {
+		return ExitInfo{}, err
 	}
 	info := ExitInfo{Result: fmt.Sprint(props["Result"].Value())}
 	// systemd 255+ answers UINT64_MAX when it cannot read the peak.
@@ -328,7 +580,7 @@ func (m *systemManager) inspect(ctx context.Context, name string) (ExitInfo, err
 		info.MemoryPeak = peak
 	}
 	group, _ := props["ControlGroup"].Value().(string)
-	populated := number(props["MainPID"]) != 0
+	populated := workerHasPID(props)
 	if group != "" {
 		events, e := os.ReadFile(filepath.Join(cgroupRoot, group, "cgroup.events"))
 		if e == nil {
@@ -338,9 +590,31 @@ func (m *systemManager) inspect(ctx context.Context, name string) (ExitInfo, err
 		}
 		info.MemoryPeak = max(info.MemoryPeak, cgroupMemoryPeak(filepath.Join(cgroupRoot, group)))
 	}
-	info.Exited = !populated
+	if !populated {
+		unit, err := m.props(ctx, p, "Unit")
+		if err != nil {
+			return info, err
+		}
+		job, err := jobOf(unit)
+		if err != nil {
+			return info, err
+		}
+		state, _ := unit["ActiveState"].Value().(string)
+		info.Exited = job.ID == 0 && (state == "inactive" || state == "failed")
+	}
 	info.OOM = info.Result == "oom-kill"
 	return info, nil
+}
+
+func (m *systemManager) jobGone(ctx context.Context, job dbus.ObjectPath) (bool, error) {
+	if job == "" {
+		return true, nil
+	}
+	_, err := m.props(ctx, job, "Job")
+	if unitMissing(err) || namedBusError(err, "org.freedesktop.systemd1.NoSuchJob") {
+		return true, nil
+	}
+	return false, err
 }
 
 func (m *systemManager) stop(ctx context.Context, name string) error {
@@ -373,9 +647,13 @@ func (m *systemManager) releaseContext(ctx context.Context, name string) (err er
 		_ = m.call(ctx, "UnrefUnit", name).Err
 		_ = m.call(ctx, "ResetFailedUnit", name).Err
 	}
-	err = m.stopEmptySlice(ctx, name)
-	if unrefErr := m.call(ctx, "UnrefUnit", sliceName).Err; unrefErr != nil && !namedBusError(unrefErr, "org.freedesktop.systemd1.NoSuchUnit") {
-		err = errors.Join(err, fmt.Errorf("检测程序已关闭，但无法释放内存限制的连接引用；请核查systemd运行状态：%w", unrefErr))
+	if m.sliceValidated {
+		err = m.stopEmptySlice(ctx, name)
+	}
+	if m.sliceReference {
+		if unrefErr := m.call(ctx, "UnrefUnit", sliceName).Err; unrefErr != nil && !unitMissing(unrefErr) {
+			err = errors.Join(err, fmt.Errorf("检测程序已关闭，但无法释放内存限制的连接引用；请核查systemd运行状态：%w", unrefErr))
+		}
 	}
 	return err
 }
@@ -408,49 +686,98 @@ func (m *systemManager) stopEmptySlice(ctx context.Context, released string) err
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	p, err := m.path(ctx, sliceName)
+	p, unit, err := m.sliceUnit(ctx, false)
 	if err != nil {
-		if e, ok := err.(dbus.Error); ok && e.Name == "org.freedesktop.systemd1.NoSuchUnit" {
+		if unitMissing(err) {
 			return nil
 		}
 		return fmt.Errorf("无法核查检测空进程组：%w", err)
 	}
 	props, err := m.props(ctx, p, "Slice")
 	if err != nil {
-		if e, ok := err.(dbus.Error); ok && (e.Name == "org.freedesktop.DBus.Error.UnknownObject" || e.Name == "org.freedesktop.systemd1.NoSuchUnit") {
+		if unitMissing(err) {
 			return nil
 		}
 		return err
 	}
-	group, _ := props["ControlGroup"].Value().(string)
-	if group != "" {
-		raw, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", group, "cgroup.events"))
-		if err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("无法确认检测空进程组是否还有程序：%w", err)
+	if err := validateSlice(props, unit); err != nil {
+		return fmt.Errorf("无法复核资源限制，未停止现有检测资源组：%w", err)
+	}
+	populated, err := slicePopulated(props)
+	if err != nil || populated {
+		return err
+	}
+	job, err := jobOf(unit)
+	if err != nil {
+		return err
+	}
+	state, _ := unit["ActiveState"].Value().(string)
+	if job.ID == 0 && (state == "inactive" || state == "failed") {
+		return nil
+	}
+	if job.ID != 0 && state != "deactivating" {
+		stopping, err := m.isStopJob(ctx, job)
+		if err != nil {
+			return fmt.Errorf("无法确认现有资源组任务，未请求停止：%w", err)
 		}
-		if strings.Contains(string(raw), "populated 1") {
+		if !stopping {
 			return nil
 		}
 	}
-	if err := m.call(ctx, "StopUnit", sliceName, "fail").Err; err != nil {
-		return fmt.Errorf("检测程序已退出，但空进程组尚未回收，请核查运行状态后重试：%w", err)
+	stopJob := job.Path
+	if job.ID == 0 && state != "deactivating" {
+		if err := m.call(ctx, "StopUnit", sliceName, "fail").Store(&stopJob); err != nil {
+			return fmt.Errorf("检测程序已退出，但空进程组尚未回收，请核查运行状态后重试：%w", err)
+		}
+	} else if job.ID == 0 {
+		stopJob = ""
 	}
 	for {
-		props, err := m.props(ctx, p, "Unit")
+		gone, err := m.jobGone(ctx, stopJob)
 		if err != nil {
-			if e, ok := err.(dbus.Error); ok && (e.Name == "org.freedesktop.DBus.Error.UnknownObject" || e.Name == "org.freedesktop.systemd1.NoSuchUnit") {
-				return nil
-			}
 			return err
 		}
-		state, _ := props["ActiveState"].Value().(string)
-		if state == "inactive" || state == "failed" {
+		props, err := m.props(ctx, p, "Unit")
+		if gone && unitMissing(err) {
 			return nil
 		}
-		select {
-		case <-ctx.Done():
+		if err != nil && !unitMissing(err) {
+			return err
+		}
+		if gone && err == nil {
+			current, err := jobOf(props)
+			if err != nil {
+				return err
+			}
+			state, _ := props["ActiveState"].Value().(string)
+			if current.ID == 0 && (state == "inactive" || state == "failed") {
+				limits, err := m.props(ctx, p, "Slice")
+				if unitMissing(err) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				populated, err := slicePopulated(limits)
+				if err != nil || !populated {
+					return err
+				}
+			}
+		}
+		if !waitUnitChange(ctx) {
 			return fmt.Errorf("检测程序已退出，但空进程组回收等待超时，请核查运行状态后重试：%w", ctx.Err())
-		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+func slicePopulated(props map[string]dbus.Variant) (bool, error) {
+	group, _ := props["ControlGroup"].Value().(string)
+	if group == "" {
+		return false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(cgroupRoot, group, "cgroup.events"))
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("无法确认检测空进程组是否还有程序：%w", err)
+	}
+	return strings.Contains(string(raw), "populated 1"), nil
 }

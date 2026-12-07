@@ -379,6 +379,10 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			cfg.conversation = nil
 		}
 	}
+	var itemSaved chan string
+	if snap.Settings.MaxAttempts == 0 {
+		itemSaved = make(chan string, len(snap.Questions))
+	}
 	execute := func(q questions.Generated) (itemResult, error) {
 		if err := ctx.Err(); err != nil {
 			return itemResult{}, err
@@ -411,67 +415,78 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		if err == nil {
 			result, err = runItem(itemCtx, s, o, id, report.Model, q, itemGateway, cfg, scoringVersion, modelGroup)
 		}
-		saveMu.Lock()
-		defer saveMu.Unlock()
-		result.Ms = time.Since(started).Milliseconds()
-		result.Attempts = int(item.Count.Load())
-		resultMu.Lock()
-		result.Attempts += itemResults[q.Definition.ID].Attempts
-		resultMu.Unlock()
-		if err != nil {
-			result.Error = err.Error()
-			ev := asMap(result.Evidence)
-			if ev == nil {
-				ev = map[string]any{}
+		if err := func() error {
+			saveMu.Lock()
+			defer saveMu.Unlock()
+			result.Ms = time.Since(started).Milliseconds()
+			result.Attempts = int(item.Count.Load())
+			resultMu.Lock()
+			result.Attempts += itemResults[q.Definition.ID].Attempts
+			resultMu.Unlock()
+			if err != nil {
+				result.Error = err.Error()
+				ev := asMap(result.Evidence)
+				if ev == nil {
+					ev = map[string]any{}
+				}
+				ev["error"] = result.Error
+				result.Evidence = ev
+				result.Judgment = questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore, Reason: "本项未完成，请人工查看已保存的错误"}
 			}
-			ev["error"] = result.Error
-			result.Evidence = ev
-			result.Judgment = questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore, Reason: "本项未完成，请人工查看已保存的错误"}
-		}
-		if result.Error == "" {
-			answer, thought, signature := result.Answer, result.ThinkingText, ""
-			metrics := result.Metrics
+			if result.Error == "" {
+				answer, thought, signature := result.Answer, result.ThinkingText, ""
+				metrics := result.Metrics
+				if questions.IsOriginalQuestion(q.Definition) {
+					raw, _ := json.Marshal(result.Evidence)
+					var native api.QuestionResult
+					_ = json.Unmarshal(raw, &native)
+					answer, thought, signature, metrics = native.Answer, native.ThinkingText, native.Signature, &native.Metrics
+				}
+				result.AntiCheat = api.ObserveHubAntiCheat(q.Definition.Kind, result.Evidence, answer, thought, signature, metrics, report.Model)
+			}
 			if questions.IsOriginalQuestion(q.Definition) {
-				raw, _ := json.Marshal(result.Evidence)
-				var native api.QuestionResult
-				_ = json.Unmarshal(raw, &native)
-				answer, thought, signature, metrics = native.Answer, native.ThinkingText, native.Signature, &native.Metrics
+				// The complete original QuestionResult already owns these bodies.
+				// Do not duplicate multi-megabyte answers in the Hub projection.
+				result.Answer = ""
+				result.ThinkingText = ""
+				result.Metrics = nil
 			}
-			result.AntiCheat = api.ObserveHubAntiCheat(q.Definition.Kind, result.Evidence, answer, thought, signature, metrics, report.Model)
-		}
-		cfg.dependencies.observe(q, result)
-		if questions.IsOriginalQuestion(q.Definition) {
-			// The complete original QuestionResult already owns these bodies.
-			// Do not duplicate multi-megabyte answers in the Hub projection.
-			result.Answer = ""
-			result.ThinkingText = ""
-			result.Metrics = nil
-		}
-		result.Metrics = trimMetrics(result.Metrics)
-		cleaned := cleanRunItem(result, c.Key, scoringVersion)
-		if modelGroup && q.Definition.Kind == "knowledge" {
-			restoreModelEvidence(result, cleaned, q.Definition.ID)
-		}
-		raw, _ := json.Marshal(cleaned)
-		if len(raw) > store.MaxItemBytes {
-			result = itemResult{Error: "本题完整结果超过12MiB保存上限，本题未完成；已保存的其他回答保留，请降低输出预算后补测此项", Judgment: questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore}, Attempts: result.Attempts, Ms: result.Ms}
-			cleaned = cleanRunItem(result, c.Key, scoringVersion)
-		}
-		status := "done"
-		if result.Error != "" {
-			status = "error"
-		}
-		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(itemCtx), 11*time.Second)
-		defer saveCancel()
-		if err := s.SaveItem(saveCtx, o, id, q.Definition.ID, status, cleaned, result.Attempts); err != nil {
-			failStorage(err)
+			result.Metrics = trimMetrics(result.Metrics)
+			cleaned := cleanRunItem(result, c.Key, scoringVersion)
+			if modelGroup && q.Definition.Kind == "knowledge" {
+				restoreModelEvidence(result, cleaned, q.Definition.ID)
+			}
+			raw, _ := json.Marshal(cleaned)
+			if len(raw) > store.MaxItemBytes {
+				result = itemResult{Error: "本题完整结果超过12MiB保存上限，本题未完成；已保存的其他回答保留，请降低输出预算后补测此项", Judgment: questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore}, Attempts: result.Attempts, Ms: result.Ms}
+				cleaned = cleanRunItem(result, c.Key, scoringVersion)
+			}
+			status := "done"
+			if result.Error != "" {
+				status = "error"
+			}
+			saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(itemCtx), 11*time.Second)
+			defer saveCancel()
+			if err := s.SaveItem(saveCtx, o, id, q.Definition.ID, status, cleaned, result.Attempts); err != nil {
+				failStorage(err)
+				return err
+			}
+			cfg.dependencies.observe(q, result)
+			compact := compactResult(q.Definition.Kind, result)
+			resultMu.Lock()
+			itemResults[q.Definition.ID] = compact
+			resultMu.Unlock()
+			return nil
+		}(); err != nil {
 			return result, err
 		}
-		compact := compactResult(q.Definition.Kind, result)
-		resultMu.Lock()
-		itemResults[q.Definition.ID] = compact
-		resultMu.Unlock()
 		notify("item-saved", map[string]any{"reportId": id, "itemId": q.Definition.ID})
+		if itemSaved != nil && ctx.Err() == nil {
+			select {
+			case itemSaved <- q.Definition.ID:
+			case <-ctx.Done():
+			}
+		}
 		return result, nil
 	}
 	if snap.Retry == nil {
@@ -490,9 +505,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		}
 	}
 	knowledgeDefs := []questions.Generated{}
-	work := []func() error{}
-	dependent := []func() error{}
-	finalWork := []func() error{}
+	work := []probeJob{}
+	dependent := []probeJob{}
+	finalWork := []probeJob{}
 	conversationWork := []questions.Generated{}
 	for _, q := range snap.Questions {
 		if snap.Retry != nil && !allowed[q.Definition.ID] {
@@ -517,7 +532,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 				continue
 			}
 		}
-		job := func() error { _, err := execute(q); return err }
+		job := probeJob{definition: q.Definition, run: func() error { _, err := execute(q); return err }}
 		switch q.Definition.Kind {
 		case "iq":
 			if cfg.conversation != nil && isConversationQuestion(q.Definition, report.Model) {
@@ -535,17 +550,17 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	}
 
 	if len(conversationWork) > 0 {
-		work = append([]func() error{func() error {
+		work = append([]probeJob{{conversation: true, run: func() error {
 			for _, q := range conversationWork {
 				if _, err := execute(q); err != nil {
 					return err
 				}
 			}
 			return nil
-		}}, work...)
+		}}}, work...)
 	}
 	if len(knowledgeDefs) > 0 {
-		work = append(work, func() error {
+		work = append(work, probeJob{run: func() error {
 			value, err := originalKnowledge(ctx, s, o, id, knowledgeDefs, snap.Questions, previousKnowledge, crossYear, previousCrossYear, g, snap.Settings.TimeoutSeconds, report.Model, snap.Retry, execute, itemResults, &resultMu, failStorage, notify)
 			if value != nil {
 				resultMu.Lock()
@@ -556,38 +571,12 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 				}
 			}
 			return err
-		})
+		}})
 	}
-	for _, work := range [][]func() error{work, dependent, finalWork} {
-		jobs := make(chan func() error)
-		var workers sync.WaitGroup
-		for i := 0; i < min(len(work), snap.Settings.Concurrency); i++ {
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				for job := range jobs {
-					if ctx.Err() != nil {
-						return
-					}
-					if err := job(); err != nil {
-						if ctx.Err() == nil {
-							failStorage(err)
-						}
-						return
-					}
-				}
-			}()
-		}
-	dispatch:
-		for _, job := range work {
-			select {
-			case jobs <- job:
-			case <-ctx.Done():
-				break dispatch
-			}
-		}
-		close(jobs)
-		workers.Wait()
+	if itemSaved != nil {
+		runReadyProbes(ctx, snap.Settings.Concurrency, report.Model, cfg, conversationWork, itemSaved, failStorage, work, dependent, finalWork)
+	} else {
+		runProbeBatches(ctx, snap.Settings.Concurrency, failStorage, work, dependent, finalWork)
 	}
 	var pa prefixcheck.Analysis
 	if cfg.singleAsk == nil {

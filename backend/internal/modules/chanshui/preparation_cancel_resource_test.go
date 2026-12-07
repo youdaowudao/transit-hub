@@ -24,7 +24,7 @@ func TestChanshuiActualPreparationCancelBeforeReady(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	dir := actualResourceDataDir(t, root, "chanshui-preparation-cancel-")
 	helper := filepath.Join(dir, "handshake-cancel-probe")
 	command := exec.Command("/usr/local/go/bin/go", "build", "-p=1", "-o", helper, "./internal/modules/chanshui/testdata/memory_probe.go")
 	command.Dir = filepath.Join(root, "backend")

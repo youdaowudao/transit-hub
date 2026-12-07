@@ -615,7 +615,7 @@ func TestSystemdLongDurationKeepsCleanupAllowanceAndRejectsUnsafeValues(t *testi
 		t.Fatal(err)
 	}
 	defer dev.Close()
-	if err = m.start(t.Context(), "duration-test.service", "run", RunnerConfig{DisableBankSync: true, BinaryPath: "/project/probe", ProjectDir: "/project", DataDir: "/project/data", Manager: "user"}, 128<<20, maxTaskSeconds, dev, dev, dev); err != nil {
+	if _, err = m.start(t.Context(), "duration-test.service", "run", RunnerConfig{DisableBankSync: true, BinaryPath: "/project/probe", ProjectDir: "/project", DataDir: "/project/data", Manager: "user"}, 128<<20, maxTaskSeconds, dev, dev, dev); err != nil {
 		t.Fatal(err)
 	}
 	calls := callsNamed(f, "StartTransientUnit")
@@ -634,7 +634,7 @@ func TestSystemdLongDurationKeepsCleanupAllowanceAndRejectsUnsafeValues(t *testi
 	if !found {
 		t.Fatal("systemd runtime limit missing")
 	}
-	if err = m.start(t.Context(), "unsafe-duration.service", "run", RunnerConfig{}, 128<<20, maxTaskSeconds+1, dev, dev, dev); err == nil {
+	if _, err = m.start(t.Context(), "unsafe-duration.service", "run", RunnerConfig{}, 128<<20, maxTaskSeconds+1, dev, dev, dev); err == nil {
 		t.Fatal("unsafe systemd duration launched")
 	}
 	if len(callsNamed(f, "StartTransientUnit")) != 1 {

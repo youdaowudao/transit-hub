@@ -1,6 +1,7 @@
 package chanshui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,7 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 	defer cancel()
 	owner := Owner{UserID: "cli-acceptance", WorkspaceID: "cli-isolated-workspace"}
 	var paid, models, leaks atomic.Int64
+	var q2Answer atomic.Pointer[string]
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
 			models.Add(1)
@@ -72,11 +74,11 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 			leaks.Add(1)
 		}
 		answer := "最终答案: 4"
-		if strings.Contains(body, "洗车店") {
-			answer = "最终答案: 开车去"
+		if expected := q2Answer.Load(); expected != nil {
+			answer = "最终答案: " + *expected
 		}
 		if strings.Contains(body, "large-response") {
-			answer = strings.Repeat("a", 2*1024*1024)
+			answer = strings.Repeat("a", 5<<20) // One event beyond the SSE reader's 4 MiB frame limit.
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		one, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": answer}, "finish_reason": nil}}})
@@ -110,6 +112,8 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings["memoryLimitMiB"] = 128
+	settings["protocol"] = "chat"
+	settings["retries"] = 0
 	query("save-settings", settings, nil)
 	all := map[string]map[string]any{}
 	cursor := ""
@@ -145,9 +149,16 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 		}
 	}
 	t.Logf("all %d upstream preset definitions are individually readable in settings", len(all))
+	firstID := "10000000000000000000000000000001"
+	firstItemsArgs := map[string]any{"reportId": firstID, "limit": 5}
 	run := func(reportID string, ids []string, sections []string, model string) (json.RawMessage, *Job) {
 		t.Helper()
-		query("create-report", map[string]any{"reportId": reportID, "targetId": "isolated-account", "groupId": "test-group", "model": model, "selectedQuestionIds": ids, "selectedSectionIds": sections, "target": map[string]any{"accountId": "acceptance-account", "accountName": "隔离检测验收", "groupName": "GPT验收组", "baseURL": up.URL, "protocol": "chat"}}, nil)
+		query("create-report", map[string]any{"conversation": false, "reportId": reportID, "targetId": "isolated-account", "groupId": "test-group", "model": model, "selectedQuestionIds": ids, "selectedSectionIds": sections, "target": map[string]any{"accountId": "acceptance-account", "accountName": "隔离检测验收", "groupName": "GPT验收组", "baseURL": up.URL, "protocol": "chat"}}, nil)
+		if reportID == firstID {
+			_, expected := actualFrozenQuestion(t, query("list-items", firstItemsArgs, nil), "Q2")
+			q2Answer.Store(&expected)
+			defer q2Answer.Store(nil)
+		}
 		job, err := runner.Start(ctx, Envelope{V: 1, Operation: "run", Owner: owner, Args: map[string]any{"reportId": reportID}}, cred, 128, 60)
 		if err != nil {
 			t.Fatal(err)
@@ -156,10 +167,10 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 		assertActualEmpty(t, conn)
 		return query("read-report", map[string]any{"reportId": reportID}, nil), job
 	}
-	firstID := "10000000000000000000000000000001"
 	first, firstJob := run(firstID, []string{"Q2"}, []string{"iq"}, "gpt-6.1-sol")
+	firstItems := query("list-items", firstItemsArgs, nil)
 	if !strings.Contains(string(first), `"status":"done"`) {
-		t.Fatalf("actual Q2 report not completed: %s", first)
+		t.Fatalf("actual Q2 report not completed: %s", firstItems)
 	}
 	if paid.Load() != 1 || leaks.Load() != 0 {
 		t.Fatalf("unexpected model requests/self-grade: paid=%d leaks=%d", paid.Load(), leaks.Load())
@@ -177,8 +188,11 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 	if len(empty.Items) != 0 {
 		t.Fatal("deleted presets were re-seeded by a later process")
 	}
-	old := query("list-items", map[string]any{"reportId": firstID, "limit": 5}, nil)
-	if !strings.Contains(string(old), "开车去") || !strings.Contains(string(old), "洗车店") {
+	_, expected := actualFrozenQuestion(t, firstItems, "Q2")
+	if !bytes.Contains(firstItems, []byte("最终答案: "+expected)) {
+		t.Fatal("completed preset report does not contain its saved answer")
+	}
+	if old := query("list-items", firstItemsArgs, nil); !bytes.Equal(old, firstItems) {
 		t.Fatal("deleting preset changed the saved report snapshot")
 	}
 	definition := map[string]any{"id": "custom:20000000000000000000000000000001", "title": "自定义加法验收", "kind": "iq", "enabled": true, "order": 100, "maxScore": 7, "template": "加法2+2等于几？", "parameters": map[string]any{"generator": "static"}, "judge": map[string]any{"type": "number", "expectedNumber": 4}}
@@ -199,6 +213,10 @@ func TestChanshuiActualCLIAllPresetsAndMemoryRelease(t *testing.T) {
 	large, largeJob := run("10000000000000000000000000000003", []string{saved.ID}, []string{"iq"}, "large-response")
 	if !strings.Contains(string(large), `"status":"partial"`) {
 		t.Fatalf("oversized upstream response must remain incomplete: %s", large)
+	}
+	largeItems := query("list-items", map[string]any{"reportId": "10000000000000000000000000000003"}, nil)
+	if !bytes.Contains(largeItems, []byte("token too long")) {
+		t.Fatalf("oversized item failed for a different reason: %s", largeItems)
 	}
 	if leaks.Load() != 0 || paid.Load() != 3 {
 		t.Fatalf("unexpected paid retries or self-grading: requests=%d leaks=%d", paid.Load(), leaks.Load())

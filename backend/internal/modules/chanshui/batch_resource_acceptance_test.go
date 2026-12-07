@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -217,6 +218,7 @@ func TestChanshuiActualBatchReadWhileRunning(t *testing.T) {
 	}
 	started := make(chan string, 8)
 	var calls atomic.Int32
+	var answers sync.Map
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Model  string `json:"model"`
@@ -233,23 +235,31 @@ func TestChanshuiActualBatchReadWhileRunning(t *testing.T) {
 			<-r.Context().Done()
 			return
 		}
+		expected, ok := answers.Load(body.Model)
+		if !ok {
+			t.Errorf("request %s started before its frozen question was read", body.Model)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		answer := "最终答案: " + expected.(string)
 		if body.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"最终答案: 开车去"},"finish_reason":null}]}
+			fmt.Fprintf(w, `data: {"choices":[{"delta":{"content":%q},"finish_reason":null}]}
 
 data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}
 
 data: [DONE]
 
-`)
+`, answer)
 		} else {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"choices":[{"message":{"content":"最终答案: 开车去"},"finish_reason":"stop"}]}`)
+			fmt.Fprintf(w, `{"choices":[{"message":{"content":%q},"finish_reason":"stop"}]}`, answer)
 		}
 	}))
 	t.Cleanup(up.Close)
 	audit := connection_health.AuditContext{WorkspaceID: "workspace-a", TargetID: "fixture-account", AccountID: "fixture-account", AccountName: "批次隔离验收", GroupID: "fixture-group", GroupName: "Fixture", BaseURL: up.URL, Protocol: "chat", CanRun: true, Credential: upstream.ProbeCredential{BaseURL: up.URL, Key: "isolated-batch-fixture", AnthropicAuth: "x_api_key"}}
-	runner := NewRunner(RunnerConfig{DisableBankSync: true, BinaryPath: binary, DataDir: t.TempDir(), ProjectDir: root, Manager: "user", AllowPrivateTargets: true})
+	dir := actualResourceDataDir(t, root, "chanshui-batch-live-")
+	runner := NewRunner(RunnerConfig{DisableBankSync: true, BinaryPath: binary, DataDir: dir, ProjectDir: root, Manager: "user", AllowPrivateTargets: true})
 	s := &Service{cfg: config.Config{ChanshuiEnabled: true}, workspace: fakeWorkspace{}, targets: actualServiceTargets{audit}, runner: runner, initialized: true}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -279,7 +289,8 @@ data: [DONE]
 	if err = json.Unmarshal(raw, &settings); err != nil {
 		t.Fatal(err)
 	}
-	req := BatchInput{BatchID: fmt.Sprintf("%032x", 1), SettingsRevision: int(settings["revision"].(float64)), SelectedQuestionIDs: []string{"Q2"}}
+	conversation := false
+	req := BatchInput{Conversation: &conversation, BatchID: fmt.Sprintf("%032x", 1), SettingsRevision: int(settings["revision"].(float64)), SelectedQuestionIDs: []string{"Q2"}}
 	for i, model := range []string{"fixture-A", "fixture-B", "fixture-C"} {
 		req.Tasks = append(req.Tasks, BatchTaskInput{ReportID: fmt.Sprintf("%032x", i+10), TargetID: audit.TargetID, GroupID: audit.GroupID, Model: model, ExpectedContext: expected(audit)})
 	}
@@ -354,6 +365,14 @@ data: [DONE]
 	}
 	if peak > MemoryCeiling || (maxMem > MemoryCeiling || maxMem < MemoryCeiling-uint64(os.Getpagesize())) || swap != 0 || pids > 64 {
 		t.Fatalf("resource boundary peak=%d max=%d swap=%d tasks=%d", peak, maxMem, swap, pids)
+	}
+	for _, pending := range req.Tasks[1:] {
+		rows, err := s.queryJSON(ctx, "list-items", owner, map[string]any{"reportId": pending.ReportID}, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, answer := actualFrozenQuestion(t, rows, "Q2")
+		answers.Store(pending.Model, answer)
 	}
 	if _, err := s.CancelRound(ctx, owner, req.Tasks[0].ReportID, ""); err != nil {
 		t.Fatal(err)

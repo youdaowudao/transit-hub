@@ -29,7 +29,7 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	dir := t.TempDir()
+	dir := actualResourceDataDir(t, root, "chanshui-concurrency-resource-")
 	binary := os.Getenv("TRANSITHUB_CHANSHUI_RESOURCE_BINARY")
 	if binary == "" {
 		binary = filepath.Join(root, "chanshui/.artifacts/bin/transithub-chanshui")
@@ -107,6 +107,7 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 	for caseIndex, scenario := range cases {
 		t.Run(fmt.Sprintf("c%d_bytes%d_sse%v_retry%v_cancel%v", scenario.Limit, scenario.Bytes, scenario.SSE, scenario.Retry, scenario.Cancel), func(t *testing.T) {
 			var active, peak, calls atomic.Int32
+			var preflights atomic.Int32
 			var retryMu sync.Mutex
 			retried := map[string]bool{}
 			saturated, release := make(chan struct{}), make(chan struct{})
@@ -115,6 +116,21 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			answer := strings.Repeat("a", scenario.Bytes)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				body, _ := io.ReadAll(io.LimitReader(r.Body, 128*1024))
+				var request struct {
+					Messages  []struct{ Content string } `json:"messages"`
+					MaxTokens int                        `json:"max_tokens"`
+					Stream    bool                       `json:"stream"`
+				}
+				if json.Unmarshal(body, &request) == nil && !request.Stream && request.MaxTokens == 8 &&
+					len(request.Messages) == 1 && request.Messages[0].Content == "hi" {
+					// The mixed bank checks authentication before dispatch, and
+					// still records that request against the item's budget.
+					preflights.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}`)
+					return
+				}
 				n := active.Add(1)
 				defer active.Add(-1)
 				for previous := peak.Load(); n > previous; previous = peak.Load() {
@@ -125,7 +141,6 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 				if n == int32(scenario.Limit) {
 					saturationOnce.Do(func() { close(saturated) })
 				}
-				body, _ := io.ReadAll(io.LimitReader(r.Body, 128*1024))
 				select {
 				case <-release:
 				case <-r.Context().Done():
@@ -164,7 +179,7 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			}
 			query("save-settings", settings)
 			id := fmt.Sprintf("%032x", 1000+caseIndex)
-			query("create-report", map[string]any{"reportId": id, "targetId": "isolated", "model": "fixture", "selectedQuestionIds": ids[:scenario.Limit], "target": map[string]any{"accountId": "isolated", "accountName": "并发内存隔离验收", "baseURL": up.URL, "protocol": "chat"}})
+			query("create-report", map[string]any{"conversation": false, "reportId": id, "targetId": "isolated", "model": "fixture", "selectedQuestionIds": ids[:scenario.Limit], "target": map[string]any{"accountId": "isolated", "accountName": "并发内存隔离验收", "baseURL": up.URL, "protocol": "chat"}})
 			job, err := runner.Start(ctx, Envelope{V: 1, Operation: "run", Owner: owner, Args: map[string]any{"reportId": id}}, Credential{BaseURL: up.URL, Protocol: "chat", Key: "isolated-resource-placeholder"}, 256, 60)
 			if err != nil {
 				t.Fatal(err)
@@ -234,10 +249,17 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			if peak.Load() != int32(scenario.Limit) {
 				t.Fatalf("actual concurrency=%d configured=%d", peak.Load(), scenario.Limit)
 			}
+			wantPreflights := int32(0)
+			if scenario.Limit == 64 {
+				wantPreflights = 1
+			}
+			if preflights.Load() != wantPreflights {
+				t.Fatalf("received %d authentication preflights, want %d", preflights.Load(), wantPreflights)
+			}
 			if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); !os.IsNotExist(err) {
 				t.Errorf("resource worker pid %d remains: %v", pid, err)
 			}
-			t.Logf("RESOURCE concurrency=%d actualPeak=%d responseBytes=%d sse=%v retry=%v cancel=%v calls=%d rssPeakBytes=%d taskMemoryPeakBytes=%d sliceMemoryPeakBytes=%d taskLimitBytes=%d sliceLimitBytes=%d swapLimitBytes=%d cpuTicks=%d exited=%v oom=%v", scenario.Limit, peak.Load(), scenario.Bytes, scenario.SSE, scenario.Retry, scenario.Cancel, calls.Load(), rssPeak, info.MemoryPeak, slicePeak, info.TaskMemoryMaxBytes, info.SliceMemoryMaxBytes, info.SwapMaxBytes, cpuTicks, info.Exited, info.OOM)
+			t.Logf("RESOURCE concurrency=%d actualPeak=%d responseBytes=%d sse=%v retry=%v cancel=%v calls=%d preflights=%d rssPeakBytes=%d taskMemoryPeakBytes=%d sliceMemoryPeakBytes=%d taskLimitBytes=%d sliceLimitBytes=%d swapLimitBytes=%d cpuTicks=%d exited=%v oom=%v", scenario.Limit, peak.Load(), scenario.Bytes, scenario.SSE, scenario.Retry, scenario.Cancel, calls.Load(), preflights.Load(), rssPeak, info.MemoryPeak, slicePeak, info.TaskMemoryMaxBytes, info.SliceMemoryMaxBytes, info.SwapMaxBytes, cpuTicks, info.Exited, info.OOM)
 			var report struct {
 				Status  string `json:"status"`
 				Summary struct {

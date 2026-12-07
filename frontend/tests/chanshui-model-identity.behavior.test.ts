@@ -6,7 +6,7 @@ import { HubProbeEvidence } from '../../chanshui/web/components/ProbeEvidence'
 import HubReportContent from '../../chanshui/web/components/HubReportContent'
 import HubSettings, { HubQuestionEditor } from '../../chanshui/web/components/HubSettings'
 import type { HubItem, HubQuestion, HubReport } from '../../chanshui/web/lib/hub-types'
-import { hubReportView } from '../../chanshui/web/lib/hub-report-view'
+import { hubReportView, reportVersion } from '../../chanshui/web/lib/hub-report-view'
 import { HubRequestError } from '../../chanshui/web/lib/hub-bridge'
 vi.mock('../../chanshui/web/components/Select', () => ({ default: (p: any) => (globalThis as any).React.createElement('select', { value: p.value, onChange: p.onChange }, p.children) }))
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
@@ -80,7 +80,8 @@ describe('报告中的人工自报判定', () => {
  const pass = '人工判为通过', fail = '人工判为不通过'
  const button = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label)
  const show = async (report: HubReport, item: HubItem, call = vi.fn(), onRefresh = vi.fn()) => {
-  await act(() => root.render(React.createElement(HubReportContent, { report, items: [item], complete: true, call, onRefresh, onRetry: vi.fn() })))
+  const reportCall = (op: string, ...args: unknown[]) => op === 'cross-check' ? Promise.resolve({}) : call(op, ...args)
+  await act(() => root.render(React.createElement(HubReportContent, { report, items: [item], complete: true, itemsReadVersion: reportVersion(report), retryHold: false, readHold: false, call: reportCall, onRefresh, onRetry: vi.fn() })))
   await settle()
  }
  it('saves a pending answer, disables both actions during the request and refreshes the same report', async () => {
@@ -97,6 +98,7 @@ describe('报告中的人工自报判定', () => {
   expect(onRefresh).not.toHaveBeenCalled()
   await act(() => resolve(report))
   expect(onRefresh).toHaveBeenCalledOnce()
+  expect(onRefresh).toHaveBeenCalledWith(report.reportId)
   const reason = '人工判为通过，按本题满分计分；自报不证明实际型号。'
   const saved = { ...item, result: { ...item.result, judgment: { status: 'known', earned: 5, max: 5, source: 'manual', reason } } }
   await show(report, saved, vi.fn(async () => report), onRefresh)
@@ -108,7 +110,7 @@ describe('报告中的人工自报判定', () => {
  })
  it.each(['queued', 'running'])('keeps the actions disabled while the report is %s', async status => {
   const { report, item } = fixture(false), call = vi.fn()
-  await show({ ...report, status }, item, call)
+  await show({ ...report, status, processExited: false }, item, call)
   expect(button(pass)?.disabled).toBe(true)
   expect(button(fail)?.disabled).toBe(true)
   expect(container.textContent).toContain('检测或补测进行中，结束后才能人工判定。')
@@ -130,6 +132,7 @@ describe('报告中的人工自报判定', () => {
   const call = vi.fn().mockRejectedValue(new HubRequestError('检测数据库暂时无法写入', 500, {step: 'judge-item', operationResult:'not_started'}))
   await show(report, item, call, onRefresh)
   await click(fail)
+  expect(call).toHaveBeenCalledExactlyOnceWith('judge-item', { reportId: report.reportId, itemId: 'Q10', verdict: 'fail' })
   expect(container.textContent).toContain('人工判定没有保存：检测数据库暂时无法写入。本题分数和报告总分保持不变，可刷新报告后重试。')
   expect(container.querySelector('.score-hero, .total-card')?.textContent).toContain('总分尚未确认')
   expect(container.querySelector('details[data-item-id="Q10"] summary')?.textContent).not.toContain('人工判定')
@@ -141,6 +144,7 @@ describe('报告中的人工自报判定', () => {
   const call = vi.fn().mockRejectedValue(new HubRequestError('检测摘要读取中断', 503, {step: 'query-exit', operationResult:'not_started'}))
   await show(report, item, call)
   await click(pass)
+  expect(call).toHaveBeenCalledExactlyOnceWith('judge-item', { reportId: report.reportId, itemId: 'Q10', verdict: 'pass' })
   expect(container.textContent).toContain('人工判定的保存结果尚未确认：检测摘要读取中断。请刷新报告核对判定和分数后再决定是否重试。')
   expect(container.textContent).not.toContain('本题分数和报告总分保持不变')
  })

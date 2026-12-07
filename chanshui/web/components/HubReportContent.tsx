@@ -40,7 +40,8 @@ export default function HubReportContent({
   // An old persisted terminal status is not confirmation that this round exited or saved.
   const confirmed = report.executionPhase ? reportFinishConfirmed(report) : isHubTerminal(report.status);
   const presentationStatus = !confirmed && isHubTerminal(report.status) ? 'running' : report.status;
-  const displayPhase = statusUnconfirmed || !confirmed && (report.executionPhase === 'ended' || !report.executionPhase && report.processExited) ? 'unknown' : report.executionPhase;
+  const endedWithoutConfirmation = !confirmed && (report.executionPhase === 'ended' || !report.executionPhase && report.status !== 'queued' && report.processExited);
+  const displayPhase = statusUnconfirmed || endedWithoutConfirmation ? 'unknown' : report.executionPhase;
   const view = hubReportView({...report, status: presentationStatus, executionPhase: displayPhase}, items, complete, readFailed);
   const collecting = !confirmed && !report.processExited && (displayPhase ? displayPhase === 'running' : report.status === 'running');
   const retryRunning = collecting || displayPhase === 'queued' || displayPhase === 'preparing' || !displayPhase && report.status === 'queued';

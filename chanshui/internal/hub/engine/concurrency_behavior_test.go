@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kiss-kedaya/chanshui/internal/api"
+	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
@@ -312,13 +313,30 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 		name        string
 		maxAttempts int
 		deepCalls   int
+		custom      bool
+		customLast  bool
 	}{
 		{name: "unlimited", deepCalls: 15},
 		{name: "finite", maxAttempts: 29, deepCalls: 5},
+		{name: "with-custom-thinking", deepCalls: 15, custom: true},
+		{name: "with-custom-thinking-last", deepCalls: 14, custom: true, customLast: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ids := []string{"Q6", "Q7", "Q8", "thinking", "claude_deep"}
+			const customID = "custom:bc000000000000000000000000000001"
+			const customPrompt = "Custom thinking audit must keep this independent prompt."
+			overlap := tc.maxAttempts == 0 && !tc.custom
+			if tc.custom {
+				ids = append(ids, customID)
+			}
 			s, owner, _, cred := setupReport(t, ids, "anthropic", func(s *store.Store, owner store.Owner) {
+				if tc.custom {
+					q, _ := questions.Preset("thinking")
+					q.ID, q.Title, q.Template, q.Enabled = customID, "独立思维隔离题", customPrompt, true
+					if _, err := s.SaveQuestion(t.Context(), owner, q, 0, false); err != nil {
+						t.Fatal(err)
+					}
+				}
 				settings, err := s.Settings(t.Context(), owner)
 				if err != nil {
 					t.Fatal(err)
@@ -360,10 +378,12 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 				}
 			}
 			q8Waiting, replayStarted, bindingStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			customSaved, compatibleSaved := make(chan struct{}), make(chan struct{})
 			var q8Once, replayOnce, bindingOnce sync.Once
 			var mu sync.Mutex
 			calls := make(map[string]int)
 			var savedIQ, authenticReplays, alteredReplays, bindings, preflights atomic.Int32
+			var customCalls, ordinaryAuth atomic.Int32
 			var savedThinking atomic.Bool
 			transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				item, _ := r.Context().Value(itemAttemptContextKey{}).(*itemAttempts)
@@ -381,6 +401,16 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 						t.Error("third batch used an attempt before the thinking result saved")
 					}
 				}
+				if tc.custom && item.ID == "claude_deep" {
+					select {
+					case <-customSaved:
+					default:
+						t.Error("deep audit sent a request before the custom thinking result was saved")
+					}
+					if !savedThinking.Load() {
+						t.Error("deep audit sent a request before the compatible thinking result was saved")
+					}
+				}
 				var body struct {
 					Messages []struct {
 						Content json.RawMessage `json:"content"`
@@ -391,15 +421,38 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 				}
 				var prompt string
 				_ = json.Unmarshal(body.Messages[0].Content, &prompt)
-				if q, ok := ordinary[item.ID]; ok {
-					if prompt == "hi" && len(body.Messages) == 1 {
-						preflights.Add(1)
-						return fixtureResponse(r, "OK"), nil
+				q, isOrdinary := ordinary[item.ID]
+				if (isOrdinary || item.ID == customID) && prompt == "hi" && len(body.Messages) == 1 {
+					preflights.Add(1)
+					if isOrdinary {
+						ordinaryAuth.Add(1)
 					}
+					return fixtureResponse(r, "OK"), nil
+				}
+				if item.ID == customID {
+					if prompt == ordinary["Q6"].Prompt || prompt == ordinary["Q7"].Prompt || prompt == ordinary["Q8"].Prompt {
+						t.Error("custom thinking used the shared seed instead of its own prompt")
+						return nil, fmt.Errorf("wrong custom thinking request shape")
+					}
+					if prompt == customPrompt {
+						if len(body.Messages) != 1 {
+							t.Error("custom standalone prompt included prior turns")
+						}
+						customCalls.Add(1)
+						if tc.customLast {
+							if err := wait(r.Context(), compatibleSaved); err != nil {
+								return nil, err
+							}
+						}
+						return fixtureResponse(r, "custom answer without a signature"), nil
+					}
+					return fixtureResponse(r, "Claude"), nil
+				}
+				if isOrdinary {
 					if prompt != q.Prompt || len(body.Messages) != 1 {
 						return nil, fmt.Errorf("unexpected extra request for %s", item.ID)
 					}
-					if item.ID == "Q8" && tc.maxAttempts == 0 {
+					if item.ID == "Q8" && overlap {
 						q8Once.Do(func() { close(q8Waiting) })
 						for _, signal := range []<-chan struct{}{replayStarted, bindingStarted} {
 							if err := wait(r.Context(), signal); err != nil {
@@ -439,7 +492,7 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 							return nil, fmt.Errorf("deep binding dropped the Q7 signature")
 						}
 						bindings.Add(1)
-						if tc.maxAttempts == 0 {
+						if overlap {
 							if err := wait(r.Context(), q8Waiting); err != nil {
 								return nil, err
 							}
@@ -450,7 +503,12 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 						}
 					} else if blocks[0].Signature == signature {
 						authenticReplays.Add(1)
-						if tc.maxAttempts == 0 {
+						if tc.custom && !tc.customLast {
+							if err := wait(r.Context(), customSaved); err != nil {
+								return nil, err
+							}
+						}
+						if overlap {
 							if err := wait(r.Context(), q8Waiting); err != nil {
 								return nil, err
 							}
@@ -475,22 +533,49 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 				}
 				if itemID == "thinking" {
 					savedThinking.Store(true)
+					close(compatibleSaved)
+				}
+				if itemID == customID {
+					close(customSaved)
 				}
 			}})
+			wantBinding := int32(1)
+			if tc.customLast {
+				wantBinding = 0
+			}
 			if err != nil || ctx.Err() != nil || authenticReplays.Load() != 1 || alteredReplays.Load() != 1 ||
-				(tc.maxAttempts == 0 && bindings.Load() != 1) || preflights.Load() != 1 {
+				(tc.maxAttempts == 0 && bindings.Load() != wantBinding) || preflights.Load() != 1 {
 				t.Fatalf("run=%v timeout=%v authentic=%d altered=%d binding=%d auth=%d calls=%v", err, ctx.Err(), authenticReplays.Load(), alteredReplays.Load(), bindings.Load(), preflights.Load(), calls)
 			}
 			// One auth preflight, three questions, two replays, and eighteen
 			// protocol requests all consume budget before the finite final batch.
-			if calls["Q6"]+calls["Q7"]+calls["Q8"] != 4 || calls["thinking"] != 20 || calls["claude_deep"] != tc.deepCalls {
+			wantCustom := 0
+			wantStandalone := 0
+			if tc.custom {
+				wantStandalone = 1
+				wantCustom = 19 // One standalone prompt and eighteen original strictness requests.
+			}
+			if calls["Q6"]+calls["Q7"]+calls["Q8"] != 3+int(ordinaryAuth.Load()) || calls["thinking"] != 20 ||
+				calls["claude_deep"] != tc.deepCalls || customCalls.Load() != int32(wantStandalone) ||
+				calls[customID] != wantCustom+int(preflights.Load()-ordinaryAuth.Load()) {
 				t.Fatalf("wrong per-batch wire counts: %v", calls)
 			}
-			page, err := s.ListItems(t.Context(), owner, id, store.Filters{Limit: len(ids)})
-			if err != nil || len(page.Items) != len(ids) {
-				t.Fatalf("missing saved results: items=%d error=%v", len(page.Items), err)
+			var items []store.Item
+			for cursor := ""; ; {
+				page, err := s.ListItems(t.Context(), owner, id, store.Filters{Limit: 5, Cursor: cursor})
+				if err != nil {
+					t.Fatal(err)
+				}
+				items = append(items, page.Items...)
+				if page.NextCursor == "" {
+					break
+				}
+				cursor = page.NextCursor
 			}
-			for _, item := range page.Items {
+			if len(items) != len(ids) {
+				t.Fatalf("missing saved results: got %d want %d", len(items), len(ids))
+			}
+			for _, item := range items {
 				var saved itemResult
 				if err = json.Unmarshal(item.Result, &saved); err != nil || item.Status != "done" || item.Attempts != calls[item.ItemID] || saved.Attempts != item.Attempts {
 					t.Fatalf("item=%s status=%s saved=%d row=%d wire=%d error=%v", item.ItemID, item.Status, saved.Attempts, item.Attempts, calls[item.ItemID], err)
@@ -498,11 +583,148 @@ func TestRunOneClaudeAuditsShareSeedAndRespectFiniteBatchBudget(t *testing.T) {
 			}
 			report, err := s.Report(t.Context(), owner, id)
 			var summary struct{ Attempts int }
-			if err != nil || json.Unmarshal(report.Summary.Summary, &summary) != nil || summary.Attempts != 24+tc.deepCalls {
+			if err != nil || json.Unmarshal(report.Summary.Summary, &summary) != nil || summary.Attempts != 24+tc.deepCalls+wantCustom {
 				t.Fatalf("wrong report attempt total: %d status=%s error=%v", summary.Attempts, report.Status, err)
 			}
 		})
 	}
+}
+
+func TestRunOneDeepSeekReusesSavedToolAndSearchWhileUnrelatedQuestionWaits(t *testing.T) {
+	const unrelatedPrompt = "Unrelated DeepSeek dispatch fixture"
+	const unrelatedID = "custom:bc000000000000000000000000000002"
+	const toolID = "call_00_AbCdEfGh12345678"
+	ordinary := questions.Definition{ID: unrelatedID, Title: "独立慢题", Kind: "iq", Template: unrelatedPrompt, Parameters: map[string]any{"generator": "static"}, Judge: questions.Judge{Type: "manual"}}
+	tools, _ := questions.Preset("tools")
+	web, _ := questions.Preset("web")
+	special, _ := questions.Preset("deepseek_official")
+	s, owner, id, cred := configuredReport(t, []questions.Definition{ordinary, tools, web, special}, "deepseek-v4-pro")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	unrelatedStarted, specialistStarted := make(chan struct{}), make(chan struct{})
+	var releaseUnrelated, releaseSpecialist sync.Once
+	var savedTool, savedWeb atomic.Bool
+	var auth, toolCalls, webCalls, specialistCalls, ordinaryCalls atomic.Int32
+	wait := func(ctx context.Context, signal <-chan struct{}) error {
+		select {
+		case <-signal:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		item, _ := r.Context().Value(itemAttemptContextKey{}).(*itemAttempts)
+		if item == nil {
+			return nil, fmt.Errorf("request missing item attribution")
+		}
+		var body struct {
+			Messages []struct{ Role, Content string } `json:"messages"`
+			Query    string                           `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		prompt := ""
+		if len(body.Messages) > 0 {
+			prompt = body.Messages[0].Content
+		}
+		if item.ID != "deepseek_official" && prompt == "hi" && r.URL.Path == "/v1/chat/completions" {
+			auth.Add(1)
+			return fixtureResponse(r, "OK"), nil
+		}
+		jsonReply := func(raw string) *http.Response {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(raw)), Request: r}
+		}
+		switch item.ID {
+		case unrelatedID:
+			ordinaryCalls.Add(1)
+			if prompt != unrelatedPrompt+"\n"+questions.AnswerTail {
+				t.Error("synthetic unrelated request did not contain its frozen prompt")
+				return nil, fmt.Errorf("unexpected unrelated request")
+			}
+			releaseUnrelated.Do(func() { close(unrelatedStarted) })
+			if err := wait(r.Context(), specialistStarted); err != nil {
+				return nil, err
+			}
+			return jsonReply(`{"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}]}`), nil
+		case "tools":
+			toolCalls.Add(1)
+			if err := wait(r.Context(), unrelatedStarted); err != nil {
+				return nil, err
+			}
+			if len(body.Messages) == 0 {
+				return nil, fmt.Errorf("missing tool messages")
+			}
+			last := body.Messages[len(body.Messages)-1]
+			if last.Role == "tool" && strings.HasPrefix(last.Content, "tool-confirm-") {
+				return fixtureResponse(r, last.Content), nil
+			}
+			var nonce string
+			if _, err := fmt.Sscanf(prompt, "Call audit_echo exactly once with nonce %s", &nonce); err != nil || len(nonce) != 16 {
+				return nil, fmt.Errorf("wrong tool prompt")
+			}
+			arguments := fmt.Sprintf(`{"nonce":%q,"sum":42}`, nonce)
+			return jsonReply(fmt.Sprintf(`{"choices":[{"message":{"tool_calls":[{"id":%q,"type":"function","function":{"name":"audit_echo","arguments":%q}}]},"finish_reason":"tool_calls"}]}`, toolID, arguments)), nil
+		case "web":
+			webCalls.Add(1)
+			if r.URL.Path != "/v1/tools/search" || body.Query == "" {
+				return nil, fmt.Errorf("wrong native search request")
+			}
+			if err := wait(r.Context(), unrelatedStarted); err != nil {
+				return nil, err
+			}
+			return jsonReply(`{"results":[{"title":"isolated search fixture","snippet":"matching source","url":"https://fixture.invalid/source"}]}`), nil
+		case "deepseek_official":
+			specialistCalls.Add(1)
+			if !savedTool.Load() || !savedWeb.Load() {
+				t.Error("DeepSeek requested specialist probes before tool and search results were saved")
+			}
+			if r.URL.Path != "/v1/chat/completions" || strings.Contains(prompt, "Call get_weather") {
+				t.Error("DeepSeek repeated a producer request despite having saved evidence")
+			}
+			releaseSpecialist.Do(func() { close(specialistStarted) })
+			return fixtureResponse(r, "verified fixture"), nil
+		default:
+			return nil, fmt.Errorf("unexpected item %s", item.ID)
+		}
+	})
+	if err := RunOne(ctx, s, owner, id, cred, Config{DisableBankSync: true, Transport: transport, Notify: func(event string, fields map[string]any) {
+		if event != "item-saved" {
+			return
+		}
+		switch fields["itemId"] {
+		case "tools":
+			savedTool.Store(true)
+		case "web":
+			savedWeb.Store(true)
+		}
+	}}); err != nil || ctx.Err() != nil {
+		t.Fatalf("specialist was not dispatched while the unrelated request waited: %v / %v; actual auth/IQ/tool/search/specialist=%d/%d/%d/%d/%d", err, ctx.Err(), auth.Load(), ordinaryCalls.Load(), toolCalls.Load(), webCalls.Load(), specialistCalls.Load())
+	}
+	if auth.Load() != 1 || ordinaryCalls.Load() != 1 || toolCalls.Load() != 2 || webCalls.Load() != 1 || specialistCalls.Load() != 6 {
+		t.Fatalf("unexpected requests auth/IQ/tool/search/specialist=%d/%d/%d/%d/%d", auth.Load(), ordinaryCalls.Load(), toolCalls.Load(), webCalls.Load(), specialistCalls.Load())
+	}
+	page, err := s.ListItems(t.Context(), owner, id, store.Filters{Limit: 4})
+	if err != nil || len(page.Items) != 4 {
+		t.Fatalf("missing saved producer or specialist items: %v", err)
+	}
+	for _, item := range page.Items {
+		if item.ItemID != "deepseek_official" {
+			continue
+		}
+		var result struct{ Evidence deepseekcheck.Verdict }
+		if err := json.Unmarshal(item.Result, &result); err != nil || item.Attempts != 6 || result.Evidence.ToolCallID != toolID {
+			t.Fatalf("specialist did not persist reused tool ID and six attempts: %v", err)
+		}
+		for _, check := range result.Evidence.Checks {
+			if check.Name == "native_search" && check.Pass && check.Status == 200 {
+				return
+			}
+		}
+		t.Fatal("specialist did not persist the reused passing search result")
+	}
+	t.Fatal("missing specialist evidence")
 }
 
 func TestCancellationStopsFetchingQueuedQuestionsAndKeepsSavedAttempts(t *testing.T) {

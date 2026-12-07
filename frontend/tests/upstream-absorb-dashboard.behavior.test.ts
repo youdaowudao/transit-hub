@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DashboardView from '@/modules/admin/views/DashboardView.vue'
 import { t } from '@/locales'
 import { account, insights, scope } from './fixtures/upstreamAbsorb'
+import { profitResponse } from './fixtures/groupProfit'
 const api = vi.hoisted(() => ({ read: vi.fn(), metrics: vi.fn(), trends: vi.fn(), groups: vi.fn(), balance: vi.fn() }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('@vueuse/core', async () => { const { ref } = await import('vue'); return { useMediaQuery: () => ref(false) } })
@@ -21,7 +22,7 @@ vi.mock('@/modules/admin/api/mySites', () => ({ listRealConnections: vi.fn(async
 vi.mock('@/modules/admin/api/connectionHealth', () => ({ getConnectionHealthStoredSummary: vi.fn(async () => null) }))
 let wrapper: ReturnType<typeof mount> | undefined
 beforeEach(() => {
-  vi.resetAllMocks(); localStorage.clear(); api.read.mockResolvedValue(insights()); api.trends.mockResolvedValue({ points: [] }); api.groups.mockResolvedValue({ groups: [] }); api.balance.mockResolvedValue({ sites: [] })
+  vi.resetAllMocks(); localStorage.clear(); api.read.mockResolvedValue(insights()); api.trends.mockResolvedValue({ points: [] }); api.groups.mockResolvedValue(profitResponse({ workspaceAdminAccountId: scope.workspaceAdminAccountId, groups: [], issues: [] })); api.balance.mockResolvedValue({ sites: [] })
   api.metrics.mockResolvedValue({ date: '2026-11-20', timezone: 'Asia/Singapore', todayProfit: 120, siteBalance: 500, upstreamBalance: 200, groupCount: 2, todayPurchase: null, netProfit: null, operatingCost: null, adjustedNetProfit: null, adjustedProfitMargin: null, accountStatsQuality: 'unavailable', costQuality: { businessDate: '2026-11-20', mode: 'unavailable', complete: false, confirmedCost: null, expectedSites: 1, collectedSites: 0, failedSites: 0 }, additionalCosts: { rechargeFee: 0, accountPurchase: 0, accountRefund: 0, replacementDeduction: 0, promotion: 0, fixed: 0, adjustment: 0, total: 0, available: false } })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; localStorage.clear() })

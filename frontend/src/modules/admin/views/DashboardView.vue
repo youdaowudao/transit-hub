@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import { useRouter } from 'vue-router'
 import type { EChartsCoreOption } from 'echarts/core'
@@ -24,11 +24,13 @@ import {
 import AdminLoginModal from '../components/dashboard/AdminLoginModal.vue'
 import BalanceFilterModal from '../components/dashboard/BalanceFilterModal.vue'
 import DashboardEChart from '../components/dashboard/DashboardEChart.vue'
+import GroupProfitBreakdown from '../components/dashboard/GroupProfitBreakdown.vue'
 import GroupUsageTodayModal from '../components/dashboard/GroupUsageTodayModal.vue'
 import StatCard from '../components/dashboard/StatCard.vue'
 import UpstreamBalanceBreakdownModal from '../components/dashboard/UpstreamBalanceBreakdownModal.vue'
 import UpstreamKeyUsageTodayModal from '../components/dashboard/UpstreamKeyUsageTodayModal.vue'
 import DailyStatsPanel from '../components/dashboard/DailyStatsPanel.vue'
+import MarginChange from '../components/dashboard/MarginChange.vue'
 import OperatingInsights from '../components/dashboard/OperatingInsights.vue'
 import AccountCostWorkspace from '../components/dashboard/AccountCostWorkspace.vue'
 import {
@@ -42,6 +44,8 @@ import {
   type UpstreamBalanceBreakdownResponse,
 } from '../api/dashboardAdmin'
 import { getConnectionHealthStoredSummary } from '../api/connectionHealth'
+import { GENERIC_SERVER_REASON, ReadFailure, WORKSPACE_MISMATCH_REASON } from '../api/timedRead'
+import { authUnauthorizedErrorKey } from '@/modules/auth/api/auth'
 import { useDashboardAdmin } from '../composables/useDashboardAdmin'
 import { useDashboardChartTheme } from '../composables/useDashboardChartTheme'
 import {
@@ -161,8 +165,9 @@ const operationalLoading = ref(false)
 const operationalLoadError = ref(false)
 const groupRevenueLoading = ref(false)
 const groupProfitLoading = ref(false)
+// 本次分组利润读取的失败原因；取消不算失败，不写这里。有值时，利润区上方显示原因和“重试”。
+const groupProfitFailure = ref<string | null>(null)
 const groupUsageLoadError = ref(false)
-const groupProfitLoadError = ref(false)
 const balanceLoadError = ref(false)
 const healthLoadError = ref(false)
 const initialLoading = ref(true)
@@ -171,13 +176,17 @@ const refreshDataFailed = ref(false)
 const lastUpdatedAt = ref<number | null>(null)
 const dashboardDataRevision = ref(0)
 const pendingDashboardRead = ref<{ workspaceId: string; checkStatus: boolean } | null>(null)
+// 每次 loadAllData 取一个序号：趋势读取比核心指标慢，回来时如果已经有更新的一次读取，就不能再把这次较早的首页数据写回页面和缓存。
+let dashboardLoadSeq = 0
 
 const hydrateSnapshot = (snapshot: DashboardDataSnapshot | null): boolean => {
   if (!snapshot) return false
   adminStatus.value = snapshot.adminStatus
   groupCount.value = snapshot.live.groupCount ?? null
   groupUsage.value = snapshot.groupUsage ?? null
-  groupProfit.value = null
+  // 缓存的分组利润只在业务日与首页数据一致时恢复，跨日的数据直接丢弃。
+  groupProfit.value = snapshot.groupProfit && snapshot.live.date && snapshot.groupProfit.date === snapshot.live.date ? snapshot.groupProfit : null
+  groupProfitFailure.value = null
   balanceBreakdown.value = snapshot.balanceBreakdown ?? null
   healthSummary.value = snapshot.healthSummary ?? null
   applyRawData({ ...snapshot.live, todayPurchase: null, netProfit: null, operatingCost: null, adjustedNetProfit: null, adjustedProfitMargin: null,
@@ -193,16 +202,84 @@ const hydrateSnapshot = (snapshot: DashboardDataSnapshot | null): boolean => {
 const initialSnapshot = getDashboardDataSnapshot(workspaceID.value)
 hydrateSnapshot(initialSnapshot)
 
-// 次要面板失败不阻断五项核心指标。三个请求都只读，其中健康摘要和余额明细只读本地缓存。
+// 分组利润只认最新一次读取：每次读取（普通刷新、点“重试”）前编号加 1 并取消上一次；
+// 切换工作区（包括切到没有工作区）时同样加 1、取消、清空。结果、错误、读取中状态和缓存写入，
+// 都要求编号仍是最新的、当前工作区与发起时相同；成功的结果还要求返回的工作区与当前一致。
+let profitReadSeq = 0
+let profitController: AbortController | null = null
+// 离开首页之后，还在飞的核心指标请求回来时仍会走到 loadOperationalData 和缓存写入；已卸载的页面不再算“当前读取”，
+// 否则这次迟到的结果会把新首页刚写好的共享缓存改回旧值（甚至清掉最新的分组利润）。
+let viewDisposed = false
+
+const cancelGroupProfitRead = () => {
+  profitReadSeq += 1
+  profitController?.abort()
+  profitController = null
+}
+
+const applyGroupProfitResult = (
+  seq: number,
+  startWorkspaceID: string,
+  outcome: { ok: true; response: GroupProfitTodayResponse } | { ok: false; error: unknown },
+) => {
+  if (seq !== profitReadSeq || startWorkspaceID !== workspaceID.value) return
+  groupProfitLoading.value = false
+  if (outcome.ok) {
+    if (outcome.response.workspaceAdminAccountId !== workspaceID.value) {
+      groupProfitFailure.value = WORKSPACE_MISMATCH_REASON
+      return
+    }
+    groupProfit.value = outcome.response
+    groupProfitFailure.value = null
+    updateDashboardOperationalSnapshot(startWorkspaceID, { groupProfit: outcome.response })
+    return
+  }
+  const error = outcome.error
+  if (error instanceof ReadFailure) {
+    if (error.kind === 'cancelled') return
+    groupProfitFailure.value = error.reason
+    return
+  }
+  // 登录过期等由请求层处理；这里不再叠加提示。
+  if (error instanceof Error && error.message === authUnauthorizedErrorKey) return
+  groupProfitFailure.value = GENERIC_SERVER_REASON
+}
+
+const loadGroupProfit = async () => {
+  const startWorkspaceID = workspaceID.value
+  if (!startWorkspaceID || viewDisposed) return
+  profitReadSeq += 1
+  profitController?.abort()
+  const controller = new AbortController()
+  profitController = controller
+  const seq = profitReadSeq
+  groupProfitLoading.value = true
+  groupProfitFailure.value = null
+  try {
+    const response = await getGroupProfitToday(controller.signal)
+    applyGroupProfitResult(seq, startWorkspaceID, { ok: true, response })
+  } catch (error) {
+    applyGroupProfitResult(seq, startWorkspaceID, { ok: false, error })
+  }
+}
+
+// 离开首页时取消还在进行的读取，后端随之停止读主站；之后也不再发起新的读取。
+onBeforeUnmount(() => {
+  viewDisposed = true
+  cancelGroupProfitRead()
+})
+
+// 次要面板失败不阻断五项核心指标。几个请求都只读，其中健康摘要和余额明细只读本地缓存。
 const loadOperationalData = async () => {
   operationalLoading.value = true
   operationalLoadError.value = false
   groupRevenueLoading.value = true
-  groupProfitLoading.value = true
   groupUsageLoadError.value = false
-  groupProfitLoadError.value = false
   balanceLoadError.value = false
   healthLoadError.value = false
+
+  // 分组利润有自己的读取规则（loadGroupProfit），这里只是同时发起。
+  void loadGroupProfit()
 
   // Each panel publishes as soon as its own read completes. A slow balance or
   // health request must not keep authoritative group revenue in a spinner.
@@ -217,18 +294,6 @@ const loadOperationalData = async () => {
     })
     .finally(() => {
       groupRevenueLoading.value = false
-    })
-  const groupProfitRequest = getGroupProfitToday()
-    .then((value) => {
-      groupProfit.value = value
-      return value
-    })
-    .catch((error) => {
-      groupProfitLoadError.value = true
-      throw error
-    })
-    .finally(() => {
-      groupProfitLoading.value = false
     })
   const balanceRequest = getUpstreamBalanceBreakdown()
     .then((value) => {
@@ -248,24 +313,21 @@ const loadOperationalData = async () => {
       healthLoadError.value = true
       throw error
     })
-  const [groupResult, groupProfitResult, balanceResult, healthResult] = await Promise.allSettled([
+  const [groupResult, balanceResult, healthResult] = await Promise.allSettled([
     groupRequest,
-    groupProfitRequest,
     balanceRequest,
     healthRequest,
   ])
   groupUsageLoadError.value = groupResult.status === 'rejected'
-  groupProfitLoadError.value = groupProfitResult.status === 'rejected'
   balanceLoadError.value = balanceResult.status === 'rejected'
   healthLoadError.value = healthResult.status === 'rejected'
-  operationalLoadError.value = groupUsageLoadError.value || groupProfitLoadError.value || balanceLoadError.value || healthLoadError.value
+  operationalLoadError.value = groupUsageLoadError.value || balanceLoadError.value || healthLoadError.value
   operationalLoading.value = false
 
   const key = workspaceID.value
   if (key) {
     updateDashboardOperationalSnapshot(key, {
       ...(groupResult.status === 'fulfilled' ? { groupUsage: groupResult.value } : {}),
-      ...(groupProfitResult.status === 'fulfilled' ? { groupProfit: groupProfitResult.value } : {}),
       ...(balanceResult.status === 'fulfilled' ? { balanceBreakdown: balanceResult.value } : {}),
       ...(healthResult.status === 'fulfilled' ? { healthSummary: healthResult.value } : {}),
     })
@@ -273,14 +335,16 @@ const loadOperationalData = async () => {
 }
 
 const loadAllData = async (options: { skipStatusCheck?: boolean } = {}) => {
-  if (isRefreshingData.value) return
+  // 已卸载的页面不再发起读取：排队的重读（切换工作区后排的那一条）会先请求管理员状态，再检查是不是当前读取。
+  if (isRefreshingData.value || viewDisposed) return
   const key = workspaceID.value
   if (!key) {
     initialLoading.value = false
     return
   }
   const revision = dashboardDataRevision.value
-  const isCurrentRead = () => revision === dashboardDataRevision.value && key === workspaceID.value
+  const loadSeq = ++dashboardLoadSeq
+  const isCurrentRead = () => !viewDisposed && revision === dashboardDataRevision.value && key === workspaceID.value
   if (pendingDashboardRead.value?.workspaceId === key) pendingDashboardRead.value = null
   isRefreshingData.value = true
   refreshDataFailed.value = false
@@ -298,6 +362,12 @@ const loadAllData = async (options: { skipStatusCheck?: boolean } = {}) => {
     const cachedTrends = previous?.trends ?? { points: [] }
     groupCount.value = live.groupCount ?? null
     applyRawData(live, cachedTrends)
+    // 首页读到了新的业务日（跨过午夜）：昨天的分组利润不能继续显示在“今日”下面，等新的读取回来再显示。
+    // 只清比首页数据更早的利润；利润比这次首页读取还新（较早发起的首页读取迟到了），说明它已经是新业务日的结果，要保留。
+    if (groupProfit.value && groupProfit.value.date < live.date) groupProfit.value = null
+    // 缓存里有和这次首页数据同一业务日的利润（跨日后在别处读到并写进了缓存，恢复缓存时因日期不同没有显示）：日期对上了，恢复到页面，
+    // 这样新的读取失败时仍能看到上一次成功的结果。
+    if (!groupProfit.value && previous?.groupProfit && previous.groupProfit.date === live.date) groupProfit.value = previous.groupProfit
     const updatedAt = Date.now()
     lastUpdatedAt.value = updatedAt
     if (key) {
@@ -307,14 +377,14 @@ const loadAllData = async (options: { skipStatusCheck?: boolean } = {}) => {
         trends: cachedTrends,
         updatedAt,
         groupUsage: previous?.groupUsage,
-        groupProfit: previous?.groupProfit,
+        groupProfit: previous?.groupProfit && previous.groupProfit.date >= live.date ? previous.groupProfit : undefined,
         balanceBreakdown: previous?.balanceBreakdown,
         healthSummary: previous?.healthSummary,
       })
     }
     void loadOperationalData()
     void trendsRequest.then((trends) => {
-      if (!isCurrentRead()) return
+      if (!isCurrentRead() || loadSeq !== dashboardLoadSeq) return
       if (!trends) {
         refreshDataFailed.value = true
         return
@@ -381,8 +451,12 @@ watch(workspaceID, (next, previous) => {
   if (next === previous) return
   dashboardDataRevision.value += 1
   pendingDashboardRead.value = null
-  groupUsage.value = null
+  // 切换工作区：作废旧的分组利润读取，并清除它的结果、错误和“读取中”状态（包括切到没有工作区）。
+  cancelGroupProfitRead()
   groupProfit.value = null
+  groupProfitFailure.value = null
+  groupProfitLoading.value = false
+  groupUsage.value = null
   balanceBreakdown.value = null
   healthSummary.value = null
   groupCount.value = null
@@ -591,19 +665,12 @@ const homepageCostLines = computed(() => [
 ])
 
 type GroupMetricMode = 'profit' | 'revenue'
-type GroupContributionItem = GroupUsageTodayResponse['groups'][number] & {
-  contributionKind?: 'unallocated_profit'
-}
+type GroupContributionItem = GroupUsageTodayResponse['groups'][number]
 
 const groupMetricMode = ref<GroupMetricMode>('profit')
 const groupMetricModes: GroupMetricMode[] = ['profit', 'revenue']
 const groupRevenueTotal = computed(() => groupUsage.value?.totalRevenue ?? groupUsage.value?.total ?? 0)
-const groupProfitAvailable = computed(() => groupProfit.value != null)
-const groupMetricLabel = computed(() => t(
-  groupMetricMode.value === 'profit'
-    ? 'admin.dashboard.groups.profitAmount'
-    : 'admin.dashboard.groups.revenueAmount',
-))
+const groupMetricLabel = computed(() => t('admin.dashboard.groups.revenueAmount'))
 const groupSubtitle = computed(() => t(
   groupMetricMode.value === 'profit'
     ? 'admin.dashboard.groups.subtitleProfit'
@@ -614,10 +681,7 @@ const groupTopThreeLabel = computed(() => t(
     ? 'admin.dashboard.groups.topThreeProfitShare'
     : 'admin.dashboard.groups.topThreeRevenueShare',
 ))
-const groupMetricValue = (item: GroupContributionItem): number | null => {
-  if (groupMetricMode.value === 'revenue') return item.todayRevenue ?? item.todayAmount
-  return item.todayProfit ?? null
-}
+const groupMetricValue = (item: GroupContributionItem): number | null => item.todayRevenue ?? item.todayAmount
 const groupDisplayName = (item: GroupContributionItem) => item.groupName
 
 const period = ref<DashboardPeriod>('week')
@@ -752,58 +816,20 @@ const performanceChartOption = computed<EChartsCoreOption>(() => {
   }
 })
 
-const profitContributionGroups = computed<GroupContributionItem[]>(() => {
-  if (!groupProfitAvailable.value) return []
-  const directGroups = (groupProfit.value?.groups ?? [])
-    .filter((item) => item.todayProfit != null)
-  if (displayedAdjustedNetProfit.value == null) return directGroups
-  const directProfit = directGroups.reduce((total, item) => total + (item.todayProfit ?? 0), 0)
-  const unallocatedProfit = displayedAdjustedNetProfit.value - directProfit
-  return [
-    ...directGroups,
-    {
-      groupId: '__unallocated_profit__',
-      groupName: t('admin.dashboard.groups.unallocatedProfit'),
-      todayAmount: 0,
-      todayRevenue: 0,
-      todayProfit: unallocatedProfit,
-      contributionKind: 'unallocated_profit',
-    },
-  ]
-})
-const displayGroups = computed<GroupContributionItem[]>(() => (
-  groupMetricMode.value === 'profit'
-    ? profitContributionGroups.value
-    : (groupUsage.value?.groups ?? [])
-))
-const activeGroupLoading = computed(() => groupMetricMode.value === 'profit'
-  ? groupProfitLoading.value
-  : groupRevenueLoading.value)
-const activeGroupLoadError = computed(() => groupMetricMode.value === 'profit'
-  ? groupProfitLoadError.value
-  : groupUsageLoadError.value)
-const activeGroupData = computed(() => groupMetricMode.value === 'profit'
-  ? groupProfit.value
-  : groupUsage.value)
+const displayGroups = computed<GroupContributionItem[]>(() => groupUsage.value?.groups ?? [])
+const activeGroupLoading = computed(() => groupRevenueLoading.value)
+const activeGroupLoadError = computed(() => groupUsageLoadError.value)
+const activeGroupData = computed(() => groupUsage.value)
 const groupFallbackText = computed(() => {
   if (activeGroupLoadError.value && activeGroupData.value) {
     return t('admin.dashboard.groups.refreshFailedUsingExisting')
   }
-  if (groupMetricMode.value === 'revenue' && groupUsage.value?.fallback) {
+  if (groupUsage.value?.fallback) {
     return t('admin.dashboard.groups.revenueFallback', {
       time: groupUsage.value.fallbackAt
         ? formatDateTime(Date.parse(groupUsage.value.fallbackAt), locale) ?? t('admin.dashboard.common.unavailable')
         : t('admin.dashboard.common.unavailable'),
     })
-  }
-  if (groupMetricMode.value === 'profit' && (groupProfit.value?.fallbackGroups ?? 0) > 0) {
-    const fallback = t('admin.dashboard.groups.profitFallback', { count: groupProfit.value?.fallbackGroups ?? 0 })
-    return (groupProfit.value?.unavailableGroups ?? 0) > 0
-      ? `${fallback} ${t('admin.dashboard.groups.profitUnavailableGroups', { count: groupProfit.value?.unavailableGroups ?? 0 })}`
-      : fallback
-  }
-  if (groupMetricMode.value === 'profit' && (groupProfit.value?.unavailableGroups ?? 0) > 0) {
-    return t('admin.dashboard.groups.profitUnavailableGroups', { count: groupProfit.value?.unavailableGroups ?? 0 })
   }
   return ''
 })
@@ -812,14 +838,7 @@ const sortedGroups = computed(() => {
     .filter((item) => groupMetricValue(item) != null)
     .sort((a, b) => (groupMetricValue(b) ?? 0) - (groupMetricValue(a) ?? 0))
 })
-const topGroups = computed(() => {
-  if (groupMetricMode.value !== 'profit') return sortedGroups.value.slice(0, 6)
-  const unallocated = sortedGroups.value.find((item) => item.contributionKind === 'unallocated_profit')
-  const direct = sortedGroups.value
-    .filter((item) => item.contributionKind !== 'unallocated_profit')
-    .slice(0, unallocated ? 5 : 6)
-  return unallocated ? [...direct, unallocated] : direct
-})
+const topGroups = computed(() => sortedGroups.value.slice(0, 6))
 const groupConcentration = computed(() => {
   const total = groupMetricMode.value === 'profit' ? null : groupRevenueTotal.value
   if (total == null || total <= 0) return null
@@ -844,23 +863,6 @@ const groupTooltipContent = (params: unknown, mutedColor: string, foregroundColo
   const amount = Number(point.value)
   const value = escapeTooltipHtml(formatAmount(Number.isFinite(amount) ? amount : 0))
   const label = escapeTooltipHtml(groupMetricLabel.value)
-  const item = topGroups.value.find((group) => groupDisplayName(group) === String(point.name ?? ''))
-  if (groupMetricMode.value === 'profit' && item?.contributionKind === 'unallocated_profit') {
-    return `<div style="margin-bottom:6px;color:${foregroundColor};font-weight:600">${name}</div>`
-      + `<div style="display:flex;min-width:160px;justify-content:space-between;gap:20px;color:${mutedColor}">`
-      + `<span>${label}</span><strong style="color:${foregroundColor}">${value}</strong></div>`
-  }
-  if (groupMetricMode.value === 'profit' && item?.directRevenue != null && item.directCost != null) {
-    const directRevenue = escapeTooltipHtml(formatAmount(item.directRevenue))
-    const directCost = escapeTooltipHtml(formatAmount(item.directCost))
-    return `<div style="margin-bottom:6px;color:${foregroundColor};font-weight:600">${name}</div>`
-      + `<div style="display:flex;min-width:160px;justify-content:space-between;gap:20px;color:${mutedColor}">`
-      + `<span>已归属营收</span><strong style="color:${foregroundColor}">${directRevenue}</strong></div>`
-      + `<div style="display:flex;min-width:160px;justify-content:space-between;gap:20px;color:${mutedColor}">`
-      + `<span>已归属成本</span><strong style="color:${foregroundColor}">${directCost}</strong></div>`
-      + `<div style="display:flex;min-width:160px;justify-content:space-between;gap:20px;color:${mutedColor}">`
-      + `<span>${label}</span><strong style="color:${foregroundColor}">${value}</strong></div>`
-  }
   return `<div style="margin-bottom:6px;color:${foregroundColor};font-weight:600">${name}</div>`
     + `<div style="display:flex;min-width:160px;justify-content:space-between;gap:20px;color:${mutedColor}">`
     + `<span>${label}</span><strong style="color:${foregroundColor}">${value}</strong></div>`
@@ -1256,8 +1258,6 @@ const lastProbeLabel = computed(() => {
               <div>
                 <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.groups.title') }}</h2>
                 <p class="mt-1 text-sm text-muted-foreground">{{ groupSubtitle }}</p>
-                <p v-if="groupMetricMode === 'profit' && groupProfit?.collectedAt" class="mt-1 text-xs text-muted-foreground">截至 {{ new Intl.DateTimeFormat(locale, { timeZone: 'Asia/Singapore', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(groupProfit.collectedAt)) }}</p>
-                <p v-if="groupMetricMode === 'profit' && (groupProfit?.unsplittableGroups ?? 0) > 0" class="mt-1 text-xs text-muted-foreground">{{ groupProfit?.unsplittableGroups }} 个分组：同名 Token 无法拆分</p>
               </div>
               <div class="flex flex-wrap items-center justify-end gap-2">
                 <div
@@ -1288,32 +1288,38 @@ const lastProbeLabel = computed(() => {
               </div>
             </div>
 
-            <p v-if="groupFallbackText" class="mt-3 text-xs text-warning">{{ groupFallbackText }}</p>
-            <div v-if="activeGroupLoading && !activeGroupData" class="flex h-[280px] items-center justify-center text-muted-foreground">
-              <Loader2 class="h-5 w-5 animate-spin" />
-            </div>
-            <div v-else-if="activeGroupLoadError && !activeGroupData" class="flex h-[280px] flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-              <AlertTriangle class="h-5 w-5 text-warning" />
-              <span>{{ t('admin.dashboard.groups.loadError') }}</span>
-              <button type="button" class="text-sm font-medium text-primary hover:underline" @click="loadOperationalData">
-                {{ t('admin.dashboard.retry') }}
-              </button>
-            </div>
+            <GroupProfitBreakdown
+              v-if="groupMetricMode === 'profit'"
+              :response="groupProfit"
+              :failure-reason="groupProfitFailure"
+              :loading="groupProfitLoading"
+              @retry="loadGroupProfit"
+            />
+            <template v-else>
+              <p v-if="groupFallbackText" class="mt-3 text-xs text-warning">{{ groupFallbackText }}</p>
+              <div v-if="activeGroupLoading && !activeGroupData" class="flex h-[280px] items-center justify-center text-muted-foreground">
+                <Loader2 class="h-5 w-5 animate-spin" />
+              </div>
+              <div v-else-if="activeGroupLoadError && !activeGroupData" class="flex h-[280px] flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                <AlertTriangle class="h-5 w-5 text-warning" />
+                <span>{{ t('admin.dashboard.groups.loadError') }}</span>
+                <button type="button" class="text-sm font-medium text-primary hover:underline" @click="loadOperationalData">
+                  {{ t('admin.dashboard.retry') }}
+                </button>
+              </div>
 
-            <div v-else>
-              <div v-if="groupMetricMode === 'profit' && !groupProfitAvailable" class="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
-                {{ t('admin.dashboard.groups.profitUnavailable') }}
+              <div v-else>
+                <div v-if="topGroups.length > 0" class="mt-4 h-[280px]">
+                  <DashboardEChart
+                    :option="groupChartOption"
+                    :accessible-label="t('admin.dashboard.groups.chartAriaRevenue')"
+                  />
+                </div>
+                <div v-else class="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
+                  {{ t('admin.dashboard.groups.empty') }}
+                </div>
               </div>
-              <div v-else-if="topGroups.length > 0" class="mt-4 h-[280px]">
-                <DashboardEChart
-                  :option="groupChartOption"
-                  :accessible-label="t(groupMetricMode === 'profit' ? 'admin.dashboard.groups.chartAriaProfit' : 'admin.dashboard.groups.chartAriaRevenue')"
-                />
-              </div>
-              <div v-else class="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
-                {{ t('admin.dashboard.groups.empty') }}
-              </div>
-            </div>
+            </template>
 
             <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-4 text-sm">
               <span class="text-muted-foreground">{{ groupTopThreeLabel }}</span>
@@ -1412,6 +1418,8 @@ const lastProbeLabel = computed(() => {
         {{ t('admin.dashboard.adminAuth.login') }}
       </button>
     </div>
+
+    <MarginChange />
 
     <OperatingInsights />
 

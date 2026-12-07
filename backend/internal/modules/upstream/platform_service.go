@@ -954,7 +954,8 @@ func (s *PlatformService) fetchSub2APIAdminAllGroupsContext(ctx context.Context,
 			return nil, err
 		}
 		pageURL := session.BaseURL + "/api/v1/admin/groups?page=" + strconv.Itoa(page) + "&page_size=" + strconv.Itoa(pageSize)
-		response, err := s.httpClient.requestJSONWithContext(ctx, pageURL, authOptions)
+		pageOptions := optionsWithURLSecrets(authOptions, pageURL)
+		response, err := s.httpClient.requestJSONWithContext(ctx, pageURL, pageOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -962,6 +963,10 @@ func (s *PlatformService) fetchSub2APIAdminAllGroupsContext(ctx context.Context,
 			return nil, err
 		}
 		responseTimes = append(responseTimes, InventoryResponseTime{HTTPDate: response.Header.Get("Date"), ReceivedAt: response.ReceivedAt})
+		// 主站有时用 HTTP 200 加非零的 code 表示业务失败（限流等）：它带的空清单不能当成“分组清单是空的”。
+		if failure := groupStatsBusinessFailure(response.Payload, pageOptions); failure != nil {
+			return nil, failure
+		}
 		pageItems, wholeArray, validItems := sub2APIGroupPageItems(response.Payload)
 		meta, validMeta := sub2APIInventoryMetadata(response.Payload, page, pageSize)
 		if !validItems || !validMeta {

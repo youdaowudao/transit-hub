@@ -257,15 +257,68 @@ type GroupUsageTodayResponse struct {
 
 // GroupProfitTodayResponse 是独立于分组营收的真实利润响应。
 // 某些分组本轮读取失败时会保留最后成功值并通过 FallbackGroups 提示。
+// GroupProfitTodayResponse 是首页“分组利润”的完整结果：每个分组的营收、分摊成本、利润，
+// 以及与首页今日净利润核对的 4 项和合计，和需要处理的登记问题。
 type GroupProfitTodayResponse struct {
-	Date               string                `json:"date"`
-	TotalProfit        float64               `json:"totalProfit"`
-	Groups             []GroupUsageTodayItem `json:"groups"`
-	FallbackGroups     int                   `json:"fallbackGroups,omitempty"`
-	UnavailableGroups  int                   `json:"unavailableGroups,omitempty"`
-	FallbackAt         *time.Time            `json:"fallbackAt,omitempty"`
-	CollectedAt        *time.Time            `json:"collectedAt,omitempty"`
-	UnsplittableGroups int                   `json:"unsplittableGroups,omitempty"`
+	WorkspaceAdminAccountID string                    `json:"workspaceAdminAccountId"`
+	Date                    string                    `json:"date"`
+	Groups                  []GroupProfitItem         `json:"groups"`
+	AttributedRevenue       float64                   `json:"attributedRevenue"` // A：各分组营收合计
+	AttributedCost          float64                   `json:"attributedCost"`    // C：已分到分组的成本合计
+	Reconciliation          GroupProfitReconciliation `json:"reconciliation"`
+	Issues                  []GroupProfitIssue        `json:"issues"`
+	CollectedAt             time.Time                 `json:"collectedAt"`
+}
+
+// GroupProfitReconciliation 是与首页实时数据的核对。Checkable 为 false 时只有 Reason，4 项和合计都不返回。
+type GroupProfitReconciliation struct {
+	Checkable        bool       `json:"checkable"`
+	Reason           string     `json:"reason,omitempty"`
+	LiveObservedAt   *time.Time `json:"liveObservedAt,omitempty"`
+	CostMode         string     `json:"costMode,omitempty"`
+	Discount         *float64   `json:"discount,omitempty"`         // −D
+	OtherCost        *float64   `json:"otherCost,omitempty"`        // −(O−U)
+	UngroupedRevenue *float64   `json:"ungroupedRevenue,omitempty"` // R−A
+	UnassignedCost   *float64   `json:"unassignedCost,omitempty"`   // −(U−C)
+	Total            *float64   `json:"total,omitempty"`
+	NetProfit        *float64   `json:"netProfit,omitempty"` // N
+	Matched          *bool      `json:"matched,omitempty"`
+}
+
+type GroupProfitItem struct {
+	GroupID      string               `json:"groupId"`
+	GroupName    string               `json:"groupName"`
+	Revenue      float64              `json:"revenue"`
+	Cost         float64              `json:"cost"`
+	Profit       float64              `json:"profit"`
+	Accounts     []GroupProfitAccount `json:"accounts"`
+	OtherRevenue float64              `json:"otherRevenue"` // 分组营收减去上面各账号营收，可能为负
+}
+
+type GroupProfitAccount struct {
+	AccountID   string  `json:"accountId"`
+	AccountName string  `json:"accountName"`
+	Revenue     float64 `json:"revenue"`
+	Cost        float64 `json:"cost"`
+}
+
+// GroupProfitIssue 是需要用户处理或知晓的登记问题，页面按 Kind 显示对应的白话文字（SPEC 6.1 的 T10–T17a）。
+type GroupProfitIssue struct {
+	// Kind: unlinked_key_cost | duplicate_connection | duplicate_connection_same_group |
+	// cost_without_usage | share_estimated | site_unsplittable | site_cost_missing |
+	// account_read_failed | merged_key_unsplittable | multi_key_pool
+	Kind           string   `json:"kind"`
+	SiteName       string   `json:"siteName,omitempty"`
+	KeyName        string   `json:"keyName,omitempty"`
+	AccountName    string   `json:"accountName,omitempty"`
+	Sites          []string `json:"sites,omitempty"`    // T12：池内全部站点
+	Keys           []string `json:"keys,omitempty"`     // T12：池内全部 Key，每项写成“站点 / Key 名”，多个站点时也能分清
+	Accounts       []string `json:"accounts,omitempty"` // T12：池内全部账号
+	UpstreamGroups []string `json:"upstreamGroups,omitempty"`
+	Amount         float64  `json:"amount,omitempty"`
+	Count          int      `json:"count,omitempty"`
+	Basis          string   `json:"basis,omitempty"` // T13：沿用的比例来自哪个时间或日期
+	Reason         string   `json:"reason,omitempty"`
 }
 
 type GroupMetricCacheItem struct {
@@ -279,16 +332,11 @@ type GroupMetricCacheItem struct {
 	ObservedAt    time.Time
 }
 
-// GroupUsageTodayItem 是单个主站分组的今日营收。
-// Direct* 只代表可由唯一真实连接直接归属的部分，不要求覆盖该分组全部营收。
 type GroupUsageTodayItem struct {
-	GroupID       string   `json:"groupId,omitempty"`
-	GroupName     string   `json:"groupName"`
-	TodayAmount   float64  `json:"todayAmount"` // 兼容字段：今日营收
-	TodayRevenue  float64  `json:"todayRevenue"`
-	DirectRevenue *float64 `json:"directRevenue,omitempty"`
-	DirectCost    *float64 `json:"directCost,omitempty"`
-	TodayProfit   *float64 `json:"todayProfit,omitempty"`
+	GroupID      string  `json:"groupId,omitempty"`
+	GroupName    string  `json:"groupName"`
+	TodayAmount  float64 `json:"todayAmount"` // 兼容字段：今日营收
+	TodayRevenue float64 `json:"todayRevenue"`
 }
 
 // UpstreamKeyUsageTodayResponse 是 GET /api/dashboard/upstream-key-usage-today 返回的

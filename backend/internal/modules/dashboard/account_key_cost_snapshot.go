@@ -96,6 +96,56 @@ func (r *MetricsRepository) UpstreamKeyRecordedTotals(ctx context.Context, userI
 	return items, nil
 }
 
+// SiteKeyDayCost 是某个站点在某个业务日、某把 Key 的已记录成本（按充值比例折算后，单位分）。
+type SiteKeyDayCost struct {
+	BusinessDate string
+	SiteID       string
+	KeyID        string
+	KeyName      string // 已保存的 key_name；为空时页面显示“编号 {KeyID}”
+	Cents        int64
+	Status       string // 原样保存；merged 表示同名合并项
+}
+
+// LatestCompleteKeyCostsBySite 只读：对每个站点，取 [from, to] 范围内最新一份完整的逐 Key 记录的全部明细。
+// 同一天有多份时按观测时间、创建时间、编号倒序取最新一份。结果是明细，不求和；
+// 站点在范围内没有完整记录时，不返回该站点的行。分组利润在今日逐 Key 快照不可用时，用它得到各 Key 的成本比例。
+func (r *MetricsRepository) LatestCompleteKeyCostsBySite(ctx context.Context, userID, adminAccountID, from, to string, siteIDs []string) ([]SiteKeyDayCost, error) {
+	if len(siteIDs) == 0 {
+		return []SiteKeyDayCost{}, nil
+	}
+	rows, err := r.db.Query(ctx, `
+		WITH latest_runs AS (
+			SELECT DISTINCT ON (site_id) id,business_date,site_id
+			FROM dashboard_upstream_key_cost_runs
+			WHERE user_id=$1 AND admin_account_id=$2 AND complete=true AND usage_timezone=$3
+			  AND business_date BETWEEN $4::date AND $5::date AND site_id = ANY($6)
+			ORDER BY site_id,business_date DESC,observed_at DESC,created_at DESC,id DESC
+		)
+		SELECT costs.site_id,costs.key_id,costs.key_name,costs.business_date::text,costs.adjusted_cost_cents,costs.status
+		FROM latest_runs runs
+		JOIN dashboard_upstream_key_daily_costs costs ON costs.run_id=runs.id
+			AND costs.business_date=runs.business_date AND costs.site_id=runs.site_id
+		WHERE costs.user_id=$1 AND costs.admin_account_id=$2
+		ORDER BY costs.site_id,costs.key_id
+	`, userID, adminAccountID, businesstime.Timezone, from, to, siteIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]SiteKeyDayCost, 0)
+	for rows.Next() {
+		var item SiteKeyDayCost
+		if err := rows.Scan(&item.SiteID, &item.KeyID, &item.KeyName, &item.BusinessDate, &item.Cents, &item.Status); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 func completeAccountKeySnapshotRunID(runs []UpstreamKeyCostRun) string {
 	if len(runs) == 0 || runs[0].SnapshotRunID == "" {
 		return ""

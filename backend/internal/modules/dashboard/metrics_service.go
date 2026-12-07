@@ -25,6 +25,9 @@ import (
 type UpstreamLister interface {
 	List(ctx context.Context, userID string) []upstream.Response
 	ListForAccount(ctx context.Context, userID, adminAccountID string) []upstream.Response
+	// ListSitesForWorkspace 与 List 读法相同，但工作区由调用方显式传入，读取失败时返回错误。
+	// 首页和分组利润用它区分“工作区里没有站点”和“站点列表没有读到”。
+	ListSitesForWorkspace(ctx context.Context, userID, adminAccountID string) ([]upstream.Response, error)
 	// KeyUsageToday 和 BalanceBreakdown 是「今日成本」「上游总余额」下钻弹窗的数据源，
 	// 由 upstream.Service 实现（持有 session/cache，能校验站点归属和当前工作区）。
 	KeyUsageToday(ctx context.Context, userID string) ([]upstream.KeyUsageTodayItem, error)
@@ -53,6 +56,8 @@ type metricsStore interface {
 	SaveGroupMetricCache(ctx context.Context, userID, adminAccountID string, items []GroupMetricCacheItem) error
 	ListGroupMetricCache(ctx context.Context, userID, adminAccountID, metricType string) ([]GroupMetricCacheItem, error)
 	ListDailyStats(ctx context.Context, userID, adminAccountID string, from, to string) ([]DailySnapshot, error)
+	// LatestCompleteKeyCostsBySite 取范围内每个站点最新一份完整逐 Key 记录的明细，分组利润用它估算 Key 比例。
+	LatestCompleteKeyCostsBySite(ctx context.Context, userID, adminAccountID, from, to string, siteIDs []string) ([]SiteKeyDayCost, error)
 }
 
 type dailySnapshotFinalizer interface {
@@ -94,28 +99,30 @@ type accountSnapshotRunRepository interface {
 // MetricsService 负责仪表盘指标的实时计算、历史快照存储与午夜调度。
 // 与同包的 Service（admin 会话管理）职责分离，共享 SessionStore 和 PlatformClient。
 type MetricsService struct {
-	store              SessionStore
-	platform           PlatformClient
-	upstreams          UpstreamLister
-	metricsRepo        metricsStore
-	accounts           AdminAccountService
-	realConnections    RealConnectionReader
-	sessionSync        MySiteStateSync
-	refreshInterval    time.Duration // 用于推导 maxStaleness；0 表示使用默认值 2h
-	additionalCosts    AdditionalCostRepository
-	accountCosts       accountCostComponentRepository
-	accountAssets      *AccountAssetService
-	keyUsageForDate    upstreamKeyUsageForDateReader
-	keyCostRuns        accountKeyCostRunRepository
-	accountStats       automaticAccountStatsRepository
-	now                func() time.Time
-	accountRefreshWait time.Duration
-	accountRefreshMu   sync.Mutex
-	accountRefreshJobs map[string]*accountRefreshJob
-	costRecoveryMu     sync.Mutex
-	costRecoveryJobs   map[costRecoveryWorkspace]*costRecoveryJob
-	finalizationMu     sync.Mutex
-	finalizationLocks  map[costFinalizationKey]*costFinalizationLock
+	store               SessionStore
+	platform            PlatformClient
+	upstreams           UpstreamLister
+	metricsRepo         metricsStore
+	accounts            AdminAccountService
+	realConnections     RealConnectionReader
+	sessionSync         MySiteStateSync
+	refreshInterval     time.Duration // 用于推导 maxStaleness；0 表示使用默认值 2h
+	additionalCosts     AdditionalCostRepository
+	accountCosts        accountCostComponentRepository
+	accountAssets       *AccountAssetService
+	keyUsageForDate     upstreamKeyUsageForDateReader
+	keyCostRuns         accountKeyCostRunRepository
+	accountStats        automaticAccountStatsRepository
+	now                 func() time.Time
+	accountRefreshWait  time.Duration
+	accountRefreshMu    sync.Mutex
+	accountRefreshJobs  map[string]*accountRefreshJob
+	costRecoveryMu      sync.Mutex
+	costRecoveryJobs    map[costRecoveryWorkspace]*costRecoveryJob
+	finalizationMu      sync.Mutex
+	finalizationLocks   map[costFinalizationKey]*costFinalizationLock
+	marginTimeout       time.Duration       // 利润率对比读取主站的总时限；零值使用默认值，测试可缩短
+	groupProfitTimeouts groupProfitTimeouts // 分组利润读取的时限；零值使用默认值，测试可缩短
 }
 
 func (s *MetricsService) currentTime() time.Time {
@@ -528,13 +535,40 @@ func summarizeCachedUpstreamCostsWithHistory(sites []upstream.Response, business
 }
 
 func summarizeCachedUpstreamCostsWithHistoryAt(sites []upstream.Response, businessDate string, maxStaleness time.Duration, history map[string]SiteDailyCost, now time.Time) (total float64, quality *CostQuality) {
+	total, quality, _ = summarizeCachedUpstreamCostsBySiteAt(sites, businessDate, maxStaleness, history, now)
+	return total, quality
+}
+
+// 站点今日成本的状态：完整、沿用（同日读取失败后保留的最后成功值）、回退（历史记录）、缺失、未计入。
+const (
+	siteCostFresh    = "fresh"
+	siteCostRetained = "retained"
+	siteCostFallback = "fallback"
+	siteCostMissing  = "missing"
+	siteCostSkipped  = "skipped"
+)
+
+// siteCostUse 是首页“今日成本”汇总时，每个站点实际计入的金额。分组利润用它得到每个站点的成本。
+// Amount 已乘充值比例，与计入首页合计的金额相同；缺失和未计入的站点没有金额。
+type siteCostUse struct {
+	SiteID   string
+	SiteName string
+	Amount   *float64
+	State    string
+}
+
+// summarizeCachedUpstreamCostsBySiteAt 与 summarizeCachedUpstreamCostsWithHistoryAt 的汇总逻辑完全相同，
+// 额外按站点返回计入的金额和状态。
+func summarizeCachedUpstreamCostsBySiteAt(sites []upstream.Response, businessDate string, maxStaleness time.Duration, history map[string]SiteDailyCost, now time.Time) (total float64, quality *CostQuality, perSite []siteCostUse) {
 	quality = &CostQuality{
 		BusinessDate: businessDate,
 		ObservedAt:   &now,
 	}
+	perSite = make([]siteCostUse, 0, len(sites))
 
 	for _, site := range sites {
 		if !site.IsEnabled() || site.RechargeRate <= 0 {
+			perSite = append(perSite, siteCostUse{SiteID: site.ID, SiteName: site.Name, State: siteCostSkipped})
 			continue
 		}
 		quality.ExpectedSites++
@@ -549,6 +583,7 @@ func summarizeCachedUpstreamCostsWithHistoryAt(sites []upstream.Response, busine
 			quality.CollectedSites++
 			quality.FreshSites++
 			quality.ConfirmedCost += *metric.Value * site.RechargeRate
+			perSite = append(perSite, siteCostUse{SiteID: site.ID, SiteName: site.Name, Amount: ptrF64(*metric.Value * site.RechargeRate), State: siteCostFresh})
 			continue
 		}
 
@@ -557,6 +592,7 @@ func summarizeCachedUpstreamCostsWithHistoryAt(sites []upstream.Response, busine
 			quality.RetainedSites++
 			quality.FallbackSites++
 			quality.ConfirmedCost += *previous.AdjustedCost
+			perSite = append(perSite, siteCostUse{SiteID: site.ID, SiteName: site.Name, Amount: ptrF64(*previous.AdjustedCost), State: siteCostFallback})
 			if previous.ObservedAt != nil && (quality.FallbackAt == nil || previous.ObservedAt.Before(*quality.FallbackAt)) {
 				observedAt := *previous.ObservedAt
 				quality.FallbackAt = &observedAt
@@ -571,6 +607,7 @@ func summarizeCachedUpstreamCostsWithHistoryAt(sites []upstream.Response, busine
 			quality.RetainedSites++
 			quality.FallbackSites++
 			quality.ConfirmedCost += *metric.Value * site.RechargeRate
+			perSite = append(perSite, siteCostUse{SiteID: site.ID, SiteName: site.Name, Amount: ptrF64(*metric.Value * site.RechargeRate), State: siteCostRetained})
 			if site.Metrics.TodayConsumeAt != nil && (quality.FallbackAt == nil || site.Metrics.TodayConsumeAt.Before(*quality.FallbackAt)) {
 				fallbackAt := *site.Metrics.TodayConsumeAt
 				quality.FallbackAt = &fallbackAt
@@ -580,6 +617,7 @@ func summarizeCachedUpstreamCostsWithHistoryAt(sites []upstream.Response, busine
 
 		quality.FailedSites++
 		quality.MissingSites++
+		perSite = append(perSite, siteCostUse{SiteID: site.ID, SiteName: site.Name, State: siteCostMissing})
 		reason := "fetch_error"
 		if !currentDateOK {
 			reason = "date_mismatch"
@@ -606,7 +644,15 @@ func summarizeCachedUpstreamCostsWithHistoryAt(sites []upstream.Response, busine
 		quality.Complete = true
 		quality.Mode = "exact"
 	}
-	return quality.ConfirmedCost, quality
+	return quality.ConfirmedCost, quality, perSite
+}
+
+// costModeSiteListUnavailable 表示首页读取站点列表本身失败。正常的“不可用”模式一定有站点数量（ExpectedSites > 0），
+// 所以“不可用且没有站点数量”只会在站点列表没读到时出现。
+const costModeSiteListUnavailable = "unavailable"
+
+func costQualitySiteListUnavailable(quality *CostQuality) bool {
+	return quality != nil && quality.Mode == costModeSiteListUnavailable && quality.ExpectedSites == 0
 }
 
 func cachedUpstreamCostSiteCounts(sites []upstream.Response) (totalSites, failedSites int) {
@@ -726,7 +772,16 @@ func (s *MetricsService) LiveMetrics(ctx context.Context, userID string) (Metric
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sites := s.upstreams.List(ctx, userID)
+		// 使用上面已经解析好的工作区读取站点，不再让 List 重新解析一次，
+		// 避免读取期间切换工作区时把另一个工作区的成本写进当前工作区。
+		sites, listErr := s.upstreams.ListSitesForWorkspace(ctx, userID, adminAccountID)
+		if listErr != nil {
+			// 站点列表没读到时，成本不可用；不能把它当成“0 个站点、成本 0、完整”。
+			log.Printf("dashboard metrics: list sites failed user_id=%s err=%v", userID, listErr)
+			observedAt := s.currentTime()
+			costQuality = &CostQuality{BusinessDate: today, Mode: costModeSiteListUnavailable, ObservedAt: &observedAt}
+			return
+		}
 
 		total, cq := summarizeCachedUpstreamCostsWithHistoryAt(sites, today, s.maxStaleness(), nil, s.currentTime())
 		costQuality = cq
@@ -790,7 +845,7 @@ func (s *MetricsService) LiveMetrics(ctx context.Context, userID string) (Metric
 		}
 	}
 	var todayPurchase *float64
-	if costQuality != nil && (costQuality.CollectedSites > 0 || costQuality.ExpectedSites == 0) {
+	if costQuality != nil && (costQuality.CollectedSites > 0 || (costQuality.ExpectedSites == 0 && !costQualitySiteListUnavailable(costQuality))) {
 		todayPurchase = ptrF64(costQuality.ConfirmedCost)
 
 	}
@@ -1129,7 +1184,10 @@ func (s *MetricsService) upsertSnapshot(ctx context.Context, userID, adminAccoun
 		AccountPurchaseCost:   metrics.AccountPurchaseCost,
 		ReplacementDeduction:  metrics.ReplacementDeduction,
 	}
-	if metrics.CostQuality != nil {
+	if costQualitySiteListUnavailable(metrics.CostQuality) {
+		// 站点列表没读到：站点数量未知，只保存模式，计数留空（不写成 0/0）。
+		snapshot.CostQualityMode = metrics.CostQuality.Mode
+	} else if metrics.CostQuality != nil {
 		snapshot.CostExpectedCount = intPtr(metrics.CostQuality.ExpectedSites)
 		snapshot.CostCollectedCount = intPtr(metrics.CostQuality.CollectedSites)
 		snapshot.CostFreshCount = intPtr(metrics.CostQuality.FreshSites)
@@ -1208,31 +1266,6 @@ func (s *MetricsService) GroupUsageToday(ctx context.Context, userID string) (Gr
 
 	date := businesstime.DateAt(s.currentTime())
 	return s.realGroupUsageToday(ctx, userID, adminAccountID, session, date)
-}
-
-// GroupProfitToday independently reads safely attributable direct group
-// profit. It is intentionally separate from GroupUsageToday so a slow upstream
-// key or scoped-account read can never block authoritative group revenue.
-func (s *MetricsService) GroupProfitToday(ctx context.Context, userID string) (GroupProfitTodayResponse, error) {
-	adminAccountID, err := s.requireCurrentAdminAccount(ctx, userID)
-	if err != nil {
-		return GroupProfitTodayResponse{}, err
-	}
-	record, err := s.store.Get(ctx, userID, adminAccountID)
-	if err != nil {
-		return GroupProfitTodayResponse{}, err
-	}
-	if record == nil || !record.Session.IsAuthenticated() {
-		return GroupProfitTodayResponse{}, requestError(ErrorAdminOnly)
-	}
-	session, err := s.freshAdminSession(ctx, userID, adminAccountID, record)
-	if err != nil {
-		return GroupProfitTodayResponse{}, requestError(ErrorAdminOnly)
-	}
-	if err := s.platform.VerifyAdmin(session); err != nil {
-		return GroupProfitTodayResponse{}, requestError(ErrorAdminOnly)
-	}
-	return s.realGroupProfitToday(ctx, userID, adminAccountID, session, businesstime.DateAt(s.currentTime()))
 }
 
 // UpstreamKeyUsageToday 获取当前工作区所有上游站点中，今天有消费的 key 明细（仪表盘「今日成本」下钻）。

@@ -103,6 +103,11 @@ func (l *singaporeDailyStatsLister) List(ctx context.Context, userID string) []u
 	return l.fakeUpstreamLister.List(ctx, userID)
 }
 
+func (l *singaporeDailyStatsLister) ListSitesForWorkspace(ctx context.Context, userID, adminAccountID string) ([]upstream.Response, error) {
+	l.calls++
+	return l.fakeUpstreamLister.ListSitesForWorkspace(ctx, userID, adminAccountID)
+}
+
 func TestSingaporeCostCriticalDailyStatsDetailsMatchCurrentSummary(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 0, 0, 0, time.UTC)
 	date := businesstime.DateAt(now)

@@ -1,64 +1,9 @@
 import type { DashboardAdminLoginForm, DashboardAdminStatus } from '../types/dashboardAdmin'
 import type { DashboardMetricKey } from '../types/dashboard'
-import {
-  authUnauthorizedErrorKey,
-  getAccessToken,
-  handleAuthExpired,
-  isUnauthorizedApiResponse,
-} from '@/modules/auth/api/auth'
+import { requestJson } from './adminRequest'
+import { timedRead } from './timedRead'
 
-const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? '/api'
-
-const endpoint = (path: string): string => `${apiBaseUrl.replace(/\/$/, '')}${path}`
-
-const authHeaders = (): HeadersInit => {
-  const token = getAccessToken()
-  if (!token) return {}
-  return { Authorization: `Bearer ${token}` }
-}
-
-type AdminErrorPayload = {
-  message?: string
-  /** 单独客户赠送记录：向主站核对失败时后端给出的脱敏白话原因。 */
-  reason?: string
-}
-
-/** 带后端原因的请求错误：message 仍是错误 key，reason 为后端给出的白话原因。 */
-export type AdminRequestError = Error & { reason?: string }
-
-// 与 mySites.ts 保持一致的请求封装：附带 TransitHub 鉴权头，并把后端返回的
-// i18n 错误 key 透传为 Error.message，由调用方用 t() 渲染。
-const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<T> => {
-  let response: Response
-  try {
-    response = await fetch(endpoint(path), {
-      ...options,
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        ...authHeaders(),
-        ...(options.headers ?? {}),
-      },
-    })
-  } catch (error) {
-    throw new Error('admin.dashboard.adminAuth.errors.network')
-  }
-
-  const text = await response.text()
-  const payload = text ? (JSON.parse(text) as T & AdminErrorPayload) : ({} as T & AdminErrorPayload)
-
-  if (!response.ok) {
-    if (isUnauthorizedApiResponse(response.status, payload)) {
-      handleAuthExpired()
-      throw new Error(authUnauthorizedErrorKey)
-    }
-    const error: AdminRequestError = new Error(payload.message ?? 'admin.dashboard.adminAuth.errors.request')
-    if (typeof payload.reason === 'string' && payload.reason) error.reason = payload.reason
-    throw error
-  }
-
-  return payload
-}
+export type { AdminRequestError } from './adminRequest'
 
 /** 查询当前用户的仪表盘 admin 登录状态。 */
 export const getDashboardAdminStatus = async (): Promise<DashboardAdminStatus> =>
@@ -574,16 +519,12 @@ export const updateAdditionalCost = async (sourceId: string, input: {
 }): Promise<{ items: AdditionalCostRecord[] }> =>
   requestJson<{ items: AdditionalCostRecord[] }>(`/dashboard/additional-costs/${encodeURIComponent(sourceId)}`, { method: 'PUT', body: JSON.stringify(input) })
 
-/** 单个利润核算问题；只包含可安全展示的稳定 ID 和错误元数据。 */
 /** 单个主站分组的今日营收。todayAmount 保留为兼容字段。 */
 export interface GroupUsageTodayItem {
   groupName: string
   todayAmount: number
   todayRevenue: number
   groupId?: string
-  directRevenue?: number | null
-  directCost?: number | null
-  todayProfit?: number | null
 }
 
 /** 主站返回的分组今日营收明细。 */
@@ -596,15 +537,85 @@ export interface GroupUsageTodayResponse {
   fallbackAt?: string | null
 }
 
+/** 分组利润里，某个分组下分到成本的主站账号。 */
+export interface GroupProfitAccount {
+  accountId: string
+  accountName: string
+  revenue: number
+  cost: number
+}
+
+/** 分组利润表的一行：营收是主站这个分组今天的全部实收，成本是按标准价比例分摊的上游 Key 成本。 */
+export interface GroupProfitItem {
+  groupId: string
+  groupName: string
+  revenue: number
+  cost: number
+  profit: number
+  accounts: GroupProfitAccount[]
+  /** 分组营收减去上面各账号的营收，可能为负。 */
+  otherRevenue: number
+}
+
+/** 与首页实时数据的核对。checkable 为 false 时只有 reason，4 项和合计都不返回。 */
+export interface GroupProfitReconciliation {
+  checkable: boolean
+  reason?: string
+  liveObservedAt?: string | null
+  costMode?: string
+  discount?: number | null
+  otherCost?: number | null
+  ungroupedRevenue?: number | null
+  unassignedCost?: number | null
+  total?: number | null
+  netProfit?: number | null
+  matched?: boolean | null
+}
+
+export type GroupProfitIssueKind =
+  | 'unlinked_key_cost'
+  | 'duplicate_connection'
+  | 'duplicate_connection_same_group'
+  | 'cost_without_usage'
+  | 'share_estimated'
+  | 'site_unsplittable'
+  | 'site_cost_missing'
+  | 'account_read_failed'
+  | 'merged_key_unsplittable'
+  | 'multi_key_pool'
+
+/** 页面认识的全部提醒类型；响应里出现这之外的类型时，不显示翻译键，整次按“无法识别”处理。 */
+export const GROUP_PROFIT_ISSUE_KINDS: readonly GroupProfitIssueKind[] = [
+  'unlinked_key_cost', 'duplicate_connection', 'duplicate_connection_same_group', 'cost_without_usage', 'share_estimated',
+  'site_unsplittable', 'site_cost_missing', 'account_read_failed', 'merged_key_unsplittable', 'multi_key_pool',
+]
+
+/** 需要用户处理或知晓的登记问题；页面按 kind 显示对应的白话文字。 */
+export interface GroupProfitIssue {
+  kind: GroupProfitIssueKind
+  siteName?: string
+  keyName?: string
+  accountName?: string
+  sites?: string[]
+  keys?: string[]
+  accounts?: string[]
+  upstreamGroups?: string[]
+  amount?: number
+  count?: number
+  basis?: string
+  reason?: string
+}
+
 export interface GroupProfitTodayResponse {
+  workspaceAdminAccountId: string
   date: string
-  totalProfit: number
-  groups: GroupUsageTodayItem[]
-  fallbackGroups?: number
-  unavailableGroups?: number
-  fallbackAt?: string | null
-  collectedAt?: string | null
-  unsplittableGroups?: number
+  groups: GroupProfitItem[]
+  /** 各分组营收合计（A）与已分到分组的成本合计（C）。 */
+  attributedRevenue: number
+  attributedCost: number
+  reconciliation: GroupProfitReconciliation
+  issues: GroupProfitIssue[]
+  collectedAt: string
 }
 
 /** 获取主站所有分组的今日营收。首页运营区和弹窗按需调用。 */
@@ -618,15 +629,48 @@ export const getGroupUsageToday = async (): Promise<GroupUsageTodayResponse> => 
   }
 }
 
-/** 获取已有可靠真实连接可归属的分组利润；与分组营收独立加载。 */
-export const getGroupProfitToday = async (): Promise<GroupProfitTodayResponse> => {
-  const controller = new AbortController()
-  const timeout = globalThis.setTimeout(() => controller.abort(), 15_000)
-  try {
-    return await requestJson<GroupProfitTodayResponse>('/dashboard/group-profit-today', { signal: controller.signal })
-  } finally {
-    globalThis.clearTimeout(timeout)
+/**
+ * 读取今天各分组的利润（营收、分摊成本、核对和登记提醒）。与分组营收独立加载。
+ * 失败时抛出 ReadFailure：cancelled（被取消，不显示）、timeout、network、server；登录过期原样抛出。
+ */
+export const getGroupProfitToday = (signal?: AbortSignal): Promise<GroupProfitTodayResponse> =>
+  timedRead(async (requestSignal) => {
+    const response = await requestJson<GroupProfitTodayResponse>('/dashboard/group-profit-today', { signal: requestSignal })
+    // 空正文或缺字段的 200 响应不能当成成功：否则页面会静默保留旧数据，或把缺失的金额显示成 0。
+    if (!isGroupProfitResponse(response)) throw new Error('invalid group profit response')
+    return response
+  }, signal)
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+const isGroupProfitResponse = (value: unknown): value is GroupProfitTodayResponse => {
+  if (!value || typeof value !== 'object') return false
+  const response = value as Partial<GroupProfitTodayResponse>
+  if (typeof response.workspaceAdminAccountId !== 'string' || !response.workspaceAdminAccountId) return false
+  if (typeof response.date !== 'string' || !response.date) return false
+  if (typeof response.collectedAt !== 'string' || !isFiniteNumber(response.attributedRevenue) || !isFiniteNumber(response.attributedCost)) return false
+  if (!Array.isArray(response.groups) || !Array.isArray(response.issues)) return false
+  // 提醒的每一项都必须是带 kind 的对象；可选的列表字段若出现必须是字符串数组，页面排序和拼接文字时才不会出错。
+  const isStringList = (value: unknown) => value === undefined || (Array.isArray(value) && value.every((item) => typeof item === 'string'))
+  const issuesValid = response.issues.every((issue) => (
+    !!issue && typeof issue === 'object' && (GROUP_PROFIT_ISSUE_KINDS as readonly string[]).includes(issue.kind)
+    && [issue.sites, issue.keys, issue.accounts, issue.upstreamGroups].every(isStringList)
+    && [issue.siteName, issue.keyName, issue.accountName, issue.basis, issue.reason].every((text) => text === undefined || typeof text === 'string')
+    && [issue.amount, issue.count].every((number) => number === undefined || isFiniteNumber(number))
+  ))
+  if (!issuesValid) return false
+  const reconciliation = response.reconciliation
+  if (!reconciliation || typeof reconciliation !== 'object' || typeof reconciliation.checkable !== 'boolean') return false
+  // 可核对时 4 项、合计、首页净利润和是否一致都必须齐全；缺任何一项都不能显示成 0 或“一致”。
+  if (reconciliation.checkable) {
+    const complete = [reconciliation.discount, reconciliation.otherCost, reconciliation.ungroupedRevenue, reconciliation.unassignedCost, reconciliation.total, reconciliation.netProfit].every(isFiniteNumber)
+    if (!complete || typeof reconciliation.matched !== 'boolean') return false
+    if (typeof reconciliation.liveObservedAt !== 'string') return false
   }
+  return response.groups.every((group) => (
+    !!group && typeof group.groupId === 'string' && typeof group.groupName === 'string' && isFiniteNumber(group.revenue) && isFiniteNumber(group.cost) && isFiniteNumber(group.profit)
+    && Array.isArray(group.accounts) && isFiniteNumber(group.otherRevenue)
+    && group.accounts.every((account) => !!account && typeof account.accountId === 'string' && typeof account.accountName === 'string' && isFiniteNumber(account.revenue) && isFiniteNumber(account.cost))
+  ))
 }
 
 /** 单个 key 的今日消费明细（「今日成本」下钻）。TodayAmount 已乘以站点 rechargeRate，RawAmount 为上游平台原始金额。 */

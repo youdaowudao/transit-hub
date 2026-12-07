@@ -35,6 +35,7 @@ func RegisterRoutes(mux *http.ServeMux, service *Service, metricsService *Metric
 	mux.HandleFunc("GET /api/dashboard/balance-filter", handler.getBalanceFilter)
 	mux.HandleFunc("PUT /api/dashboard/balance-filter", handler.saveBalanceFilter)
 	mux.HandleFunc("GET /api/dashboard/operating-insights", handler.operatingInsights)
+	mux.HandleFunc("GET /api/dashboard/margin-change", handler.marginChange)
 	mux.HandleFunc("GET /api/dashboard/daily-stats", handler.dailyStats)
 	mux.HandleFunc("POST /api/dashboard/backfill", handler.backfill)
 	mux.HandleFunc("GET /api/dashboard/additional-costs", handler.listAdditionalCosts)
@@ -557,11 +558,37 @@ func (h *Handler) groupProfitToday(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := h.metricsService.GroupProfitToday(r.Context(), userID)
 	if err != nil {
-		writeError(w, err)
+		writeGroupProfitError(w, r, err)
 		return
 	}
 	httpjson.Write(w, http.StatusOK, response)
 }
+
+// writeGroupProfitError：浏览器主动取消时不返回内容；读取失败时返回 {message, reason}，
+// reason 是一句完整的白话（哪一步、什么对象、什么原因、能否重试），前端直接显示。
+func writeGroupProfitError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil && errors.Is(err, r.Context().Err()) {
+		w.WriteHeader(499)
+		return
+	}
+	var readErr *groupProfitError
+	if errors.As(err, &readErr) {
+		httpjson.Write(w, http.StatusBadGateway, map[string]string{
+			"message": ErrorGroupProfitReadFailed,
+			"reason":  readErr.Reason(),
+		})
+		return
+	}
+	// 主站管理员会话失效或没有管理员权限：写明原因和该做什么，否则页面只能显示“无法识别的内容”。
+	if errors.Is(err, requestError(ErrorAdminOnly)) {
+		httpjson.Write(w, http.StatusForbidden, map[string]string{"message": ErrorAdminOnly, "reason": adminSessionReason})
+		return
+	}
+	writeError(w, err)
+}
+
+// adminSessionReason 是主站管理员登录失效或没有管理员权限时，显示在页面上的原因（不含下一步，由页面接上）。
+const adminSessionReason = "没能确认主站管理员身份（可能是登录已失效、没有管理员权限，或主站暂时无法访问），请稍后再试，仍不行就重新登录 admin 账户"
 
 // upstreamKeyUsageToday 返回当前工作区所有上游站点中，今天有消费的 key 明细（仪表盘「今日成本」下钻）。
 func (h *Handler) upstreamKeyUsageToday(w http.ResponseWriter, r *http.Request) {

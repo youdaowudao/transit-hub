@@ -276,10 +276,21 @@ func (s *Service) List(ctx context.Context, userID string) []Response {
 	if err != nil {
 		return nil
 	}
-	sites, err := s.cache.ListByUser(ctx, userID)
+	responses, err := s.ListSitesForWorkspace(ctx, userID, adminAccountID)
 	if err != nil {
 		log.Printf("upstream list: cache read failed user_id=%s err=%v", userID, err)
 		return nil
+	}
+	return responses
+}
+
+// ListSitesForWorkspace 返回指定工作区的站点列表，读法与 List 完全相同（包括同步重试时重新读取、替换或跳过站点），
+// 区别只在于工作区由调用方显式传入，读取失败时返回错误而不是空列表。
+// 调用方用它区分“工作区里没有站点”和“站点列表没有读到”。
+func (s *Service) ListSitesForWorkspace(ctx context.Context, userID, adminAccountID string) ([]Response, error) {
+	sites, err := s.cache.ListByUser(ctx, userID)
+	if err != nil {
+		return nil, err
 	}
 	responses := make([]Response, 0, len(sites))
 	for _, site := range sites {
@@ -302,7 +313,7 @@ func (s *Service) List(ctx context.Context, userID string) []Response {
 		response.SyncRetry = retry
 		responses = append(responses, response)
 	}
-	return responses
+	return responses, nil
 }
 
 // ListForAccount 按指定 adminAccountID 列出站点，供后台调度等跨工作区内部流程使用。

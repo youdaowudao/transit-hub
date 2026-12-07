@@ -20,7 +20,7 @@ func TestHomeCostStageDGroupFallbackFiltersEachObservation(t *testing.T) {
 	date := businesstime.DateAt(now)
 	amount := 12.0
 	var cached []GroupMetricCacheItem
-	for _, kind := range []string{"revenue", "profit"} {
+	for _, kind := range []string{"revenue"} {
 		for _, item := range []struct {
 			id string
 			at time.Time
@@ -34,14 +34,6 @@ func TestHomeCostStageDGroupFallbackFiltersEachObservation(t *testing.T) {
 	revenue, err := s.cachedGroupRevenue(t.Context(), "user", "ws", date, cause)
 	if err != nil || revenue.TotalRevenue != 12 || len(revenue.Groups) != 1 || revenue.Groups[0].GroupID != "current" || revenue.FallbackAt == nil || !revenue.FallbackAt.Equal(now) {
 		t.Errorf("mixed-date revenue=%+v err=%v", revenue, err)
-	}
-	profit, err := s.cachedGroupProfit(t.Context(), "user", "ws", date, cause)
-	if err != nil || profit.TotalProfit != 12 || len(profit.Groups) != 1 || profit.FallbackGroups != 1 || profit.FallbackAt == nil || !profit.FallbackAt.Equal(now) {
-		t.Errorf("mixed-date profit=%+v err=%v", profit, err)
-	}
-	merged, err := s.mergeGroupProfitFallback(t.Context(), "user", "ws", date, nil, map[string]struct{}{"current": {}, "previous": {}, "absent": {}})
-	if err != nil || merged.TotalProfit != 12 || len(merged.Groups) != 1 || merged.FallbackGroups != 1 || merged.UnavailableGroups != 2 || merged.FallbackAt == nil || !merged.FallbackAt.Equal(now) {
-		t.Errorf("mixed-date merged profit=%+v err=%v", merged, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AccountCostWorkspace from '@/modules/admin/components/dashboard/AccountCostWorkspace.vue'
 import StatCard from '@/modules/admin/components/dashboard/StatCard.vue'
 import DashboardView from '@/modules/admin/views/DashboardView.vue'
+import { profitIssue, profitResponse } from './fixtures/groupProfit'
 
 const harness = vi.hoisted(() => ({
   getDashboardMetrics: vi.fn(),
@@ -188,7 +189,7 @@ const findButton = (wrapper: VueWrapper, label: string) => {
 beforeEach(() => {
   harness.getDashboardMetrics.mockReset().mockResolvedValue(liveMetrics)
   harness.getDashboardTrends.mockReset().mockResolvedValue({ points: [] })
-  harness.getGroupProfitToday.mockReset().mockResolvedValue({ groups: [], collectedAt: '2026-10-05T03:04:00Z' })
+  harness.getGroupProfitToday.mockReset().mockResolvedValue(profitResponse({ groups: [], issues: [] }))
   harness.refreshAccountStats.mockReset().mockResolvedValue({
     date: '2026-08-22', snapshotRunId: 'run-1', expectedSites: 1, completedSites: 1,
     quality: 'complete', expectedAccounts: 0, completedAccounts: 0,
@@ -224,18 +225,31 @@ describe('Dashboard cost entrypoint behavior', () => {
     await mountDashboard()
     expect(harness.refreshAccountStats).not.toHaveBeenCalled()
   })
-  it('D2 group profit displays the oldest saved collection time', async () => {
+  // 原断言：利润区显示读取时间“截至 11:04”。新规则：读取时间随这次结果显示，同时逐组显示营收、分摊成本、利润和毛利率。
+  it('D2 group profit shows this read\'s collection time and each group\'s revenue, cost, profit and margin', async () => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse())
     const wrapper = await mountDashboard()
     await wrapper.findAll('button').find(button => button.text() === '利润')!.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('截至 11:04')
+    expect(wrapper.text()).toContain('11:04')
+    const row = wrapper.get('[data-group-id="1"]').text()
+    expect(row).toContain('分组一')
+    expect(row).toContain('100.00')
+    expect(row).toContain('60.00')
+    expect(row).toContain('40.00')
+    expect(row).toContain('40.0%')
   })
-  it('D2 explains that same-name Token bindings cannot be split by group', async () => {
-    harness.getGroupProfitToday.mockResolvedValue({ groups: [], unsplittableGroups: 1 })
+  // 原断言：页面提示“N 个分组：同名 Token 无法拆分”。新规则：同名分不清的 Key 改为登记提醒（站点、Key 名、金额），成本计入“没分到分组的上游成本”。
+  it('D2 explains that same-name Keys cannot be split, naming the site, the Key and the amount', async () => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ issues: [profitIssue({ kind: 'merged_key_unsplittable', siteName: '站点甲', keyName: '同名Key', amount: 12.5 })] }))
     const wrapper = await mountDashboard()
     await wrapper.findAll('button').find(button => button.text() === '利润')!.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('同名 Token 无法拆分')
+    const issues = wrapper.get('[data-testid="group-profit-issues"]').text()
+    expect(issues).toContain('需要处理的登记问题（1）')
+    expect(issues).toContain('站点“站点甲”有多把名为“同名Key”的 Key')
+    expect(issues).toContain('12.50')
+    expect(wrapper.text()).not.toContain('同名 Token 无法拆分')
   })
   it('R02 continues from today total cost to the existing upstream Key and group details without stacking drawers', async () => {
     const wrapper = await mountDashboard()

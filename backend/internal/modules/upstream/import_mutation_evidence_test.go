@@ -16,6 +16,8 @@ import (
 
 func TestC5ImportHTTPFailureIDProjectionIsOptInAndSafe(t *testing.T) {
 	const privateMarker = "c5-private-marker"
+	// 主站返回的 message 经脱敏后允许写进日志（SPEC 5.2）；data 里的 key、credentials 仍然不能出现在日志里。
+	const messageMarker = "c5-public-message"
 	for _, status := range []int{http.StatusOK, http.StatusForbidden, http.StatusInternalServerError} {
 		for _, preserve := range []bool{false, true} {
 			t.Run(fmt.Sprintf("http-%d/opt-in-%t", status, preserve), func(t *testing.T) {
@@ -27,7 +29,7 @@ func TestC5ImportHTTPFailureIDProjectionIsOptInAndSafe(t *testing.T) {
 				client := NewHTTPClient(&http.Client{Transport: c5ImportTransport(func(r *http.Request) (*http.Response, error) {
 					calls++
 					return c5ImportResponse(r, status, map[string]any{
-						"code": "FORBIDDEN", "success": false, "message": privateMarker,
+						"code": "FORBIDDEN", "success": false, "message": messageMarker,
 						"data": map[string]any{"id": 11, "key": privateMarker, "credentials": map[string]any{"api_key": privateMarker}},
 					})
 				})})
@@ -49,7 +51,7 @@ func TestC5ImportHTTPFailureIDProjectionIsOptInAndSafe(t *testing.T) {
 						t.Fatal("opt-in failure propagated private response material")
 					}
 				} else {
-					if response.Payload != nil || failure.UpstreamMessage != privateMarker {
+					if response.Payload != nil || failure.UpstreamMessage != messageMarker {
 						t.Fatal("non-opt-in shared caller changed its original payload/message contract")
 					}
 					if status == http.StatusOK {
@@ -62,6 +64,10 @@ func TestC5ImportHTTPFailureIDProjectionIsOptInAndSafe(t *testing.T) {
 				}
 				if strings.Contains(captured.String(), privateMarker) {
 					t.Fatal("failure log exposed response or credential material")
+				}
+				// 只有走“上游业务拒绝”日志的情况（HTTP 200 且 success=false，且不是导入诊断）才带上脱敏后的上游提示。
+				if wantMessage := status == http.StatusOK && !preserve; wantMessage != strings.Contains(captured.String(), `message="`+messageMarker+`"`) {
+					t.Fatalf("log message suffix mismatch (want %t): %s", wantMessage, captured.String())
 				}
 			})
 		}

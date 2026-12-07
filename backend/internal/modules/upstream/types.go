@@ -605,3 +605,12 @@ type SiteCostForDateResult struct {
 	Meta         CostFetchMeta
 	Err          error
 }
+
+// AccountGroupStat 是主站 dashboard/groups 接口返回的一行：某个分组在指定日期范围内的实收和标准价。
+// GroupID 为 "0" 表示没有设置分组的用量。
+type AccountGroupStat struct {
+	GroupID      string
+	GroupName    string
+	ActualCost   float64 // actual_cost：用户实际扣费，即分组营收
+	StandardCost float64 // cost：标准价，用于按比例分摊成本
+}

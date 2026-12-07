@@ -6114,6 +6114,10 @@ html[data-mode="dark"] .api-detail pre {
 .hub-main { padding: 0 24px 32px; min-width: 0; }
 .hub-topbar { justify-content: flex-end; height: auto; min-height: 58px; padding: 8px 0; }
 .hub-topbar .topbar-tools { flex: 0 1 100%; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+@media (min-width: 761px) {
+  .hub-topbar .feedback-trigger { width: auto; white-space: nowrap; }
+  .hub-topbar .feedback-trigger svg:last-child { margin-left: 0; }
+}
 @media (max-width: 1100px) {
   .hub-topbar .topbar-tools { position: relative; }
   .hub-topbar .theme-menu, .hub-topbar .lang-menu { position: static; }

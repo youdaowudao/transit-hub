@@ -98,7 +98,7 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
     expect(window.confirm).not.toHaveBeenCalled(); expect(document.querySelector('iframe')).toBeNull()
   })
 
-  it('慢明细页释放后，普通状态请求先于后续分页执行，同一时间只有一个普通 HTTP 请求', async () => {
+  it.each(['ended', 'running', 'failed', 'stopping'] as const)('慢明细页释放后，普通状态响应先于后续分页应用（%s）', async nextStatus => {
     vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
     const workspaceId = 'workspace-a'
     const catalogKey = `transithub.chanshui.catalog.v1:${workspaceId}`
@@ -109,8 +109,13 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
     window.dispatchEvent(new CustomEvent(chanshuiOpenEvent, { detail: {} })); await flushPromises()
     const frame = document.querySelector('iframe')!
     const outbound: Array<{ kind: string; op?: string; afterStop?: boolean }> = []
+    const statusReadError = '隔离状态读取错误，请继续核查'
+    let deliverState: (() => void) | undefined
     vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(payload => {
-      window.dispatchEvent(new MessageEvent('message', { data: structuredClone(payload), source: window, origin: location.origin }))
+      const deliver = () => window.dispatchEvent(new MessageEvent('message', { data: structuredClone(payload), source: window, origin: location.origin }))
+      // The parent can finish the HTTP request before the iframe consumes its postMessage.
+      if (payload.kind === 'chanshui.response' && (payload.value?.updatedAtMs || payload.error?.message === statusReadError)) { deliverState = deliver; return }
+      deliver()
     })
     vi.spyOn(window, 'postMessage').mockImplementation(payload => {
       const message = structuredClone(payload)
@@ -154,7 +159,9 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
       try {
         if (pathname.endsWith(`/reports/${reportId}`)) {
           reads.push('report')
-          return resultResponse(++reportReads === 1 ? running : finished)
+          if (++reportReads === 1) return resultResponse(running)
+          if (nextStatus === 'failed') return new Response(JSON.stringify({ message: statusReadError }), { status: 500 })
+          return resultResponse(nextStatus === 'ended' ? finished : { ...running, executionPhase: nextStatus, updatedAtMs: createdAtMs + 1 })
         }
         const cursor = searchParams.get('cursor') || ''
         reads.push(`items:${cursor}`)
@@ -162,7 +169,7 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
           await new Promise<void>(resolve => { openPage = resolve })
           return resultResponse({ items: [identityAnswer('旧版身份回答')], nextCursor: 'old-page-two' })
         }
-        if (cursor === 'old-page-two') throw new Error('旧游标不应执行')
+        if (cursor === 'old-page-two') return resultResponse({ items: [identityAnswer('本次运行第二页回答')] })
         const offset = Number(cursor || '0')
         if (offset === 60) await new Promise<void>(resolve => { openLastPage = resolve })
         return resultResponse({ items: items.slice(offset, offset + 5), nextCursor: offset === 60 ? '' : String(offset + 5) })
@@ -179,6 +186,26 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
       expect(outbound.filter(message => message.op === 'report').map(message => Boolean(message.afterStop))).toEqual([false, false])
       expect(reads).toEqual(['report', 'items:'])
       await run(() => openPage?.())
+      for (let i = 0; i < 8 && !deliverState; i++) await tick()
+      expect(deliverState).toBeDefined()
+      expect(reads).toEqual(['report', 'items:', 'report'])
+      expect(outbound.filter(message => message.op === 'items')).toHaveLength(1)
+      await run(() => deliverState?.())
+      if (nextStatus !== 'ended') {
+        await tick()
+        if (nextStatus === 'stopping') {
+          expect(reads).toEqual(['report', 'items:', 'report'])
+          expect(container.textContent).toContain('正在确认程序结束')
+          expect(container.textContent).not.toContain('本次运行第二页回答')
+        } else {
+          expect(reads).toEqual(['report', 'items:', 'report', 'items:old-page-two'])
+          expect(container.textContent).toContain('本次运行第二页回答')
+          if (nextStatus === 'failed') expect(container.textContent).toContain(statusReadError)
+        }
+        expect(highestInFlight).toBe(1)
+        expect(outbound.some(message => ['start', 'retry', 'judge-item'].includes(message.op ?? ''))).toBe(false)
+        return
+      }
       for (let i = 0; i < 8 && !openLastPage; i++) await tick()
       expect(reads.slice(0, 3)).toEqual(['report', 'items:', 'report'])
       expect(reads.slice(3)).toEqual(['items:', ...Array.from({ length: 12 }, (_, index) => `items:${(index + 1) * 5}`)])
@@ -202,7 +229,7 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
       expect(judge()?.disabled).toBe(false)
       expect(retry()?.disabled).toBe(false)
       expect(outbound.some(message => ['start', 'retry', 'judge-item'].includes(message.op ?? ''))).toBe(false)
-    } finally { openPage?.(); openLastPage?.() }
+    } finally { await run(() => { openPage?.(); deliverState?.(); openLastPage?.() }) }
   })
 })
 

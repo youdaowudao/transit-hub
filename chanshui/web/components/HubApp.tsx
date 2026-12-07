@@ -33,7 +33,7 @@ import type { HubBatchDetail, HubBatchFilter, HubBatchPage, HubBatchRow, HubCall
 type View = 'new' | 'report' | 'settings' | 'archive' | 'docs' | 'batch';
 type StatusSelection = { op: 'runtime' | 'report' | 'batch' | 'batches' | 'reports'; params: Record<string, unknown> };
 type BatchReturn = { id: string; reportId: string; filter: HubBatchFilter; scroll: number };
-type StateLoop = { key: string; controller: AbortController; timer?: ReturnType<typeof setTimeout>; promise?: Promise<void> };
+type StateLoop = { key: string; controller: AbortController; timer?: ReturnType<typeof setTimeout>; promise?: Promise<void>; reportApplied?: Promise<void> };
 type ItemReader = { id: string; round: string; request: number; version: string; state: ItemReadState; controller: AbortController; promise?: Promise<void> };
 const runtimeSelection: StatusSelection = { op: 'runtime', params: {} };
 const pausesItemReads = (report: HubReport) => ['saving_end', 'saving_cancel', 'paused', 'unknown', 'stopping'].includes(report.executionPhase ?? '');
@@ -241,7 +241,22 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       const selected = lastReport.current;
       return alive.current && visibleRef.current && latestView.current === 'report' && statusLoop.current === loop && itemReader.current === reader && reportRequest.current === request && !controller.signal.aborted && selected?.reportId === id && retryRound(selected) === round;
     };
-    const itemCall: HubCall = (op, params, approve, options) => call(op, params, approve, { ...options, signal: controller.signal });
+    const itemCall: HubCall = async (op, params, approve, options) => {
+      const statusApplied = loop.reportApplied;
+      if (statusApplied && !controller.signal.aborted) {
+        // The parent can release its ordinary request slot before this iframe applies the reply.
+        await new Promise<void>(resolve => {
+          const resume = () => {
+            controller.signal.removeEventListener('abort', resume);
+            resolve();
+          };
+          controller.signal.addEventListener('abort', resume, { once: true });
+          void statusApplied.then(resume);
+        });
+      }
+      if (!current()) throw new HubRequestError('本次读取已取消。');
+      return call(op, params, approve, { ...options, signal: controller.signal });
+    };
     setItemsReadVersion('');
     setItemBusy(true); setItemError('');
     const run = async () => {
@@ -435,25 +450,37 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           if (result.queryState === 'busy') { fixedBusy(result.recoveryDeadlineMs); if (Date.now() >= busyDeadline) { setError(`状态待确认：${result.reason || '等待时间已到'}。请检查运行环境后重试读取。`); return; } }
           else busyDeadline = 0;
         } else if (readSelection.op === 'report') {
-          const value = initial as HubReport | undefined ?? await call<HubReport>('report', readSelection.params, undefined, options); initial = undefined;
-          if (!current()) return;
-          acceptedReport(value, String(id), scope); observeStop(value);
-          const decision = applyReportState(value, true);
-          if (value.runtime) { applyRuntime(value.runtime); observeRuntime(value.runtime); }
-          lastStatusConfirmed.current = Date.now();
-          if (stopExpired()) return;
-          const finished = reportFinishConfirmed(value);
-          if (!stopIntentRef.current && !pausesItemReads(value)) {
+          let value: HubReport, decision: ReturnType<typeof reportPollDecision>, finished: boolean;
+          let pendingReader: Promise<void> | undefined;
+          let releaseReport: () => void = () => {};
+          loop.reportApplied = new Promise<void>(resolve => { releaseReport = resolve; });
+          try {
+            value = initial as HubReport | undefined ?? await call<HubReport>('report', readSelection.params, undefined, options); initial = undefined;
+            if (!current()) return;
+            acceptedReport(value, String(id), scope); observeStop(value);
+            decision = applyReportState(value, true);
+            if (value.runtime) { applyRuntime(value.runtime); observeRuntime(value.runtime); }
+            lastStatusConfirmed.current = Date.now();
+            if (stopExpired()) return;
+            finished = reportFinishConfirmed(value);
             const reader = itemReader.current;
+            if (finished && reader?.promise && (reader.controller.signal.aborted || reader.version !== reportVersion(value))) {
+              cancelItemRead();
+              pendingReader = reader.promise;
+            }
+          } finally {
+            loop.reportApplied = undefined;
+            releaseReport();
+          }
+          if (!stopIntentRef.current && !pausesItemReads(value)) {
             if (finished) {
-              if (reader?.promise && (reader.controller.signal.aborted || reader.version !== reportVersion(value))) {
-                cancelItemRead();
-                await reader.promise;
+              if (pendingReader) {
+                await pendingReader;
                 if (!current()) return;
               }
               await loadItems(value.reportId, false, forceItems);
               forceItems = false;
-            } else if (decision.poll && !reader?.promise) {
+            } else if (decision.poll && !itemReader.current?.promise) {
               void loadItems(value.reportId, false, forceItems);
               forceItems = false;
             }

@@ -287,6 +287,11 @@ func (c *Client) zeroMaxTokens(ctx context.Context, model string, user []any, ti
 		return strictOutcome{check: check, errBody: p.body}
 	case p.status == 200:
 		const unreadable = "上游返回 HTTP 200，但%s，无法确认是否遵守零输出要求。请核查上游响应后补测。"
+		if !utf8.ValidString(p.body) {
+			check.Skipped = true
+			check.Detail = fmt.Sprintf(unreadable, "响应正文含无效的 UTF-8 字节")
+			return strictOutcome{check: check}
+		}
 		var content []json.RawMessage
 		var stopReason, responseType string
 		_ = json.Unmarshal(p.fields["type"], &responseType)
@@ -699,7 +704,7 @@ func (c *Client) betaDocs(ctx context.Context, model string, timeoutSeconds int)
 
 func officialClaudeDocs(message string) bool {
 	for _, word := range strings.Fields(message) {
-		address := strings.Trim(word, ".,;:!?()[]{}<>\"'\x60，。；：！？（）「」《》“”‘’")
+		address := claudeDocsAddress(word)
 		if !strings.Contains(address, ".") || strings.Contains(address, "\\") {
 			continue
 		}
@@ -722,6 +727,42 @@ func officialClaudeDocs(message string) bool {
 		}
 	}
 	return false
+}
+
+func claudeDocsAddress(word string) string {
+	const punctuation = ",;:!?，。；：！？"
+	word = strings.TrimLeft(word, punctuation)
+	address := word
+	pairs := [...][2]string{
+		{"<", ">"}, {"(", ")"}, {"[", "]"}, {"{", "}"},
+		{"\"", "\""}, {"'", "'"}, {"\x60", "\x60"},
+		{"（", "）"}, {"「", "」"}, {"《", "》"}, {"“", "”"}, {"‘", "’"},
+	}
+unwrap:
+	for {
+		wrapped := strings.TrimRight(address, "."+punctuation)
+		for _, pair := range pairs {
+			open, close := pair[0], pair[1]
+			if len(wrapped) >= len(open)+len(close) && strings.HasPrefix(wrapped, open) && strings.HasSuffix(wrapped, close) {
+				address = wrapped[len(open) : len(wrapped)-len(close)]
+				continue unwrap
+			}
+		}
+		break
+	}
+	if address != word {
+		return address
+	}
+	// Without paired delimiters, punctuation in the path, query or fragment
+	// belongs to the URL. A standalone host can end a sentence.
+	authority := word
+	if scheme, rest, ok := strings.Cut(word, "://"); ok && !strings.ContainsAny(scheme, "/?#") {
+		authority = rest
+	}
+	if !strings.ContainsAny(authority, "/?#") {
+		return strings.TrimSuffix(strings.TrimRight(word, punctuation), ".")
+	}
+	return word
 }
 
 func (c *Client) contextInjection(ctx context.Context, model string, timeoutSeconds int) strictOutcome {

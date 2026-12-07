@@ -462,7 +462,7 @@ describe('不适用和未抽到的题目', () => {
 })
 
 describe('手动运行状态核查', () => {
-  const setup = async (initialAvailable = true, initialBusy = false, judgmentKind?: 'cache' | 'identity' | 'custom') => {
+  const setup = async (initialAvailable = true, initialBusy = false, judgmentKind?: 'cache' | 'identity' | 'custom', withRetryItems = false) => {
     const pendingPolls: Array<{ id: number; run: () => void }> = []
     const realSetTimeout = globalThis.setTimeout.bind(globalThis)
     const realClearTimeout = globalThis.clearTimeout.bind(globalThis)
@@ -482,12 +482,13 @@ describe('手动运行状态核查', () => {
     })
     let now = Date.now()
     vi.spyOn(Date, 'now').mockImplementation(() => now)
-    const state = { phase: judgmentKind ? 'recovered' : 'running', available: initialAvailable, busy: initialBusy, holdNextReport: false, holdNextItems: false, holdCancel: false, holdRuntime: false, retryId: '' }
+    const state = { phase: judgmentKind ? 'recovered' : 'running', available: initialAvailable, busy: initialBusy, holdNextReport: false, holdNextItems: false, holdCancel: false, holdRuntime: false, retryId: '', dropNextRetry: false }
     let executionPhase: HubPhase | undefined
-    const heldReports: Array<() => void> = []
+    const heldReports: Array<(error?: string) => void> = []
     const heldItems: Array<(error?: string) => void> = []
     const heldControls: (() => void)[] = []
     const calls: { op: string; params: Record<string, any> }[] = []
+    const acceptedRetries: Record<string, unknown>[] = []
     const aborted: string[] = []
     const heldItemIds: string[] = []
     const base = { reportId: 'c'.repeat(32), targetId: 'a', accountName: '核查账号', groupName: 'GPT', model: 'gpt-6.1-sol', status: 'running', processExited: false, createdAtMs: now }
@@ -508,13 +509,27 @@ describe('手动运行状态核查', () => {
       if (m.op === 'models') value = { models: ['gpt-6.1-sol'] }
       if (m.op === 'items') value = { items: [{ itemId: p.cursor ? 'page-two' : 'page-one', sectionId: 'iq', definition: { title: p.cursor ? '第二页题' : '第一页题', kind: 'iq', maxScore: 0, judge: { type: 'manual' } }, prompt: p.cursor ? '第二页实际题干' : '第一页实际题干', expected: '', status: 'done', result: { answer: (p.reportId !== base.reportId ? '旧报告' : '当前任务') + (p.cursor ? '第二页回答' : '第一页回答'), judgment: 'unreviewed' } }], nextCursor: p.cursor ? '' : 'page-two' }
       if (m.op === 'items' && judgmentKind && p.reportId === base.reportId) value = { items: [judgmentKind === 'cache' ? cacheAnswer : identityAnswer(state.retryId ? '这一轮的身份回答' : '原轮身份回答')] }
+      if (m.op === 'items' && withRetryItems && p.reportId === base.reportId) value = { items: [
+        identityAnswer('保留的待判定身份回答'),
+        { itemId: 'failed-second', sectionId: 'iq', status: 'error', definition: { title: '另一道失败题', kind: 'iq', maxScore: 0, judge: { type: 'manual' } }, prompt: '失败题题干', expected: '', result: { judgment: 'unknown' } },
+        { itemId: 'passed', sectionId: 'iq', status: 'done', definition: { title: '已经成功的题', kind: 'iq', maxScore: 0, judge: { type: 'manual' } }, prompt: '成功题题干', expected: '', result: { answer: '保留的成功答案', judgment: 'known' } },
+      ] }
       if (m.op === 'report') {
         if (state.phase === 'failed') { respond({ kind: 'chanshui.response', v: 1, generation: m.generation, id: m.id, ok: false, error: { message: '夹具模拟状态读取中断，请重试读取' } }); return }
         const oldReport = p.reportId !== base.reportId
         value = { ...base, reportId: p.reportId, accountName: oldReport ? '已结束旧报告' : base.accountName, status: oldReport || state.phase !== 'running' ? 'done' : 'running', processExited: oldReport || state.phase === 'recovered', executionPhase: oldReport ? undefined : executionPhase, ...(!oldReport && judgmentKind && { retryId: state.retryId, summary: judgmentKind === 'custom' ? { verdict: { ...judgeSummary.verdict, iq: { per_question: [] } } } : judgeSummary }) }
       }
       const reply = { kind: 'chanshui.response', v: 1, generation: m.generation, id: m.id, ok: true, value }
-      if (m.op === 'report' && state.holdNextReport) { state.holdNextReport = false; heldReports.push(() => respond(reply)); return }
+      if (m.op === 'retry') {
+        if (state.dropNextRetry) {
+          state.dropNextRetry = false
+          respond({ ...reply, ok: false, error: { message: '补测请求连接在到达检测服务前断开' } })
+          return
+        }
+        acceptedRetries.push(p)
+        state.retryId = p.retryId
+      }
+      if (m.op === 'report' && state.holdNextReport) { state.holdNextReport = false; heldReports.push(error => respond(error ? { ...reply, ok: false, error: { message: error } } : reply)); return }
       if (m.op === 'items' && state.holdNextItems) { state.holdNextItems = false; heldItemIds.push(m.id); heldItems.push(error => respond(error ? { ...reply, ok: false, error: { message: error } } : reply)); return }
       if (m.op === 'judge-item' || m.op === 'cancel' && state.holdCancel || m.op === 'runtime' && state.holdRuntime) { heldControls.push(() => respond(reply)); return }
       respond(reply)
@@ -526,7 +541,7 @@ describe('手动运行状态核查', () => {
       if (!next) throw new Error('Expected one pending report poll')
       await run(next.run); await tick()
     }
-    return { reportId: base.reportId, state, calls, pendingPolls, poll, respond, heldReports, heldItems, heldItemIds, heldControls, aborted, setExecutionPhase: (phase: HubPhase) => { executionPhase = phase } }
+    return { reportId: base.reportId, state, calls, acceptedRetries, pendingPolls, poll, respond, heldReports, heldItems, heldItemIds, heldControls, aborted, setExecutionPhase: (phase: HubPhase) => { executionPhase = phase } }
   }
 
   it.each(['cache', 'identity', 'custom'] as const)('原%s人工判定迟到成功不切回旧报告或重读已经切换的轮次', async kind => {
@@ -550,6 +565,165 @@ describe('手动运行状态核查', () => {
     expect(calls.slice(before).filter(call => call.op === 'report' || call.op === 'items')).toEqual([])
     expect(container.textContent).toContain(selected !== reportId ? '已结束旧报告' : '本站检测报告')
     if (kind === 'custom') expect(container.textContent).toContain('这一轮的身份回答')
+  })
+
+  it.each(['收起后重新展开', '重新打开同号报告'])('%s时保留旧回答，但在当前状态及明细确认前禁止人工判定', async entry => {
+    const { reportId, state, calls, respond, heldReports, heldItems } = await setup(true, false, 'identity')
+    const message = { v: 1, generation: 1 }
+    const judge = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent === '人工判为通过')!
+    const judgments = () => calls.filter(call => call.op === 'judge-item')
+    const readCalls = () => calls.filter(call => call.op === 'report' || call.op === 'items')
+    await run(() => respond({ ...message, kind: 'chanshui.OPEN_TARGET', target: { reportId } })); await tick()
+    expect(container.textContent).toContain('原轮身份回答')
+    const oldButton = judge()
+    expect(oldButton.disabled).toBe(false)
+    const before = readCalls().length
+    if (entry === '收起后重新展开') {
+      await run(() => respond({ ...message, kind: 'chanshui.VISIBILITY', visible: false })); await tick()
+      expect(readCalls()).toHaveLength(before)
+    }
+    // Another tab has finished the next round, but this iframe has not seen it.
+    state.retryId = 'next-round'
+    state.holdNextReport = true
+    state.holdNextItems = true
+    await run(() => {
+      respond(entry === '收起后重新展开'
+        ? { ...message, kind: 'chanshui.VISIBILITY', visible: true }
+        : { ...message, kind: 'chanshui.OPEN_TARGET', target: { reportId } })
+      oldButton.click()
+    }); await tick()
+    expect(heldReports).toHaveLength(1)
+    expect(readCalls().slice(before).map(call => call.op)).toEqual(['report'])
+    expect(container.textContent).toContain('原轮身份回答')
+    await run(() => judge().click()); await tick()
+    expect(judgments()).toEqual([])
+    expect(judge().disabled).toBe(true)
+
+    await run(heldReports[0]); await tick()
+    expect(heldItems).toHaveLength(1)
+    expect(readCalls().slice(before).map(call => call.op)).toEqual(['report', 'items'])
+    expect(container.textContent).toContain('原轮身份回答')
+    expect(judge().disabled).toBe(true)
+    await run(() => judge().click()); await tick()
+    expect(judgments()).toEqual([])
+
+    await run(heldItems[0]); await tick()
+    expect(container.textContent).toContain('这一轮的身份回答')
+    expect(container.textContent).not.toContain('原轮身份回答')
+    expect(judge().disabled).toBe(false)
+    await run(() => judge().click()); await tick()
+    expect(judgments()).toEqual([{ op: 'judge-item', params: { reportId, itemId: 'identity', verdict: 'pass' } }])
+  })
+
+  it('重新展开后首次状态读取失败，旧续读入口不能用上次状态读取明细', async () => {
+    const { reportId, state, calls, respond, heldReports, heldItems } = await setup(true, false, 'identity')
+    const message = { v: 1, generation: 1 }
+    const open = () => respond({ ...message, kind: 'chanshui.OPEN_TARGET', target: { reportId } })
+    const resume = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '继续读取回答')!
+    await run(open); await tick()
+    state.holdNextItems = true
+    await run(open); await tick()
+    await run(() => heldItems[0]('上次回答读取错误')); await tick()
+    expect(resume().disabled).toBe(false)
+    const oldResume = resume()
+    await run(() => respond({ ...message, kind: 'chanshui.VISIBILITY', visible: false })); await tick()
+    state.holdNextReport = true
+    const before = calls.length
+    await run(() => { respond({ ...message, kind: 'chanshui.VISIBILITY', visible: true }); oldResume.click() }); await tick()
+    await run(() => resume().click()); await tick()
+    expect(heldReports).toHaveLength(1)
+    await run(() => heldReports[0]('当前运行状态读取错误')); await tick()
+    expect(calls.slice(before).filter(call => call.op === 'items' || call.op === 'judge-item')).toEqual([])
+    expect(container.textContent).toContain('原轮身份回答')
+    expect(container.textContent).toContain('当前运行状态读取错误')
+    expect(resume().disabled).toBe(true)
+    await click('核查运行状态')
+    expect(calls.slice(before).filter(call => call.op === 'items').map(call => call.params.reportId)).toEqual([reportId])
+    expect(Array.from(container.querySelectorAll('button')).find(button => button.textContent === '人工判为通过')?.disabled).toBe(false)
+  })
+
+  const setupRetry = async () => {
+    const fixture = await setup(true, false, 'identity', true)
+    const { reportId, state, calls, respond } = fixture
+    const open = () => respond({ kind: 'chanshui.OPEN_TARGET', v: 1, generation: 1, target: { reportId } })
+    const retries = () => calls.filter(call => call.op === 'retry').map(call => call.params)
+    const button = (label: string) => {
+      const found = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === label)
+      if (!found) throw new Error(`Missing button ${label}`)
+      return found
+    }
+    state.retryId = 'a'.repeat(32)
+    await run(open); await tick()
+    return { ...fixture, open, retries, button }
+  }
+  const retainClick = (button: HTMLButtonElement) => {
+    // Keep the actual rendered callback, even if React updates the DOM node's handler in place.
+    const key = Object.keys(button).find(key => key.startsWith('__reactProps$'))
+    const handler = key && (button as unknown as Record<string, { onClick?: () => void }>)[key]?.onClick
+    if (!handler) throw new Error('Missing rendered React click handler')
+    return handler
+  }
+  const retryEntries = [
+    ['补测此项', ['identity']],
+    ['补测失败项（2）', ['identity', 'failed-second']],
+  ] as const
+
+  it.each(retryEntries)('同号同版本重读时，旧「%s」回调在等待和读齐后均不能补测', async (label, itemIds) => {
+    const { reportId, state, heldReports, heldItems, open, button, retries, acceptedRetries } = await setupRetry()
+    const expectedRetryId = state.retryId
+    expect(button(label).disabled).toBe(false)
+    const oldClick = retainClick(button(label))
+    state.holdNextReport = true
+    state.holdNextItems = true
+    await run(open); await tick()
+    expect(heldReports).toHaveLength(1)
+    expect(button(label).disabled).toBe(true)
+    await run(oldClick); await tick()
+    expect(retries()).toEqual([])
+    await run(heldReports[0]); await tick()
+    expect(heldItems).toHaveLength(1)
+    await run(oldClick); await tick()
+    expect(retries()).toEqual([])
+    await run(heldItems[0]); await tick()
+    expect(button(label).disabled).toBe(false)
+    await run(oldClick); await tick()
+    expect(retries()).toEqual([])
+    await click(label)
+    expect(retries()).toEqual([{ reportId, retryId: expect.stringMatching(/^[0-9a-f]{32}$/), expectedRetryId, itemIds }])
+    expect(acceptedRetries).toEqual(retries())
+    expect(container.textContent).toContain('保留的成功答案')
+  })
+
+  it.each(retryEntries)('首次请求到达服务前断开，旧「%s」不能确认待确认补测', async (label) => {
+    const { reportId, state, heldReports, open, button, retries, acceptedRetries } = await setupRetry()
+    const confirmLabel = '用原操作确认补测受理'
+    const expectedRetryId = state.retryId
+    const oldClick = retainClick(button(label))
+    state.dropNextRetry = true
+    await click('补测此项')
+    expect(container.textContent).toContain('补测请求连接在到达检测服务前断开')
+    const [original] = retries()
+    expect(retries()).toEqual([{ reportId, retryId: expect.stringMatching(/^[0-9a-f]{32}$/), expectedRetryId, itemIds: ['identity'] }])
+    expect(acceptedRetries).toEqual([])
+    expect(button('补测此项').disabled).toBe(true)
+    expect(button(confirmLabel).disabled).toBe(false)
+    await run(oldClick); await tick()
+    expect(retries()).toEqual([original])
+    expect(acceptedRetries).toEqual([])
+
+    const oldConfirm = retainClick(button(confirmLabel))
+    state.holdNextReport = true
+    await run(open); await tick()
+    expect(heldReports).toHaveLength(1)
+    await run(oldConfirm); await tick()
+    expect(retries()).toEqual([original])
+    await run(heldReports[0]); await tick()
+    await run(oldConfirm); await tick()
+    expect(retries()).toEqual([original])
+    expect(acceptedRetries).toEqual([])
+    await click(confirmLabel)
+    expect(retries()).toEqual([original, original])
+    expect(acceptedRetries).toEqual([original])
   })
 
   it.each(['停止', '运行核查'])('%s尚无结果时，不能通过当前或刚渲染过的继续读取入口发新页', async action => {

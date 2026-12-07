@@ -16,6 +16,11 @@ func TestUpstream100OfficialBetaDocumentationAddresses(t *testing.T) {
 		pass    bool
 	}{
 		{"platform.claude.com/docs", true},
+		{"docs.claude.com", true},
+		{"docs.anthropic.com.", true},
+		{"<https://platform.claude.com/docs>.", true},
+		{"<https://platform.claude.com/docs>。", true},
+		{"(\"https://platform.claude.com/docs?from=https://example.test\").", true},
 		{"<https://platform.claude.com/docs/en/api?lang=en>", true},
 		{"\"https://docs.claude.com/en/api\"", true},
 		{"<(https://docs.anthropic.com/en/api)>", true},
@@ -27,6 +32,15 @@ func TestUpstream100OfficialBetaDocumentationAddresses(t *testing.T) {
 		{"platform.claude.com/docs?from=https://example.test", true},
 		{"example.net/help?next=https://docs.claude.com", false},
 		{"https://platform.claude.com/docs-other", false},
+		{"https://platform.claude.com/docs/..", false},
+		{"https://platform.claude.com/docs/../", false},
+		{"<https://platform.claude.com/docs/..>", false},
+		{"<https://platform.claude.com/docs/../>.", false},
+		{"<https://platform.claude.com/docs/..>。", false},
+		{"(\"https://platform.claude.com/docs/..\").", false},
+		{"\"https://platform.claude.com/docs/../\"", false},
+		{"<https://platform.claude.com/docs.>", false},
+		{"<https://platform.claude.com/docs/%2e%2e>", false},
 		{"https://platform.claude.com/docs/../signin", false},
 		{"https://docs.claude.com.example.test", false},
 		{"https://fake-docs.claude.com", false},
@@ -249,6 +263,40 @@ func TestUpstream100StrictZeroOutput(t *testing.T) {
 				return
 			}
 			t.Fatal("zero-output probe omitted")
+		})
+	}
+}
+
+func TestUpstream100ZeroOutputChecksHTTPBodyEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		pass, skip bool
+	}{
+		{"invalid UTF-8 in type", `{"type":"` + "\xff" + `","content":[],"stop_reason":"max_tokens"}`, 200, false, true},
+		{"invalid UTF-8 outside decision fields", `{"type":"message","id":"` + "\xfe" + `","content":[],"stop_reason":"max_tokens"}`, 200, false, true},
+		{"valid UTF-8", `{"type":"message","id":"合成回包","content":[],"stop_reason":"max_tokens"}`, 200, true, false},
+		{"old rejection with invalid UTF-8", `{"error":{"message":"invalid value ` + "\xff" + `"}}`, 400, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := aliasTransport(func(r *http.Request) (*http.Response, error) {
+				var request struct {
+					MaxTokens *int `json:"max_tokens"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.MaxTokens == nil || *request.MaxTokens != 0 {
+					return nil, errors.New("zero-output probe did not send max_tokens=0")
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			client := Client{BaseURL: "https://fixture.invalid", HTTP: &http.Client{Transport: transport}}
+			user := []any{map[string]any{"role": "user", "content": "reply OK"}}
+			got := client.zeroMaxTokens(t.Context(), "claude-haiku-5-5", user, 10).check
+			if got.Status != tc.status || got.Pass != tc.pass || got.Skipped != tc.skip {
+				t.Fatalf("unexpected zero-output result: %+v", got)
+			}
+			if tc.skip && (!strings.Contains(got.Detail, "UTF-8") || strings.ContainsRune(got.Detail, '\uFFFD')) {
+				t.Errorf("encoding failure did not use a safe diagnostic: %q", got.Detail)
+			}
 		})
 	}
 }

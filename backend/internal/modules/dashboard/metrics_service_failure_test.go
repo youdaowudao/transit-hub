@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,10 +39,14 @@ type fakeMetricsRepository struct {
 	latestSnapshot       *DailySnapshot
 	latestSnapshotErr    error
 	dailyStatsSnapshots  []DailySnapshot
+	dailyStatsErr        error // 非空时，ListDailyStats 返回这个错误
 	dailyStatsCalls      int
 	dailyStatsFrom       string
 	dailyStatsTo         string
 	dailyStatsRanges     []string
+	keyCostsBySite       []SiteKeyDayCost // LatestCompleteKeyCostsBySite 返回的明细
+	keyCostsBySiteErr    error
+	keyCostsBySiteCalls  []string // 每次调用请求的站点，逗号拼接
 }
 
 type liveMetricsAccountingRepository struct {
@@ -149,7 +154,28 @@ func (f *fakeMetricsRepository) ListDailyStats(ctx context.Context, userID, admi
 	f.dailyStatsFrom = from
 	f.dailyStatsTo = to
 	f.dailyStatsRanges = append(f.dailyStatsRanges, from+".."+to)
+	if f.dailyStatsErr != nil {
+		return nil, f.dailyStatsErr
+	}
 	return f.dailyStatsSnapshots, nil
+}
+
+func (f *fakeMetricsRepository) LatestCompleteKeyCostsBySite(ctx context.Context, userID, adminAccountID, from, to string, siteIDs []string) ([]SiteKeyDayCost, error) {
+	f.keyCostsBySiteCalls = append(f.keyCostsBySiteCalls, from+".."+to+":"+strings.Join(siteIDs, ","))
+	if f.keyCostsBySiteErr != nil {
+		return nil, f.keyCostsBySiteErr
+	}
+	wanted := make(map[string]struct{}, len(siteIDs))
+	for _, id := range siteIDs {
+		wanted[id] = struct{}{}
+	}
+	result := make([]SiteKeyDayCost, 0, len(f.keyCostsBySite))
+	for _, item := range f.keyCostsBySite {
+		if _, ok := wanted[item.SiteID]; ok {
+			result = append(result, item)
+		}
+	}
+	return result, nil
 }
 
 func newLiveMetricsTestService(platform *fakePlatformClient, upstreams *fakeUpstreamLister, metricsRepo *fakeMetricsRepository) *MetricsService {

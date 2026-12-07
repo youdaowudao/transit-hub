@@ -175,11 +175,11 @@ describe('main-site groups entry and read behavior', () => {
     });
     it('V12 distinguishes single-group and multiple-group cost and purchase impact and refuses empty or unchanged selection', async () => {
         const w = await open(); await click(w, '修改主站分组');
-        expect(editor(w).text()).toContain('这把上游 Key 今天的全部成本会算到新分组');
+        expect(editor(w).text()).toContain('首页分组利润会按这个账号在各分组实际用掉的标准价比例分摊成本'); expect(editor(w).text()).not.toContain('这把上游 Key 今天的全部成本会算到新分组');
         expect(editor(w).text()).toContain('保存后的分组与关联时的分组相同，扣减照常');
         expect(editor(w).text()).not.toContain('这个对接不能再新关联买号');
         await groupCheckbox(w, '新分组').setValue(true); await flushPromises();
-        expect(editor(w).text()).toContain('成本不按分组计入首页的分组利润'); expect(editor(w).text()).toContain('这个对接不能再新关联买号');
+        expect(editor(w).text()).toContain('首页分组利润会按这个账号在各分组实际用掉的标准价比例分摊成本'); expect(editor(w).text()).not.toContain('成本不按分组计入首页的分组利润'); expect(editor(w).text()).toContain('这个对接不能再新关联买号');
         expect(editor(w).text()).not.toContain('今天的全部成本会算到新分组');
         await groupCheckbox(w, '原分组').setValue(false); await groupCheckbox(w, '新分组').setValue(false); await flushPromises();
         expect(editor(w).text()).toContain('至少选择一个主站分组'); expect(button(w, '保存主站分组').element).toHaveProperty('disabled', true);

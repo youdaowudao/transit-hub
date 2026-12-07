@@ -28,6 +28,13 @@ const (
 	ErrorPlatformUnsupported                  = "admin.dashboard.adminAuth.errors.platformUnsupported"
 	ErrorUnknown                              = "admin.dashboard.adminAuth.errors.unknown"
 	ErrorUpstreamKeyUsageUnavailable          = "admin.dashboard.upstreamKeyUsage.errors.unavailable"
+	ErrorGroupProfitReadFailed                = "admin.dashboard.groups.profitReadFailed"
+	ErrorMarginReadFailed                     = "admin.dashboard.margin.readFailed"
+	ErrorMarginInvalidMode                    = "admin.dashboard.margin.invalidMode"
+	ErrorMarginInvalidWorkspace               = "admin.dashboard.margin.invalidWorkspace"
+	ErrorMarginTodayIncomplete                = "admin.dashboard.margin.todayIncomplete"
+	ErrorMarginWorkspaceChanged               = "admin.dashboard.margin.workspaceChanged"
+	ErrorMarginUnavailable                    = "admin.dashboard.margin.unavailable"
 	ErrorUpstreamKeyRecordedTotalsUnavailable = "admin.dashboard.upstreamKeyRecordedTotals.errors.unavailable"
 )
 

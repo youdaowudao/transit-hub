@@ -209,3 +209,30 @@ func TestSub2APIGroupInventoryStopsOnCancellationAndPageLimit(t *testing.T) {
 		}
 	})
 }
+
+// 分组清单返回 HTTP 200 加非零 code（限流等）：不能把它带的空清单当成“没有分组”，要带着主站给的原因报错。
+func TestSub2APIGroupInventoryBusinessFailureWith200IsNotAnEmptyList(t *testing.T) {
+	client := &http.Client{Transport: protocolInventoryTransport(func(r *http.Request) (*http.Response, error) {
+		return groupInventoryResponse(t, r, map[string]any{"code": 429, "message": "读取太频繁，请稍后重试", "data": []any{}}), nil
+	})}
+	groups, err := NewPlatformService(NewHTTPClient(client)).FetchSub2APIAdminAllGroups(Session{Platform: PlatformSub2API, BaseURL: "https://fixture.invalid", AdminAPIKey: "fixture"})
+	var requestErr *RequestError
+	if !errors.As(err, &requestErr) || groups != nil {
+		t.Fatalf("业务失败应当报错：groups=%v err=%v", groups, err)
+	}
+	if !strings.Contains(requestErr.UpstreamMessage, "读取太频繁") {
+		t.Fatalf("应带上主站给的原因：%q", requestErr.UpstreamMessage)
+	}
+}
+
+// 同上，分组清单读取。
+func TestSub2APIGroupInventoryBusinessFailureHidesPasswordInSiteURL(t *testing.T) {
+	client := &http.Client{Transport: protocolInventoryTransport(func(r *http.Request) (*http.Response, error) {
+		return groupInventoryResponse(t, r, map[string]any{"code": 429, "message": "入口认证失败，请检查 demo-pw72 后重试", "data": []any{}}), nil
+	})}
+	_, err := NewPlatformService(NewHTTPClient(client)).FetchSub2APIAdminAllGroups(Session{Platform: PlatformSub2API, BaseURL: "https://fixture-user:demo-pw72@fixture.invalid", AdminAPIKey: "fixture"})
+	var requestErr *RequestError
+	if !errors.As(err, &requestErr) || strings.Contains(requestErr.UpstreamMessage, "demo-pw72") || !strings.Contains(requestErr.UpstreamMessage, "入口认证失败") {
+		t.Fatalf("站点地址里的密码泄露，或标记前的原话丢了：%v", err)
+	}
+}

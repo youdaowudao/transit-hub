@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import StatCard from '@/modules/admin/components/dashboard/StatCard.vue'
 import DashboardView from '@/modules/admin/views/DashboardView.vue'
+import { profitResponse } from './fixtures/groupProfit'
 
 const harness = vi.hoisted(() => ({
   getDashboardMetrics: vi.fn(),
@@ -105,6 +106,7 @@ vi.mock('@/modules/admin/api/connectionHealth', () => ({
 }))
 
 
+const staleProfit = profitResponse({ date: '2031-02-02', groups: [{ groupId: 'old', groupName: '旧分组', revenue: 50, cost: 13, profit: 37, accounts: [], otherRevenue: 50 }] })
 let wrapper: VueWrapper | undefined
 const oldLive = {
  date: '2031-02-03', timezone: 'Asia/Singapore', todayProfit: 120, siteBalance: 500, upstreamBalance: 200, groupCount: 2,
@@ -122,7 +124,8 @@ const card = (w: VueWrapper, label: string) => {
 beforeEach(() => {
  vi.clearAllMocks()
  vi.useFakeTimers(); vi.setSystemTime(new Date('2031-02-03T04:00:00Z')); localStorage.clear()
- harness.snapshot.mockReturnValue({ adminStatus: { authenticated: true, identity: 'admin@example.com' }, live: oldLive, trends: history, updatedAt: Date.now(), groupProfit: { groups: [{ groupId: 'old', todayProfit: 37 }] } })
+ // 旧夹具缓存的是前一天的分组利润（利润 37）：业务日与首页数据不同，恢复缓存时必须丢弃。
+ harness.snapshot.mockReturnValue({ adminStatus: { authenticated: true, identity: 'admin@example.com' }, live: oldLive, trends: history, updatedAt: Date.now(), groupProfit: staleProfit })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.clearAllTimers(); vi.useRealTimers(); localStorage.clear() })
 describe('saved dashboard costs wait for the existing API', () => {
@@ -171,5 +174,20 @@ describe('saved dashboard costs wait for the existing API', () => {
   expect(card(wrapper, '今日营收').props('value')).toBe('120.00')
   expect(JSON.stringify(historyChart.props('option'))).toContain('11')
   expect(harness.getDashboardMetrics).toHaveBeenCalledTimes(1)
+ })
+ // 原断言（上一个用例里的 not.toContain('37.00')）：缓存的旧利润不能显示。新规则拆成两条：跨日缓存不显示（上一个用例，夹具的业务日是前一天）；
+ // 同日缓存显示，并带上缓存里的读取时间，等新结果回来再更新。
+ it('restores a same-day cached group profit with its collection time until the fresh read finishes', async () => {
+  harness.snapshot.mockReturnValue({ adminStatus: { authenticated: true, identity: 'admin@example.com' }, live: oldLive, trends: history, updatedAt: Date.now(),
+   groupProfit: profitResponse({ date: '2031-02-03', collectedAt: '2031-02-03T03:20:00Z', groups: [{ groupId: 'same', groupName: '同日分组', revenue: 50, cost: 13, profit: 37, accounts: [], otherRevenue: 50 }], issues: [] }) })
+  harness.getDashboardMetrics.mockImplementation(() => new Promise(() => undefined))
+  harness.getDashboardTrends.mockImplementation(() => new Promise(() => undefined))
+  harness.getGroupProfitToday.mockImplementation(() => new Promise(() => undefined))
+  wrapper = mount(DashboardView, { global: { stubs: { Teleport: true, AdminLoginModal: true, BalanceFilterModal: true, GroupUsageTodayModal: true, UpstreamBalanceBreakdownModal: true, UpstreamKeyUsageTodayModal: true, DailyStatsPanel: true, AccountCostWorkspace: true, DashboardEChart: true } } })
+  await flushPromises()
+  const row = wrapper.get('[data-group-id="same"]').text()
+  expect(row).toContain('同日分组')
+  expect(row).toContain('37.00')
+  expect(wrapper.text()).toContain('11:20')
  })
 })

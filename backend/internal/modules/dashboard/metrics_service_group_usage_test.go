@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,6 +84,19 @@ type fakePlatformClient struct {
 	capturedAdminKey     string
 	capturedUserID       string
 	capturedPlatform     upstream.Platform
+
+	// 分组利润：全站今天的分组用量、按账号的分组用量（可按账号设置错误和延迟）。
+	siteGroupStats        []upstream.AccountGroupStat
+	siteGroupStatsErr     error
+	siteGroupStatsDelay   time.Duration
+	siteGroupStatsRanges  []string // 每次读取的日期范围
+	accountGroupStats     map[string][]upstream.AccountGroupStat
+	accountGroupErr       map[string]error
+	accountGroupDelay     map[string]time.Duration
+	accountGroupIgnoreCtx bool // 为 true 时等满延迟、不理会 ctx，模拟“读完正文才发现超时”
+	accountGroupCalls     []string
+	accountGroupMu        sync.Mutex
+	groupsDelay           time.Duration
 }
 
 func (f *fakePlatformClient) NormalizeURL(value string) (string, error) { return value, nil }
@@ -128,6 +142,51 @@ func (f *fakePlatformClient) FetchAdminGroups(upstream.Session) ([]upstream.Grou
 }
 func (f *fakePlatformClient) FetchAdminAllGroups(upstream.Session) ([]upstream.AdminGroupInfo, error) {
 	return f.adminGroups, f.adminGroupsErr
+}
+func (f *fakePlatformClient) FetchAdminAllGroupsContext(ctx context.Context, _ upstream.Session) ([]upstream.AdminGroupInfo, error) {
+	if err := fakeSleep(ctx, f.groupsDelay); err != nil {
+		return nil, err
+	}
+	return f.adminGroups, f.adminGroupsErr
+}
+func (f *fakePlatformClient) FetchSub2APIGroupStatsRange(ctx context.Context, _ upstream.Session, startDate, endDate string) ([]upstream.AccountGroupStat, error) {
+	f.accountGroupMu.Lock()
+	f.siteGroupStatsRanges = append(f.siteGroupStatsRanges, startDate+".."+endDate)
+	f.accountGroupMu.Unlock()
+	if err := fakeSleep(ctx, f.siteGroupStatsDelay); err != nil {
+		return nil, err
+	}
+	return f.siteGroupStats, f.siteGroupStatsErr
+}
+func (f *fakePlatformClient) FetchSub2APIAccountGroupStats(ctx context.Context, _ upstream.Session, accountID, _, _ string) ([]upstream.AccountGroupStat, error) {
+	f.accountGroupMu.Lock()
+	f.accountGroupCalls = append(f.accountGroupCalls, accountID)
+	delay := f.accountGroupDelay[accountID]
+	f.accountGroupMu.Unlock()
+	if f.accountGroupIgnoreCtx {
+		time.Sleep(delay)
+	} else if err := fakeSleep(ctx, delay); err != nil {
+		return nil, err
+	}
+	if err := f.accountGroupErr[accountID]; err != nil {
+		return nil, err
+	}
+	return f.accountGroupStats[accountID], nil
+}
+
+// fakeSleep 模拟慢读：等满延迟，或者在 ctx 被取消、超时时提前返回错误。
+func fakeSleep(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 func (f *fakePlatformClient) ListAdminGroupAccounts(upstream.Session, upstream.AdminGroupInfo) ([]upstream.AdminGroupAccountInfo, error) {
 	return nil, nil
@@ -285,38 +344,8 @@ func TestGroupUsageTodayDoesNotWaitForDirectProfitReads(t *testing.T) {
 	if group.TodayRevenue != 17.25 {
 		t.Fatalf("authoritative group revenue = %.2f, want 17.25", group.TodayRevenue)
 	}
-	if group.DirectRevenue != nil || group.DirectCost != nil || group.TodayProfit != nil {
-		t.Fatalf("group revenue endpoint unexpectedly waited for direct profit: %+v", group)
-	}
 	if upstreams.keyUsageCalls != 0 {
 		t.Fatalf("GroupUsageToday() queried upstream key cost %d time(s)", upstreams.keyUsageCalls)
-	}
-}
-
-func TestGroupProfitTodayReturnsReliableDirectProfit(t *testing.T) {
-	store := newFakeSessionStore()
-	store.set("user-1", "account-1", AdminSession{Session: authenticatedSession()})
-	platform := &fakePlatformClient{scopeUsage: map[string]upstream.AdminUsageStats{
-		"93|5": {TotalActualCost: 10},
-	}}
-	upstreams := &fakeUpstreamLister{keyUsageItems: []upstream.KeyUsageTodayItem{{SiteID: "site-1", KeyID: "key-93", TodayAmount: 4}}}
-	repo := &fakeMetricsRepository{}
-	service := NewMetricsService(store, platform, upstreams, repo, &fakeAdminAccounts{current: map[string]string{"user-1": "account-1"}})
-	service.SetRealConnectionReader(fakeRealConnectionReader{connections: []my_sites.RealConnection{{
-		ID: "connection-93", Status: "active", UpstreamSiteID: "site-1", UpstreamKeyID: "key-93",
-		AdminAccountID: "93", OwnGroupIDs: []string{"5"}, OwnGroupNames: []string{"分组五"},
-	}}})
-
-	response, err := service.GroupProfitToday(context.Background(), "user-1")
-	if err != nil {
-		t.Fatalf("GroupProfitToday() error: %v", err)
-	}
-	group := groupUsageItemByID(t, response.Groups, "5")
-	if group.DirectRevenue == nil || *group.DirectRevenue != 10 || group.DirectCost == nil || *group.DirectCost != 4 || group.TodayProfit == nil || *group.TodayProfit != 6 {
-		t.Fatalf("direct group profit = %+v, want revenue=10 cost=4 profit=6", group)
-	}
-	if response.TotalProfit != 6 || response.FallbackGroups != 0 || response.UnavailableGroups != 0 {
-		t.Fatalf("profit response = %+v", response)
 	}
 }
 
@@ -326,32 +355,5 @@ func TestGroupProfitTodayUnauthenticated(t *testing.T) {
 	var reqErr requestError
 	if !errors.As(err, &reqErr) || reqErr.Error() != ErrorAdminOnly {
 		t.Fatalf("expected ErrorAdminOnly, got %v", err)
-	}
-}
-
-func TestGroupProfitTodayKeepsLastSuccessfulValueForFailedGroup(t *testing.T) {
-	store := newFakeSessionStore()
-	store.set("user-1", "account-1", AdminSession{Session: authenticatedSession()})
-	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
-	observedAt := now.Add(-time.Hour)
-	oldRevenue, oldCost, oldProfit := 10.0, 4.0, 6.0
-	repo := &fakeMetricsRepository{groupMetricCache: []GroupMetricCacheItem{{
-		MetricType: "profit", GroupID: "5", GroupName: "分组五",
-		DirectRevenue: &oldRevenue, DirectCost: &oldCost, TodayProfit: &oldProfit, ObservedAt: observedAt,
-	}}}
-	service := NewMetricsService(store, &fakePlatformClient{}, &fakeUpstreamLister{keyUsageErr: errors.New("upstream unavailable")}, repo, &fakeAdminAccounts{current: map[string]string{"user-1": "account-1"}})
-	service.now = func() time.Time { return now }
-	service.SetRealConnectionReader(fakeRealConnectionReader{connections: []my_sites.RealConnection{{
-		ID: "connection-93", Status: "active", UpstreamSiteID: "site-1", UpstreamKeyID: "key-93",
-		AdminAccountID: "93", OwnGroupIDs: []string{"5"}, OwnGroupNames: []string{"分组五"},
-	}}})
-
-	response, err := service.GroupProfitToday(context.Background(), "user-1")
-	if err != nil {
-		t.Fatalf("GroupProfitToday() error: %v", err)
-	}
-	group := groupUsageItemByID(t, response.Groups, "5")
-	if group.TodayProfit == nil || *group.TodayProfit != 6 || response.FallbackGroups != 1 || response.UnavailableGroups != 0 {
-		t.Fatalf("profit fallback response = %+v", response)
 	}
 }

@@ -19,6 +19,7 @@ type fakeUpstreamLister struct {
 	balanceErr      error
 	siteCostResults []upstream.SiteCostForDateResult
 	siteCostErr     error
+	listSitesErr    error // 非空时，ListSitesForWorkspace 返回这个错误（站点列表没读到）
 }
 
 func (f *fakeUpstreamLister) List(ctx context.Context, userID string) []upstream.Response {
@@ -27,6 +28,13 @@ func (f *fakeUpstreamLister) List(ctx context.Context, userID string) []upstream
 
 func (f *fakeUpstreamLister) ListForAccount(ctx context.Context, userID, adminAccountID string) []upstream.Response {
 	return f.cachedSites
+}
+
+func (f *fakeUpstreamLister) ListSitesForWorkspace(ctx context.Context, userID, adminAccountID string) ([]upstream.Response, error) {
+	if f.listSitesErr != nil {
+		return nil, f.listSitesErr
+	}
+	return f.cachedSites, nil
 }
 
 func (f *fakeUpstreamLister) CachedKeyUsageForDate(_ context.Context, _, _, date string) (upstream.KeyUsageForDateResult, error) {

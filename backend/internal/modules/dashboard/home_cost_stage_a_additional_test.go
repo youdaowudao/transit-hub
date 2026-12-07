@@ -202,29 +202,56 @@ func TestHomeCostStageARefreshExcludesOldAndSyncFailedSnapshots(t *testing.T) {
 	}
 }
 
+// 分组利润只读已有的逐 Key 快照，不触发上游读取；同名合并项只有成员全部登记在同一账号时才分配，否则不分配并提示 T16。
 func TestHomeCostStageAGroupProfitReadsSnapshotsAndCannotSplitMergedKeys(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 	date := businesstime.DateAt(now)
 	fast, early := now.Add(-time.Minute), now.Add(-time.Hour)
-	upstreams := &stageASnapshotUpstreams{fakeUpstreamLister: &fakeUpstreamLister{}, result: upstream.KeyUsageForDateResult{BusinessDate: date, ExpectedSites: 2, CompletedSites: 2, Sites: []upstream.KeyUsageSiteResult{
-		{Timezone: "Asia/Singapore", ConsumeDate: date, SiteID: "fast", Complete: true, Status: "ok", CollectedAt: &fast, Items: []upstream.KeyUsageTodayItem{{SiteID: "fast", KeyID: "one", TodayAmount: 4}, {SiteID: "fast", KeyID: "merged", KeyIDs: []string{"merged", "merged-two"}, Merged: true, TodayAmount: 8}}},
-		{Timezone: "Asia/Singapore", ConsumeDate: date, SiteID: "early", Complete: true, Status: "retained", CollectedAt: &early, Items: []upstream.KeyUsageTodayItem{{SiteID: "early", KeyID: "two", TodayAmount: 3}}},
+	siteMetrics := upstream.Metrics{TodayConsume: upstream.MetricValue{Value: ptrFloat64(15)}, TodayConsumeDate: date, TodayConsumeTimezone: businesstime.Timezone, TodayConsumeAt: &fast}
+	earlyMetrics := upstream.Metrics{TodayConsume: upstream.MetricValue{Value: ptrFloat64(3)}, TodayConsumeDate: date, TodayConsumeTimezone: businesstime.Timezone, TodayConsumeAt: &fast}
+	base := &fakeUpstreamLister{cachedSites: []upstream.Response{
+		{ID: "fast", Name: "快站", Status: upstream.StatusConnected, RechargeRate: 1, Metrics: siteMetrics},
+		{ID: "early", Name: "早站", Status: upstream.StatusConnected, RechargeRate: 1, Metrics: earlyMetrics},
+	}}
+	upstreams := &stageASnapshotUpstreams{fakeUpstreamLister: base, result: upstream.KeyUsageForDateResult{BusinessDate: date, ExpectedSites: 2, CompletedSites: 2, Sites: []upstream.KeyUsageSiteResult{
+		{Timezone: "Asia/Singapore", ConsumeDate: date, SiteID: "fast", SiteName: "快站", Complete: true, Status: "ok", CollectedAt: &fast, Items: []upstream.KeyUsageTodayItem{{SiteID: "fast", KeyID: "one", KeyName: "一", TodayAmount: 5}, {SiteID: "fast", KeyID: "merged", KeyName: "同名", KeyIDs: []string{"merged", "merged-two"}, Merged: true, TodayAmount: 10}}},
+		{Timezone: "Asia/Singapore", ConsumeDate: date, SiteID: "early", SiteName: "早站", Complete: true, Status: "retained", CollectedAt: &early, Items: []upstream.KeyUsageTodayItem{{SiteID: "early", KeyID: "two", KeyName: "二", TodayAmount: 3}}},
 	}}}
-	service := NewMetricsService(nil, &fakePlatformClient{scopeUsage: map[string]upstream.AdminUsageStats{"admin-one|g1": {TotalActualCost: 10}, "admin-two|g2": {TotalActualCost: 10}, "admin-three|g3": {TotalActualCost: 10}}}, upstreams, &fakeMetricsRepository{}, &fakeAdminAccounts{current: map[string]string{"user": "workspace"}})
+	platform := &fakePlatformClient{
+		adminGroups:    []upstream.AdminGroupInfo{{ID: "g1", Name: "分组一"}, {ID: "g2", Name: "分组二"}, {ID: "g3", Name: "分组三"}},
+		siteGroupStats: []upstream.AccountGroupStat{{GroupID: "g1", ActualCost: 10, StandardCost: 10}, {GroupID: "g2", ActualCost: 10, StandardCost: 10}, {GroupID: "g3", ActualCost: 10, StandardCost: 10}},
+		accountGroupStats: map[string][]upstream.AccountGroupStat{
+			"1": {{GroupID: "g1", ActualCost: 10, StandardCost: 10}},
+			"2": {{GroupID: "g2", ActualCost: 10, StandardCost: 10}},
+			"3": {{GroupID: "g3", ActualCost: 10, StandardCost: 10}},
+		},
+	}
+	service := NewMetricsService(nil, platform, upstreams, &fakeMetricsRepository{}, &fakeAdminAccounts{current: map[string]string{"user": "workspace"}})
 	service.now = func() time.Time { return now }
 	service.realConnections = fakeRealConnectionReader{connections: []my_sites.RealConnection{
-		{ID: "one", Status: "active", UpstreamSiteID: "fast", UpstreamKeyID: "one", AdminAccountID: "admin-one", OwnGroupIDs: []string{"g1"}},
-		{ID: "two", Status: "active", UpstreamSiteID: "early", UpstreamKeyID: "two", AdminAccountID: "admin-two", OwnGroupIDs: []string{"g2"}},
-		{ID: "three", Status: "active", UpstreamSiteID: "fast", UpstreamKeyID: "merged", AdminAccountID: "admin-three", OwnGroupIDs: []string{"g3"}},
+		{ID: "one", Status: "active", UpstreamSiteID: "fast", UpstreamKeyID: "one", AdminAccountID: "1", OwnGroupIDs: []string{"g1"}},
+		{ID: "two", Status: "active", UpstreamSiteID: "early", UpstreamKeyID: "two", AdminAccountID: "2", OwnGroupIDs: []string{"g2"}},
+		// 同名合并项只登记了一个成员：无法确定属于哪个账号。
+		{ID: "three", Status: "active", UpstreamSiteID: "fast", UpstreamKeyID: "merged", AdminAccountID: "3", OwnGroupIDs: []string{"g3"}},
 	}}
-	response, err := service.realGroupProfitToday(context.Background(), "user", "workspace", upstream.Session{}, date)
-	if err != nil || response.TotalProfit != 13 || response.UnavailableGroups != 1 || response.UnsplittableGroups != 1 || response.CollectedAt == nil || !response.CollectedAt.Equal(early) || upstreams.keyUsageCalls != 0 {
+	response, err := service.realGroupProfitToday(context.Background(), "user", "workspace", upstream.Session{}, date, groupProfitTimeouts{})
+	if err != nil || upstreams.keyUsageCalls != 0 {
 		t.Fatalf("group snapshots=%#v err=%v live=%d", response, err, upstreams.keyUsageCalls)
 	}
+	costs := map[string]float64{}
 	for _, group := range response.Groups {
-		if group.GroupID == "g3" {
-			t.Fatal("merged group was attributed a numeric cost/profit")
-		}
+		costs[group.GroupID] = group.Cost
+	}
+	if costs["g1"] != 5 || costs["g2"] != 3 || costs["g3"] != 0 {
+		t.Fatalf("merged group was attributed a numeric cost: %+v", costs)
+	}
+	var merged, estimated bool
+	for _, issue := range response.Issues {
+		merged = merged || (issue.Kind == issueMergedUnsplittable && issue.Amount == 10)
+		estimated = estimated || (issue.Kind == issueShareEstimated && issue.SiteName == "早站")
+	}
+	if !merged || !estimated {
+		t.Fatalf("缺少 T16 或 T13 提醒：%+v", response.Issues)
 	}
 }
 

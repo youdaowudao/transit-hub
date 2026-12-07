@@ -21,28 +21,18 @@ func TestHomeCostStageDGroupFallbackOnlyUsesRequestedBusinessDay(t *testing.T) {
 			amount := 12.0
 			repo := &fakeMetricsRepository{groupMetricCache: []GroupMetricCacheItem{
 				{MetricType: "revenue", GroupID: "1", TodayRevenue: &amount, ObservedAt: at},
-				{MetricType: "profit", GroupID: "1", TodayProfit: &amount, ObservedAt: at},
 			}}
 			s := NewMetricsService(nil, nil, nil, repo, nil)
 			s.now = func() time.Time { return now }
 			cause := errors.New("fixture unavailable")
 			revenue, err := s.cachedGroupRevenue(t.Context(), "user", "ws", date, cause)
-			profit, profitErr := s.cachedGroupProfit(t.Context(), "user", "ws", date, cause)
-			merged, mergeErr := s.mergeGroupProfitFallback(t.Context(), "user", "ws", date, nil, map[string]struct{}{"1": {}})
-			if mergeErr != nil {
-				t.Fatal(mergeErr)
-			}
+			// 分组利润不再使用缓存拼凑旧值（SPEC S4），这里只保留营收缓存只认当天的规则。
 			if age == 0 {
-				if err != nil || profitErr != nil || revenue.TotalRevenue != 12 || profit.TotalProfit != 12 || merged.FallbackGroups != 1 {
+				if err != nil || revenue.TotalRevenue != 12 {
 					t.Error("same-day successful cache must remain available")
 				}
-			} else {
-				if err == nil || profitErr == nil || len(revenue.Groups) != 0 || len(profit.Groups) != 0 {
-					t.Error("prior-day revenue/profit was returned as current fallback")
-				}
-				if len(merged.Groups) != 0 || merged.FallbackGroups != 0 || merged.UnavailableGroups != 1 {
-					t.Errorf("prior-day merged profit fallback=%+v", merged)
-				}
+			} else if err == nil || len(revenue.Groups) != 0 {
+				t.Error("prior-day revenue was returned as current fallback")
 			}
 		})
 	}

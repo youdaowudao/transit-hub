@@ -104,6 +104,7 @@ func clean(value any, secrets ...string) any {
 
 func cleanRunItem(result itemResult, key, scoringVersion string) any {
 	cleaned := clean(result, key)
+	restoreZeroOutputIdentity(result.Evidence, cleaned)
 	if scoringVersion == api.HubScoringVersion {
 		switch result.Judgment.Status {
 		case "known", "unknown", "not_applicable", "reference", "unreviewed":
@@ -152,7 +153,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	_ = json.Unmarshal(report.Summary.Summary, &version)
 	current := version.Verdict.Version == api.HubScoringVersion
 	if snap.SingleAsk != nil {
-		current = snap.UpstreamVersion == api.UpstreamVersion
+		current = api.SupportsSingleAskVersion(snap.UpstreamVersion)
 	}
 	if !current {
 		return s.FinishInterrupted(ctx, o, id, map[string]any{"message": "这是升级前排队的报告，已保留原题和原分数并停止执行；请新建新版检测。", "step": "run", "operationResult": "not_started"})
@@ -212,8 +213,8 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	cleanSummary := func(summary map[string]any) any {
 		cleaned := clean(summary, c.Key)
 		root, _ := cleaned.(map[string]any)
-		if snap.UpstreamVersion == api.UpstreamVersion {
-			root["upstreamVersion"] = api.UpstreamVersion
+		if api.SupportsSingleAskVersion(snap.UpstreamVersion) {
+			root["upstreamVersion"] = snap.UpstreamVersion
 		}
 		if cfg.singleAsk == nil && (scoringVersion == api.HubScoringVersion || scoringVersion == api.DefaultScoringVersion) {
 			restoreModelSummary(summary, root)

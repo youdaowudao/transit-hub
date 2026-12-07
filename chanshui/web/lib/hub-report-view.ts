@@ -10,11 +10,14 @@ const earnedIQNote = '百分制按各题实际得到的分数计算。逐题可�
 export function isVerifiedHubReport(report: HubReport): boolean {
   return object(object(report.summary).verdict).scoring_version === HUB_SCORING_VERSION;
 }
-const HUB_UPSTREAM_VERSION = '2023b9ea39b9b10f965d32f236d8a8d461164956';
+const HUB_SINGLE_ASK_VERSIONS = new Set([
+  '2023b9ea39b9b10f965d32f236d8a8d461164956',
+  '360b505a4f4e35473288371e04592206db391d22',
+]);
 
 export function isCurrentHubReport(report: HubReport): boolean {
   const summary = object(report.summary);
-  if (summary.singleAsk === true) return summary.upstreamVersion === HUB_UPSTREAM_VERSION;
+  if (summary.singleAsk === true) return HUB_SINGLE_ASK_VERSIONS.has(summary.upstreamVersion);
   return isVerifiedHubReport(report);
 }
 

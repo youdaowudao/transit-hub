@@ -339,7 +339,7 @@ function strictStatusLabel(
   tr: Translator,
 ): string {
   if (c.skipped) return tr("跳过");
-  if (STRICT_POSITIVE_CHECKS.has(c.name)) {
+  if (STRICT_POSITIVE_CHECKS.has(c.name) || (c.name === "zero_max_tokens" && c.status === 200)) {
     return c.pass ? tr("通过") : tr("未通过") + (c.status ? " " + c.status : "");
   }
   return c.pass ? tr("已拒绝") : tr("未拒绝") + " " + c.status;
@@ -527,7 +527,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
             <CardTitle
               title="协议校验"
               label="协议校验说明"
-              text="向渠道发 17 项官方 Messages 协议校验：非法参数、坏图、缓存断点超 4、temperature 越界、乱码签名与新模型 assistant 预填应被 400 拒绝，同时核查 count_tokens、响应形态与英文报错；上游不可用、限流或超时算不定，不计分。"
+              text="向所选上游发送 17 项 Messages 协议检查。要求输出 0 token 时，上游按要求返回空内容并标明达到输出上限，或者按旧接口返回 HTTP 400，均通过。其他异常请求仍检查是否被拒绝，也会核查计数、响应格式和报错语言。上游不可用、限流、超时或证据不足时暂不判分。检查不修改主站。"
             />
             <span className="rc-score">
               <ScoreShare verdict={scored} part="strictness" />

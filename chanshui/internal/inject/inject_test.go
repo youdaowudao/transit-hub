@@ -281,3 +281,22 @@ func TestMeasureDeepSeekPromptCacheMissNotRejected(t *testing.T) {
 		t.Fatalf("pure cache-read should remain unreliable: %+v err=%v", rRead, err)
 	}
 }
+
+func TestUpstream100HaikuThresholdOnlyChangesIdentifiedNewGenerations(t *testing.T) {
+	for model, want := range map[string]int{
+		"claude-haiku-5":            512,
+		"claude-haiku-5-4-20261201": 512,
+		"Claude-Haiku-5.5":          512,
+		"provider/claude-5-haiku":   512,
+		"claude-haiku-10":           512,
+		"claude-haiku-4-5-20251001": 2048,
+		"claude-3-5-haiku-20241022": 2048,
+		"claude-haiku-latest":       2048,
+		"claude-sonnet-4-6":         1024,
+		"claude-3-5-sonnet":         512,
+	} {
+		if got := claudeNominal(model); got != want {
+			t.Errorf("claudeNominal(%q)=%d, want %d", model, got, want)
+		}
+	}
+}

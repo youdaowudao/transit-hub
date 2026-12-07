@@ -77,7 +77,7 @@ func writableReportVersion(snapshotRaw, summaryRaw string) bool {
 		return false
 	}
 	if snap.SingleAsk != nil {
-		return snap.UpstreamVersion == api.UpstreamVersion
+		return api.SupportsSingleAskVersion(snap.UpstreamVersion)
 	}
 	var v struct {
 		Verdict struct {

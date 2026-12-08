@@ -20,7 +20,7 @@ describe('buildGroupProfitView', () => {
   it('charts the top five groups and merges the rest into one "其余分组" bar', () => {
     const groups = Array.from({ length: 8 }, (_, i) => group(String(i + 1), 100 - i * 10, 0))
     const view = buildGroupProfitView(profitResponse({ groups }))
-    const bars = view.bars.filter(bar => bar.kind !== 'unattributed')
+    const { bars } = view
     expect(bars).toHaveLength(GROUP_PROFIT_CHART_TOP + 1)
     expect(bars.slice(0, 5).every(bar => bar.kind === 'group')).toBe(true)
     const others = bars[5]
@@ -35,25 +35,20 @@ describe('buildGroupProfitView', () => {
     expect(view.bars.some(bar => bar.kind === 'others')).toBe(false)
   })
 
-  it('adds the "没算进分组的部分" bar as the sum of the four items only when the total can be checked', () => {
+  it('keeps global adjustments out of the chart even when the total can be checked', () => {
     const view = buildGroupProfitView(profitResponse())
-    const last = view.bars[view.bars.length - 1]
-    expect(last.kind).toBe('unattributed')
-    expect(last.value).toBeCloseTo(-5 - 10 + 10 - 40)
-    expect(view.unattributedTotal).toBeCloseTo(-45)
+    expect(view.bars.map(bar => bar.kind)).toEqual(['group', 'group'])
+    expect(view.reconciliation.total).toBe(35)
   })
 
-  it('draws no "没算进分组的部分" bar when the total cannot be checked', () => {
-    const view = buildGroupProfitView(profitResponse({ reconciliation: { checkable: false, reason: '首页今天还没有保存过实时数据' } }))
-    expect(view.bars.some(bar => bar.kind === 'unattributed')).toBe(false)
-    expect(view.unattributedTotal).toBeNull()
-    expect(view.rows).toHaveLength(2)
-  })
-
-  it('draws no unattributed bar when a checkable response is missing an item', () => {
-    const base = profitResponse().reconciliation
-    const view = buildGroupProfitView(profitResponse({ reconciliation: { ...base, discount: undefined } }))
-    expect(view.unattributedTotal).toBeNull()
+  it('keeps group zero outside chart ranking and the real-group table even without reconciliation', () => {
+    const view = buildGroupProfitView(profitResponse({
+      groups: [group('0', 500, 100), ...Array.from({ length: 6 }, (_, i) => group(String(i + 1), 100 - i * 10, 0))],
+      reconciliation: { checkable: false },
+    }))
+    expect(view.rows.map(row => row.groupId)).toEqual(['1', '2', '3', '4', '5', '6'])
+    expect(view.bars.map(bar => bar.value)).toEqual([100, 90, 80, 70, 60, 50])
+    expect(view.ungrouped).toMatchObject({ revenue: 500, cost: 100, profit: 400 })
   })
 
   it('treats missing lists and non-finite amounts as empty / zero rather than failing', () => {

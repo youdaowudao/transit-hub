@@ -115,7 +115,10 @@ describe('main-site groups entry and read behavior', () => {
         if (mode === 'missing-account') h.connections[0].adminAccountId = '';
         if (mode === 'deleted') h.rates[0].deleted = true;
         const w = await open(); expect(button(w, '修改主站分组')).toBeUndefined(); expect(groupReads()).toHaveLength(0);
-        if (mode === 'missing') expect(button(w, '清理本地失效对接')).toBeDefined();
+        if (mode === 'missing') {
+            expect(button(w, '重新对接')).toBeDefined();
+            expect(row(w).text()).not.toContain('清理本地失效对接');
+        }
         else if (mode === 'unconnected') expect(button(w, '配置对接')).toBeDefined();
         else if (mode !== 'deleted') expect(button(w, '取消对接')).toBeDefined();
     });

@@ -565,6 +565,7 @@ export interface GroupProfitReconciliation {
   costMode?: string
   discount?: number | null
   otherCost?: number | null
+  rechargeFee?: number | null
   ungroupedRevenue?: number | null
   unassignedCost?: number | null
   total?: number | null
@@ -660,6 +661,7 @@ const isGroupProfitResponse = (value: unknown): value is GroupProfitTodayRespons
   if (!issuesValid) return false
   const reconciliation = response.reconciliation
   if (!reconciliation || typeof reconciliation !== 'object' || typeof reconciliation.checkable !== 'boolean') return false
+  if (reconciliation.rechargeFee != null && !isFiniteNumber(reconciliation.rechargeFee)) return false
   // 可核对时 4 项、合计、首页净利润和是否一致都必须齐全；缺任何一项都不能显示成 0 或“一致”。
   if (reconciliation.checkable) {
     const complete = [reconciliation.discount, reconciliation.otherCost, reconciliation.ungroupedRevenue, reconciliation.unassignedCost, reconciliation.total, reconciliation.netProfit].every(isFiniteNumber)

@@ -325,7 +325,7 @@ export interface ExpectedRealConnection {
 
 export interface ConnectionNeedingAttention {
   connection: RealConnection
-  reason: 'group_not_found' | 'source_unconfirmed'
+  reason: 'group_not_found' | 'source_unconfirmed' | 'account_missing'
   detail: string
   lastSyncedAt: number | null
 }

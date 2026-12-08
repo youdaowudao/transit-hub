@@ -80,12 +80,16 @@ func (s *Service) groupCostStateReason(site *Site, state GroupCostSamplingState,
 		default:
 			reason = safeCostReason(reason)
 		}
+		reason = strings.TrimRight(reason, "。； ") + "。"
 		if observedAt != nil {
-			reason = "沿用截至 " + singaporeCostTime(*observedAt) + " 的费用；" + reason
+			reason += "暂用 " + singaporeCostTime(*observedAt) + " 的分组金额"
+		} else {
+			reason += "目前没有可用的分组金额"
 		}
 		if !state.SummaryNextAllowedAt.IsZero() {
-			reason += " " + singaporeCostTime(state.SummaryNextAllowedAt) + "后允许重试；"
+			reason += "，下次允许重试时间为 " + singaporeCostTime(state.SummaryNextAllowedAt)
 		}
+		reason += "。"
 		s.mu.Lock()
 		auto := s.refreshConfigs[refreshWorkspaceKey{userID: site.UserID, adminAccountID: site.AdminAccountID}].Enabled && !s.backgroundTasksDisabled
 		s.mu.Unlock()

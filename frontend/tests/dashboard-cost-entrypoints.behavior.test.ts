@@ -246,7 +246,7 @@ describe('Dashboard cost entrypoint behavior', () => {
     await wrapper.findAll('button').find(button => button.text() === '利润')!.trigger('click')
     await flushPromises()
     const issues = wrapper.get('[data-testid="group-profit-issues"]').text()
-    expect(issues).toContain('需要处理的登记问题（1）')
+    expect(issues).toContain('登记提醒（1）')
     expect(issues).toContain('站点“站点甲”有多把名为“同名Key”的 Key')
     expect(issues).toContain('12.50')
     expect(wrapper.text()).not.toContain('同名 Token 无法拆分')

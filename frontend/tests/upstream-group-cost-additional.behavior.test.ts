@@ -283,6 +283,89 @@ describe('费用缓存读取的归属和旧入口保护', () => {
 })
 
 describe('弹窗补读、原因和生命周期', () => {
+  it('站点总额刷新后，仍显示各分组实际采集时间和各自状态', async () => {
+    const original = site()
+    original.metrics.todayConsumeAt = '2031-02-03T04:04:00Z'
+    original.metrics.groups = [
+      { ...group(), id: '1', name: '已更新组', costObservedAt: '2031-02-03T04:02:00Z' },
+      { ...group(), id: '2', name: '沿用组', costMode: 'retained' },
+      { ...group(null), id: '3', name: '缺费用组', costReason: '补查缺少完整日志列表' },
+    ]
+    api.list.mockResolvedValue([original])
+    const w = await view(); await open(w)
+    const modal = dialog(w)
+    const card = (name: string) => modal.findAll('button').find(button => button.text().includes(name))!
+    expect(modal.text()).toContain('站点总费用更新于 2031-02-03 12:04:00')
+    expect(modal.text()).toContain('逐 Key 费用和采集时间请在首页“今日成本明细”查看。')
+    expect(modal.text()).not.toContain('分组费用更新于')
+    expect(card('已更新组').text()).toContain('更新于 2031-02-03 12:02:00')
+    expect(card('沿用组').text()).toContain('暂用 2031-02-03 12:00:00 的金额')
+    expect(card('缺费用组').text()).toContain('补查缺少完整日志列表')
+    expect(card('缺费用组').text()).not.toContain('12:00:00')
+    expect(api.list).toHaveBeenCalledTimes(2)
+  })
+  it('站点同步在读取费用前失败时，沿用已有金额并解释失败原因', async () => {
+    const saved = site()
+    saved.platform = saved.requestedPlatform = 'newapi'
+    saved.status = 'error'
+    saved.errorKey = 'admin.upstream.errors.networkUnreachable'
+    saved.metrics.todayConsumeAt = '2031-02-03T04:04:00Z'
+    api.list.mockResolvedValue([saved])
+    const w = await view(); await open(w)
+    const modal = dialog(w)
+    expect(modal.text()).toContain('站点总费用暂用 2031-02-03 12:04:00 的金额')
+    expect(modal.text()).toContain('站点同步失败')
+    expect(modal.text()).toContain('无法连接上游地址，请检查域名和端口')
+    expect(modal.text()).not.toContain('站点总费用更新于')
+    expect(api.list).toHaveBeenCalledTimes(2)
+  })
+  it.each([false, true])('单站同步失败时，弹窗说明仍沿用已保存的站点总费用（有后台重试：%s）', async retryWaiting => {
+    const saved = site()
+    saved.platform = saved.requestedPlatform = 'newapi'
+    if (retryWaiting) saved.syncRetry = { phase: 'waiting', attempted: 1 }
+    saved.metrics.todayConsumeAt = '2031-02-03T04:04:00Z'
+    api.list.mockResolvedValue([saved])
+    api.sync.mockRejectedValueOnce(new Error('admin.upstream.errors.networkUnreachable'))
+    const w = await view()
+    await w.get('span[text="刷新"] button').trigger('click'); await flushPromises()
+    expect(api.sync).toHaveBeenCalledWith('a')
+    await open(w)
+    expect(dialog(w).text()).toContain('站点总费用暂用 2031-02-03 12:04:00 的金额')
+    expect(dialog(w).text()).toContain('无法连接上游地址，请检查域名和端口')
+    expect(dialog(w).text()).not.toContain('站点总费用更新于')
+    await close(w)
+    const updated = { ...saved, syncRetry: undefined, metrics: { ...saved.metrics, todayConsumeAt: '2031-02-03T04:04:30Z' } }
+    api.sync.mockResolvedValueOnce(updated)
+    api.list.mockResolvedValue([updated])
+    await w.get('span[text="刷新"] button').trigger('click'); await flushPromises()
+    await open(w)
+    expect(dialog(w).text()).toContain('站点总费用更新于 2031-02-03 12:04:30')
+    expect(dialog(w).text()).not.toContain('站点同步失败')
+  })
+  it('午夜后隐藏站点上一天时间，分组时间仅在全部一致时合并', async () => {
+    vi.setSystemTime(new Date('2031-02-03T15:59:59Z'))
+    const original = site()
+    const sampleAt = '2031-02-03T15:58:00Z'
+    original.metrics.todayConsumeAt = sampleAt
+    original.metrics.todayConsumeStatus = 'unreadable'
+    original.metrics.todayConsumeErrorDetail = '上游未提供站点总额'
+    original.metrics.groups = [
+      { ...group(0), id: '1', name: '零费用组', costObservedAt: sampleAt },
+      { ...group(), id: '2', name: '有费用组', costObservedAt: sampleAt },
+    ]
+    api.list.mockResolvedValue([original])
+    const w = await view(); await open(w)
+    expect(dialog(w).text()).toContain('站点总费用暂用 2031-02-03 23:58:00 的金额')
+    expect(dialog(w).text()).toContain('站点总费用：上游未提供站点总额')
+    expect(dialog(w).text()).toContain('分组费用更新于 2031-02-03 23:58:00')
+    expect(dialog(w).findAll('button').find(button => button.text().includes('零费用组'))!.text()).not.toContain('23:58:00')
+    await vi.advanceTimersByTimeAsync(1_002)
+    expect(dialog(w).text()).toContain('今天的站点总费用暂不可用')
+    expect(dialog(w).text()).not.toContain('站点总费用暂用')
+    expect(dialog(w).text()).not.toContain('上游未提供站点总额')
+    expect(dialog(w).text()).not.toContain('分组费用更新于')
+    expect(api.list).toHaveBeenCalledTimes(2)
+  })
   it('读取未完成时不会重叠，关闭取消且不再请求', async () => {
     const late = deferred<UpstreamSiteResponse[]>(); api.list.mockResolvedValueOnce([site()]).mockReturnValueOnce(late.promise)
     const w = await view(); await open(w); const controllerSignal = api.list.mock.calls[1]![1] as AbortSignal

@@ -70,6 +70,48 @@ func (s *PlatformService) fetchNewAPIRawUsage(ctx context.Context, session Sessi
 }
 
 const maxNewAPILogQuota = int64(9007199254740991)
+const newAPICostLogMaxRows = 10000 // Equality does not prove completeness when the upstream caps its count.
+
+type newAPICostLogIssue string
+
+const (
+	costLogMissingData  newAPICostLogIssue = "missing_data"
+	costLogMissingItems newAPICostLogIssue = "missing_items"
+	costLogInvalidTotal newAPICostLogIssue = "invalid_total"
+	costLogRowLimit     newAPICostLogIssue = "row_limit"
+	costLogPageCount    newAPICostLogIssue = "page_count"
+	costLogPageNumber   newAPICostLogIssue = "page_number"
+)
+
+// The wrapped error keeps the existing Key and refund error contracts.
+type newAPICostLogError struct {
+	err           error
+	issue         newAPICostLogIssue
+	page          int
+	declaredTotal string // Canonical integer, or "unknown".
+}
+
+func (e *newAPICostLogError) Error() string { return e.err.Error() }
+func (e *newAPICostLogError) Unwrap() error { return e.err }
+
+func (e *newAPICostLogError) groupReason() string {
+	switch e.issue {
+	case costLogMissingData:
+		return "补查缺少日志数据"
+	case costLogMissingItems:
+		return "补查缺少完整日志列表"
+	case costLogInvalidTotal:
+		return "补查返回的日志总数无效"
+	case costLogRowLimit:
+		return fmt.Sprintf("补查日志总数达到 %d 条读取上限", newAPICostLogMaxRows)
+	case costLogPageCount:
+		return "补查分页数量不一致，不能确认完整消费记录"
+	case costLogPageNumber:
+		return "补查返回的页码与请求不一致"
+	default:
+		return "补查未完成，原因尚未确认"
+	}
+}
 
 func costLogNumericID(value any, allowZero bool) (string, bool) {
 	if numeric, ok := value.(json.Number); ok {
@@ -85,9 +127,8 @@ func costLogNumericID(value any, allowZero bool) (string, bool) {
 // readNewAPICostLog applies the existing pagination checks to one type and window.
 func (s *PlatformService) readNewAPICostLog(ctx context.Context, baseURL string, options requestOptions, start, end int64, logType string, fail func(string) error, visit func(map[string]any) error) error {
 	const pageSize = 100
-	const maxRows = 10000 // Upstream may cap its advertised count; equality is not proof of completeness.
 	declared, count := -1, 0
-	for page := 1; page <= maxRows/pageSize; page++ {
+	for page := 1; page <= newAPICostLogMaxRows/pageSize; page++ {
 		siteID := datedUsageSiteID(ctx)
 		if s.datedUsagePaused(siteID) {
 			return datedUsagePauseError()
@@ -108,20 +149,34 @@ func (s *PlatformService) readNewAPICostLog(ctx context.Context, baseURL string,
 		rows, rowsOK := data["items"].([]any)
 		totalID, totalOK := costLogNumericID(data["total"], true)
 		total, totalErr := strconv.Atoi(totalID)
-		if !valid || !rowsOK || !totalOK || totalErr != nil || total >= maxRows {
-			return fail("缺少完整列表或总数达到读取上限")
+		if !totalOK || totalErr != nil {
+			totalID = "unknown"
+		}
+		const incomplete = "缺少完整列表或总数达到读取上限"
+		pageFailure := func(issue newAPICostLogIssue, reason string) error {
+			return &newAPICostLogError{err: fail(reason), issue: issue, page: page, declaredTotal: totalID}
+		}
+		switch {
+		case !valid:
+			return pageFailure(costLogMissingData, incomplete)
+		case !rowsOK:
+			return pageFailure(costLogMissingItems, incomplete)
+		case !totalOK || totalErr != nil:
+			return pageFailure(costLogInvalidTotal, incomplete)
+		case total >= newAPICostLogMaxRows:
+			return pageFailure(costLogRowLimit, incomplete)
 		}
 		if declared < 0 {
 			declared = total
 		}
 		wantCount := min(pageSize, declared-count)
 		if total != declared || len(rows) != wantCount {
-			return fail("分页数量不一致，不能确认完整消费记录")
+			return pageFailure(costLogPageCount, "分页数量不一致，不能确认完整消费记录")
 		}
 		if value, present := data["page"]; present {
 			p, valid := costLogNumericID(value, false)
 			if !valid || p != strconv.Itoa(page) {
-				return fail("返回页码不一致")
+				return pageFailure(costLogPageNumber, "返回页码不一致")
 			}
 		}
 		for _, item := range rows {
@@ -200,7 +255,10 @@ func rawCostFallbackError(original, fallback error) error {
 
 func (s *PlatformService) fetchRawLogGroupCosts(ctx context.Context, session Session, groups []GroupInfo, date string, before float64, original error) (GroupCostFetchResult, error) {
 	fail := func(err error) (GroupCostFetchResult, error) {
-		return GroupCostFetchResult{}, &groupCostFetchError{err: rawCostFallbackError(original, err), path: "summary"}
+		return GroupCostFetchResult{}, &groupCostFetchError{
+			err: rawCostFallbackError(original, err), path: "summary",
+			rawSummaryError: original, rawSupplementError: err,
+		}
 	}
 	usage, err := s.fetchNewAPIRawUsage(ctx, session, date)
 	if err != nil {

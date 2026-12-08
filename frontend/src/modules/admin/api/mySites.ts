@@ -470,9 +470,10 @@ export const realDisconnect = async (req: RealDisconnectRequest): Promise<void> 
   })
 }
 
-export const listConnectionsNeedingAttention = async (request: { workspaceAdminAccountId: string; siteId?: string; page: number }, signal?: AbortSignal): Promise<ConnectionsNeedingAttentionResponse> => {
+export const listConnectionsNeedingAttention = async (request: { workspaceAdminAccountId: string; siteId?: string; page: number; mode?: 'active' | 'maintenance' }, signal?: AbortSignal): Promise<ConnectionsNeedingAttentionResponse> => {
   const params = new URLSearchParams({ workspaceAdminAccountId: request.workspaceAdminAccountId, page: String(request.page) })
   if (request.siteId) params.set('siteId', request.siteId)
+  if (request.mode) params.set('mode', request.mode)
   let response: Response
   try { response = await fetch(endpoint(`/my-sites/real-connections/needs-attention?${params}`), { signal, headers: { Accept: 'application/json', ...authHeaders() } }) }
   catch (error) { if (scopedAbortError(error)) throw error; throw new Error('Hub与服务器的连接中断，对接资料未读取；请重试读取，并检查Hub后端对接读取记录') }
@@ -490,8 +491,12 @@ export const listConnectionsNeedingAttention = async (request: { workspaceAdminA
   if (payload.items.length !== expectedCount) throw fail()
   const ids = new Set<string>()
   for (const item of payload.items) {
-    if (!isObject(item) || !isObject(item.connection) || !['group_not_found', 'source_unconfirmed'].includes(String(item.reason)) || typeof item.detail !== 'string' || (item.lastSyncedAt !== null && (!Number.isSafeInteger(item.lastSyncedAt) || Number(item.lastSyncedAt) < 0))) throw fail()
+    if (!isObject(item) || !isObject(item.connection) || typeof item.detail !== 'string' || (item.lastSyncedAt !== null && (!Number.isSafeInteger(item.lastSyncedAt) || Number(item.lastSyncedAt) < 0))) throw fail()
     const connection = item.connection
+    const missing = connection.status === 'missing'
+    if ((request.mode === 'active' && missing)
+      || (item.reason !== 'group_not_found' && item.reason !== 'source_unconfirmed'
+        && !(item.reason === 'account_missing' && request.mode === 'maintenance' && missing))) throw fail()
     if (!scopedIdentityText(connection.id) || ids.has(connection.id) || !scopedIdentityText(connection.upstreamSiteId) || typeof connection.upstreamGroupId !== 'string' || typeof connection.upstreamGroupName !== 'string' || typeof connection.upstreamKeyId !== 'string' || typeof connection.adminAccountId !== 'string' || !['active', 'missing', ''].includes(String(connection.status ?? '')) || !Array.isArray(connection.ownGroupIds) || !connection.ownGroupIds.every(value => typeof value === 'string') || (connection.ownGroupNames !== undefined && (!Array.isArray(connection.ownGroupNames) || !connection.ownGroupNames.every(value => typeof value === 'string'))) || (connection.upstreamKey !== undefined && connection.upstreamKey !== '') || (connection.operationId !== undefined && connection.operationId !== '')) throw fail()
     ids.add(connection.id)
     item.detail = scopedSafeText(item.detail)

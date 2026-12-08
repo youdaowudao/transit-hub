@@ -764,7 +764,11 @@ func (s *MetricsService) LiveMetrics(ctx context.Context, userID string) (Metric
 			groupCountErr = err
 			return
 		}
-		groupCount = len(groups)
+		for _, group := range groups {
+			if group.ID != "0" {
+				groupCount++
+			}
+		}
 	}()
 
 	// goroutine 4: 读取上游站点已同步缓存中的今日进货额度和总余额，不触发上游请求。
@@ -821,7 +825,11 @@ func (s *MetricsService) LiveMetrics(ctx context.Context, userID string) (Metric
 	}
 	if groupCountErr != nil && s.metricsRepo != nil {
 		if cachedGroups, cacheErr := s.metricsRepo.ListGroupMetricCache(ctx, userID, adminAccountID, "revenue"); cacheErr == nil {
-			groupCount = len(cachedGroups)
+			for _, group := range cachedGroups {
+				if group.GroupID != "0" {
+					groupCount++
+				}
+			}
 		}
 	}
 

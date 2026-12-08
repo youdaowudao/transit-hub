@@ -183,7 +183,7 @@ func TestGroupCostSnapshotProgressFailurePriorityAndExpiredSuccess(t *testing.T)
 	cache.states["0"] = GroupCostSamplingState{LastAttemptAt: now, LastAttemptStatus: "failed", LastReason: "读取期间费用从 2 变为 3，本轮未更新。", SummaryNextAllowedAt: now.Add(5 * time.Minute)}
 	response, _ = svc.ReadSiteSnapshot(t.Context(), "user", "0")
 	reason := response.Metrics.Groups[0].CostReason
-	if !strings.Contains(reason, "2031-02-03 12:05:00后允许重试") || !strings.Contains(reason, "点击本站同步按钮") {
+	if !strings.Contains(reason, "下次允许重试时间为 2031-02-03 12:05:00") || !strings.Contains(reason, "点击本站同步按钮") {
 		t.Fatalf("retry time/action not actionable SG text: %s", reason)
 	}
 }

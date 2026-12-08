@@ -3,7 +3,9 @@ package upstream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"time"
 )
@@ -41,6 +43,18 @@ type groupCostComparisonError struct{ Before, After, Total float64 }
 func (e *groupCostComparisonError) Error() string { return "group cost totals differ" }
 
 func logGroupCostComparison(site Site, date string, err error, next time.Time) {
+	var rawLog *newAPICostLogError
+	if errors.As(err, &rawLog) {
+		log.Printf("[upstream-cost] outcome=failed site_id=%s workspace_id=%s date=%s log_check=%s log_page=%d declared_total=%s next_allowed_at=%s", site.ID, site.AdminAccountID, date, rawLog.issue, rawLog.page, rawLog.declaredTotal, next.UTC().Format(time.RFC3339))
+	}
+	var chain *groupCostFetchError
+	if errors.As(err, &chain) && chain.rawSummaryError != nil {
+		logGroupCostTotals(site, date, chain.rawSummaryError, next)
+	}
+	logGroupCostTotals(site, date, err, next)
+}
+
+func logGroupCostTotals(site Site, date string, err error, next time.Time) {
 	var changed *costChangedError
 	if errors.As(err, &changed) {
 		log.Printf("[upstream-cost] outcome=failed site_id=%s workspace_id=%s date=%s comparison=cost_changed a=%.12g b=%.12g next_allowed_at=%s", site.ID, site.AdminAccountID, date, changed.Before, changed.After, next.UTC().Format(time.RFC3339))
@@ -67,10 +81,60 @@ type groupCostFetchError struct {
 	err                 error
 	path                string
 	summaryFailureClass string
+	rawSummaryError     error
+	rawSupplementError  error
 }
 
 func (e *groupCostFetchError) Error() string { return e.err.Error() }
 func (e *groupCostFetchError) Unwrap() error { return e.err }
+
+func groupCostComparisonReason(err error) string {
+	var changed *costChangedError
+	if errors.As(err, &changed) {
+		return fmt.Sprintf("读取期间费用从 %.12g 变为 %.12g", changed.Before, changed.After)
+	}
+	var mismatch *groupCostComparisonError
+	if errors.As(err, &mismatch) {
+		diff := mismatch.Total - mismatch.After
+		direction := "分组合计较高"
+		if diff < 0 {
+			direction = "分组合计较低"
+		}
+		return fmt.Sprintf("分组合计与站点总额相差 %.9g（%s）", math.Abs(diff), direction)
+	}
+	return ""
+}
+
+func limitedGroupCostReason(reason string, length int) string {
+	runes := []rune(safeCostReason(reason))
+	return string(runes[:min(len(runes), length)])
+}
+
+func groupCostFailureReason(err error) string {
+	const unchanged = "。本次分组金额未更新"
+	var chain *groupCostFetchError
+	if errors.As(err, &chain) && chain.rawSupplementError != nil {
+		summary := groupCostComparisonReason(chain.rawSummaryError)
+		if newAPIStatisticsPending(chain.rawSummaryError) {
+			summary = "上游分组统计尚在计算"
+		}
+		if summary == "" {
+			summary = "汇总失败：" + costFailureCause(chain.rawSummaryError)
+		}
+		supplement := "补查失败：" + costFailureCause(chain.rawSupplementError)
+		var rawLog *newAPICostLogError
+		if errors.As(chain.rawSupplementError, &rawLog) {
+			supplement = rawLog.groupReason()
+		} else if comparison := groupCostComparisonReason(chain.rawSupplementError); comparison != "" {
+			supplement = "补查时" + comparison
+		}
+		return limitedGroupCostReason(summary, 40) + "；" + limitedGroupCostReason(supplement, 65) + unchanged
+	}
+	if comparison := groupCostComparisonReason(err); comparison != "" {
+		return comparison + unchanged
+	}
+	return limitedGroupCostReason(costFailureCause(err), 108) + unchanged
+}
 
 func groupCostFetchFailure(err error) (path, summaryFailureClass string) {
 	var fetchErr *groupCostFetchError

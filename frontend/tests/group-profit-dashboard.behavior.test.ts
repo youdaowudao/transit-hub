@@ -182,31 +182,51 @@ describe('group profit table on the dashboard', () => {
     expect(wrapper.get('[data-group-id="0"]').text()).toContain('未设置分组')
   })
 
-  it('shows the ungrouped usage as "未设置分组"', async () => {
-    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ groups: [{ groupId: '0', groupName: '', revenue: 20, cost: 5, profit: 15, accounts: [], otherRevenue: 20 }] }))
+  it('shows ungrouped usage and its account expansion even without a checkable total', async () => {
+    const account = { accountId: '41', accountName: '无分组账号', revenue: 20, cost: 5 }
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      reconciliation: { checkable: false, reason: '首页未读全' },
+      groups: [{ groupId: '0', groupName: '', revenue: 20, cost: 5, profit: 15, accounts: [account], otherRevenue: 0 }],
+    }))
     const wrapper = await mountDashboard()
-    expect(wrapper.get('[data-group-id="0"]').text()).toContain('未设置分组')
+    expect(wrapper.find('[data-testid="group-profit-table"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('2 个分组')
+    const ungrouped = wrapper.get('[data-testid="group-profit-ungrouped"]')
+    expect(ungrouped.text()).toContain('未设置分组')
+    expect(ungrouped.text()).toContain('15.00')
+    await ungrouped.get('button[aria-expanded="false"]').trigger('click')
+    expect(ungrouped.get('[data-testid="group-profit-account"]').text()).toContain('无分组账号')
+  })
+
+  it('shows the known fee as part of other costs and keeps the server total', async () => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ reconciliation: {
+      ...profitResponse().reconciliation, rechargeFee: 3,
+    } }))
+    const wrapper = await mountDashboard()
+    const otherCost = wrapper.get('[data-reconciliation-item="otherCost"]').text()
+    expect(otherCost).toContain('其中充值手续费 3.00，已包含在这一行的成本合计中。')
+    expect(otherCost).toContain('-10.00')
+    expect(wrapper.get('[data-testid="group-profit-total"]').text()).toBe('35.00')
   })
 
   it('shows the four reconciliation items, the total and a matched explanation', async () => {
     const wrapper = await mountDashboard()
     const block = wrapper.get('[data-testid="group-profit-reconciliation"]').text()
-    for (const label of ['营收折扣', '其他成本与买号调整', '没算进分组的营收', '没分到分组的上游成本']) expect(block).toContain(label)
+    for (const label of ['真实分组利润合计', '营收折扣', '其他成本与买号调整', '营收读取时间差', '没分到分组的上游成本']) expect(block).toContain(label)
     expect(wrapper.get('[data-reconciliation-item="discount"]').text()).toContain('-5.00')
     expect(wrapper.get('[data-reconciliation-item="unassignedCost"]').text()).toContain('-40.00')
     expect(wrapper.get('[data-testid="group-profit-total"]').text()).toBe('35.00')
     expect(wrapper.get('[data-testid="group-profit-reconciliation-text"]').text()).toContain('以上合计 35.00，与 2026/10/05 11:00 记录的首页今日净利润 35.00 一致')
   })
 
-  it('with no group rows but a checkable total, still draws the chart with the "not in any group" bar', async () => {
+  it('with no real groups, shows the empty chart state and the global adjustments', async () => {
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({
       groups: [], attributedRevenue: 0, attributedCost: 0, issues: [],
       reconciliation: { checkable: true, liveObservedAt: '2026-10-05T03:00:00Z', costMode: 'exact', discount: 0, otherCost: -50, ungroupedRevenue: 0, unassignedCost: -50, total: -100, netProfit: -100, matched: true },
     }))
     const wrapper = await mountDashboard()
     const chart = wrapper.findComponent(GroupProfitBreakdown).findComponent({ name: 'DashboardEChart' })
-    expect(chart.exists()).toBe(true)
-    expect(JSON.stringify(chart.props('option'))).toContain(t('admin.dashboard.groups.unattributedBar'))
+    expect(chart.exists()).toBe(false)
     expect(wrapper.find('[data-testid="group-profit-table"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="group-profit-no-rows"]').text()).toBe(t('admin.dashboard.groups.profit.empty'))
     expect(wrapper.get('[data-testid="group-profit-total"]').text()).toBe('-100.00')
@@ -260,23 +280,52 @@ describe('group profit table on the dashboard', () => {
     ] }))
     const wrapper = await mountDashboard()
     const issues = wrapper.get('[data-testid="group-profit-issues"]')
-    expect(issues.text()).toContain('需要处理的登记问题（4）')
+    expect(issues.text()).toContain('登记提醒（4）')
     expect(issues.findAll('li').map(li => li.attributes('data-issue-kind'))).toEqual(['unlinked_key_cost', 'account_read_failed', 'share_estimated', 'multi_key_pool'])
     expect(issues.text()).toContain('主站账号“账号二十”这次没有读到分组用量（读取超过允许的时间）')
     expect(issues.text()).toContain('可以点仪表盘的“刷新仪表盘数据”再读一次')
     expect(wrapper.find('[data-testid="group-profit-retry"]').exists()).toBe(false)
   })
 
-  // T10、T11、T11b、T12、T13、T13b、T13c、T14、T16、T17a：每种提醒各一条，核对写出了站点、Key、账号、金额和下一步操作。
+  it('keeps both same-key reminders and small costs with their identities and safe guidance', async () => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ issues: [
+      profitIssue({ kind: 'duplicate_connection', accountName: '老六', siteName: '站点甲', keyName: '同名 Key（416）', count: 3, upstreamGroups: ['上游组一', '上游组二'] }),
+      profitIssue({ kind: 'duplicate_connection_same_group', accountName: '老六', siteName: '站点甲', keyName: '同名 Key（416）', count: 2, upstreamGroups: ['上游组一'] }),
+      profitIssue({ kind: 'unlinked_key_cost', siteName: '站点甲', keyName: 'Key甲', amount: 0.0000000008 }),
+      profitIssue({ kind: 'unlinked_key_cost', siteName: '站点乙', keyName: 'Key乙', amount: 0.0054 }),
+      profitIssue({ kind: 'cost_without_usage', sites: ['站点甲'], keys: ['Key甲'], accounts: ['账号乙'], amount: 9 }),
+    ] }))
+    const wrapper = await mountDashboard()
+    const issues = wrapper.get('[data-testid="group-profit-issues"]')
+    const across = issues.get('[data-issue-kind="duplicate_connection"]').text()
+    const within = issues.get('[data-issue-kind="duplicate_connection_same_group"]').text()
+    expect(across).toContain('3 条登记，分布在上游分组 “上游组一”、“上游组二”')
+    expect(within).toContain('在上游分组“上游组一”有 2 条登记')
+    expect(within).not.toContain('上游组二')
+    for (const text of [across, within]) {
+      for (const part of ['老六', '站点甲', '同名 Key（416）', '费用只计一次', '保留截图并反馈']) expect(text).toContain(part)
+    }
+    for (const text of ['仅取消关联', '同时移除调价数据源', '在另一个上游分组那一行', '先点', '按上面重复记录']) expect(issues.text()).not.toContain(text)
+    expect(issues.text()).toContain('登记提醒（5）')
+    expect(issues.text()).toContain('2 条缺少关联的小额提醒')
+    expect(issues.text()).not.toContain('站点乙')
+    await issues.get('button[aria-expanded="false"]').trigger('click')
+    expect(issues.text()).toContain('小于 0.00000001')
+    expect(issues.text()).toContain('站点乙')
+    expect(issues.text()).toContain('0.0054')
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      date: '2026-10-06',
+      issues: [profitIssue({ kind: 'unlinked_key_cost', siteName: '站点乙', keyName: 'Key乙', amount: 0.0054 })],
+    }))
+    await refreshProfit(wrapper)
+    expect(issues.get('button').attributes('aria-expanded')).toBe('false')
+  })
+
   it.each([
     [profitIssue({ kind: 'unlinked_key_cost', siteName: '站点甲', keyName: 'Key甲', amount: 3.5 }),
-      ['站点“站点甲”的 Key“Key甲”今天有 3.50 成本，但调度站没有它的对接记录', '使用已有资源', '保存已有资源关联', '不会修改主站']],
-    [profitIssue({ kind: 'duplicate_connection', accountName: '账号乙', siteName: '站点甲', keyName: 'Key甲', count: 2, upstreamGroups: ['上游组一', '上游组二'] }),
-      ['主站账号“账号乙”和站点“站点甲”的 Key“Key甲”有 2 条对接记录，分别在上游分组 “上游组一”、“上游组二” 下', '仅取消关联', '同时移除调价数据源', '不要选“删除账号和 Key”']],
-    [profitIssue({ kind: 'duplicate_connection_same_group', accountName: '账号乙', siteName: '站点甲', keyName: 'Key甲', count: 2, upstreamGroups: ['上游组一'] }),
-      ['在上游分组“上游组一”下有 2 条对接记录', '无法单独选中其中一条', '请保留截图并反馈处理']],
+      ['站点甲', 'Key甲', '3.50 成本，暂未归到分组', '核实实际用它的主站账号后，再到分组倍率处理关联']],
     [profitIssue({ kind: 'cost_without_usage', sites: ['站点甲'], keys: ['Key甲', 'Key乙'], accounts: ['账号乙'], amount: 9 }),
-      ['站点 “站点甲” 的 Key “Key甲”、“Key乙” 今天共有 9.00 成本', '登记的主站账号 “账号乙” 今天在主站的标准价合计为 0', '先点“取消对接”']],
+      ['站点 “站点甲” 的 Key “Key甲”、“Key乙” 今天共有 9.00 成本', '主站账号 “账号乙” 今天标准价合计为 0', '请保留截图并反馈']],
     [profitIssue({ kind: 'share_estimated', siteName: '站点甲', basis: '2026-08-21' }),
       ['站点“站点甲”今天没有读到最新的逐 Key 成本，按 2026-08-21 的各 Key 比例分摊', '不需要操作']],
     [profitIssue({ kind: 'site_unsplittable', siteName: '站点甲', amount: 4 }),
@@ -318,6 +367,8 @@ describe('group profit read failures', () => {
     expect(text).not.toContain('。。')
     expect(text.match(/可以点/g)).toHaveLength(1)
     expect(groupIds(wrapper)).toEqual([])
+    expect(wrapper.findAll('button').some(button => button.text() === '2 个分组')).toBe(true)
+    expect(wrapper.text()).not.toContain('今日 2 个分组')
     await clickRetry(wrapper)
     expect(harness.getGroupProfitToday).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="group-profit-failure"]').exists()).toBe(false)
@@ -541,6 +592,7 @@ describe('group profit cache restore', () => {
     const wrapper = await mountDashboard()
     expect(groupIds(wrapper)).toEqual(['cached'])
     expect(wrapper.text()).toContain('2026/10/05 11:04')
+    expect(wrapper.text()).not.toContain('今日 1 个分组')
   })
   it('does not write an older refresh back when its trends arrive after a newer refresh finished', async () => {
     const lateTrends = deferred<{ points: never[] }>()
@@ -569,6 +621,7 @@ describe('group profit cache restore', () => {
     lateMetrics.resolve(liveMetrics)
     await flushPromises()
     expect(groupIds(wrapper)).toEqual(['today'])
+    expect(wrapper.text()).not.toContain('今日 1 个分组')
   })
 
   it('does not remove a cached profit of a newer business day when an older core-metrics read is saved', async () => {

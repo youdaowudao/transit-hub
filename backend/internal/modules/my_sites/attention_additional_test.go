@@ -220,6 +220,61 @@ func TestAttentionAdditionalPaginationOwnershipAndErrorsPostgres(t *testing.T) {
 	}
 }
 
+func TestAttentionScopesKeepMissingOnlyInMaintenancePostgres(t *testing.T) {
+	pool, repo := openMySitesCleanupPostgres(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `CREATE TABLE upstream_sites(id text,user_id text,admin_account_id text,name text,metrics jsonb,last_synced_at bigint); INSERT INTO upstream_sites VALUES('site-a','user-1','workspace-1','Site A','{"groups":[{"id":"current","name":"Current"}]}',1000)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range []struct{ id, site, group, status string }{
+		{"historical-matched", "site-a", "current", "missing"},
+		{"historical-gone", "site-a", "gone", "missing"},
+		{"historical-orphan", "site-removed", "gone", "missing"},
+		{"active-gone", "site-a", "gone", "active"},
+		{"legacy-gone", "site-a", "gone", ""},
+		{"active-matched", "site-a", "current", "active"},
+	} {
+		insertCleanupConnection(t, repo, RealConnection{ID: sample.id, UserID: "user-1", WorkspaceAdminAccountID: "workspace-1", UpstreamSiteID: sample.site, UpstreamGroupID: sample.group, UpstreamGroupName: sample.group, Status: sample.status})
+	}
+	service := NewService(repo, nil, nil)
+	service.SetAdminAccountResolver(testAdminResolver{currentID: "workspace-1"})
+	for _, sample := range []struct {
+		mode, site string
+		code       int
+		items      map[string]string
+	}{
+		{"active", "", 200, map[string]string{"active-gone": "group_not_found", "legacy-gone": "group_not_found"}},
+		{"", "", 200, map[string]string{"active-gone": "group_not_found", "legacy-gone": "group_not_found", "historical-gone": "group_not_found", "historical-orphan": "source_unconfirmed"}},
+		{"maintenance", "", 200, map[string]string{"active-gone": "group_not_found", "legacy-gone": "group_not_found", "historical-gone": "group_not_found", "historical-orphan": "source_unconfirmed", "historical-matched": "account_missing"}},
+		{"maintenance", "site-removed", 404, nil},
+		{"unknown", "", 400, nil},
+	} {
+		path := "/api/my-sites/real-connections/needs-attention?workspaceAdminAccountId=workspace-1&mode=" + sample.mode + "&siteId=" + sample.site
+		w := attentionCriticalRequest(service, "GET", path, "")
+		if w.Code != sample.code {
+			t.Errorf("mode %q, site %q: HTTP %d want %d", sample.mode, sample.site, w.Code, sample.code)
+			continue
+		}
+		if sample.items == nil {
+			continue
+		}
+		var result NeedsAttentionResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]string, len(result.Items))
+		for _, item := range result.Items {
+			got[item.Connection.ID] = item.Reason
+			if item.Reason == "account_missing" && !strings.Contains(item.Detail, "上次核对时主站账号已不存在") {
+				t.Errorf("incomplete history guidance: %q", item.Detail)
+			}
+		}
+		if result.Total != len(sample.items) || len(result.Items) != len(sample.items) || !reflect.DeepEqual(sample.items, got) {
+			t.Errorf("mode %q: total=%d, rows=%v; want %v", sample.mode, result.Total, got, sample.items)
+		}
+	}
+}
+
 func TestAttentionAdditionalCheckedUnlinkFailureAndIdentityPostgres(t *testing.T) {
 	for _, mode := range []string{"runtime failure", "delete failure after runtime", "deduplicated arrays", "shared mapping", "full rejected"} {
 		t.Run(mode, func(t *testing.T) {

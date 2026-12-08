@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -223,5 +224,83 @@ func TestSingaporeCostRawFallbackDirectReason(t *testing.T) {
 	fallback := datedCostError(PlatformNewAPI, "metrics", "原始消费记录重复")
 	if got := costFailureCause(rawCostFallbackError(old, fallback)); !strings.Contains(got, "原始消费记录重复") {
 		t.Fatalf("direct fallback failure was truncated: %s", got)
+	}
+}
+
+func TestSingaporeCostGroupRawFallbackSamplingKeepsBothReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		data  any
+		want  string
+		total string
+	}{
+		{"missing_data", nil, "补查缺少日志数据", "unknown"},
+		{"missing_items", map[string]any{"total": 1}, "补查缺少完整日志列表", "1"},
+		{"invalid_total", map[string]any{"items": []any{}, "total": "unknown"}, "补查返回的日志总数无效", "unknown"},
+		{"count_cap", map[string]any{"items": []any{}, "total": 10000}, "日志总数达到 10000 条读取上限", "10000"},
+		{"wrong_page", map[string]any{"items": []any{}, "total": 0, "page": 2}, "补查返回的页码与请求不一致", "0"},
+		{"wrong_count", map[string]any{"items": []any{}, "total": 1}, "补查分页数量不一致", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := failureFixCaptureLogs(t)
+			svc, cache, clock := groupCostRuntimeFixture(t, 1, nil)
+			now := time.Unix(0, clock.Load())
+			date := businesstime.DateAt(now)
+			site, err := cache.Get(t.Context(), "0")
+			if err != nil || site == nil {
+				t.Fatalf("取不到夹具站点：%v", err)
+			}
+			site.Platform = PlatformNewAPI
+			site.Session = &Session{Platform: PlatformNewAPI, BaseURL: "http://fixture.invalid", UserID: "1", AccessToken: "fixture-only", QuotaPerUnit: 1000000}
+			site.Metrics.Groups = []GroupInfo{{ID: "test", Name: "组一"}}
+			if err := cache.Set(t.Context(), site); err != nil {
+				t.Fatalf("无法保存夹具站点：%v", err)
+			}
+			observed, mode, statusText := (*time.Time)(nil), GroupCostModeUnknown, "目前没有可用的分组金额"
+			if tc.name == "count_cap" {
+				at := now.Add(-time.Minute)
+				observed, mode, statusText = &at, GroupCostModeRetained, "暂用 2031-02-03 11:59:00 的分组金额"
+				cache.samples["0:组一"] = []GroupCostSample{{Date: date, ObservedAt: at, RawAmount: 200, Source: GroupCostSourceSummary, Complete: true}}
+			}
+			requests, pageReads := 0, 0
+			svc.platformService = singaporeCostPlatform(t, now, func(r *http.Request) (int, any) {
+				requests++
+				switch r.URL.Path {
+				case "/api/log/self/stat":
+					quota := 224322622
+					if r.URL.Query().Get("group") != "" {
+						quota = 224367886
+					}
+					return 200, map[string]any{"data": map[string]any{"quota": quota}}
+				case "/api/log/self":
+					pageReads++
+					return 200, map[string]any{"success": true, "data": tc.data}
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					return 404, nil
+				}
+			})
+			newState := svc.sampleGroupCostsContext(t.Context(), *site, date)
+			stored := cache.states[site.ID]
+			if newState.kind != "failed" || newState.reason != "invalid_response" || !stored.SummaryNextAllowedAt.Equal(now.Add(30*time.Minute)) || requests != 4 || pageReads != 1 {
+				t.Fatalf("原失败类别、请求预算或重试规则变化 result=%+v state=%+v requests=%d pages=%d", newState, stored, requests, pageReads)
+			}
+			if !strings.Contains(stored.LastReason, "分组合计与站点总额相差 0.045264") || !strings.Contains(stored.LastReason, tc.want) || len([]rune(stored.LastReason)) > 120 {
+				t.Fatalf("没有同时保留统计差额和补查失败原因 date=%s reason=%q", date, stored.LastReason)
+			}
+			response, err := svc.ReadSiteSnapshot(t.Context(), site.UserID, site.ID)
+			if err != nil || len(response.Metrics.Groups) != 1 {
+				t.Fatalf("无法读回分组费用状态：%v", err)
+			}
+			group := response.Metrics.Groups[0]
+			if group.CostMode != mode || !reflect.DeepEqual(group.CostObservedAt, observed) ||
+				!strings.Contains(group.CostReason, stored.LastReason) || !strings.Contains(group.CostReason, statusText) ||
+				!strings.Contains(group.CostReason, "下次允许重试时间为 2031-02-03 12:30:00") || requests != 4 {
+				t.Fatalf("弹窗读取应保留实际时间、两个原因和原等待，不触发上游读取：%+v", group)
+			}
+			if !strings.Contains(logs.String(), fmt.Sprintf("log_page=1 declared_total=%s", tc.total)) || strings.Contains(logs.String(), "fixture-only") || strings.Contains(logs.String(), "fixture.invalid") {
+				t.Fatalf("日志缺少安全数字或暴露了地址或凭据")
+			}
+		})
 	}
 }

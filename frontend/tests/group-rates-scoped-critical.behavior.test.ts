@@ -89,12 +89,11 @@ describe('scoped group rates critical business contract', () => {
     expect(checks()[0].body.groupRefs).toBeUndefined()
     expect(h.calls.filter(c => c.path.endsWith('/upstream-sites'))).toHaveLength(0)
   })
-  it('keeps missing cleanup disabled after a lost result and rereads locally only once', async () => {
+  it('offers guarded reconnect instead of direct missing cleanup and rereads locally only once', async () => {
     h.connections[0].status = 'missing'; h.check = async () => { throw new TypeError('network disconnected') }
     const w = await open()
-    expect(row(w).text()).toContain('主站账号已删除')
-    const cleanup = row(w).findAll('button').find(b => b.text().includes('清理'))!
-    expect(cleanup.element).toHaveProperty('disabled', true)
+    expect(row(w).text()).toContain('可重新对接')
+    expect(row(w).text()).not.toContain('清理本地失效对接')
     expect(checks()).toHaveLength(1)
     expect(h.calls.filter(c => c.path.includes('/list-scoped'))).toHaveLength(2)
     expect(button(w, '刷新数据').element).toHaveProperty('disabled', false)

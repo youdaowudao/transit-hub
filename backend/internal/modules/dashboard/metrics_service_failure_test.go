@@ -484,6 +484,20 @@ func TestStartupRecoveryRejectsBlankExplicitBaseline(t *testing.T) {
 	}
 }
 
+func TestLiveMetricsGroupCatalogCountIgnoresUngroupedRevenueCache(t *testing.T) {
+	repo := &fakeMetricsRepository{groupMetricCache: []GroupMetricCacheItem{
+		{MetricType: "revenue", GroupID: "17", GroupName: "真实分组"},
+		{MetricType: "revenue", GroupID: "0", GroupName: "未设置分组"},
+	}}
+	platform := &fakePlatformClient{adminGroupsErr: errors.New("cannot read admin catalog")}
+	service := newLiveMetricsTestService(platform, &fakeUpstreamLister{}, repo)
+
+	got, err := service.LiveMetrics(context.Background(), "user-1")
+	if err != nil || got.GroupCount != 1 {
+		t.Fatalf("cached group catalog count = %d, err = %v; want one real group", got.GroupCount, err)
+	}
+}
+
 func TestLiveMetricsUsesCachedCostsAndKeepsPartialSuccess(t *testing.T) {
 	failedKey := upstream.ErrorAuth
 	successCost := 3.0

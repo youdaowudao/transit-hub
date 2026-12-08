@@ -278,6 +278,7 @@ type GroupProfitReconciliation struct {
 	CostMode         string     `json:"costMode,omitempty"`
 	Discount         *float64   `json:"discount,omitempty"`         // −D
 	OtherCost        *float64   `json:"otherCost,omitempty"`        // −(O−U)
+	RechargeFee      *float64   `json:"rechargeFee,omitempty"`      // 已计入 OtherCost
 	UngroupedRevenue *float64   `json:"ungroupedRevenue,omitempty"` // R−A
 	UnassignedCost   *float64   `json:"unassignedCost,omitempty"`   // −(U−C)
 	Total            *float64   `json:"total,omitempty"`

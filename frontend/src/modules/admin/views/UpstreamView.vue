@@ -18,7 +18,7 @@ import type { AdminGroupHealth } from '../types/connectionHealth'
 import type { RealConnection } from '../types/mySites'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { groupCatalogCategoryLabel, groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
-import { groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
+import { groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, singaporeDay, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
 
 import { t, te, locale } from '@/locales'
 const router = useRouter()
@@ -453,7 +453,7 @@ const groupCardState = (siteId: string, group: UpstreamGroupInfo): GroupCardStat
 
 const groupCardClasses = (siteId: string, group: UpstreamGroupInfo): string => {
   const state = groupCardState(siteId, group)
-  if (state === 'missing' || state === 'uncertain') return 'border-warning/50 bg-warning/5 hover:border-warning'
+  if (state === 'uncertain') return 'border-warning/50 bg-warning/5 hover:border-warning'
   if (state === 'scheduled') return 'border-emerald-500/50 bg-emerald-500/[0.08] hover:border-emerald-500/75 hover:bg-emerald-500/[0.13]'
   if (state === 'unscheduled') return 'border-primary/50 bg-primary/[0.08] hover:border-primary/75 hover:bg-primary/[0.13]'
   return 'border-border/70 bg-white dark:bg-surface-elevated hover:border-border hover:bg-surface-elevated'
@@ -461,7 +461,8 @@ const groupCardClasses = (siteId: string, group: UpstreamGroupInfo): string => {
 
 const groupStatusClasses = (state: GroupCardState): string => {
   if (state === 'unconnected') return ''
-  if (state === 'missing' || state === 'uncertain') return 'border-warning/30 bg-warning/10 text-warning'
+  if (state === 'missing') return 'border-border/70 bg-surface-elevated/90 text-muted-foreground'
+  if (state === 'uncertain') return 'border-warning/30 bg-warning/10 text-warning'
   return state === 'scheduled'
     ? 'border-emerald-500/35 bg-emerald-500/[0.12] text-emerald-700 dark:text-emerald-300'
     : 'border-primary/30 bg-primary/[0.12] text-primary'
@@ -475,7 +476,7 @@ const groupMultiplierClasses = (state: GroupCardState): string => {
 
 const groupStatusLabel = (state: GroupCardState, importBlocked: boolean): string => {
   if (state === 'unconnected') return ''
-  if (state === 'missing') return importBlocked ? t('admin.groupCatalog.missingAccount') : '主站账号已删除 · 可重新对接'
+  if (state === 'missing') return importBlocked ? '可查看已有对接' : '可重新对接'
   if (state === 'uncertain') return '暂时无法定位主站账号'
   return t(state === 'scheduled' ? 'admin.upstream.fields.groupScheduling' : 'admin.upstream.fields.groupNotScheduling')
 }
@@ -648,19 +649,57 @@ const amountMetricDisplay = (site: UpstreamSite, metric: UpstreamMetricValue): s
   return t('admin.upstream.currency.amountValue', { amount: (metric.value * site.rechargeRate).toFixed(2) })
 }
 
-const groupTodayCostDisplay = (group: UpstreamGroupInfo): string => {
-  if (group.todayCost === null || group.todayCost === undefined || !Number.isFinite(group.todayCost)) {
-    return t('admin.upstream.fields.costUnknown')
+const selectedSiteSyncFailed = computed(() => {
+  const site = selectedSiteForGroups.value
+  return site != null && (siteDisplayStatus(site) === 'error' || siteSyncStates.value.get(site.id)?.phase === 'error')
+})
+
+const siteCostStatus = computed(() => {
+  const metrics = selectedSiteForGroups.value?.metrics
+  if (!metrics) return ''
+  const now = groupDisplayNow.value
+  const today = singaporeDay(now)
+  const net = metrics.todayNetConsume
+  const value = metrics.todayConsume.value
+  const observed = net ? net.checkedAt ?? NaN : Date.parse(metrics.todayConsumeAt ?? '')
+  const observedAt = new Date(observed)
+  const validDate = net ? net.date === today : metrics.todayConsumeTimezone === 'Asia/Singapore' && metrics.todayConsumeDate === today
+  if (!validDate || value == null || !Number.isFinite(value) || value < 0 ||
+    !Number.isFinite(observedAt.getTime()) || observed > now || singaporeDay(observed) !== today ||
+    (metrics.todayConsumeStatus !== 'ok' && metrics.todayConsumeStatus !== 'unreadable')) {
+    return '今天的站点总费用暂不可用'
   }
-  return t('admin.upstream.currency.amountValue', { amount: group.todayCost.toFixed(2) })
+  const time = groupCostObservedTime(observedAt.toISOString())
+  return metrics.todayConsumeStatus === 'unreadable' || selectedSiteSyncFailed.value
+    ? `站点总费用暂用 ${time} 的金额`
+    : `站点总费用更新于 ${time}`
+})
+
+const groupCostTimeLabel = (group: UpstreamGroupInfo): string => {
+  // displayedGroups has already checked the amount and observation time.
+  if (group.todayCost == null || !group.costObservedAt) return ''
+  const time = groupCostObservedTime(group.costObservedAt)
+  if (group.costMode === 'exact') return `更新于 ${time}`
+  if (group.costMode === 'retained') return `暂用 ${time} 的金额`
+  return ''
 }
+
+const sharedGroupCostTimeLabel = computed(() => {
+  const first = displayedGroups.value[0]
+  const label = first ? groupCostTimeLabel(first) : ''
+  if (!first || !label) return ''
+  const observed = Date.parse(first.costObservedAt ?? '')
+  return displayedGroups.value.every(group =>
+    group.todayCost != null && group.costMode === first.costMode && Date.parse(group.costObservedAt ?? '') === observed,
+  ) ? `分组费用${label}` : ''
+})
 
 const groupCostReasonDisplay = (group: UpstreamGroupInfo): string => {
  const reason = safeScopedErrorText(costFailureText(group.costReason))
- if (group.costMode === 'retained' && !reason.includes('沿用截至')) {
+ if (group.costMode === 'retained' && !reason) {
   const observed = group.costObservedAt ? new Date(group.costObservedAt) : null
   const time = observed && Number.isFinite(observed.getTime()) ? groupCostObservedTime(group.costObservedAt) : '上次已确认时间'
-  return `沿用截至 ${time} 的费用；${reason || '暂未取得更新记录'}，可在允许重试后同步这个站点；不会修改主站。`
+  return `沿用截至 ${time} 的费用；暂未取得更新记录，可在允许重试后同步这个站点；不会修改主站。`
  }
  return reason || (group.todayCost == null ? '暂无当日费用记录，可同步这个站点重试；不会修改主站。' : '')
 }
@@ -677,8 +716,9 @@ const sharedGroupCostReasons = computed(() => {
 })
 const groupSnapshotErrorDisplay = computed(() => {
   if (!groupSnapshotError.value) return ''
-  const usable = displayedGroups.value.find(group => group.todayCost != null)
-  const retained = usable ? `暂时显示截至 ${groupCostObservedTime(usable.costObservedAt)} 的费用` : '当前没有可用的今日费用，仅保留仍在今天且未过期的金额'
+  const retained = displayedGroups.value.some(group => group.todayCost != null)
+    ? '暂时显示各分组仍有效的费用'
+    : '当前没有可用的今日分组费用'
   return `读取 Hub 保存的本站费用失败：${groupSnapshotError.value}；${retained}，页面将稍后重试，请检查 Hub 服务连接；也可关闭弹窗后同步这个站点，不会修改主站。`
 })
 
@@ -812,6 +852,22 @@ const costFailureDisplay = (site: UpstreamSite): string | null => {
   }
   return t(/^admin\.upstream\.errors\.[A-Za-z][A-Za-z0-9]*$/.test(key) ? key : 'admin.upstream.errors.request')
 }
+const siteCostFailure = computed(() => {
+  const site = selectedSiteForGroups.value
+  if (!site) return ''
+  const date = site.metrics.todayNetConsume?.date ?? site.metrics.todayConsumeDate
+  return !date || date === singaporeDay(groupDisplayNow.value) ? safeScopedErrorText(costFailureDisplay(site)) : ''
+})
+
+const groupDialogSiteSyncFailure = computed(() => {
+  const site = selectedSiteForGroups.value
+  if (!site || !selectedSiteSyncFailed.value) return ''
+  const state = siteSyncStates.value.get(site.id)
+  const directReason = state?.phase === 'error' && (state.errorDetail || state.errorKey)
+  const reason = safeScopedErrorText(directReason ? costFailureText(directReason) : siteSyncFailureDisplay(site))
+  if (reason && reason === siteCostFailure.value) return ''
+  return reason || '这次未读全站点资料，请关闭弹窗后同步本站，或到站点列表查看同步结果。'
+})
 
 onMounted(() => {
   document.addEventListener('visibilitychange', onGroupsVisibilityChanged)
@@ -1341,10 +1397,17 @@ onBeforeUnmount(() => {
               <p v-if="navigationError" role="alert" class="text-warning break-words">{{ navigationError }}</p>
             </div>
             <p class="text-sm text-muted-foreground">费用按新加坡当天统计，按使用时的上游分组计算；这里只显示费用，不会修改主站。数据暂缺时可关闭弹窗后同步这个站点。</p>
+            <div class="space-y-1 text-sm text-muted-foreground">
+              <p>{{ siteCostStatus }}</p>
+              <p v-if="groupDialogSiteSyncFailure">站点同步失败：{{ groupDialogSiteSyncFailure }}</p>
+              <p v-if="siteCostFailure">站点总费用：{{ siteCostFailure }}</p>
+              <p v-if="sharedGroupCostTimeLabel">{{ sharedGroupCostTimeLabel }}</p>
+              <p>逐 Key 费用和采集时间请在首页“今日成本明细”查看。</p>
+            </div>
             <p v-if="isNewAPICatalog" class="text-sm text-muted-foreground">{{ t('admin.groupCatalog.detectedHelp') }}</p>
  <p v-if="groupSnapshotErrorDisplay" role="alert" class="text-sm text-warning">{{ groupSnapshotErrorDisplay }}</p>
  <p v-for="reason in sharedGroupCostReasons" :key="reason" class="text-sm text-muted-foreground">{{ reason }}</p>
- <p v-if="selectedUnattributedGroup" class="text-sm text-warning" :title="String(selectedUnattributedGroup.unattributedCost)">本站费用 {{ (selectedUnattributedGroup.siteReportedCost ?? 0).toFixed(2) }}，可对应当前分组 {{ (selectedUnattributedGroup.groupAttributedCost ?? 0).toFixed(2) }}，另有 {{ unmatchedCostDisplay(selectedUnattributedGroup.unattributedCost) }} 无法对应当前可用分组；请到上游查看当天消费记录。这里不会分配这部分费用或修改主站。</p>
+ <p v-if="selectedUnattributedGroup" class="text-sm text-warning" :title="String(selectedUnattributedGroup.unattributedCost)">截至 {{ groupCostObservedTime(selectedUnattributedGroup.costObservedAt) }}，该次分组费用读取的站点合计为 {{ (selectedUnattributedGroup.siteReportedCost ?? 0).toFixed(2) }}，可对应当前分组 {{ (selectedUnattributedGroup.groupAttributedCost ?? 0).toFixed(2) }}，另有 {{ unmatchedCostDisplay(selectedUnattributedGroup.unattributedCost) }} 无法对应当前可用分组；请到上游查看当天消费记录。这里不会分配这部分费用或修改主站。</p>
             <p v-if="selectedSiteForGroups?.metrics.groups.length === 0" class="text-sm text-muted-foreground">这个站点目前没有可显示的分组。</p>
             <div v-for="section in groupedGroups" :key="section.key" class="space-y-3">
               <h4 class="flex items-center gap-2 text-sm font-semibold text-muted-foreground tracking-wider" :class="{ uppercase: !isNewAPICatalog }">
@@ -1401,6 +1464,7 @@ onBeforeUnmount(() => {
                     <span v-if="group.costMode === 'retained'" class="ml-1 text-[11px]">(沿用)</span>
                     <span v-if="hasUnattributedCost(group)" class="ml-1 text-[11px] text-warning">(未完全归属)</span>
                   </span>
+                  <span v-if="!sharedGroupCostTimeLabel && groupCostTimeLabel(group)" class="mt-1 text-xs text-muted-foreground">{{ groupCostTimeLabel(group) }}</span>
                   <span v-if="groupCostReasonDisplay(group) && !sharedGroupCostReasons.includes(groupCostReasonDisplay(group))" class="mt-2 text-xs leading-relaxed text-muted-foreground">{{ groupCostReasonDisplay(group) }}</span>
                 </button>
               </div>

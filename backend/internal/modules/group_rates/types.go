@@ -1,6 +1,9 @@
 package group_rates
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // SnapshotGroup is the normalized group multiplier payload accepted from upstream.
 // The HTTP server maps upstream's narrow callback DTO into this module-local type so
@@ -32,6 +35,8 @@ type RateRow struct {
 	Delta              *float64  `json:"delta"`
 	DeltaPercent       *float64  `json:"deltaPercent"`
 	UpdatedAt          time.Time `json:"updatedAt"`
+	DetectedPlatforms  []string  `json:"detectedPlatforms,omitempty"`
+	ModelAvailability  string    `json:"modelAvailability,omitempty"`
 }
 
 // ListQuery describes all list controls exposed by the admin page. PageSize is
@@ -49,6 +54,7 @@ type ListQuery struct {
 	Platform                string
 	Status                  string
 	Sort                    string
+	IncludeModelCatalog     bool
 }
 
 // StatusCounts provides tab totals after search/type/platform filters but before
@@ -121,6 +127,8 @@ type snapshotRecord struct {
 	CreatedAt          time.Time
 	LastSeenAt         time.Time
 	PreviousMultiplier *float64
+	DetectedPlatforms  json.RawMessage
+	ModelAvailability  json.RawMessage
 }
 
 // latestGroupKey 用于标记已删除分组和判断倍率变化：记录某站点每个分组最新快照的 ID、倍率和删除状态。

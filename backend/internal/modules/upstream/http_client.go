@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,8 @@ type requestOptions struct {
 	ImportDiagnostics bool
 	// PreserveJSONNumbers retains numeric spelling for callers that validate an enum.
 	PreserveJSONNumbers bool
+	// NoRedirect keeps requests tied to their original endpoint.
+	NoRedirect bool
 	// Scoped to the new account metadata contract; old callers retain their wire format.
 	standardAccountContract bool
 	// Optional synchronous observation of the existing response bytes. A failed
@@ -57,6 +60,7 @@ type jsonResponse struct {
 	ReceivedAt        time.Time
 	StatusCode        int
 	SafeImportMessage string
+	Direct            bool
 }
 
 func NewHTTPClient(client *http.Client) *HTTPClient {
@@ -152,9 +156,9 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	client := c.client
-	if options.standardAccountContract && method == http.MethodPut {
-		// A conditional write must not follow a redirect and replay against a
-		// different endpoint. Preserve the shared client's older behavior.
+	directImport := options.NoRedirect && options.ImportDiagnostics
+	if options.NoRedirect || (options.standardAccountContract && method == http.MethodPut) {
+		// Keep the redirect policy local to this request.
 		direct := *client
 		direct.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -179,9 +183,24 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		var certificateErr *tls.CertificateVerificationError
 		var unknownAuthority x509.UnknownAuthorityError
 		var hostnameErr x509.HostnameError
+		var tlsFailure bool
+		if directImport {
+			// Only the final error can identify the failing connection. Neither a
+			// discarded dial nor response text provides that evidence.
+			var alert tls.AlertError
+			var recordHeader tls.RecordHeaderError
+			tlsFailure = errors.As(err, &alert) || errors.As(err, &recordHeader)
+			for cause := err; cause != nil && !tlsFailure; cause = errors.Unwrap(cause) {
+				if operation, ok := cause.(*net.OpError); ok && (operation.Op == "local error" || operation.Op == "remote error") {
+					tlsFailure = strings.HasPrefix(operation.Err.Error(), "tls:")
+				}
+			}
+		} else {
+			tlsFailure = strings.Contains(strings.ToLower(err.Error()), "tls:")
+		}
 		if requestErr.Timeout {
 			requestErr.Reason = ErrorNetworkTimeout
-		} else if errors.As(err, &certificateErr) || errors.As(err, &unknownAuthority) || errors.As(err, &hostnameErr) || strings.Contains(strings.ToLower(err.Error()), "tls:") {
+		} else if errors.As(err, &certificateErr) || errors.As(err, &unknownAuthority) || errors.As(err, &hostnameErr) || tlsFailure {
 			requestErr.Reason = ErrorTLSFailed
 		}
 		if ctx.Err() != nil {
@@ -196,6 +215,9 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		return jsonResponse{}, requestErr
 	}
 	defer response.Body.Close()
+	if options.NoRedirect && !directImport && response.StatusCode >= 300 && response.StatusCode < 400 {
+		return jsonResponse{}, &RequestError{MessageKey: ErrorRequest, StatusCode: response.StatusCode, UpstreamMessage: "上游接口返回跳转，无法确认返回的是本站账单"}
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		log.Printf("[http-client] 非 2xx 响应 method=%s %s status=%d", method, safeHTTPDiagnostic(reqURL), response.StatusCode)
 		key := ErrorRequest
@@ -205,6 +227,16 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		requestErr := newRequestErrorWithStatus(key, "", response.StatusCode)
 		requestErr.MutationOutcome = MutationUncertain
 		result := jsonResponse{Header: response.Header, ReceivedAt: receivedAt, StatusCode: response.StatusCode}
+		redirect, omitResponseText := false, false
+		if directImport && response.StatusCode >= 300 && response.StatusCode < 400 {
+			omitResponseText = !addRedirectRedactions(&options, response.Header.Values("Location"))
+			if response.Header.Get("Location") != "" {
+				switch response.StatusCode {
+				case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+					redirect = true
+				}
+			}
+		}
 		switch response.StatusCode {
 		case http.StatusForbidden:
 			requestErr.Reason = ErrorForbidden
@@ -220,14 +252,14 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		// A bounded, structured allowlist prevents response bodies or metadata
 		// containing credentials from reaching callers, audit events, or logs.
 		data, readErr := io.ReadAll(io.LimitReader(response.Body, 4097))
-		if options.ImportDiagnostics && len(data) > 4096 {
+		if options.ImportDiagnostics && (len(data) > 4096 || omitResponseText) {
 			result.SafeImportMessage = importDiagnosticOverBudget
 			requestErr.UpstreamMessage = result.SafeImportMessage
 		}
 		if readErr == nil && len(data) <= 4096 {
 			var record map[string]any
 			if json.Unmarshal(data, &record) == nil {
-				if options.ImportDiagnostics {
+				if options.ImportDiagnostics && !omitResponseText {
 					result.SafeImportMessage = safeImportResponseMessage(record, options)
 					requestErr.UpstreamMessage = result.SafeImportMessage
 				}
@@ -248,10 +280,17 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 				if message, ok := record["message"].(string); ok {
 					requestErr.RemoteMessage = safeRemoteMutationMessage(message)
 				}
-				if message, ok := responseMessage(record); ok && !options.PreserveImportMutationID && !options.ImportDiagnostics {
+				if message, ok := responseMessage(record); ok && !options.PreserveImportMutationID && !options.ImportDiagnostics && !omitResponseText {
 					requestErr.UpstreamMessage = safeRequestMessage(message, options, responseCredentialSecrets(record)...)
 				}
 			}
+		}
+		if redirect {
+			message := "上游要求跳转，本次没有跟随。请核对这个站点可直接访问的 API 地址；资源结果按当前步骤说明处理。"
+			if result.SafeImportMessage != "" {
+				message += " " + result.SafeImportMessage
+			}
+			result.SafeImportMessage, requestErr.UpstreamMessage = message, message
 		}
 		applyKnownUpstreamCodeReason(requestErr)
 		return result, requestErr
@@ -308,7 +347,30 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 			return jsonResponse{}, requestErr
 		}
 	}
-	return jsonResponse{Payload: payload, Header: response.Header, ReceivedAt: receivedAt, StatusCode: response.StatusCode, SafeImportMessage: safeImportMessage}, nil
+	direct := response.Request != nil && response.Request.Response == nil && response.Request.URL.String() == req.URL.String()
+	return jsonResponse{Payload: payload, Header: response.Header, ReceivedAt: receivedAt, StatusCode: response.StatusCode, SafeImportMessage: safeImportMessage, Direct: direct}, nil
+}
+
+// Bound the work done by error-message redaction before considering response text.
+func addRedirectRedactions(options *requestOptions, locations []string) bool {
+	if len(locations) > 8 {
+		return false
+	}
+	remaining := 4096
+	var unique []string
+	for _, location := range locations {
+		remaining -= len(location)
+		if remaining < 0 {
+			return false
+		}
+		if location = strings.TrimSpace(location); location != "" && !slices.Contains(unique, location) {
+			unique = append(unique, location)
+		}
+	}
+	if len(unique) != 0 {
+		options.errorRedactions = append(append([]string(nil), options.errorRedactions...), unique...)
+	}
+	return true
 }
 
 func encodeBody(body any) (io.Reader, error) {

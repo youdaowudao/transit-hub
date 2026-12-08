@@ -101,7 +101,7 @@ export const costFailureText = (reason?: string): string => {
   return known[reason] ?? reason
 }
 
-const singaporeDay = (time: number): string => new Intl.DateTimeFormat('sv-SE', {
+export const singaporeDay = (time: number): string => new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit',
 }).format(time)
 
@@ -133,9 +133,11 @@ export const groupCostForDisplay = (group: UpstreamGroupInfo, now = Date.now()):
   return { ...group, costMode: group.costMode === 'retained' || now - observed > 15 * 60_000 ? 'retained' : group.costMode }
 }
 
+export const nextSingaporeMidnight = (now: number): number =>
+  Date.parse(`${singaporeDay(now)}T00:00:00+08:00`) + 24 * 60 * 60_000
+
 export const nextGroupCostDisplayBoundary = (groups: UpstreamGroupInfo[], now = Date.now()): number => {
-  const day = singaporeDay(now)
-  let next = Date.parse(`${day}T00:00:00+08:00`) + 24 * 60 * 60_000
+  let next = nextSingaporeMidnight(now)
   for (const group of groups) {
     const observed = group.costObservedAt ? Date.parse(group.costObservedAt) : NaN
     if (!Number.isFinite(observed) || observed > now) continue

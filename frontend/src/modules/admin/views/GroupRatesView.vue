@@ -17,6 +17,7 @@ import type { ConnectionMainSiteGroups, MainSiteGroupMutationResult, OwnGroupRat
 import type { ImportApiError } from '../api/mySites'
 import { LEGACY_NEW_API_CHANNEL_SUGGESTIONS, NEW_API_CHANNEL_TYPES } from '../types/mySites'
 import { isImportAccountPlatform } from '../utils/importPlatforms'
+import { groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
 
 import { t, te, locale } from '@/locales'
 const router = useRouter()
@@ -310,6 +311,28 @@ const connectSubmitLocked = ref(false)
 const isC5Import = computed(() => connectMode.value === 'real' && adminPlatform.value === 'sub2api')
 const connectUpstreamPlatform = computed(() => (connectingRate.value?.type || '').trim().toLowerCase())
 const connectAccountPlatform = computed(() => selectedGroupType.value.trim().toLowerCase())
+const connectCatalog = computed(() => readGroupCatalogMetadata(connectingRate.value))
+const isNewAPICatalogImport = computed(() => isC5Import.value && connectingRate.value?.platform === 'newapi')
+const catalogImportBlocked = (rate: GroupRate) => (
+  adminPlatform.value === 'sub2api' && rate.platform === 'newapi' &&
+  readGroupCatalogMetadata(rate).modelAvailability === 'unavailable'
+)
+const connectCatalogBlocked = computed(() => connectingRate.value !== null && catalogImportBlocked(connectingRate.value))
+const automaticConnectDescription = computed(() => t(connectCatalogBlocked.value
+  ? 'admin.groupCatalog.automaticMode' : 'admin.groupRates.connect.realDescription'))
+const catalogImportPlatforms = new Set(['openai', 'anthropic', 'gemini', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax'])
+const defaultConnectPlatform = computed(() => {
+  if (!isC5Import.value) return ''
+  if (isImportAccountPlatform(connectUpstreamPlatform.value)) return connectUpstreamPlatform.value
+  if (!isNewAPICatalogImport.value) return ''
+  const [category] = connectCatalog.value.detectedPlatforms
+  return connectCatalog.value.detectedPlatforms.length === 1 && catalogImportPlatforms.has(category) &&
+    isImportAccountPlatform(category) ? category : ''
+})
+const connectCatalogPlatformMismatch = computed(() => (
+  Boolean(connectAccountPlatform.value) && connectCatalog.value.categoryConfirmed &&
+  !connectCatalog.value.detectedPlatforms.includes(connectAccountPlatform.value)
+))
 const supportsConnectPassthrough = computed(() => ['openai', 'anthropic'].includes(connectAccountPlatform.value))
 const connectFormLocked = computed(() => isActionLoading.value || ['submitting', 'succeeded', 'pending'].includes(connectOutcome.value))
 const validIntegerInput = (value: string | number, minimum: number, maximum: number): boolean => (
@@ -1198,6 +1221,7 @@ const canSubmitConnect = computed(() => {
   if (connectMode.value === 'bind') {
     return Boolean(selectedKeyId.value && selectedAdminGroupId.value && selectedAdminResourceId.value)
   }
+  if (isC5Import.value && connectCatalogBlocked.value) return false
   if (connectOwnGroups.value.length === 0) return false
   if (isC5Import.value && (!currentAccount.value?.id || !isImportAccountPlatform(connectAccountPlatform.value) || connectPriorityError.value || connectConcurrencyError.value ||
     connectOwnGroups.value.some(id => !filteredOwnGroups.value.some(group => group.id === id && canSelectOwnGroup(group))))) return false
@@ -1382,7 +1406,7 @@ const openConnector = async (rate: GroupRate, reconnect = false) => {
   reconnectPricingNotice.value = reconnect && (isPricingMapped(rate) || realConnectionsForRate(rate).some(c => c.status === 'missing' && c.pricingMappingEnabled))
   connectOwnGroups.value = []
   connectMode.value = 'real'
-  selectedGroupType.value = isC5Import.value && isImportAccountPlatform(connectUpstreamPlatform.value) ? connectUpstreamPlatform.value : ''
+  selectedGroupType.value = defaultConnectPlatform.value
   selectedChannelType.value = 0
   addToPricingMapping.value = true
   connectOperationId.value = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -1448,7 +1472,7 @@ const setConnectMode = async (mode: 'real' | 'bind') => {
   connectOutcome.value = 'editing'
   connectMode.value = mode
   connectOwnGroups.value = []
-  selectedGroupType.value = isC5Import.value && isImportAccountPlatform(connectUpstreamPlatform.value) ? connectUpstreamPlatform.value : ''
+  selectedGroupType.value = defaultConnectPlatform.value
   selectedChannelType.value = 0
   selectedKeyId.value = ''
   selectedAdminGroupId.value = ''
@@ -2345,6 +2369,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
         <div class="relative w-full sm:w-48 sm:shrink-0">
           <select
             v-model="typeFilter"
+            :aria-label="t('admin.groupRates.filters.typeLabel')"
             :disabled="isCheckingConnections || isAnyDialogOpen"
             class="h-10 w-full appearance-none rounded-lg border border-border/50 bg-surface px-3 pr-8 text-sm text-foreground outline-none transition-[color,background-color,border-color,box-shadow] focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/30"
             @change="handleTypeChange"
@@ -2411,6 +2436,8 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
       <p v-if="isCheckingConnections">正在检查{{ attentionCheckingSite ? (attentionSiteOptions.find(site => site.id === attentionCheckingSite)?.name || attentionCheckingSite) : siteFilter ? (siteOptions.find(site => site.id === siteFilter)?.name || siteFilter) : '当前页' }}的关联账号，倍率可以先查看；账号检查中的操作暂时不可用。</p>
       <p v-else-if="checkSummary">{{ checkSummary }}</p>
       <p>{{ t('admin.groupRates.listDisplayHint') }}</p>
+      <p>{{ t('admin.groupCatalog.savedClassificationHelp') }}</p>
+      <p v-if="rates.some(rate => rate.platform === 'newapi')">{{ t('admin.groupCatalog.detectedHelp') }}</p>
     </div>
     <div v-for="notice in [connectionDataError, siteOptionsError, todayConsumption.error.value, totalConsumption.error.value, focusError, ownGroupRatesError].filter(Boolean)" :key="notice" role="alert" class="flex items-start gap-3 rounded-2xl border border-warning/20 bg-warning/10 p-4 text-sm text-warning shrink-0">
       <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" /><span>{{ notice }}</span>
@@ -2484,12 +2511,16 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 <div class="flex items-center gap-2">
                   <button type="button" :class="['inline-flex rounded-md border px-2 py-1 text-xs font-semibold uppercase tracking-wider', typeClasses(rate.type)]"
                     :disabled="typeEditBlocked(rate)"
-                    :aria-label="typeEditBlocked(rate) ? typeEditBlockedReason : `修改${rate.groupName}的分类，仅保存Hub资料，不修改主站`"
-                    :title="typeEditBlocked(rate) ? typeEditBlockedReason : '点击修改分组分类，仅保存Hub资料，不修改主站'" @click="openTypeEditor(rate)">
+                    :aria-label="typeEditBlocked(rate) ? typeEditBlockedReason : `修改${rate.groupName}的保存分类，仅保存Hub资料，不修改主站`"
+                    :title="typeEditBlocked(rate) ? typeEditBlockedReason : '点击修改保存分类，仅保存Hub资料，不修改主站'" @click="openTypeEditor(rate)">
                     {{ typeLabel(rate.type) }}
                   </button>
                   <span v-if="typeEditBlocked(rate)" class="max-w-56 text-xs text-muted-foreground">{{ typeEditBlockedReason }}</span>
                 </div>
+                <template v-if="rate.platform === 'newapi'">
+                  <p class="mt-1 max-w-52 break-words text-xs text-muted-foreground">{{ t('admin.groupCatalog.detected', { value: groupCatalogCategorySummary(readGroupCatalogMetadata(rate)) }) }}</p>
+                  <p v-for="notice in groupCatalogNoticeKeys(readGroupCatalogMetadata(rate), adminPlatform === 'sub2api')" :key="notice" class="mt-1 max-w-52 text-xs leading-5 text-muted-foreground">{{ t(notice) }}</p>
+                </template>
               </td>
               <td class="px-4 py-2.5">
                 <span :class="['inline-flex rounded-md border px-2 py-1 text-xs font-semibold uppercase tracking-wider', platformClasses(rate.platform)]">
@@ -2548,7 +2579,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                   <Button v-if="canReconnectRate(rate)" variant="secondary" size="sm" class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs text-primary" :disabled="isActionLoading || isCheckingConnections || reconnectChecking || isAnyDialogOpen" @click="openReconnect(rate)">
                     <Link2 class="h-3 w-3" />重新对接
                   </Button>
-                  <span v-if="canReconnectRate(rate)" class="max-w-48 text-xs text-muted-foreground">旧主站账号已删除，可以直接新建或绑定一个账号，旧记录不会被删除。</span>
+                  <span v-if="canReconnectRate(rate)" class="max-w-48 text-xs text-muted-foreground">{{ catalogImportBlocked(rate) ? t('admin.groupCatalog.missingAccountRate') : '旧主站账号已删除，可以直接新建或绑定一个账号，旧记录不会被删除。' }}</span>
                   <Button
                     v-if="isMainAccountMissing(rate)"
                     variant="destructive"
@@ -2735,7 +2766,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               {{ isReconnectConnector ? `重新对接：${connectingRate.siteName} · ${connectingRate.groupName}` : t('admin.groupRates.connect.titleWithGroup', { site: connectingRate.siteName, group: connectingRate.groupName }) }}
             </h2>
             <p class="mt-2 text-sm text-muted-foreground">
-              {{ connectMode === 'bind' ? t('admin.groupRates.connect.bindDescription') : t('admin.groupRates.connect.realDescription') }}
+              {{ connectMode === 'bind' ? t('admin.groupRates.connect.bindDescription') : automaticConnectDescription }}
             </p>
           </div>
           <button class="shrink-0 rounded-lg p-2 text-muted-foreground transition-colors hover:bg-surface-line hover:text-foreground" :disabled="isActionLoading" @click="closeConnector">
@@ -2745,7 +2776,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
         </div>
 
         <form class="space-y-5 p-6" @submit.prevent="submitConnector">
-          <p v-if="isReconnectConnector" class="text-sm text-muted-foreground">本次会新建主站账号和上游 Key，或绑定已有资源（根据你选择的方式）。不会删除或恢复已删除的账号，也不会删除旧 Key。</p>
+          <p v-if="isReconnectConnector" class="text-sm text-muted-foreground">{{ connectCatalogBlocked ? t('admin.groupCatalog.reconnect') : '本次会新建主站账号和上游 Key，或绑定已有资源（根据你选择的方式）。不会删除或恢复已删除的账号，也不会删除旧 Key。' }}</p>
           <p v-if="reconnectPricingNotice" class="mb-3 rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm leading-6 text-warning">原调价映射仍保留。重新接入这个上游分组后，原映射可能恢复作为自动调价的来源；本次勾选“添加到调价映射”只决定新关联，不会取消原映射。不希望恢复时，请先到原调价配置调整。</p>
           <fieldset class="contents" :disabled="connectFormLocked">
           <div class="grid gap-3 sm:grid-cols-2">
@@ -2768,7 +2799,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                   {{ t('admin.groupRates.connect.modeReal') }}
                   <Check v-if="connectMode === 'real'" class="h-4 w-4 text-primary" />
                 </span>
-                <span class="mt-1 block text-xs leading-5 text-muted-foreground">{{ t('admin.groupRates.connect.realDescription') }}</span>
+                <span class="mt-1 block text-xs leading-5 text-muted-foreground">{{ automaticConnectDescription }}</span>
               </span>
             </button>
             <button
@@ -2814,16 +2845,22 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 {{ platformLabel(connectingRate?.platform ?? null) }}
               </span>
             </div>
+            <div v-if="isNewAPICatalogImport" class="space-y-1 text-sm text-muted-foreground" data-import-platforms>
+              <p>{{ t('admin.groupCatalog.savedClassification', { value: connectingRate.type?.trim() || t('admin.groupCatalog.unset') }) }}</p>
+              <p class="break-words">{{ t('admin.groupCatalog.detected', { value: groupCatalogCategorySummary(connectCatalog) }) }}</p>
+              <p v-if="!connectCatalogBlocked">{{ t('admin.groupRates.connect.accountPlatform', { platform: connectAccountPlatform ? importPlatformLabel(connectAccountPlatform) : t('admin.groupCatalog.selectPlatform') }) }}</p>
+              <p v-for="notice in groupCatalogNoticeKeys(connectCatalog, true)" :key="notice" class="text-xs leading-5">{{ t(notice) }}</p>
+            </div>
           </div>
 
-          <p v-if="adminPlatform === 'sub2api' && connectingRate?.platform === 'newapi'" class="text-xs leading-5 text-muted-foreground">
+          <p v-if="adminPlatform === 'sub2api' && connectingRate?.platform === 'newapi' && (connectMode === 'bind' || !connectCatalogBlocked)" class="text-xs leading-5 text-muted-foreground">
             {{ connectMode === 'real' ? '新建主站账号时会同时登记这个上游 Key 的分组（只在 Key 指定固定分组时），只供主站读取公开倍率和显示，不会修改成本倍率或调度。' : '已有账号的上游分组将在后续分组健康刷新或主站账号核对时确认补齐。' }}
           </p>
 
           <p v-if="!isAdminReady" class="text-sm text-warning" data-import-admin-unavailable>{{ t('admin.groupRates.connect.adminUnavailable') }}</p>
 
           <!-- Sub2API 自动创建使用显式账号平台，源分类只初始化默认。 -->
-          <div v-if="needsGroupTypeSelection" class="space-y-2">
+          <div v-if="needsGroupTypeSelection && !connectCatalogBlocked" class="space-y-2">
             <span class="text-sm font-medium text-foreground">{{ t(isC5Import ? 'admin.groupRates.connect.accountPlatformLabel' : 'admin.groupRates.connect.groupTypeLabel') }}</span>
             <div class="relative">
               <select
@@ -2848,12 +2885,14 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               </div>
             </div>
             <p v-if="isC5Import" class="text-xs leading-5 text-muted-foreground">账号名将带所选主站账号平台，例如 A-GPT-【站点】-0.15x；平台名称只表示账号平台，不保证实际支持的全部模型。不会改已有账号名称。</p>
-            <p v-if="isC5Import" class="text-xs leading-5 text-muted-foreground" data-import-platform-hint>{{ t('admin.groupRates.connect.accountPlatformHint') }}</p>
+            <p v-if="isC5Import" class="text-xs leading-5 text-muted-foreground" data-import-platform-hint>{{ t(isNewAPICatalogImport ? 'admin.groupCatalog.defaultHelp' : 'admin.groupRates.connect.accountPlatformHint') }}</p>
+            <p v-if="isNewAPICatalogImport && !defaultConnectPlatform" class="text-xs leading-5 text-muted-foreground">{{ t('admin.groupCatalog.selectManually') }}</p>
+            <p v-if="isNewAPICatalogImport && connectCatalogPlatformMismatch" class="text-xs leading-5 text-warning">{{ t('admin.groupCatalog.differentPlatform') }}</p>
             <p v-if="isC5Import && connectAccountPlatform === 'grok'" class="text-xs leading-5 text-muted-foreground">{{ t('admin.groupRates.connect.grokImportHint') }}</p>
           </div>
 
           <!-- new-api admin：渠道类型选择 -->
-          <div v-if="needsChannelTypeSelection" class="space-y-2">
+          <div v-if="needsChannelTypeSelection && !connectCatalogBlocked" class="space-y-2">
             <span class="text-sm font-medium text-foreground">{{ t('admin.groupRates.connect.channelTypeLabel') }}</span>
             <div class="relative">
               <select
@@ -2917,8 +2956,8 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </div>
           </div>
 
-          <section v-if="isC5Import" class="space-y-4" aria-labelledby="import-account-settings-title">
-            <div class="space-y-1 text-sm text-muted-foreground" data-import-platforms>
+          <section v-if="isC5Import && !connectCatalogBlocked" class="space-y-4" aria-labelledby="import-account-settings-title">
+            <div v-if="!isNewAPICatalogImport" class="space-y-1 text-sm text-muted-foreground" data-import-platforms>
               <p>{{ t('admin.groupRates.connect.upstreamGroupType', { platform: connectUpstreamPlatform ? importPlatformLabel(connectUpstreamPlatform) : t('admin.groupRates.connect.unclassified') }) }}</p>
               <p>{{ t('admin.groupRates.connect.accountPlatform', { platform: connectAccountPlatform ? importPlatformLabel(connectAccountPlatform) : t('admin.groupRates.connect.accountPlatformPending') }) }}</p>
             </div>
@@ -3021,7 +3060,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </div>
           </div>
 
-          <div v-if="connectMode === 'real'" class="space-y-2">
+          <div v-if="connectMode === 'real' && !connectCatalogBlocked" class="space-y-2">
             <span class="text-sm font-medium text-foreground">{{ t('admin.groupRates.connect.ownGroupLabel') }}</span>
             <p v-if="isC5Import" class="text-xs leading-5 text-muted-foreground">{{ t('admin.groupRates.connect.targetGroupsHint') }}</p>
             <p v-if="connectGroupSelectionNotice" class="text-xs text-warning">{{ connectGroupSelectionNotice }}</p>
@@ -3056,7 +3095,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </div>
           </div>
 
-          <label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border/60 bg-surface p-4 transition-colors hover:border-primary/40">
+          <label v-if="connectMode === 'bind' || !connectCatalogBlocked" class="flex cursor-pointer items-start gap-3 rounded-lg border border-border/60 bg-surface p-4 transition-colors hover:border-primary/40">
             <input
               v-model="addToPricingMapping"
               type="checkbox"

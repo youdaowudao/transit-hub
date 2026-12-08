@@ -214,10 +214,43 @@ func (r *Repository) InsertSnapshots(ctx context.Context, records []snapshotReco
 	return tx.Commit(ctx)
 }
 
+const pageModelCatalogSQL = `, page_sites AS MATERIALIZED (
+			SELECT requested.site_id, site.groups
+			FROM (SELECT DISTINCT site_id FROM page_rows WHERE platform = 'newapi') AS requested
+			JOIN LATERAL (
+				SELECT metrics->'groups' AS groups
+				FROM upstream_sites
+				WHERE id = requested.site_id AND user_id = $1 AND admin_account_id = $2 AND platform = 'newapi'
+				OFFSET 0
+			) AS site ON true
+		), catalog_rows AS (
+			SELECT page_rows.*, catalog.detected_platforms, catalog.model_availability
+			FROM page_rows
+			LEFT JOIN page_sites ON page_rows.platform = 'newapi' AND page_sites.site_id = page_rows.site_id
+			LEFT JOIN LATERAL (
+				SELECT jsonb_agg(entry->'detectedPlatforms')->0 AS detected_platforms,
+					jsonb_agg(entry->'modelAvailability')->0 AS model_availability
+				FROM jsonb_array_elements(
+					CASE WHEN jsonb_typeof(page_sites.groups) = 'array' THEN page_sites.groups ELSE '[]'::jsonb END
+				) AS groups(entry)
+				WHERE jsonb_typeof(entry) = 'object'
+					AND CASE WHEN page_rows.group_id <> ''
+						THEN jsonb_typeof(entry->'id') = 'string' AND entry->>'id' = page_rows.group_id
+						ELSE jsonb_typeof(entry->'name') = 'string' AND entry->>'name' = page_rows.group_name END
+				HAVING count(*) = 1
+			) AS catalog ON true
+		)`
+
 func (r *Repository) List(ctx context.Context, userID string, adminAccountID string, query ListQuery) (listRecords, error) {
 	query = normalizeListQuery(query)
 	var result listRecords
 	var raw []byte
+	catalogSQL, catalogFields, rowsSource := "", "", "page_rows"
+	if query.IncludeModelCatalog {
+		catalogSQL = pageModelCatalogSQL
+		catalogFields = `, 'DetectedPlatforms', detected_platforms, 'ModelAvailability', model_availability`
+		rowsSource = "catalog_rows"
+	}
 	err := r.db.QueryRow(ctx, `
 		WITH enriched AS (
 			SELECT
@@ -347,7 +380,7 @@ func (r *Repository) List(ctx context.Context, userID string, adminAccountID str
 		), page_rows AS (
 			SELECT ordered.* FROM ordered CROSS JOIN target
 			WHERE position > (target.page::bigint - 1) * $9 AND position <= target.page::bigint * $9
-		)
+		)`+catalogSQL+`
 		SELECT counted.total, facets.types, facets.platforms, counts.all_count, counts.mapped_count,
 			counts.unmapped_count, counts.deleted_count, target.page, target.focus_found,
 			COALESCE((SELECT jsonb_agg(jsonb_build_object(
@@ -355,7 +388,7 @@ func (r *Repository) List(ctx context.Context, userID string, adminAccountID str
 				'GroupName', group_name, 'Platform', platform, 'Type', type, 'Mapped', mapped,
 				'PricingMapped', pricing_mapped, 'Deleted', deleted, 'Multiplier', multiplier,
 				'RechargeRate', recharge_rate, 'CreatedAt', created_at, 'LastSeenAt', last_seen_at,
-				'PreviousMultiplier', previous_multiplier) ORDER BY position) FROM page_rows), '[]'::jsonb)
+				'PreviousMultiplier', previous_multiplier`+catalogFields+`) ORDER BY position) FROM `+rowsSource+`), '[]'::jsonb)
 		FROM counted CROSS JOIN facets CROSS JOIN counts CROSS JOIN target
 	`, userID, adminAccountID, strings.ToLower(query.Search), query.Type, query.Platform,
 		query.Status, query.Sort, query.SiteID, query.PageSize, query.Page, query.FocusGroupID, query.FocusGroup).Scan(

@@ -1,4 +1,4 @@
-import { costFailureText, upstreamRefreshRejectedKey, upstreamSiteAuthUnconfirmed } from '../utils/upstream'
+import { costFailureText, nextSingaporeMidnight, singaporeDay, upstreamRefreshRejectedKey, upstreamSiteAuthUnconfirmed } from '../utils/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useAdminAccounts } from './useAdminAccounts'
@@ -47,7 +47,7 @@ const safeUpstreamErrorKey = (error: unknown): string => {
 }
 
 const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | undefined): UpstreamMetrics => {
-  const singaporeDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+  const singaporeDate = singaporeDay(Date.now())
   const usable = metrics?.todayConsumeTimezone === 'Asia/Singapore' && metrics.todayConsumeDate === singaporeDate && metrics.todayConsume?.value != null && Number.isFinite(metrics.todayConsume.value) && metrics.todayConsume.value >= 0
   const legacy = metrics?.todayConsumeTimezone !== 'Asia/Singapore'
   return {
@@ -62,12 +62,41 @@ const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | unde
     todayConsumeFailedAt: metrics?.todayConsumeFailedAt,
     balance: metrics?.balance ?? emptyMetric(),
     todayConsume: usable ? metrics!.todayConsume : emptyMetric(),
+    todayNetConsume: metrics?.todayNetConsume,
     totalConsume: metrics?.totalConsume ?? emptyMetric(),
     historyRecharge: metrics?.historyRecharge ?? emptyMetric(),
     subscriptionExpireAt: metrics?.subscriptionExpireAt,
     group: metrics?.group ?? { id: '', name: '-', platform: null, multiplier: null, multiplierDisplay: '-' },
     groups: Array.isArray(metrics?.groups) ? metrics.groups : [],
   }
+}
+
+const siteForDate = (site: UpstreamSite, singaporeDate: string): UpstreamSite => {
+  const netCost = site.metrics.todayNetConsume
+  if (!netCost) return site
+  const value = netCost.date === singaporeDate ? netCost.value : null
+  const available = value != null && Number.isFinite(value) && value >= 0
+  return { ...site, metrics: {
+    ...site.metrics,
+    todayConsume: available ? { value, display: value.toFixed(2) } : emptyMetric(),
+    todayConsumeStatus: available ? 'ok' : 'unreadable',
+    todayConsumeErrorDetail: available ? undefined :
+      (netCost.date === singaporeDate && safeScopedErrorText(netCost.error)) ||
+      '尚未取得今日扣退款，请同步这个站点确认净成本。不会修改主站。',
+  } }
+}
+
+// Only a confirmed amount may supplement a site response for the same account.
+const withNewerNetCost = (site: UpstreamSite, source: UpstreamSite | UpstreamSiteResponse): UpstreamSite => {
+  if (site.id !== source.id || site.baseUrl !== source.baseUrl || site.platform !== source.platform || site.account !== source.account) {
+    return site
+  }
+  const netCost = source.metrics?.todayNetConsume
+  if (!netCost?.checkedAt || netCost.value == null || netCost.date !== singaporeDay(Date.now())) return site
+  const current = site.metrics.todayNetConsume
+  const currentTime = current?.checkedAt ?? 0
+  if (currentTime > netCost.checkedAt || (currentTime === netCost.checkedAt && current?.value != null)) return site
+  return { ...site, metrics: { ...site.metrics, todayNetConsume: netCost } }
 }
 
 const normalizeSite = (site: UpstreamSiteResponse, logoBg: string): UpstreamSite => ({
@@ -155,7 +184,7 @@ export const useUpstreamSites = () => {
     if (index < 0 || removedIds.has(remote.id)) return
     const current = sites.value[index]!
     // 同步不会改置顶；逐站结果保留本地置顶，避免较早的同步结果覆盖刚保存的置顶。
-    const next = normalizeSite({ ...remote, pinned: current.pinned }, current.logoBg)
+    const next = withNewerNetCost(normalizeSite({ ...remote, pinned: current.pinned }, current.logoBg), current)
     if (preserveWarning && remote.groupRatesWarning === undefined) next.groupRatesWarning = current.groupRatesWarning
     retryReadErrors.value.delete(remote.id)
     const syncState = siteSyncStates.value.get(remote.id)
@@ -164,6 +193,12 @@ export const useUpstreamSites = () => {
       siteSyncStates.value.delete(remote.id)
     }
     sites.value[index] = next
+  }
+
+  const applyNetCost = (remote: UpstreamSiteResponse) => {
+    const index = sites.value.findIndex(site => site.id === remote.id)
+    const current = sites.value[index]
+    if (current?.enabled && !removedIds.has(remote.id)) sites.value[index] = withNewerNetCost(current, remote)
   }
 
   const loadSites = async () => {
@@ -183,7 +218,8 @@ export const useUpstreamSites = () => {
           // A stream may start before the initial objects have loaded.
         }
         retryReadErrors.value.delete(remote.id)
-        return [normalizeSite(remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!)]
+        const next = normalizeSite(remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!)
+        return [current ? withNewerNetCost(next, current) : next]
       })
       const ids = new Set(result.map(site => site.id))
       for (const current of sites.value) if (!ids.has(current.id) && (versions.get(current.id) ?? 0) !== (siteOperationVersions.value.get(current.id) ?? 0)) result.push(current)
@@ -210,6 +246,19 @@ export const useUpstreamSites = () => {
 
   const visible = ref(typeof document !== 'undefined' && document.visibilityState !== 'hidden')
   const pageActive = ref(true)
+  const siteDisplayDate = ref(singaporeDay(Date.now()))
+  const hasNetCosts = computed(() => sites.value.some(site => site.metrics.todayNetConsume != null))
+  const displayedSites = computed(() => sites.value.map(site => siteForDate(site, siteDisplayDate.value)))
+  let netCostMidnight: ReturnType<typeof setTimeout> | undefined
+  const updateNetCostClock = () => {
+    clearTimeout(netCostMidnight)
+    const now = Date.now()
+    siteDisplayDate.value = singaporeDay(now)
+    if (visible.value && pageActive.value && hasNetCosts.value) {
+      netCostMidnight = setTimeout(updateNetCostClock, Math.max(1, nextSingaporeMidnight(now) - now))
+    }
+  }
+  watch(hasNetCosts, updateNetCostClock)
   const retrySiteIds = computed(() => {
     if (!visible.value || !pageActive.value) return []
     return sites.value.filter(site => site.enabled && !retryReadErrors.value.get(site.id)?.stopped &&
@@ -262,11 +311,12 @@ export const useUpstreamSites = () => {
   watch(retrySiteIds, updateRetryPolling, { flush: 'sync' })
   const updateVisibility = () => {
     visible.value = document.visibilityState !== 'hidden'
+    updateNetCostClock()
     if (visible.value) for (const id of retrySiteIds.value) void readRetryProgress(id)
   }
   onMounted(() => document.addEventListener('visibilitychange', updateVisibility))
-  onActivated(() => { pageActive.value = true })
-  onDeactivated(() => { pageActive.value = false })
+  onActivated(() => { pageActive.value = true; updateNetCostClock() })
+  onDeactivated(() => { pageActive.value = false; updateNetCostClock() })
 
   const addSite = async (form: UpstreamSiteForm, pinned = false, options?: CreateUpstreamSiteOptions): Promise<boolean> => {
     if (isAdding.value) return false
@@ -335,6 +385,7 @@ export const useUpstreamSites = () => {
     try {
       const nextSite = await syncUpstreamSite(id)
       if (isCurrent(token)) applySite(nextSite)
+      else if (sameWorkspace(token)) applyNetCost(nextSite)
     } finally {
       finishOperation(token)
     }
@@ -349,6 +400,7 @@ export const useUpstreamSites = () => {
     try {
       const nextSite = await syncUpstreamSite(id)
       if (isCurrent(token)) applySite(nextSite)
+      else if (sameWorkspace(token)) applyNetCost(nextSite)
     } catch (error) {
       if (isCurrent(token)) {
         const errorKey = safeUpstreamErrorKey(error)
@@ -400,8 +452,9 @@ export const useUpstreamSites = () => {
         if ((token && isCurrent(token)) || (!token && !siteOperationVersions.value.has(remote.id))) {
           invalidateRead(remote.id)
           retryReadErrors.value.delete(remote.id)
-          result.push(normalizeSite(current ? { ...remote, pinned: current.pinned } : remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!))
-        } else if (current) result.push(current)
+          const next = normalizeSite(current ? { ...remote, pinned: current.pinned } : remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!)
+          result.push(current ? withNewerNetCost(next, current) : next)
+        } else if (current) result.push(current.enabled ? withNewerNetCost(current, remote) : current)
       }
       const ids = new Set(result.map(site => site.id))
       for (const current of sites.value) {
@@ -443,7 +496,10 @@ export const useUpstreamSites = () => {
         // reads, and an obsolete result still has to release its own pending work.
         const canApply = token && isCurrent(token) && !removedIds.has(id) && sites.value.find(site => site.id === id)?.enabled !== false
         try {
-          if (!canApply) return
+          if (!canApply) {
+            if ((event.event === 'done' || event.event === 'error') && event.site?.id === id) applyNetCost(event.site)
+            return
+          }
           if (event.event === 'syncing') siteSyncStates.value.set(id, { phase: 'syncing' })
           if (event.event === 'done' || event.event === 'error') {
             invalidateRead(id)
@@ -565,6 +621,7 @@ export const useUpstreamSites = () => {
   void loadSites()
   onBeforeUnmount(() => {
     disposed = true; epoch++
+    clearTimeout(netCostMidnight)
     pageActive.value = false
     document.removeEventListener('visibilitychange', updateVisibility)
     streamController?.abort()
@@ -572,7 +629,7 @@ export const useUpstreamSites = () => {
     doneTimers.clear()
   })
   return {
-    sites, workspaceId, isAdding, isForceSaving, isRefreshing, addErrorKey, addFailure, clearAddFailure,
+    sites: displayedSites, workspaceId, isAdding, isForceSaving, isRefreshing, addErrorKey, addFailure, clearAddFailure,
     connectedCount, enabledSiteCount, enabledUpdatingIds, enabledErrorKeys, pinnedUpdatingIds, pinnedErrorKeys, siteSyncStates, retryReadErrors,
     syncingSiteIds, siteOperationVersions, pendingSiteOperations, readSiteSnapshot,
     addSite, updateSite, saveSiteSettings, syncSite, refreshSingleSite, refreshSites,

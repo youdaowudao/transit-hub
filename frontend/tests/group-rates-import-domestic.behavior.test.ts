@@ -5,6 +5,7 @@ import { reactive } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import GroupRatesView from '@/modules/admin/views/GroupRatesView.vue'
 import { realConnect } from '@/modules/admin/api/mySites'
+import type { GroupRate } from '@/modules/admin/types/groupRates'
 import type { RealConnectRequest } from '@/modules/admin/types/mySites'
 
 const harness = vi.hoisted(() => ({
@@ -66,8 +67,8 @@ const success = (req: RealConnectRequest) => ({
   },
 })
 const wrappers: VueWrapper[] = []
-const openView = async (type = 'openai') => {
-  harness.rate = reactive({ ...rate, type })
+const openView = async (type = 'openai', changes: Partial<GroupRate> = {}) => {
+  harness.rate = reactive({ ...rate, type, ...changes })
   harness.listGroupRates.mockResolvedValue(rows(type))
   const wrapper = mount(GroupRatesView, { attachTo: document.body })
   wrappers.push(wrapper)
@@ -202,6 +203,68 @@ describe('explicit platform selection through the import API contract', () => {
     await chooseGroup(wrapper,names.kimi)
     await dialog(wrapper).findAll('select').find(s=>s.text().includes('请选择渠道类型'))!.setValue('1'); await submit(wrapper)
     expect(harness.requests[0]).not.toHaveProperty('accountSettings'); expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+})
+
+describe('NewAPI model catalog in the automatic import dialog', () => {
+  it.each([
+    { saved: 'antigravity', detected: ['anthropic'], expected: 'antigravity' },
+    { saved: '', detected: ['anthropic'], expected: 'anthropic' },
+    { saved: 'opencode-go', detected: ['anthropic'], expected: 'anthropic' },
+    { saved: '', detected: ['anthropic', 'openai'], expected: '' },
+    { saved: '', detected: ['anthropic', 'unknown'], expected: '' },
+    { saved: '', detected: ['antigravity'], expected: '' },
+    { saved: '', detected: ['qwen'], expected: '' },
+  ])('prefills only the saved or supported detected platform: $saved/$detected', async ({ saved, detected, expected }) => {
+    const wrapper = await openView(saved, { platform: 'newapi', detectedPlatforms: detected, modelAvailability: 'available' })
+    expect(harness.listGroupRates.mock.calls[0][0]).toMatchObject({ includeModelCatalog: true })
+    expect(typeSelect(wrapper).element).toHaveProperty('value', expected)
+    expect(dialog(wrapper).text()).toContain('保存分类')
+    expect(dialog(wrapper).text()).toContain('上游识别')
+    expect(dialog(wrapper).text()).not.toContain('上游标注')
+    expect(dialog(wrapper).text()).not.toContain('最近一次同步没有完整确认该分组的模型目录')
+    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click')
+    await flushPromises()
+    await dialog(wrapper).findAll('button').find(button => button.text().includes('自动创建资源'))!.trigger('click')
+    await flushPromises()
+    expect(typeSelect(wrapper).element).toHaveProperty('value', expected)
+    expect(harness.requests).toHaveLength(0)
+  })
+
+  it('blocks confirmed empty automatic imports while an existing resource can still be bound', async () => {
+    const wrapper = await openView('openai', { platform: 'newapi', modelAvailability: 'unavailable' })
+    expect(dialog(wrapper).text()).toContain('暂不能自动创建账号或 Key')
+    expect(dialog(wrapper).find('[data-import-platform-select]').exists()).toBe(false)
+    expect(dialog(wrapper).text()).not.toContain('将创建的主站账号平台')
+    expect(submitButton(wrapper).element).toHaveProperty('disabled', true)
+    await submit(wrapper)
+    expect(harness.requests).toHaveLength(0)
+    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click')
+    await flushPromises()
+    expect(dialog(wrapper).text()).toContain('暂不能自动创建账号或 Key')
+    await dialog(wrapper).get('input[type="radio"][value="207"]').setValue(true)
+    await dialog(wrapper).get('#existing-admin-group').setValue('10')
+    await flushPromises()
+    await dialog(wrapper).get('input[type="radio"][value="101"]').setValue(true)
+    expect(submitButton(wrapper).element).toHaveProperty('disabled', false)
+    await submit(wrapper)
+    expect(harness.requests).toHaveLength(0)
+    expect(harness.bindings).toEqual([expect.objectContaining({ upstreamKeyId: '207', adminResourceId: '101' })])
+  })
+
+  it('keeps the legacy NewAPI main creation path for a row with no listed models', async () => {
+    harness.platform = 'newapi'
+    harness.currentAccount.value = { id: 'workspace-c5', platform: 'newapi' }
+    harness.importResponse = async () => json({ connection: {} })
+    const wrapper = await openView('kimi', { platform: 'newapi', modelAvailability: 'unavailable' })
+    expect(wrapper.text()).toContain('上次完整目录没有列出这个分组的模型')
+    expect(wrapper.text()).not.toContain('暂不能自动导入')
+    expect(dialog(wrapper).text()).not.toContain('暂不能自动创建')
+    await chooseGroup(wrapper, names.kimi)
+    await dialog(wrapper).findAll('select').find(select => select.text().includes('请选择渠道类型'))!.setValue('1')
+    await submit(wrapper)
+    expect(harness.requests).toHaveLength(1)
+    expect(harness.requests[0]).not.toHaveProperty('accountSettings')
   })
 })
 

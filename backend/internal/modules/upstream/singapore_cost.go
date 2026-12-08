@@ -71,6 +71,10 @@ func formatCostFailure(step string, err error) string {
 	return step + "失败：" + costFailureCause(err) + "；本轮没有更新费用，请在上游核查当天消费记录后同步这个站点重试；不会修改主站。"
 }
 func (s *PlatformService) fetchAccountCostForDateContext(ctx context.Context, session Session, date string) (float64, time.Time, error) {
+	return s.fetchAccountCostWithOrigin(ctx, session, date, nil)
+}
+
+func (s *PlatformService) fetchAccountCostWithOrigin(ctx context.Context, session Session, date string, direct *bool) (float64, time.Time, error) {
 	if _, _, err := businessDayUnixBounds(date); err != nil {
 		return 0, time.Time{}, datedCostError(session.Platform, "metrics", "指定的新加坡日期格式不正确")
 	}
@@ -98,6 +102,9 @@ func (s *PlatformService) fetchAccountCostForDateContext(ctx context.Context, se
 	response, err := s.httpClient.requestJSONWithContext(reqCtx, endpoint, options)
 	if err != nil {
 		return 0, time.Time{}, withFailureStage(err, "metrics", session.Platform)
+	}
+	if direct != nil {
+		*direct = response.Direct
 	}
 	var amount *float64
 	if session.Platform == PlatformSub2API {

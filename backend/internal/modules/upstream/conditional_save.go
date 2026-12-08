@@ -173,6 +173,9 @@ func cloneSite(site *Site) Site {
 		copy.Session = &session
 	}
 	copy.Metrics.Groups = append([]GroupInfo(nil), site.Metrics.Groups...)
+	for i := range copy.Metrics.Groups {
+		copy.Metrics.Groups[i].DetectedPlatforms = append([]string(nil), site.Metrics.Groups[i].DetectedPlatforms...)
+	}
 	return copy
 }
 func saveFailureError(reason string, cause error, status int) *RequestError {
@@ -201,6 +204,11 @@ func safePersistenceCause(cause error) string {
 func (s *Service) publishExistingSiteLocked(expected, candidate Site, preserveRotatedSession bool, syncStatusBefore *Status, rateInput *RateNoticeInput, publications ...*groupPublication) error {
 	ctx, cancel := context.WithTimeout(context.Background(), persistenceTimeout)
 	defer cancel()
+	// The optional page amount belongs to Redis. Exclude it when comparing
+	// durable metrics, then carry it forward for the same verified account.
+	netCost := expected.Metrics.TodayNetConsume
+	expected.Metrics.TodayNetConsume = nil
+	candidate.Metrics.TodayNetConsume = nil
 	saved := true
 	var durableErr error
 	var publication *groupPublication
@@ -241,6 +249,7 @@ func (s *Service) publishExistingSiteLocked(expected, candidate Site, preserveRo
 				tokenOnly.Status = *syncStatusBefore
 			}
 			tokenOnly.Session = candidate.Session
+			tokenOnly.Metrics.TodayNetConsume = s.retainNetCostAfterSiteSave(netCost, &expected, &tokenOnly)
 			cacheCtx, cacheCancel := context.WithTimeout(context.Background(), persistenceTimeout)
 			defer cacheCancel()
 			if cacheErr := s.cache.Set(cacheCtx, &tokenOnly); cacheErr != nil {
@@ -253,6 +262,10 @@ func (s *Service) publishExistingSiteLocked(expected, candidate Site, preserveRo
 	}
 	if !saved {
 		return saveFailureError("已保存的站点资料与本次请求不同，本次没有覆盖资料或更新费用；请联系维护人员核对已保存资料，或新增站点，不会修改主站。", nil, 409)
+	}
+	candidate.Metrics.TodayNetConsume = s.retainNetCostAfterSiteSave(netCost, &expected, &candidate)
+	if publication != nil {
+		publication.Actual = candidate
 	}
 	cacheCtx, cacheCancel := context.WithTimeout(context.Background(), persistenceTimeout)
 	defer cacheCancel()

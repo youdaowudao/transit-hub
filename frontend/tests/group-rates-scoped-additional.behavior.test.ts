@@ -148,12 +148,13 @@ describe('scoped group rates additional interaction evidence', () => {
   it('classification editing stays available during checking and only saves local data', async () => {
     const pending = deferred<Response>(); h.check = () => pending.promise
     const w = await open()
-    await row(w).get('button[aria-label*="修改分组甲的分类"]').trigger('click'); await flushPromises()
+    await row(w).get('button[aria-label*="修改分组甲的保存分类"]').trigger('click'); await flushPromises()
     const edit = w.get('[role="dialog"]')
-    expect(edit.text()).toContain('修改分组类型')
+    expect(edit.get('#group-rate-edit-title').text()).toBe('修改 范围甲 · 分组甲 的保存分类')
     expect(button(w, '刷新数据').element).toHaveProperty('disabled', true)
     await edit.get('select').setValue('openai')
-    const save = edit.findAll('button').find(b => b.text().trim() === '保存类型')!
+    const save = edit.get('button[type="submit"]')
+    expect(save.text()).toBe('保存分类')
     await save.trigger('click'); await flushPromises()
     expect(h.calls.filter(c => c.path.includes('/group-rates/type'))).toHaveLength(1)
     expect(checks()).toHaveLength(1)

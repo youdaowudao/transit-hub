@@ -1097,7 +1097,7 @@ func (s *Service) Sync(ctx context.Context, userID string, id string) (Response,
 	if !site.IsEnabled() {
 		return Response{}, newRequestError(ErrorDisabled, "")
 	}
-	return s.syncForRefresh(ctx, id, refreshWorkspaceKey{userID: userID, adminAccountID: aid})
+	return s.syncForSitePage(ctx, id, refreshWorkspaceKey{userID: userID, adminAccountID: aid})
 }
 
 const relevantSiteSyncConcurrency = 5
@@ -1264,7 +1264,7 @@ func (s *Service) SyncAll(ctx context.Context, userID string) ([]Response, error
 		wg.Add(1)
 		go func(index int, id string) {
 			defer wg.Done()
-			response, err := s.syncForRefresh(ctx, id, refreshWorkspaceKey{userID: userID, adminAccountID: adminAccountID})
+			response, err := s.syncForSitePage(ctx, id, refreshWorkspaceKey{userID: userID, adminAccountID: adminAccountID})
 			if err != nil && response.SyncRetry == nil {
 				// 同步失败时返回缓存中的当前状态。
 				if cached, cacheErr := s.cache.Get(ctx, id); cacheErr == nil && cached != nil && cached.UserID == userID && cached.AdminAccountID == adminAccountID {
@@ -1344,7 +1344,7 @@ func (s *Service) SyncAllStream(ctx context.Context, userID string, emit SyncEve
 
 			safeEmit(SyncEvent{Event: SyncEventSyncing, SiteID: id})
 
-			response, syncErr := s.syncForRefresh(ctx, id, refreshWorkspaceKey{userID: userID, adminAccountID: adminAccountID})
+			response, syncErr := s.syncForSitePage(ctx, id, refreshWorkspaceKey{userID: userID, adminAccountID: adminAccountID})
 			if syncErr != nil || response.Status != StatusConnected {
 				failed.Add(1)
 				logKey := siteErrorKey(syncErr)
@@ -1460,7 +1460,8 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 		return Response{}, saveFailureError("标记本站同步状态失败："+safePersistenceCause(err)+"；未开始读取或更新费用，请维护人员检查存储连接后重试；不会修改主站。", err, 503)
 	}
 	s.mu.Unlock()
-	syncDate := businesstime.DateAt(s.keyUsageNow())
+	syncStartedAt := s.keyUsageNow()
+	syncDate := businesstime.DateAt(syncStartedAt)
 	prepared, fetchErr := s.refreshSessionForSync(ctx, &original)
 	refreshed := prepared.Session
 	refreshedOK := fetchErr == nil
@@ -1573,6 +1574,11 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 		}
 	}
 	response := s.toResponse(ctx, &candidate)
+	if fetchErr == nil && candidate.Session != nil && isSuanliaiCostSite(candidate.Platform, candidate.BaseURL) {
+		response.netCostSyncStartedAt = syncStartedAt
+		response.netCostSummaryDirect = metrics.todayConsumeDirect
+		response.netCostSession = candidate.Session
+	}
 	response.syncTimedOut = requestTimedOut(fetchErr)
 	if !publication.GroupsAccepted {
 		response.GroupRatesWarning = staleGroupsWarning()
@@ -2028,6 +2034,12 @@ func (s *Service) toResponse(ctx context.Context, site *Site) Response {
 
 func toResponse(site *Site) Response { return toResponseForDate(site, businesstime.Today()) }
 func toResponseForDate(site *Site, date string) Response {
+	metrics := maskUnverifiedTodayCost(site.Metrics, date)
+	if !isSuanliaiCostSite(site.Platform, site.BaseURL) {
+		metrics.TodayNetConsume = nil
+	} else if metrics.TodayNetConsume == nil || metrics.TodayNetConsume.Date != date {
+		metrics.TodayNetConsume = &TodayNetConsume{Date: date, Error: "尚未取得今日扣退款，请同步这个站点确认净成本。不会修改主站。"}
+	}
 	return Response{
 		ID:                site.ID,
 		UserID:            site.UserID,
@@ -2046,7 +2058,7 @@ func toResponseForDate(site *Site, date string) Response {
 		Pinned:            site.Pinned,
 		Status:            site.Status,
 		ErrorKey:          site.ErrorKey,
-		Metrics:           maskUnverifiedTodayCost(site.Metrics, date),
+		Metrics:           metrics,
 		Settings:          site.Settings,
 		LastSyncedAt:      site.LastSyncedAt,
 	}

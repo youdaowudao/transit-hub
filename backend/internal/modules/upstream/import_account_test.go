@@ -2,10 +2,12 @@ package upstream
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"reflect"
@@ -349,6 +351,99 @@ func TestC5ImportConfigurationIsSafeAndStrict(t *testing.T) {
 			}
 			if mode == "unreadable-name" && result.Groups[0].Name != "名称不可读" {
 				t.Fatal("unreadable group name replaced by form values")
+			}
+		})
+	}
+}
+
+func TestExplicitNewAPIKeyUnconfirmedRedirectDiagnostics(t *testing.T) {
+	for _, fixture := range []struct {
+		name, location, otherLocation string
+		status                        int
+		keepMessage, confirmed        bool
+	}{
+		{"multiple choices", "/fixture-management", "/fixture-other", 300, true, false},
+		{"not modified", "/fixture-management", "", 304, true, false},
+		{"no location", "", "", 307, true, false},
+		{"invalid location", "https://hop.invalid/%Q0/tls:fixture", "", 307, false, false},
+		{"multiple locations", "/fixture-management", "/fixture-other", 307, true, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			calls := 0
+			platform := NewPlatformService(NewHTTPClient(&http.Client{Transport: c5ImportTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				response, err := c5ImportResponse(r, fixture.status, map[string]any{"message": "管理服务暂不可用 " + fixture.location + " " + fixture.otherLocation})
+				if fixture.location != "" {
+					response.Header.Set("Location", fixture.location)
+				}
+				if fixture.otherLocation != "" {
+					response.Header.Add("Location", fixture.otherLocation)
+				}
+				return response, err
+			})}))
+			credential, err := platform.CreateImportUpstreamCredentialContext(t.Context(), c5ImportSession(PlatformNewAPI), "fixture-name", "fixture-group", ImportCredentialOptions{DisableRedirects: true})
+			failure, ok := err.(*RequestError)
+			if !ok || calls != 1 || credential.Outcome != ImportCredentialUncertain {
+				t.Fatalf("unexpected request or resource outcome: calls=%d, credential=%+v, err=%v", calls, credential, err)
+			}
+			detail := failure.UpstreamMessage
+			if failure.Reason == ErrorTLSFailed || !strings.Contains(detail, "创建上游 Key 时失败") || strings.Contains(detail, "上游要求跳转") != fixture.confirmed ||
+				fixture.location != "" && strings.Contains(detail, fixture.location) ||
+				fixture.otherLocation != "" && strings.Contains(detail, fixture.otherLocation) ||
+				strings.Contains(detail, "管理服务暂不可用") != fixture.keepMessage {
+				t.Errorf("unexpected safe diagnostic: %q, reason %q", detail, failure.Reason)
+			}
+		})
+	}
+}
+
+func TestExplicitNewAPIKeyLimitsRedirectDiagnosticText(t *testing.T) {
+	for name, locations := range map[string][]string{
+		"repeated values": {"/fixture", "/fixture", "/fixture", "/fixture", "/fixture", "/fixture", "/fixture", "/fixture", "/fixture"},
+		"large value":     {"/fixture", "/" + strings.Repeat("x", 4096)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			platform := c5ImportService(func(r *http.Request) (*http.Response, error) {
+				calls++
+				response, err := c5ImportResponse(r, 307, map[string]any{"message": "不应显示的响应正文 /fixture"})
+				for _, location := range locations {
+					response.Header.Add("Location", location)
+				}
+				return response, err
+			})
+			credential, err := platform.CreateImportUpstreamCredentialContext(t.Context(), c5ImportSession(PlatformNewAPI), "fixture", "fixture", ImportCredentialOptions{DisableRedirects: true})
+			failure, ok := err.(*RequestError)
+			if !ok || calls != 1 || credential.Outcome != ImportCredentialUncertain || failure.StatusCode != 307 ||
+				!strings.Contains(failure.UpstreamMessage, "上游要求跳转") || !strings.Contains(failure.UpstreamMessage, importDiagnosticOverBudget) ||
+				strings.Contains(failure.UpstreamMessage, "不应显示的响应正文") {
+				t.Fatal("oversized Location metadata must suppress response text while preserving the redirect and resource result")
+			}
+		})
+	}
+}
+
+func TestExplicitNewAPIKeyUsesTLSHandshakeEvidence(t *testing.T) {
+	for _, mode := range []string{"used handshake failed", "unused handshake failed", "proxy status without handshake"} {
+		t.Run(mode, func(t *testing.T) {
+			handshakeError := errors.New("tls: fixture alert")
+			var cause error = errors.New("tls: fixture status text")
+			want := ErrorNetworkUnreachable
+			if mode == "used handshake failed" {
+				cause = &net.OpError{Op: "local error", Err: handshakeError}
+				want = ErrorTLSFailed
+			}
+			transportError := &net.OpError{Op: "proxyconnect", Err: cause}
+			platform := c5ImportService(func(r *http.Request) (*http.Response, error) {
+				if done := httptrace.ContextClientTrace(r.Context()).TLSHandshakeDone; mode != "proxy status without handshake" && done != nil {
+					done(tls.ConnectionState{}, handshakeError)
+				}
+				return nil, transportError
+			})
+			_, err := platform.CreateImportUpstreamCredentialContext(t.Context(), c5ImportSession(PlatformNewAPI), "fixture", "fixture", ImportCredentialOptions{DisableRedirects: true})
+			failure, ok := err.(*RequestError)
+			if !ok || failure.Reason != want || failure.MutationOutcome != MutationUncertain || strings.Contains(failure.UpstreamMessage, "fixture status text") {
+				t.Fatalf("expected safe reason %s, got %v", want, err)
 			}
 		})
 	}

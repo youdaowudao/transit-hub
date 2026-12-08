@@ -70,6 +70,7 @@ export const listGroupRates = async (query: GroupRatesQuery, signal?: AbortSigna
   })
 
   for (const key of ['workspaceAdminAccountId', 'siteId', 'focusGroupId', 'focusGroup'] as const) { if (query[key]) params.set(key, query[key]) }
+  if (query.includeModelCatalog === true) params.set('includeModelCatalog', 'true')
   return requestJson<PaginatedGroupRatesResponse>(`/group-rates?${params.toString()}`, { signal })
 }
 

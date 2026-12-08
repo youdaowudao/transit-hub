@@ -108,7 +108,7 @@ describe('sales columns confirmed contract', () => {
     else if (mode !== 'unknown')
         expect(cells(w).map(c => c.text())).toEqual(['', '']); });
     it('V18 exact help text and no developer words', async () => { const w = await open(); expect(w.text()).toContain('“对接的主站分组”按 Hub 保存的对接记录，显示这个上游分组导入或关联的主站账号所在的分组；在主站后台直接改了账号分组，这里不会跟着变。没有对接的分组这三列留空，只标“已用于调价”的也留空。'); expect(w.text()).toContain('“销售倍率”是这些分组在主站上的默认倍率，可与左边的换算后成本倍率对比；不含单独给用户设置的专属倍率，上游和主站的模型标准价不同时只能粗略对比。进入本页或点“刷新数据”时从主站读取，翻页和筛选不重新读取；自动调价或调价活动改价后，请点“刷新数据”查看。读取只查看，不会修改主站。'); expect(w.text()).not.toMatch(/租约|回执|收口|对账|权威|矩阵|source=|schedulable=/); });
-    it('V19 retains original columns and inserts two after cost', async () => { const w = await open(); expect(w.findAll('thead th').map(c => c.text())).toEqual(['站点名称', '分组名称', '分组类型', '站点平台', '换算后成本倍率', '对接的主站分组', '销售倍率', '利润率', '涨跌幅', '更新时间', '操作']); });
+    it('V19 retains original columns and inserts two after cost', async () => { const w = await open(); expect(w.findAll('thead th').map(c => c.text())).toEqual(['站点名称', '分组名称', '保存分类', '站点平台', '换算后成本倍率', '对接的主站分组', '销售倍率', '利润率', '涨跌幅', '更新时间', '操作']); });
     it.each(['missing-workspace', 'null-workspace', 'number-workspace', 'groups', 'duplicate', 'empty-id', 'long-id', 'control-id', 'name', 'status', 'missing-multiplier', 'infinite'])('V20 malformed payload %s', async (mode) => { const p: any = { workspaceAdminAccountId: 'ws-scoped', groups: [{ id: '10', name: '组', multiplier: 1.2, status: '' }] }; const g = p.groups[0]; switch (mode) {
         case 'missing-workspace':
             delete p.workspaceAdminAccountId;
@@ -347,7 +347,7 @@ describe('group rates profit margin uses pricing mapping convention', () => {
 
     it('T9 renders exactly one new column and the agreed help', async () => {
         const w = await open();
-        expect(w.findAll('thead th').map(th => th.text())).toEqual(['站点名称', '分组名称', '分组类型', '站点平台', '换算后成本倍率', '对接的主站分组', '销售倍率', '利润率', '涨跌幅', '更新时间', '操作']);
+        expect(w.findAll('thead th').map(th => th.text())).toEqual(['站点名称', '分组名称', '保存分类', '站点平台', '换算后成本倍率', '对接的主站分组', '销售倍率', '利润率', '涨跌幅', '更新时间', '操作']);
         expect(w.findAll('thead th')[7]!.find('button').exists()).toBe(false);
         expect(w.text()).toContain('利润率按（销售倍率－换算后成本倍率）÷销售倍率估算，与调价映射的口径相同。销售倍率为0、为负数或资料不全时显示“—”，可结合旁边的销售倍率和页面提示查看原因。只查看不会修改主站；上游改价后请先同步对应网站，主站改价后请点“刷新数据”。');
         expect(w.text()).toContain('没有对接的分组这三列留空，只标“已用于调价”的也留空。');

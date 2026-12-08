@@ -49,7 +49,7 @@ export const useGroupRates = () => {
     errorKey.value = null
     try {
       const response = await listGroupRates({ page: page.value, search: search.value, type: typeFilter.value, platform: platformFilter.value,
-        status: statusFilter.value, sort: sortMode.value, siteId: siteFilter.value, ...options }, options.signal)
+        status: statusFilter.value, sort: sortMode.value, siteId: siteFilter.value, ...options, includeModelCatalog: true }, options.signal)
       if (requestId !== ratesRequestId || !isCurrent()) return null
       if (commit) applyRates(response)
       return response

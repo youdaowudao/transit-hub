@@ -2,8 +2,11 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
+
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 type Platform string
@@ -125,6 +128,27 @@ type GroupInfo struct {
 	DedicatedMultiplier        *float64 `json:"dedicatedMultiplier,omitempty"`
 	DedicatedMultiplierDisplay string   `json:"dedicatedMultiplierDisplay,omitempty"`
 	HasDedicatedMultiplier     bool     `json:"hasDedicatedMultiplier"`
+	DetectedPlatforms          []string `json:"detectedPlatforms,omitempty"`
+	ModelAvailability          string   `json:"modelAvailability,omitempty"`
+}
+
+func (g *GroupInfo) UnmarshalJSON(data []byte) error {
+	type groupInfo GroupInfo
+	raw := struct {
+		*groupInfo
+		DetectedPlatforms json.RawMessage `json:"detectedPlatforms"`
+		ModelAvailability json.RawMessage `json:"modelAvailability"`
+	}{groupInfo: (*groupInfo)(g)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.DetectedPlatforms != nil {
+		g.DetectedPlatforms = modelcatalog.DecodeCategories(raw.DetectedPlatforms)
+	}
+	if raw.ModelAvailability != nil {
+		g.ModelAvailability = modelcatalog.DecodeAvailability(raw.ModelAvailability)
+	}
+	return nil
 }
 
 // SnapshotGroup and SnapshotWriter keep upstream decoupled from the group_rates
@@ -147,8 +171,10 @@ type Metrics struct {
 	RateNoticeObservation *RateNoticeObservation `json:"rateNoticeObservation,omitempty"`
 	Balance               MetricValue            `json:"balance"`
 	TodayConsume          MetricValue            `json:"todayConsume"`
-	TotalConsume          MetricValue            `json:"totalConsume"`
-	HistoryRecharge       MetricValue            `json:"historyRecharge"`
+	TodayNetConsume       *TodayNetConsume       `json:"todayNetConsume,omitempty"`
+	todayConsumeDirect    bool
+	TotalConsume          MetricValue `json:"totalConsume"`
+	HistoryRecharge       MetricValue `json:"historyRecharge"`
 	// SubscriptionExpireAt 是 New API 有效订阅中最近的到期时间；没有订阅时为空。
 	SubscriptionExpireAt *time.Time  `json:"subscriptionExpireAt,omitempty"`
 	Group                GroupInfo   `json:"group"`
@@ -282,7 +308,10 @@ type Response struct {
 	Settings          SiteSettings       `json:"settings"`
 	LastSyncedAt      *int64             `json:"lastSyncedAt"`
 
-	syncTimedOut bool
+	syncTimedOut         bool
+	netCostSyncStartedAt time.Time
+	netCostSummaryDirect bool
+	netCostSession       *Session
 }
 
 func enabledOrDefault(enabled *bool) bool {

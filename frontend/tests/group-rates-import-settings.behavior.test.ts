@@ -336,6 +336,22 @@ describe('C5 actual API to group-rates import component', () => {
     expect(submitButton(wrapper).element).toHaveProperty('disabled', true)
   })
 
+  it('names the upstream Key step without implying that lookup failed during creation', async () => {
+    const message = 'admin.mySites.errors.importUpstreamKeyFailed'
+    harness.importResponse = async () => json(failure({
+      message, stage: 'upstream_key', cleanup: 'retained', retryAllowed: false, upstreamKeyId: '',
+      diagnostics: [{ stage: 'upstream_key', target: 'upstream', message, detail: '查找新建 Key 编号时失败。上游要求跳转，本次没有跟随。', httpStatus: 307 }],
+    }), 409)
+    const wrapper = await openView('openai', 'newapi')
+    await chooseGroup(wrapper)
+    await submit(wrapper)
+    const text = dialog(wrapper).text()
+    expect(text).toContain('失败步骤：获取上游 Key')
+    expect(text).toContain('查找新建 Key 编号时失败。')
+    expect(text).not.toContain('失败步骤：创建上游 Key')
+    expect(submitButton(wrapper).element).toHaveProperty('disabled', true)
+  })
+
   it.each(['network', 'read', 'malformed', 'missing-contract', 'conflicting-retry', 'bad-id', 'wrong-workspace', 'wrong-platform', 'missing-connection', 'invalid-status', 'old-backend'])('keeps %s without a trustworthy completion or retry contract pending', async variant => {
     harness.importResponse = async (req: RealConnectRequest) => {
       if (variant === 'network') throw new TypeError('network disconnected')

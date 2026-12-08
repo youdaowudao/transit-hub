@@ -23,7 +23,7 @@ const row = (w: VueWrapper, text: string) => {
   return found!
 }
 const typeButton = (w: VueWrapper, text: string) => {
-  const found = row(w, text).findAll('button').find(b => b.attributes('aria-label') === P11 || (b.attributes('aria-label') ?? '').includes('的分类'))
+  const found = row(w, text).findAll('button').find(b => b.attributes('aria-label') === P11 || (b.attributes('aria-label') ?? '').includes('的保存分类'))
   expect(found, `type button ${text}`).toBeDefined()
   return found!
 }

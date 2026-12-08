@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"strings"
+
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 type Service struct {
@@ -40,7 +42,7 @@ func (s *Service) List(ctx context.Context, userID string, adminAccountID string
 	rows := make([]RateRow, 0, len(records.Items))
 	for _, record := range records.Items {
 		delta, deltaPercent := change(record.Multiplier, record.PreviousMultiplier)
-		rows = append(rows, RateRow{
+		row := RateRow{
 			SiteID:             record.SiteID,
 			SiteName:           record.SiteName,
 			GroupID:            record.GroupID,
@@ -57,7 +59,12 @@ func (s *Service) List(ctx context.Context, userID string, adminAccountID string
 			Delta:              delta,
 			DeltaPercent:       deltaPercent,
 			UpdatedAt:          record.LastSeenAt,
-		})
+		}
+		if query.IncludeModelCatalog && record.Platform == "newapi" {
+			row.DetectedPlatforms = modelcatalog.DecodeCategories(record.DetectedPlatforms)
+			row.ModelAvailability = modelcatalog.DecodeAvailability(record.ModelAvailability)
+		}
+		rows = append(rows, row)
 	}
 	return ListResult{
 		Items:                   rows,

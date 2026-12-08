@@ -1,13 +1,19 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"math"
 	"net"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 const defaultDisplay = "-"
@@ -387,6 +393,233 @@ func newAPIGroupPlatforms(pricingPayload any) map[string]*string {
 		result[group] = &value
 	}
 	return result
+}
+
+// readNewAPIModelCatalog observes only model-to-group associations. The normal
+// pricing decoder and multiplier audit still decide whether the response is usable.
+func readNewAPIModelCatalog(raw []byte) (map[string][]string, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil, false
+	}
+	var models []map[string]any
+	vendors := map[int64]string{}
+	var ignored json.RawMessage
+	for decoder.More() {
+		field, err := decoder.Token()
+		if err != nil {
+			return nil, false
+		}
+		switch field {
+		case "data":
+			if models != nil {
+				return nil, false
+			}
+			var valid bool
+			models, valid = readNewAPICatalogModels(decoder)
+			if !valid {
+				return nil, false
+			}
+		case "vendors":
+			var value any
+			if decoder.Decode(&value) != nil {
+				return nil, false
+			}
+			vendors = newAPICatalogVendors(value)
+		default:
+			if decoder.Decode(&ignored) != nil {
+				return nil, false
+			}
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || models == nil {
+		return nil, false
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, false
+	}
+
+	groupCategories := map[string]map[string]struct{}{}
+	for _, model := range models {
+		name, _ := model["model_name"].(string)
+		if !modelcatalog.ValidText(name) {
+			return nil, false
+		}
+		category := newAPICatalogCategory(model, vendors)
+		associated := false
+		for _, key := range []string{"enable_groups", "enable_group"} {
+			value, exists := model[key]
+			if !exists {
+				continue
+			}
+			associated = true
+			groups, valid := newAPICatalogGroupNames(value)
+			if !valid {
+				return nil, false
+			}
+			for _, group := range groups {
+				addGroupPlatform(groupCategories, group, category)
+			}
+		}
+		if !associated {
+			return nil, false
+		}
+	}
+	result := make(map[string][]string, len(groupCategories))
+	for group, categories := range groupCategories {
+		names := make([]string, 0, len(categories))
+		for name := range categories {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		result[group] = names
+	}
+	return result, true
+}
+
+func readNewAPICatalogModels(decoder *json.Decoder) ([]map[string]any, bool) {
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		return nil, false
+	}
+	models := make([]map[string]any, 0)
+	var ignored json.RawMessage
+	for decoder.More() {
+		if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+			return nil, false
+		}
+		model := map[string]any{}
+		for decoder.More() {
+			field, err := decoder.Token()
+			name, valid := field.(string)
+			if err != nil || !valid {
+				return nil, false
+			}
+			switch name {
+			case "model_name", "enable_groups", "enable_group":
+				if _, exists := model[name]; exists {
+					return nil, false
+				}
+			case "owner_by", "ownerBy", "platform", "vendor", "vendor_id":
+			default:
+				if decoder.Decode(&ignored) != nil {
+					return nil, false
+				}
+				continue
+			}
+			var value any
+			if decoder.Decode(&value) != nil {
+				return nil, false
+			}
+			model[name] = value
+		}
+		if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+			return nil, false
+		}
+		models = append(models, model)
+	}
+	token, err := decoder.Token()
+	return models, err == nil && token == json.Delim(']')
+}
+
+func newAPICatalogGroupNames(value any) ([]string, bool) {
+	var groups []string
+	switch v := value.(type) {
+	case []any:
+		for _, item := range v {
+			name, _ := item.(string)
+			if !modelcatalog.ValidText(name) {
+				return nil, false
+			}
+			groups = append(groups, name)
+		}
+	case string:
+		if strings.ContainsFunc(v, unicode.IsControl) {
+			return nil, false
+		}
+		for _, part := range strings.Split(v, ",") {
+			name := strings.Trim(part, " ")
+			if !modelcatalog.ValidText(name) {
+				return nil, false
+			}
+			groups = append(groups, name)
+		}
+	default:
+		return nil, false
+	}
+	return groups, true
+}
+
+func newAPICatalogVendorID(value any) (int64, bool) {
+	var text string
+	switch v := value.(type) {
+	case json.Number:
+		text = string(v)
+	case string:
+		text = v
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	return id, err == nil && strconv.FormatInt(id, 10) == text
+}
+
+func newAPICatalogVendors(value any) map[int64]string {
+	items, _ := value.([]any)
+	vendors := make(map[int64]string, len(items))
+	for _, item := range items {
+		record, _ := item.(map[string]any)
+		id, valid := newAPICatalogVendorID(record["id"])
+		if !valid {
+			continue
+		}
+		name, _ := record["name"].(string)
+		previous, exists := vendors[id]
+		if !modelcatalog.ValidCategory(name) || (exists && previous != name) {
+			name = ""
+		}
+		vendors[id] = name
+	}
+	return vendors
+}
+
+func newAPICatalogCategory(model map[string]any, vendors map[int64]string) string {
+	var name string
+	for _, key := range []string{"owner_by", "ownerBy", "platform", "vendor"} {
+		if value, ok := model[key].(string); ok && modelcatalog.ValidCategory(value) {
+			name = value
+			break
+		}
+	}
+	if name == "" {
+		if id, valid := newAPICatalogVendorID(model["vendor_id"]); valid {
+			name = vendors[id]
+		}
+	}
+	switch strings.ToLower(name) {
+	case "":
+		return "unknown"
+	case "openai":
+		return "openai"
+	case "anthropic", "claude":
+		return "anthropic"
+	case "google", "gemini":
+		return "gemini"
+	case "xai", "grok":
+		return "grok"
+	case "moonshot", "kimi":
+		return "kimi"
+	case "zhipu", "zhipuai", "智谱", "glm":
+		return "zhipu"
+	case "deepseek":
+		return "deepseek"
+	case "minimax":
+		return "minimax"
+	case "alibaba", "qwen", "阿里巴巴":
+		return "qwen"
+	case "bytedance", "doubao", "字节跳动":
+		return "doubao"
+	default:
+		return name
+	}
 }
 
 func addGroupPlatform(groups map[string]map[string]struct{}, group string, platform string) {

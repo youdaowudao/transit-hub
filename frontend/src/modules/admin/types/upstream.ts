@@ -1,3 +1,5 @@
+import type { GroupCatalogFields } from '../utils/groupCatalog'
+
 export type UpstreamPlatform = 'auto' | 'newapi' | 'sub2api'
 
 export type ResolvedUpstreamPlatform = Exclude<UpstreamPlatform, 'auto'>
@@ -34,7 +36,7 @@ export interface UpstreamMetricValue {
   display: string
 }
 
-export interface UpstreamGroupInfo {
+export interface UpstreamGroupInfo extends GroupCatalogFields {
   id: string
   name: string
   platform: string | null

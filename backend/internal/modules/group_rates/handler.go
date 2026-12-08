@@ -64,6 +64,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		Platform:                query.Get("platform"),
 		Status:                  query.Get("status"),
 		Sort:                    query.Get("sort"),
+		IncludeModelCatalog:     query.Get("includeModelCatalog") == "true",
 	})
 	if err != nil {
 		log.Printf("list group rates: %v", err)

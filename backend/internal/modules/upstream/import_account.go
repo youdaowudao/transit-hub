@@ -31,6 +31,24 @@ type ImportCredential struct {
 	Outcome string
 }
 
+type ImportCredentialOptions struct {
+	DisableRedirects bool
+}
+
+func importCredentialStepError(err error, step string) error {
+	var requestErr *RequestError
+	if !errors.As(err, &requestErr) {
+		return err
+	}
+	result := *requestErr
+	detail := result.UpstreamMessage
+	if detail == "" {
+		detail = "请求未能完成，具体原因无法安全确认，请核对 API 地址及上游记录。"
+	}
+	result.UpstreamMessage = step + detail
+	return &result
+}
+
 func importMutationIDEvidence(record map[string]any) any {
 	data, _ := record["data"].(map[string]any)
 	id, valid := strictSub2APIInventoryID(data["id"])
@@ -106,8 +124,13 @@ func classifyImportCreationError(err error, platform Platform, endpoint, observe
 	return err
 }
 
-func (s *PlatformService) CreateImportUpstreamCredentialContext(ctx context.Context, session Session, name, groupID string) (ImportCredential, error) {
+func (s *PlatformService) CreateImportUpstreamCredentialContext(ctx context.Context, session Session, name, groupID string, importOptions ...ImportCredentialOptions) (_ ImportCredential, resultErr error) {
 	result := ImportCredential{Name: name, Outcome: ImportCredentialNotSent}
+	disableRedirects := session.Platform == PlatformNewAPI && len(importOptions) > 0 && importOptions[0].DisableRedirects
+	step := "创建上游 Key 时失败。"
+	if disableRedirects {
+		defer func() { resultErr = importCredentialStepError(resultErr, step) }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var options requestOptions
@@ -138,6 +161,7 @@ func (s *PlatformService) CreateImportUpstreamCredentialContext(ctx context.Cont
 	options.Method = http.MethodPost
 	options.PreserveImportMutationID = true
 	options.ImportDiagnostics = true
+	options.NoRedirect = disableRedirects
 	response, err := s.httpClient.requestJSONWithContext(ctx, endpoint, options)
 	if err != nil {
 		if record, ok := response.Payload.(map[string]any); ok {
@@ -177,14 +201,17 @@ func (s *PlatformService) CreateImportUpstreamCredentialContext(ctx context.Cont
 		return result, importResponseError(response, session.Platform, "上游创建 Key 响应的 success 或 code 格式无效", "")
 	}
 	result.Outcome = ImportCredentialUnknownID
-	id, err := s.findImportNewAPITokenContext(ctx, session, name)
+	step = "查找新建 Key 编号时失败。"
+	id, err := s.findImportNewAPITokenContext(ctx, session, name, ImportCredentialOptions{DisableRedirects: disableRedirects})
 	if err != nil {
 		return result, err
 	}
 	result.ID, result.Outcome = id, ImportCredentialKnownID
+	step = "读取上游 Key 完整内容时失败。"
 	options = newAPIAuthOptions(session)
 	options.Method = http.MethodPost
 	options.ImportDiagnostics = true
+	options.NoRedirect = disableRedirects
 	response, err = s.httpClient.requestJSONWithContext(ctx, session.BaseURL+"/api/token/"+id+"/key", options)
 	if err != nil {
 		return result, err
@@ -205,7 +232,7 @@ func (s *PlatformService) CreateImportUpstreamCredentialContext(ctx context.Cont
 	return result, nil
 }
 
-func (s *PlatformService) findImportNewAPITokenContext(ctx context.Context, session Session, name string) (string, error) {
+func (s *PlatformService) findImportNewAPITokenContext(ctx context.Context, session Session, name string, importOptions ImportCredentialOptions) (string, error) {
 	total, fetched, matches := -1, 0, 0
 	matchedID := ""
 	seen := map[string]bool{}
@@ -213,6 +240,7 @@ func (s *PlatformService) findImportNewAPITokenContext(ctx context.Context, sess
 	for page := 1; page <= 10; page++ {
 		options := newAPIAuthOptions(session)
 		options.ImportDiagnostics = true
+		options.NoRedirect = importOptions.DisableRedirects
 		response, err := s.httpClient.requestJSONWithContext(ctx, session.BaseURL+fmt.Sprintf("/api/token/?p=%d&page_size=100", page), options)
 		lastResponse = response
 		if err != nil {
@@ -286,7 +314,11 @@ func (s *PlatformService) findImportNewAPITokenContext(ctx context.Context, sess
 	return "", importResponseError(lastResponse, PlatformNewAPI, "上游 Key 查找超过允许的分页范围，请检查上游 Key 管理记录", "")
 }
 
-func (s *PlatformService) DeleteImportUpstreamCredentialContext(ctx context.Context, session Session, id string) (string, error) {
+func (s *PlatformService) DeleteImportUpstreamCredentialContext(ctx context.Context, session Session, id string, importOptions ...ImportCredentialOptions) (_ string, resultErr error) {
+	disableRedirects := session.Platform == PlatformNewAPI && len(importOptions) > 0 && importOptions[0].DisableRedirects
+	if disableRedirects {
+		defer func() { resultErr = importCredentialStepError(resultErr, "清理本次上游 Key 时失败。") }()
+	}
 	if _, valid := strictSub2APIInventoryID(id); !valid {
 		return ImportCleanupRetained, localMutationError(ErrorInvalidResponse)
 	}
@@ -306,6 +338,7 @@ func (s *PlatformService) DeleteImportUpstreamCredentialContext(ctx context.Cont
 	}
 	options.Method = http.MethodDelete
 	options.ImportDiagnostics = true
+	options.NoRedirect = disableRedirects
 	response, err := s.httpClient.requestJSONWithContext(ctx, endpoint, options)
 	if err != nil {
 		if session.Platform == PlatformSub2API {

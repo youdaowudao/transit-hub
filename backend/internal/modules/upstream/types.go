@@ -2,8 +2,11 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
+
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 type Platform string
@@ -125,6 +128,27 @@ type GroupInfo struct {
 	DedicatedMultiplier        *float64 `json:"dedicatedMultiplier,omitempty"`
 	DedicatedMultiplierDisplay string   `json:"dedicatedMultiplierDisplay,omitempty"`
 	HasDedicatedMultiplier     bool     `json:"hasDedicatedMultiplier"`
+	DetectedPlatforms          []string `json:"detectedPlatforms,omitempty"`
+	ModelAvailability          string   `json:"modelAvailability,omitempty"`
+}
+
+func (g *GroupInfo) UnmarshalJSON(data []byte) error {
+	type groupInfo GroupInfo
+	raw := struct {
+		*groupInfo
+		DetectedPlatforms json.RawMessage `json:"detectedPlatforms"`
+		ModelAvailability json.RawMessage `json:"modelAvailability"`
+	}{groupInfo: (*groupInfo)(g)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.DetectedPlatforms != nil {
+		g.DetectedPlatforms = modelcatalog.DecodeCategories(raw.DetectedPlatforms)
+	}
+	if raw.ModelAvailability != nil {
+		g.ModelAvailability = modelcatalog.DecodeAvailability(raw.ModelAvailability)
+	}
+	return nil
 }
 
 // SnapshotGroup and SnapshotWriter keep upstream decoupled from the group_rates

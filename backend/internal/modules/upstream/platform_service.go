@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"transithub/backend/internal/shared/businesstime"
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 // jsonUnmarshalString 将 JSON 字符串解析到目标结构。
@@ -1875,7 +1876,13 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		}
 	}
 	groupsErr := err
-	pricingPayload, err := s.httpClient.requestJSON(session.BaseURL+"/api/pricing", cookieOptions)
+	var catalog map[string][]string
+	var catalogComplete bool
+	pricingOptions := cookieOptions
+	pricingOptions.projectJSON = func(raw []byte) {
+		catalog, catalogComplete = readNewAPIModelCatalog(raw)
+	}
+	pricingPayload, err := s.httpClient.requestJSON(session.BaseURL+"/api/pricing", pricingOptions)
 	if err != nil {
 		log.Printf("new-api pricing request failed base_url=%s err=%v", safeHost(session.BaseURL), err)
 		pricingPayload = jsonResponse{Payload: map[string]any{}}
@@ -1921,6 +1928,24 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		Group:                group,
 		Groups:               groups,
 		GroupSnapshotAudit:   auditNewAPIGroups(groupsPayload.Payload, pricingPayload.Payload, groupsErr, pricingErr, groups, cookieOptions),
+	}
+	if catalogComplete && metrics.GroupSnapshotAudit.AllowCleanup {
+		selfRecord, _ := self.Payload.(map[string]any)
+		selfDetails, _ := selfRecord["data"].(map[string]any)
+		selfGroup, _ := selfDetails["group"].(string)
+		selfConfirmed := snapshotBusinessOK(selfRecord) == nil && modelcatalog.ValidText(selfGroup)
+		for i := range metrics.Groups {
+			group := &metrics.Groups[i]
+			group.DetectedPlatforms = catalog[group.Name]
+			if !selfConfirmed || strings.EqualFold(group.Name, "auto") {
+				continue
+			}
+			if len(group.DetectedPlatforms) != 0 {
+				group.ModelAvailability = modelcatalog.Available
+			} else if group.Name != selfGroup {
+				group.ModelAvailability = modelcatalog.Unavailable
+			}
+		}
 	}
 	metrics.RateNoticeObservation = observationFromGroupAudit(metrics.GroupSnapshotAudit, s.keyUsageNow())
 	if costFailure != nil {

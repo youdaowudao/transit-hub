@@ -17,6 +17,7 @@ import type { UpstreamFailure, UpstreamGroupInfo, UpstreamMetricValue, UpstreamS
 import type { AdminGroupHealth } from '../types/connectionHealth'
 import type { RealConnection } from '../types/mySites'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
+import { groupCatalogCategoryLabel, groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
 import { groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
 
 import { t, te, locale } from '@/locales'
@@ -369,6 +370,10 @@ const deletingSite = computed(() => upstreamSites.value.find((site) => site.id =
 const isGroupsModalOpen = ref(false)
 const selectedGroupSiteId = ref<string | null>(null)
 const selectedSiteForGroups = computed(() => upstreamSites.value.find(site => site.id === selectedGroupSiteId.value) ?? null)
+const isNewAPICatalog = computed(() => selectedSiteForGroups.value?.platform === 'newapi')
+const catalogImportBlocked = (group: UpstreamGroupInfo): boolean => (
+  isNewAPICatalog.value && isSub2APIMain.value && readGroupCatalogMetadata(group).modelAvailability === 'unavailable'
+)
 const groupSiteDeletedMessage = ref('')
 const groupSnapshotError = ref('')
 const groupDisplayNow = ref(Date.now())
@@ -468,9 +473,9 @@ const groupMultiplierClasses = (state: GroupCardState): string => {
   return 'border-border/70 bg-surface-elevated/90 text-foreground'
 }
 
-const groupStatusLabel = (state: GroupCardState): string => {
+const groupStatusLabel = (state: GroupCardState, importBlocked: boolean): string => {
   if (state === 'unconnected') return ''
-  if (state === 'missing') return '主站账号已删除 · 可重新对接'
+  if (state === 'missing') return importBlocked ? t('admin.groupCatalog.missingAccount') : '主站账号已删除 · 可重新对接'
   if (state === 'uncertain') return '暂时无法定位主站账号'
   return t(state === 'scheduled' ? 'admin.upstream.fields.groupScheduling' : 'admin.upstream.fields.groupNotScheduling')
 }
@@ -545,15 +550,37 @@ const closeSiteSettings = () => {
   selectedSiteForSettings.value = null
 }
 
-const groupedGroups = computed<Record<string, UpstreamGroupInfo[]>>(() => {
-  if (!selectedSiteForGroups.value) return {}
+const groupedGroups = computed(() => {
   const groups = displayedGroups.value
-  return groups.reduce<Record<string, UpstreamGroupInfo[]>>((acc, group) => {
-    const platform = group.platform ?? t('admin.upstream.fields.unknownPlatform')
-    if (!acc[platform]) acc[platform] = []
-    acc[platform].push(group)
-    return acc
-  }, {})
+  if (!isNewAPICatalog.value) {
+    const legacyGroups = groups.reduce<Record<string, UpstreamGroupInfo[]>>((acc, group) => {
+      const platform = group.platform ?? t('admin.upstream.fields.unknownPlatform')
+      if (!acc[platform]) acc[platform] = []
+      acc[platform].push(group)
+      return acc
+    }, Object.create(null))
+    return Object.entries(legacyGroups).map(([title, groups]) => ({ key: title, title, groups }))
+  }
+  const sections = new Map<string, { key: string; title: string; groups: UpstreamGroupInfo[] }>()
+  for (const group of groups) {
+    const catalog = readGroupCatalogMetadata(group)
+    let section = ''
+    if (group.name.toLowerCase() === 'auto') section = 'auto'
+    else if (catalog.modelAvailability === 'unavailable') section = 'noModels'
+    else if (!catalog.categoryConfirmed) section = 'unconfirmed'
+    else if (catalog.detectedPlatforms.length > 1) section = 'multiple'
+
+    const category = catalog.detectedPlatforms[0]
+    const key = section || `category:${category}`
+    let entry = sections.get(key)
+    if (!entry) {
+      const title = section ? t(`admin.groupCatalog.sections.${section}`) : groupCatalogCategoryLabel(category)
+      entry = { key, title, groups: [] }
+      sections.set(key, entry)
+    }
+    entry.groups.push(group)
+  }
+  return [...sections.values()]
 })
 
 const formatMultiplier = (value: number): string => (
@@ -1314,18 +1341,19 @@ onBeforeUnmount(() => {
               <p v-if="navigationError" role="alert" class="text-warning break-words">{{ navigationError }}</p>
             </div>
             <p class="text-sm text-muted-foreground">费用按新加坡当天统计，按使用时的上游分组计算；这里只显示费用，不会修改主站。数据暂缺时可关闭弹窗后同步这个站点。</p>
+            <p v-if="isNewAPICatalog" class="text-sm text-muted-foreground">{{ t('admin.groupCatalog.detectedHelp') }}</p>
  <p v-if="groupSnapshotErrorDisplay" role="alert" class="text-sm text-warning">{{ groupSnapshotErrorDisplay }}</p>
  <p v-for="reason in sharedGroupCostReasons" :key="reason" class="text-sm text-muted-foreground">{{ reason }}</p>
  <p v-if="selectedUnattributedGroup" class="text-sm text-warning" :title="String(selectedUnattributedGroup.unattributedCost)">本站费用 {{ (selectedUnattributedGroup.siteReportedCost ?? 0).toFixed(2) }}，可对应当前分组 {{ (selectedUnattributedGroup.groupAttributedCost ?? 0).toFixed(2) }}，另有 {{ unmatchedCostDisplay(selectedUnattributedGroup.unattributedCost) }} 无法对应当前可用分组；请到上游查看当天消费记录。这里不会分配这部分费用或修改主站。</p>
             <p v-if="selectedSiteForGroups?.metrics.groups.length === 0" class="text-sm text-muted-foreground">这个站点目前没有可显示的分组。</p>
-            <div v-for="(groups, platform) in groupedGroups" :key="platform" class="space-y-3">
-              <h4 class="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+            <div v-for="section in groupedGroups" :key="section.key" class="space-y-3">
+              <h4 class="flex items-center gap-2 text-sm font-semibold text-muted-foreground tracking-wider" :class="{ uppercase: !isNewAPICatalog }">
                 <div class="w-1.5 h-1.5 rounded-full bg-primary"></div>
-                {{ platform }}
+                {{ section.title }}
               </h4>
               <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
                 <button
-                  v-for="group in groups"
+                  v-for="group in section.groups"
                   :key="group.id || group.name"
                   :style="GROUP_CARD_SIZE_STYLE"
                   class="group flex flex-col items-center justify-center rounded-xl border text-center transition-colors"
@@ -1340,11 +1368,15 @@ onBeforeUnmount(() => {
                       class="rounded-md border px-1.5 py-0.5 font-semibold leading-tight"
                       :class="[groupStatusClasses(groupCardState(selectedGroupSiteId ?? '', group)), ['missing', 'uncertain'].includes(groupCardState(selectedGroupSiteId ?? '', group)) ? 'max-w-full whitespace-normal break-words text-sm' : 'shrink-0 text-[17px]']"
                     >
-                      {{ groupStatusLabel(groupCardState(selectedGroupSiteId ?? '', group)) }}
+                      {{ groupStatusLabel(groupCardState(selectedGroupSiteId ?? '', group), catalogImportBlocked(group)) }}
                     </span>
                   </span>
-                  <span v-if="groupCardState(selectedGroupSiteId ?? '', group) === 'missing'" class="mt-1 text-xs leading-5 text-muted-foreground">点击到分组倍率重新对接，不需要先清理旧记录。</span>
+                  <span v-if="groupCardState(selectedGroupSiteId ?? '', group) === 'missing'" class="mt-1 text-xs leading-5 text-muted-foreground">{{ catalogImportBlocked(group) ? t('admin.groupCatalog.missingAccountNavigation') : '点击到分组倍率重新对接，不需要先清理旧记录。' }}</span>
                   <span v-else-if="groupCardState(selectedGroupSiteId ?? '', group) === 'uncertain'" class="mt-1 text-xs leading-5 text-muted-foreground">请核对本站主站账号，或到分组倍率查看对接。未确认删除。</span>
+                  <template v-if="isNewAPICatalog">
+                    <span v-if="section.key === 'multiple'" class="mt-1 max-w-full break-words text-xs text-muted-foreground">{{ groupCatalogCategorySummary(readGroupCatalogMetadata(group)) }}</span>
+                    <span v-for="notice in groupCatalogNoticeKeys(readGroupCatalogMetadata(group), isSub2APIMain)" :key="notice" class="mt-1 text-xs leading-5 text-muted-foreground">{{ t(notice) }}</span>
+                  </template>
                   <span
                     v-if="group.multiplier !== null && selectedSiteForGroups && selectedSiteForGroups.rechargeRate > 0"
                     class="mt-3 rounded-md border px-3 py-2 text-center"

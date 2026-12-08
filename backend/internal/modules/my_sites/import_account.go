@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/businesstime"
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 const (
@@ -247,7 +249,8 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	}
 	resourceName := fmt.Sprintf("%s%s-%s-%s", randomKeyPrefix(), clock().In(businesstime.Location()).Format("0102"), connectionCtx.upstreamSite.Name, connectionCtx.groupName)
 	resourceName = buildImportCredentialName(connectionCtx.upstreamSession.Platform, resourceName, connID)
-	credential, err := s.platformService.CreateImportUpstreamCredentialContext(ctx, connectionCtx.upstreamSession, resourceName, req.UpstreamGroupID)
+	credentialSession, credentialOptions := connectionCtx.importCredentialSession()
+	credential, err := s.platformService.CreateImportUpstreamCredentialContext(ctx, credentialSession, resourceName, req.UpstreamGroupID, credentialOptions)
 	if err != nil {
 		failure := importFailure(ErrorImportUpstreamKeyFailed, "upstream_key", "upstream", "pending", http.StatusBadGateway, err)
 		failure.UpstreamKeyID, failure.UpstreamResourceName = credential.ID, resourceName
@@ -418,6 +421,18 @@ func (s *Service) prepareImportConnectionContext(ctx context.Context, userID, wo
 	if err != nil {
 		return connectionContext{}, err
 	}
+	if site.Platform == upstream.PlatformNewAPI && site.Session.Platform == upstream.PlatformNewAPI &&
+		group.ModelAvailability == modelcatalog.Unavailable && !strings.EqualFold(group.Name, "auto") {
+		return connectionContext{}, importInvalid(ErrorRequest, "上次完整目录没有列出所选分组的模型，本次未创建账号或 Key。请同步上游站点并确认目录已列出模型，再刷新倍率页并重新打开导入窗口。已有对接未修改。")
+	}
+	connectionCtx := connectionContext{adminAccountID: workspace, state: state, upstreamSite: site, upstreamSession: *site.Session, groupName: group.Name}
+	credentialSession, options := connectionCtx.importCredentialSession()
+	if options.DisableRedirects && site.ImportBaseURL() != connectionCtx.upstreamSession.BaseURL {
+		apiURL, err := url.Parse(credentialSession.BaseURL)
+		if err != nil || apiURL.Scheme != "https" || apiURL.Host == "" {
+			return connectionContext{}, importInvalid(ErrorRequest, "用于创建上游 Key 的 API 地址与网站地址不同，必须使用 HTTPS。本次未创建账号或 Key；请核对同一上游的 HTTPS API 地址后重试。")
+		}
+	}
 	upstreamPlatform, multiplier := resolveGroupInfo([]upstream.GroupInfo{group}, req.UpstreamGroupID)
 	platform := strings.ToLower(strings.TrimSpace(req.GroupType))
 	if platform == "" {
@@ -426,7 +441,8 @@ func (s *Service) prepareImportConnectionContext(ctx context.Context, userID, wo
 	if platform == "" {
 		return connectionContext{}, importInvalid(ErrorImportGroupTypeMismatch, "上游分组尚未分类，请手动选择要创建的主站账号平台")
 	}
-	return connectionContext{adminAccountID: workspace, state: state, upstreamSite: site, upstreamSession: *site.Session, groupType: platform, groupName: group.Name, multiplierLabel: multiplier}, nil
+	connectionCtx.groupType, connectionCtx.multiplierLabel = platform, multiplier
+	return connectionCtx, nil
 }
 
 func resolveImportSourceGroup(site *upstream.Site, id string) (upstream.GroupInfo, error) {
@@ -646,7 +662,8 @@ func (s *Service) replayImportedConnection(ctx context.Context, state *State, co
 func (s *Service) cleanupImportKey(ctx context.Context, connectionCtx connectionContext, keyID string, failure *ImportFailure) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	cleanup, err := s.platformService.DeleteImportUpstreamCredentialContext(cleanupCtx, connectionCtx.upstreamSession, keyID)
+	credentialSession, credentialOptions := connectionCtx.importCredentialSession()
+	cleanup, err := s.platformService.DeleteImportUpstreamCredentialContext(cleanupCtx, credentialSession, keyID, credentialOptions)
 	failure.Cleanup = cleanup
 	failure.RetryAllowed = cleanup == "confirmed"
 	if cleanup != "confirmed" {

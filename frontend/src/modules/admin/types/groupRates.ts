@@ -1,4 +1,6 @@
-export interface GroupRate {
+import type { GroupCatalogFields } from '../utils/groupCatalog'
+
+export interface GroupRate extends GroupCatalogFields {
   siteId: string
   siteName: string
   groupId: string
@@ -18,6 +20,7 @@ export interface GroupRate {
 }
 
 export interface GroupRatesQuery {
+  includeModelCatalog?: boolean
   workspaceAdminAccountId?: string
   siteId?: string
   focusGroupId?: string

@@ -25,6 +25,20 @@ type connectionContext struct {
 	multiplierLabel string
 }
 
+func (c connectionContext) importCredentialSession() (upstream.Session, upstream.ImportCredentialOptions) {
+	session := c.upstreamSession
+	var options upstream.ImportCredentialOptions
+	if session.Platform == upstream.PlatformNewAPI && c.upstreamSite != nil && strings.TrimSpace(c.upstreamSite.APIURL) != "" {
+		session.BaseURL = c.upstreamSite.ImportBaseURL()
+		// A saved empty query marker must not turn the appended Key path into a query.
+		if base, ok := strings.CutSuffix(session.BaseURL, "?"); ok {
+			session.BaseURL = strings.TrimRight(base, "/")
+		}
+		options.DisableRedirects = true
+	}
+	return session, options
+}
+
 func addToPricingMapping(value *bool) bool {
 	return value == nil || *value
 }

@@ -287,9 +287,13 @@ func sameAuditedGroups(expected, actual []GroupInfo) bool {
 	// Classification does not determine whether a multiplier directory is complete.
 	for i := range a {
 		a[i].Platform = ""
+		a[i].DetectedPlatforms = nil
+		a[i].ModelAvailability = ""
 	}
 	for i := range b {
 		b[i].Platform = ""
+		b[i].DetectedPlatforms = nil
+		b[i].ModelAvailability = ""
 	}
 	return reflect.DeepEqual(a, b)
 }

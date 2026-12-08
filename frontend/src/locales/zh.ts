@@ -2582,7 +2582,7 @@ export default {
           siteUrlHelp: '填你在浏览器里登录上游、查看余额的网址。系统用它登录、续期 Refresh Token 和同步余额；不会修改主站。',
           apiUrl: 'API 地址（选填）',
           apiUrlPlaceholder: '上游给的 API 地址，如 https://api.example.com',
-          apiUrlHelp: '上游提供给 AI 客户端调用模型的地址，只在自动导入到主站时使用：导入的主站账号用它调用模型。留空时，Sub2API 站点保存时会读取一次上游公开的 API 地址，读不到就沿用网站地址。只改这里不用重新填写登录信息；已经导入的主站账号地址不会自动修改。',
+          apiUrlHelp: '填写同一上游站点的 API 地址。系统用它配置主站模型地址，也在测试和核对已对接账号时使用。向 Sub2API 主站自动导入 NewAPI 上游时，还会携带当前上游登录凭据，用它创建、读取和清理本次 Key；请确认两个地址共用同一账号和 Key，不同地址须使用 HTTPS。只改这里不用重新填写登录信息。留空时，Sub2API 站点保存时会读取一次上游公开的 API 地址，读不到就沿用网站地址。已经导入的主站账号地址不会自动修改。',
           websiteUrl: '网站链接',
           websiteLinkHelp: '点击站点名称打开上游网站，不会修改主站。',
           openSite: '打开网站',
@@ -2797,6 +2797,37 @@ export default {
         unknown: '连接上游站点时发生未知错误。'
       }
     },
+    groupCatalog: {
+      detectedHelp: '这里显示上次成功更新的模型目录。请同步站点核对变化。查看分类不会修改保存分类或已有主站账号。',
+      noModels: '上次完整目录没有列出这个分组的模型。请同步站点后再核对，已有对接仍可查看和管理。',
+      noAutomaticImport: '上次完整目录没有列出这个分组的模型，暂不能自动导入。请同步站点后再核对，已有对接仍可查看和管理。',
+      missingAccount: '主站账号已删除',
+      missingAccountNavigation: '点击查看分组倍率和旧对接。',
+      missingAccountRate: '旧主站账号已删除。可点“重新对接”绑定已有资源。旧记录会保留。',
+      reconnect: '可绑定已有的上游 Key 和主站账号。旧对接记录和 Key 会保留。',
+      automaticMode: '暂不能自动创建账号或 Key。请同步站点后再核对，也可以改为绑定已有资源。',
+      categoryUnconfirmed: '上游模型类别暂未识别。请同步站点后再查看，或在导入时根据上游支持的接口选择主站平台。查看不会修改已有账号。',
+      availabilityUnconfirmed: '最近一次同步没有完整确认该分组的模型目录，请先同步站点再核对；继续操作前请确认上游有可用模型。',
+      savedClassificationHelp: '这里按已保存的分类筛选。每行单独显示上游识别结果。',
+      selectManually: '这个分组不能自动确定唯一主站平台，请根据上游支持的接口手动选择。不会自动修改已有账号。',
+      differentPlatform: '所选主站平台与上游识别的模型类别不同，请确认上游支持该接口；已有账号不会改变。',
+      defaultHelp: '有效的保存分类优先，否则用已识别且受支持的单一类别辅助选择。你可以手动修改；点击导入后才会创建上游 Key 和主站账号。',
+      savedClassification: '保存分类：{value}',
+      detected: '上游识别：{value}',
+      unset: '未设置',
+      unconfirmed: '未确认',
+      selectPlatform: '请选择',
+      sections: {
+        auto: '自动分组',
+        noModels: '当前未列出模型',
+        unconfirmed: '类别未确认',
+        multiple: '多类模型',
+      },
+      categories: {
+        openai: 'GPT', anthropic: 'Claude', gemini: 'Gemini', grok: 'Grok', kimi: 'Kimi', zhipu: '智谱',
+        deepseek: 'DeepSeek', minimax: 'MiniMax', qwen: '通义千问', doubao: '豆包', unknown: '未确认',
+      },
+    },
     groupRates: {
       badge: '倍率同步记录',
       title: '分组倍率',
@@ -2830,7 +2861,7 @@ export default {
       common: {
         placeholder: '—',
         allSites: '全部站点',
-        allTypes: '全部类型',
+        allTypes: '全部保存分类',
         allPlatforms: '全部平台',
         unknown: '未知'
       },
@@ -2849,7 +2880,7 @@ export default {
       fields: {
         siteName: '站点名称',
         groupName: '分组名称',
-        type: '分组类型',
+        type: '保存分类',
         platform: '站点平台',
         currentMultiplier: '当前倍率',
         ownGroups: '对接的主站分组',
@@ -2868,18 +2899,18 @@ export default {
         viewHistoryForRate: '查看 {site} · {group} 的涨跌幅历史，当前涨跌幅 {delta}',
         closeHistory: '关闭历史',
         editType: '修改',
-        closeEdit: '关闭修改分组类型',
+        closeEdit: '关闭修改保存分类',
         connect: '配置对接',
         closeConnect: '关闭对接窗口',
         saveConnect: '确认对接',
         cancel: '取消',
-        saveType: '保存类型'
+        saveType: '保存分类'
       },
       filters: {
         searchLabel: '搜索',
         searchPlaceholder: '搜索站点或分组...',
         siteLabel: '站点',
-        typeLabel: '分组类型',
+        typeLabel: '保存分类',
         platformLabel: '站点平台'
       },
       sort: {
@@ -2914,7 +2945,7 @@ export default {
         title: '暂无分组倍率',
         description: '同步上游站点后，这里会显示分组倍率数据。',
         filteredTitle: '当前条件下没有记录',
-        filteredDescription: '切换状态或调整搜索、类型和平台筛选。'
+        filteredDescription: '切换状态或调整搜索、保存分类和平台筛选。'
       },
       history: {
         title: '倍率历史',
@@ -2928,11 +2959,11 @@ export default {
         createdAt: '记录时间'
       },
       edit: {
-        title: '修改分组类型',
-        titleWithGroup: '修改 {site} · {group} 的分组类型',
-        description: '保存后会更新该站点分组的倍率类型，并刷新列表。',
-        typeLabel: '分组类型',
-        typePlaceholder: '请选择分组类型'
+        title: '修改保存分类',
+        titleWithGroup: '修改 {site} · {group} 的保存分类',
+        description: '保存后会更新该站点分组的保存分类，并刷新列表。',
+        typeLabel: '保存分类',
+        typePlaceholder: '请选择保存分类'
       },
       connect: {
         titleWithGroup: '配置 {site} · {group}',
@@ -3084,7 +3115,7 @@ export default {
             records: '请检查{object}的该步骤请求记录，先按下方资源结果处理。'
           },
           stage: '失败步骤',
-          stages: { account_cleanup: '清理主站账号', key_cleanup: '清理上游 Key', validation: '导入前检查', upstream_key: '创建上游 Key', model_sync: '主站同步可用模型', account_create: '创建主站账号', configuration_check: '确认主站配置', persistence: '保存本地绑定' },
+          stages: { account_cleanup: '清理主站账号', key_cleanup: '清理上游 Key', validation: '导入前检查', upstream_key: '获取上游 Key', model_sync: '主站同步可用模型', account_create: '创建主站账号', configuration_check: '确认主站配置', persistence: '保存本地绑定' },
           cleanup: { not_needed: '未创建需要清理的资源。', confirmed: '本次资源清理已确认。', retained: '资源已保留，清理未完成，请先核对。', pending: '资源清理结果尚未确认，请先核对。' },
           observation: { creation: '以下为创建时由主站确认的配置。', current: '以下为主站当前配置，本次未重新创建或同步。' },
           models: { synced: '已由主站同步并保存 {count} 个模型', not_synced: '模型未同步，本次尚未建立模型白名单', not_required: '透传开启，本次不建立白名单', current_whitelist: '当前白名单：{count} 个模型（本次未重新同步）', current_unrestricted: '当前未建立模型白名单（本次未重新同步），主站按该平台现有规则处理模型' }

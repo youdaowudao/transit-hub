@@ -173,6 +173,9 @@ func cloneSite(site *Site) Site {
 		copy.Session = &session
 	}
 	copy.Metrics.Groups = append([]GroupInfo(nil), site.Metrics.Groups...)
+	for i := range copy.Metrics.Groups {
+		copy.Metrics.Groups[i].DetectedPlatforms = append([]string(nil), site.Metrics.Groups[i].DetectedPlatforms...)
+	}
 	return copy
 }
 func saveFailureError(reason string, cause error, status int) *RequestError {

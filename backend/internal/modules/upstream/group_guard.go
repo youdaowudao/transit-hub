@@ -10,11 +10,15 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"transithub/backend/internal/shared/modelcatalog"
 )
 
 type groupContent struct {
 	ID, Name, Mode, Platform string
 	Multiplier               *float64
+	DetectedPlatforms        []string
+	ModelAvailability        string
 }
 
 func canonicalGroups(groups []GroupInfo) []groupContent {
@@ -28,7 +32,11 @@ func canonicalGroups(groups []GroupInfo) []groupContent {
 		if g.Platform != nil {
 			platform = *g.Platform
 		}
-		result = append(result, groupContent{g.ID, g.Name, mode, platform, g.Multiplier})
+		result = append(result, groupContent{
+			ID: g.ID, Name: g.Name, Mode: mode, Platform: platform, Multiplier: g.Multiplier,
+			DetectedPlatforms: modelcatalog.NormalizeCategories(g.DetectedPlatforms),
+			ModelAvailability: modelcatalog.NormalizeAvailability(g.ModelAvailability),
+		})
 	}
 	sort.Slice(result, func(i, j int) bool {
 		a, b := result[i], result[j]

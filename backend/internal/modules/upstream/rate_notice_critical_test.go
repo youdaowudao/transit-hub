@@ -308,6 +308,7 @@ func TestRateNoticeCriticalPartialDirectoryAutoAndCorruptConversionPostgres(t *t
 	}
 	values := map[string]*float64{"a": float64Pointer(1), "b": float64Pointer(3), "auto": float64Pointer(1)}
 	partial, corrupt := false, false
+	bHasModel := false
 	p := singaporeCostPlatform(t, time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC), func(r *http.Request) (int, any) {
 		switch r.URL.Path {
 		case "/api/status":
@@ -340,7 +341,11 @@ func TestRateNoticeCriticalPartialDirectoryAutoAndCorruptConversionPostgres(t *t
 					ratios[name] = *value
 				}
 			}
-			payload := map[string]any{"group_ratio": ratios, "usable_group": usable}
+			models := []any{}
+			if bHasModel {
+				models = append(models, map[string]any{"model_name": "fixture-model", "owner_by": "Anthropic", "enable_groups": []string{"b"}})
+			}
+			payload := map[string]any{"group_ratio": ratios, "usable_group": usable, "data": models}
 			if partial {
 				payload["total"] = 1
 			}
@@ -352,11 +357,52 @@ func TestRateNoticeCriticalPartialDirectoryAutoAndCorruptConversionPostgres(t *t
 			return 500, map[string]any{}
 		}
 	})
-	svc := NewService(p, NewRepository(pool), nil, newSyncTestCache(site))
+	repo := NewRepository(pool)
+	cache := &rateNoticeCriticalCacheFailure{syncTestCache: newSyncTestCache(site)}
+	svc := NewService(p, repo, nil, cache)
 	svc.SetAdminAccountResolver(&fakeAccountResolver{current: map[string]string{"user": "workspace"}})
 	svc.SetBackgroundTasksDisabled(true)
 	t.Cleanup(svc.Close)
 	rateNoticeCriticalSync(t, svc)
+	rateNoticeCriticalCount(t, pool, 0)
+	for _, hasModel := range []bool{true, false} {
+		bHasModel = hasModel
+		cache.reject = true
+		_, err := svc.syncOnce(t.Context(), site.ID)
+		if err == nil || !strings.Contains(taskErrorDetail(err), "当前运行数据未更新") {
+			t.Fatal("目录已保存但发布失败时未报告实际结果")
+		}
+		stored, err := repo.ListSitesForUser(t.Context(), site.UserID)
+		if err != nil || len(stored) != 1 {
+			t.Fatalf("读取已保存的目录失败: %v", err)
+		}
+		cached, err := cache.Get(t.Context(), site.ID)
+		if err != nil || cached == nil {
+			t.Fatalf("读取当前运行目录失败: %v", err)
+		}
+		wantSaved, wantCached := "available", "unavailable"
+		if !hasModel {
+			wantSaved, wantCached = wantCached, wantSaved
+		}
+		assertAvailability := func(got Site, want string) {
+			t.Helper()
+			for _, group := range got.Metrics.Groups {
+				if group.Name == "b" && group.ModelAvailability == want {
+					return
+				}
+			}
+			t.Fatalf("分组 b 的目录状态应为 %s", want)
+		}
+		assertAvailability(stored[0], wantSaved)
+		assertAvailability(*cached, wantCached)
+		cache.reject = false
+		rateNoticeCriticalSync(t, svc)
+		cached, err = cache.Get(t.Context(), site.ID)
+		if err != nil || cached == nil {
+			t.Fatalf("恢复后读取目录失败: %v", err)
+		}
+		assertAvailability(*cached, wantSaved)
+	}
 	rateNoticeCriticalCount(t, pool, 0)
 	partial = true
 	values = map[string]*float64{"a": float64Pointer(2), "auto": nil}

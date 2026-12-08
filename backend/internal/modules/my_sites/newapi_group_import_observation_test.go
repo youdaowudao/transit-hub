@@ -63,6 +63,7 @@ func TestNewAPIGroupImportWarningsCoexistAndReplayDoesNotCreate(t *testing.T) {
 	// The original fixture lacks the optional operation-ID lookup. Reuse the
 	// existing idempotent test repository to exercise the real replay path.
 	s.connRepository = &c5OutcomeRepository{testConnRepo: repo, replay: repo.connection}
+	site.Metrics.Groups[0].ModelAvailability = "unavailable"
 	replayed, err := s.RealConnect(t.Context(), "user-1", req)
 	if err != nil || replayed.ConfigurationStatus != "confirmed" || replayed.Connection.ID != result.Connection.ID {
 		t.Fatal("original replay behavior lost")

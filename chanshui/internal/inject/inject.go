@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"math"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -246,9 +248,18 @@ func estimateClaudeVisibleInjection(points []Point, nominal int, hitFloor bool) 
 	return 0, false
 }
 
+var haikuGeneration = regexp.MustCompile(`^claude-(?:haiku[-.]([0-9]+)(?:[-.]|$)|([0-9]+)(?:[-.][0-9]+)?-haiku(?:[-.]|$))`)
+
 func claudeNominal(model string) int {
 	m := strings.ToLower(model)
 	if strings.Contains(m, "haiku") {
+		modelName := strings.TrimSpace(m[strings.IndexByte(m, '/')+1:])
+		if parts := haikuGeneration.FindStringSubmatch(modelName); parts != nil {
+			generation, err := strconv.Atoi(parts[1] + parts[2])
+			if err == nil && generation >= 5 {
+				return 512
+			}
+		}
 		return 2048
 	}
 	if strings.Contains(m, "-4-") || strings.Contains(m, "-4.") {

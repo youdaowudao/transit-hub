@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // RawResult is the subset of a Messages response the deep Claude checks need.
@@ -25,6 +26,7 @@ type RawResult struct {
 	InputTokens             int
 	OutputTokens            int
 	ThinkingTokens          int
+	ThinkingLen             int
 	Signature               string
 	CacheCreation5m         int
 	CacheCreation1h         int
@@ -140,6 +142,9 @@ func (out *rawMessagesEvidence) readMessagesFields(obj map[string]json.RawMessag
 		case "text":
 			answer.WriteString(block.Text)
 		case "thinking", "redacted_thinking":
+			if block.Type == "thinking" {
+				out.ThinkingLen += utf8.RuneCountInString(block.Thinking)
+			}
 			if block.Signature != "" {
 				out.Signature = block.Signature
 			}

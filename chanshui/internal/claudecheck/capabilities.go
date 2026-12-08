@@ -84,15 +84,17 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 	return check
 }
 
-// effortScaling compares output_tokens under effort=low vs effort=high on the
-// same reasoning prompt to verify output_config.effort is honored rather than
-// silently stripped by a relay.
-func effortScaling(ctx context.Context, c Caller, model string, timeoutSeconds int) Check {
+// effortScaling compares reasoning volume on the same short-answer prompt.
+func effortScaling(ctx context.Context, c Caller, model string, timeoutSeconds, outputLimit int) Check {
 	check := Check{Name: "effort_scaling", Title: "effort 实效校验"}
-	prompt := "Explain step by step why there are infinitely many prime numbers, include Euclid's proof and two worked examples."
+	prompt := "Find the smallest positive integer n such that n ≡ 3 (mod 7), n ≡ 5 (mod 11), and n ≡ 8 (mod 13), then compute the sum of digits of n^2. Reply with ONLY the final integer and no explanation."
+	budget := 4096
+	if outputLimit > 0 {
+		budget = min(budget, outputLimit)
+	}
 	ask := func(level string) (Result, error) {
 		return c.PostMessagesRaw(ctx, map[string]any{
-			"model": model, "max_tokens": 1536,
+			"model": model, "max_tokens": budget,
 			"thinking":      map[string]any{"type": "adaptive"},
 			"output_config": map[string]string{"effort": level},
 			"messages":      []any{map[string]any{"role": "user", "content": prompt}},
@@ -140,20 +142,47 @@ func effortScaling(ctx context.Context, c Caller, model string, timeoutSeconds i
 		check.Detail = "HTTP " + fmt.Sprint(high.Status) + " " + clip(high.Err, 160)
 		return check
 	}
+	lowCapped, highCapped := low.StopReason == "max_tokens", high.StopReason == "max_tokens"
+	if lowCapped {
+		check.Skipped = true
+		check.Detail = "低档达到输出上限，暂时无法确认档位是否生效。请核查输出预算后补测。"
+		if highCapped {
+			check.Detail = "高低档都达到输出上限，暂时无法确认档位是否生效。请核查输出预算后补测。"
+		}
+		return check
+	}
 	if low.OutputTokens <= 0 || high.OutputTokens <= 0 {
 		check.Skipped = true
 		check.Detail = "缺少有效 output_tokens，按不定处理"
 		return check
 	}
-	delta := high.OutputTokens - low.OutputTokens
-	ratio := float64(high.OutputTokens) / float64(low.OutputTokens)
-	if delta >= effortMinTokenDelta || (delta > 0 && ratio >= effortMinRatio) {
+	if low.ThinkingTokens > 0 && effortIncrease(low.ThinkingTokens, high.ThinkingTokens, effortMinTokenDelta) {
+		check.Pass = true
+		check.Detail = fmt.Sprintf("thinking low=%d high=%d（总输出 %d→%d）tokens，effort 档位生效", low.ThinkingTokens, high.ThinkingTokens, low.OutputTokens, high.OutputTokens)
+		return check
+	}
+	if (low.ThinkingLen == 0 && high.ThinkingLen >= 40) ||
+		(low.ThinkingLen > 0 && effortIncrease(low.ThinkingLen, high.ThinkingLen, 80)) {
+		check.Pass = true
+		check.Detail = fmt.Sprintf("low=%d high=%d tokens（思考 %d→%d 字），effort 档位生效", low.OutputTokens, high.OutputTokens, low.ThinkingLen, high.ThinkingLen)
+		return check
+	}
+	if effortIncrease(low.OutputTokens, high.OutputTokens, effortMinTokenDelta) {
 		check.Pass = true
 		check.Detail = fmt.Sprintf("low=%d high=%d tokens，effort 档位生效", low.OutputTokens, high.OutputTokens)
 		return check
 	}
+	if highCapped {
+		check.Skipped = true
+		check.Detail = "高档达到输出上限，暂时无法确认档位是否生效。请核查输出预算后补测。"
+		return check
+	}
 	check.Detail = fmt.Sprintf("low=%d high=%d tokens，高档未显著增加思考/输出", low.OutputTokens, high.OutputTokens)
 	return check
+}
+
+func effortIncrease(low, high, minDelta int) bool {
+	return low > 0 && high > low && (high-low >= minDelta || float64(high)/float64(low) >= effortMinRatio)
 }
 
 func effortUnsupported(status int, errText string) bool {

@@ -111,7 +111,7 @@ func main() {
 		return
 	}
 	if input.Operation == "normal-query" {
-		body, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "memoryMax": max, "sliceMax": limit(sliceDir, "memory.max"), "swapMax": limit(dir, "memory.swap.max")})
+		body, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "memoryMax": max, "sliceMax": limit(sliceDir, "memory.max"), "swapMax": limit(dir, "memory.swap.max"), "sliceTasksMax": limit(sliceDir, "pids.max")})
 		emit(map[string]any{"v": 1, "ok": true, "status": 200, "contentType": "application/json", "length": len(body)})
 		_, _ = os.Stdout.Write(body)
 		return

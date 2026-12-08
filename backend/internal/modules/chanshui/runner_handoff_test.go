@@ -120,7 +120,7 @@ func TestUnconfirmedPreparationExitRetainsQueryAndReportAdmission(t *testing.T) 
 	}
 }
 
-func TestFailedLaunchConfirmsMissingOwnedUnitWithoutStrandingAdmission(t *testing.T) {
+func TestExplicitlyRejectedLaunchReleasesAdmissionWithoutWaitingForAUnit(t *testing.T) {
 	p, _, _ := handoffPipe(t)
 	errRead, errWrite, err := os.Pipe()
 	if err != nil {
@@ -132,15 +132,15 @@ func TestFailedLaunchConfirmsMissingOwnedUnitWithoutStrandingAdmission(t *testin
 	p.name = "known-preparation.service"
 	manager, connection := managerFixture(t)
 	p.manager = manager
-	// The manager positively says our generated unit is absent. This is a known
-	// unstarted launch failure, unlike an existing group whose exit is unknown.
+	// A verified rejection happens before systemd queues any job. An absent
+	// unit after an unanswered submission would not be equivalent evidence.
 	connection.exists = false
 	started := time.Now()
-	retained, err := p.failLaunch(problem(503, "startup", "模拟未创建的启动失败"))
-	if err == nil || retained != nil || !p.info().Exited || connection.closed != 1 {
-		t.Fatalf("missing unit was not reclaimed: retained=%v exited=%v closed=%d error=%v", retained != nil, p.info().Exited, connection.closed, err)
+	retained, err := p.discardUnsubmitted(errors.New("模拟systemd已明确拒绝启动"))
+	if err == nil || asProblem(err).OperationResult != "not_started" || retained != nil || connection.closed != 1 || len(connection.calls) != 0 {
+		t.Fatalf("explicit rejection was not reclaimed: retained=%v closed=%d error=%v", retained != nil, connection.closed, err)
 	}
 	if time.Since(started) > time.Second {
-		t.Fatal("known missing unit waited for the full stop timeout")
+		t.Fatal("explicit rejection waited for the full stop timeout")
 	}
 }

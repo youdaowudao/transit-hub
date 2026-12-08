@@ -100,11 +100,17 @@ export function translateError(text: string, tr: Translator): string {
   const httpSkip = trimmed.match(/^HTTP (\d+)，跳过$/);
   if (httpSkip) return tr("HTTP {status}，跳过", { status: httpSkip[1] });
 
+  const noStrictError = trimmed.match(/^(HTTP \d+) (上游未提供可读取的错误说明，请核查上游响应后补测。)$/);
+  if (noStrictError) return noStrictError[1] + " " + tr(noStrictError[2]);
+
   const httpRole = trimmed.match(/^HTTP (\d+)，未校验 role$/);
   if (httpRole) return tr("HTTP {status}，未校验 role", { status: httpRole[1] });
 
   const beta400 = trimmed.match(/^非法 beta 未返回 400（HTTP (\d+)）$/);
   if (beta400) return tr("非法 beta 未返回 400（HTTP {status}）", { status: beta400[1] });
+
+  const betaDocsError = trimmed.match(/^(报错里没有可确认的官方文档链接，请核查上游错误响应后补测。) ([\s\S]+)$/);
+  if (betaDocsError) return tr(betaDocsError[1]) + " " + translateRedactedTokens(betaDocsError[2], tr);
 
   const compact = trimmed.match(/^stop_reason=compaction（输入 (\d+) tokens）$/);
   if (compact) return tr("stop_reason=compaction（输入 {n} tokens）", { n: compact[1] });
@@ -151,8 +157,29 @@ export function translateError(text: string, tr: Translator): string {
   const effortOk = trimmed.match(/^low=(\d+) high=(\d+) tokens，effort 档位生效$/);
   if (effortOk) return tr("low={low} high={high} tokens，effort 档位生效", { low: effortOk[1], high: effortOk[2] });
 
+  const effortThinking = trimmed.match(/^thinking low=(\d+) high=(\d+)（总输出 (\d+)→(\d+)）tokens，effort 档位生效$/);
+  if (effortThinking) {
+    const [, low, high, oLow, oHigh] = effortThinking;
+    return tr("thinking low={low} high={high}（总输出 {oLow}→{oHigh}）tokens，effort 档位生效", { low, high, oLow, oHigh });
+  }
+
+  const effortSummary = trimmed.match(/^low=(\d+) high=(\d+) tokens（思考 (\d+)→(\d+) 字），effort 档位生效$/);
+  if (effortSummary) {
+    const [, low, high, tLow, tHigh] = effortSummary;
+    return tr("low={low} high={high} tokens（思考 {tLow}→{tHigh} 字），effort 档位生效", { low, high, tLow, tHigh });
+  }
+
   const effortFlat = trimmed.match(/^low=(\d+) high=(\d+) tokens，高档未显著增加思考\/输出$/);
   if (effortFlat) return tr("low={low} high={high} tokens，高档未显著增加思考/输出", { low: effortFlat[1], high: effortFlat[2] });
+
+  const zeroContent = trimmed.match(/^要求输出 0 token 时，上游仍返回了 (\d+) 个内容块，检查未通过。请核查上游是否改写了输出上限。$/);
+  if (zeroContent) return tr("要求输出 0 token 时，上游仍返回了 {n} 个内容块，检查未通过。请核查上游是否改写了输出上限。", { n: zeroContent[1] });
+
+  const zeroStopReason = trimmed.match(/^要求输出 0 token 时，上游返回空内容，但结束原因是「([\s\S]+)」，检查未通过。请核查上游返回格式。$/);
+  if (zeroStopReason) return tr("要求输出 0 token 时，上游返回空内容，但结束原因是「{reason}」，检查未通过。请核查上游返回格式。", { reason: zeroStopReason[1] });
+
+  const zeroError = trimmed.match(/^(上游返回 HTTP 200，但返回了错误结果，无法确认是否遵守零输出要求。请核查上游响应后补测。) ([\s\S]+)$/);
+  if (zeroError) return tr(zeroError[1]) + " " + translateRedactedTokens(zeroError[2], tr);
 
   const cmCleared = trimmed.match(/^applied_edits=(\d+)，清理 (\d+) tokens（输入 (\d+)）$/);
   if (cmCleared) return tr("applied_edits={n}，清理 {cleared} tokens（输入 {inTok}）", { n: cmCleared[1], cleared: cmCleared[2], inTok: cmCleared[3] });
@@ -275,10 +302,10 @@ export function translateError(text: string, tr: Translator): string {
   if (thinkEn) return tr("thinking.enabled 未被拒绝（HTTP {status}），无法检查报错文本", { status: thinkEn[1] });
 
   const maskParam = trimmed.match(/^报错里的参数名被打码：([\s\S]+)$/);
-  if (maskParam) return tr("报错里的参数名被打码：{detail}", { detail: maskParam[1] });
+  if (maskParam) return tr("报错里的参数名被打码：{detail}", { detail: tr(maskParam[1]) });
 
   const noParam = trimmed.match(/^报错里没有参数名可供判断：([\s\S]+)$/);
-  if (noParam) return tr("报错里没有参数名可供判断：{detail}", { detail: noParam[1] });
+  if (noParam) return tr("报错里没有参数名可供判断：{detail}", { detail: tr(noParam[1]) });
 
   const noMarker = trimmed.match(/^没有回显 marker，system 可能被剥掉或改写：([\s\S]+)$/);
   if (noMarker) return tr("没有回显 marker，system 可能被剥掉或改写：{detail}", { detail: noMarker[1] });

@@ -33,8 +33,10 @@ import type { HubBatchDetail, HubBatchFilter, HubBatchPage, HubBatchRow, HubCall
 type View = 'new' | 'report' | 'settings' | 'archive' | 'docs' | 'batch';
 type StatusSelection = { op: 'runtime' | 'report' | 'batch' | 'batches' | 'reports'; params: Record<string, unknown> };
 type BatchReturn = { id: string; reportId: string; filter: HubBatchFilter; scroll: number };
-type StateLoop = { key: string; controller: AbortController; timer?: ReturnType<typeof setTimeout>; promise?: Promise<void> };
+type StateLoop = { key: string; controller: AbortController; timer?: ReturnType<typeof setTimeout>; promise?: Promise<void>; reportApplied?: Promise<void> };
+type ItemReader = { id: string; round: string; request: number; version: string; state: ItemReadState; controller: AbortController; promise?: Promise<void> };
 const runtimeSelection: StatusSelection = { op: 'runtime', params: {} };
+const pausesItemReads = (report: HubReport) => ['saving_end', 'saving_cancel', 'paused', 'unknown', 'stopping'].includes(report.executionPhase ?? '');
 type Submission = 'report' | 'single';
 type Confirmation = 'lookup' | 'replay';
 type PendingStart = { reportId: string; payload: Record<string, unknown>; accepted?: boolean };
@@ -96,12 +98,21 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const [sectionWarning, setSectionWarning] = useState('');
   const [statsRefreshKey, setStatsRefreshKey] = useState('');
   const [history, setHistory] = useState<HubPage<HubReport>>({ items: [] }), [historyError, setHistoryError] = useState('');
-  const [report, setReport] = useState<HubReport | null>(null), [active, setActive] = useState<HubReport | null>(null), [reportMessage, setReportMessage] = useState('');
-  const [retryBusy, setRetryBusy] = useState(false), [retryPending, setRetryPending] = useState<{ reportId: string; retryId: string; expectedRetryId: string; itemIds: string[] } | null>(null);
+  const [report, setReport] = useState<HubReport | null>(null), [active, setActive] = useState<HubReport | null>(null);
+  const [reportNotice, setReportNotice] = useState({ message: '', unconfirmed: false });
+  const reportNoticeRef = useRef(reportNotice);
+  const setReportMessage = useCallback((message: string, unconfirmed = false) => {
+    const notice = { message, unconfirmed };
+    reportNoticeRef.current = notice;
+    setReportNotice(notice);
+  }, []);
+  const [retryBusy, setRetryBusy] = useState(false), [retryPending, updateRetryPending] = useState<{ reportId: string; retryId: string; expectedRetryId: string; itemIds: string[] } | null>(null);
+  const retryPendingRef = useRef(retryPending), retryAction = useRef<object | null>(null);
+  const setRetryPending = (value: typeof retryPending) => { retryPendingRef.current = value; updateRetryPending(value); };
   const [items, setItems] = useState<HubItem[]>([]), [itemBusy, setItemBusy] = useState(false), [itemsComplete, setItemsComplete] = useState(false), [itemError, setItemError] = useState('');
   const [itemsReadVersion, setItemsReadVersion] = useState('');
   const runtimeChecks = useRef(0), [runtimeChecking, setRuntimeChecking] = useState(false);
-  const itemReader = useRef<{ id: string; request: number; state: ItemReadState; promise?: Promise<void>; version: string } | null>(null);
+  const itemReader = useRef<ItemReader | null>(null);
   const [busy, setBusy] = useState(false);
   const [actions, setActions] = useState<Partial<Record<Submission, StartAction>>>({}), actionsRef = useRef(actions);
   const [pending, setPending] = useState<Partial<Record<Submission, PendingStart>>>({}), pendingRef = useRef(pending);
@@ -174,15 +185,33 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     if (scopeRef.current === scope && alive.current && !options?.signal?.aborted) applyRuntime(result);
     return result;
   }, [call, applyRuntime]);
-  const applyReportState = useCallback((value: HubReport, selected: boolean) => {
+  const cancelItemRead = useCallback(() => {
+    const reader = itemReader.current;
+    if (!reader?.promise) return;
+    reader.controller.abort();
+    setItemBusy(false);
+  }, []);
+  const invalidateReportItems = useCallback(() => {
+    reportRequest.current++;
+    itemReader.current?.controller.abort();
+    itemReader.current = null;
+    setItemBusy(false);
+    setItemsReadVersion('');
+  }, []);
+  const applyReportState = useCallback((value: HubReport, selected: boolean, updateNotice = true) => {
     if (selected) { setReport(value); lastReport.current = value; }
     const decision = reportPollDecision(value, terminalSince.current, Date.now() + serverDelta.current);
+    const finished = reportFinishConfirmed(value);
     terminalSince.current = decision.terminalSince;
-    if (selected) setReportMessage(decision.message);
-    if (reportFinishConfirmed(value)) setActive(current => current?.reportId === value.reportId ? null : current);
+    if (selected) {
+      const reader = itemReader.current;
+      if (pausesItemReads(value) || !decision.poll && !finished || reader && reader.round !== retryRound(value)) cancelItemRead();
+      if (updateNotice) setReportMessage(decision.message, !decision.poll && !finished && !['paused', 'saving_end', 'saving_cancel'].includes(value.executionPhase ?? ''));
+    }
+    if (finished) setActive(current => current?.reportId === value.reportId ? null : current);
     else if (['preparing','running','stopping','saving_end'].includes(value.executionPhase ?? '') || (!value.executionPhase && value.status === 'running')) setActive(value);
     return decision;
-  }, []);
+  }, [cancelItemRead, setReportMessage]);
   const loadHistory = useCallback(async (cursor = '', batchCursor = '') => {
     const scope = scopeRef.current, current = () => scopeRef.current === scope && alive.current;
     try {
@@ -200,48 +229,70 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     } catch (e) { if (current()) setHistoryError(problem(e)); }
   }, [call]);
   const loadItems = useCallback(async (id: string, resume = false, force = false) => {
+    const value = lastReport.current, loop = statusLoop.current;
+    if (!value || value.reportId !== id || !loop || loop.controller.signal.aborted || pausesItemReads(value)) return;
+    if (resume && (reportNoticeRef.current.unconfirmed || runtimeChecks.current || stopIntentRef.current?.reportId === id)) return;
     const request = reportRequest.current;
-    const current = () => alive.current && visibleRef.current && lastReport.current?.reportId === id && reportRequest.current === request;
-    if (!current()) return;
-    let reader = itemReader.current;
-    if (!reader || reader.id !== id || reader.request !== request) {
-      reader = { id, request, state: newItemRead(), version: '' }; itemReader.current = reader;
-    }
-    const version = reportVersion(lastReport.current!);
-    const signal = statusLoop.current?.controller.signal;
-    const itemCall: HubCall = (op, params, approve, options) => call(op, params, approve, {...options, signal});
-    if (reader.promise) { await reader.promise; return; }
-    if (!force && !resume && reader.version === version) return;
-    if (!resume) reader.state = newItemRead();
-    const selectedReader = reader;
-    // An interrupted hidden read must remain eligible when this view returns.
-    selectedReader.version = '';
+    const round = retryRound(value), version = reportVersion(value);
+    const previous = itemReader.current;
+    if (resume && previous?.request !== request) return;
+    if (previous?.promise) { await previous.promise; return; }
+    if (!alive.current || !visibleRef.current || latestView.current !== 'report') return;
+    const sameVersion = previous?.id === id && previous.request === request && previous.version === version && !previous.controller.signal.aborted;
+    if (sameVersion && !force && !resume) return;
+    const controller = new AbortController();
+    const reader: ItemReader = { id, round, request, version, state: resume && sameVersion ? previous.state : newItemRead(), controller };
+    itemReader.current = reader;
+    const abort = () => controller.abort();
+    loop.controller.signal.addEventListener('abort', abort, { once: true });
+    const current = () => {
+      const selected = lastReport.current;
+      return alive.current && visibleRef.current && latestView.current === 'report' && statusLoop.current === loop && itemReader.current === reader && reportRequest.current === request && !controller.signal.aborted && selected?.reportId === id && retryRound(selected) === round;
+    };
+    const itemCall: HubCall = async (op, params, approve, options) => {
+      const statusApplied = loop.reportApplied;
+      if (statusApplied && !controller.signal.aborted) {
+        // The parent can release its ordinary request slot before this iframe applies the reply.
+        await new Promise<void>(resolve => {
+          const resume = () => {
+            controller.signal.removeEventListener('abort', resume);
+            resolve();
+          };
+          controller.signal.addEventListener('abort', resume, { once: true });
+          void statusApplied.then(resume);
+        });
+      }
+      if (!current()) throw new HubRequestError('本次读取已取消。');
+      return call(op, params, approve, { ...options, signal: controller.signal });
+    };
     setItemsReadVersion('');
     setItemBusy(true); setItemError('');
     const run = async () => {
-      for (let round = 0; round < 2 && current(); round++) {
-        const startedVersion = reportVersion(lastReport.current!);
-        try {
-          await readReportItems(itemCall, id, selectedReader.state, current, rows => {
-            if (!current()) return;
-            setItems(previous => { const merged = new Map(previous.map(item => [item.itemId, item])); rows.forEach(item => merged.set(item.itemId, item)); return Array.from(merged.values()); });
-          });
+      try {
+        await readReportItems(itemCall, id, reader.state, current, rows => {
           if (!current()) return;
-          selectedReader.version = startedVersion; setItemsComplete(selectedReader.state.complete);
-          setItemsReadVersion(selectedReader.state.complete ? startedVersion : '');
-          if (selectedReader.state.complete && startedVersion !== reportVersion(lastReport.current!) && round === 0) { selectedReader.state = newItemRead(); continue; }
-          break;
-        } catch (e) {
-          if (current()) {
-            selectedReader.version = startedVersion;
-            setItemError(`读取第${selectedReader.state.batches + 1}批回答时中断：${problem(e)}。已读取${selectedReader.state.ids.size}项仍可查看；点击继续读取回答，不会再次调用模型。`);
-          }
-          break;
+          setItems(previous => {
+            const merged = new Map(previous.map(item => [item.itemId, item]));
+            rows.forEach(item => merged.set(item.itemId, item));
+            return Array.from(merged.values());
+          });
+        });
+        if (current() && reader.state.complete && reportVersion(lastReport.current!) === version) {
+          setItemsComplete(true);
+          setItemsReadVersion(version);
+        }
+      } catch (e) {
+        if (current()) {
+          setItemError(`读取第${reader.state.batches + 1}批回答时中断：${problem(e)}。已读取${reader.state.ids.size}项仍可查看；点击继续读取回答，不会再次调用模型。`);
         }
       }
     };
-    selectedReader.promise = run();
-    try { await selectedReader.promise; } finally { selectedReader.promise = undefined; if (current()) setItemBusy(false); }
+    reader.promise = run().finally(() => {
+      reader.promise = undefined;
+      loop.controller.signal.removeEventListener('abort', abort);
+      if (current()) setItemBusy(false);
+    });
+    await reader.promise;
   }, [call]);
 
   useEffect(() => {
@@ -331,7 +382,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     // report but cannot turn an unresolved report into a healthy one.
     if (projectSelected && selected?.reportId === row.reportId && retryRound(selected) === retryRound(row) && !(selected.executionPhase === 'unknown' && ['queued','preparing','running'].includes(row.executionPhase ?? ''))) {
       const next = {...selected, executionPhase: row.executionPhase, finishConfirmed: row.finishConfirmed, processExited: row.processExited, recoveryDeadlineMs: row.recoveryDeadlineMs, recoveryReason: row.recoveryReason, stopConfirmDeadlineMs: row.stopConfirmDeadlineMs, stopCallPending: row.stopCallPending, executionConfirmDeadlineMs: row.executionConfirmDeadlineMs};
-      if (row.executionPhase) applyReportState(next, true);
+      if (row.executionPhase) applyReportState(next, true, false);
     }
   };
   const beginStatus = useCallback((selection: StatusSelection, force = false, known?: HubReport | HubBatchDetail, runtimeFirst = false): Promise<void> => {
@@ -345,8 +396,20 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     let failures = 0, busyDeadline = 0, readRuntimeFirst = runtimeFirst, readSelection = selection, forceItems = force;
     let initial = known, manualFirst = runtimeFirst;
     const waitRead = '正在读取或保存其他检测状态，稍后自动核查；此时不会重发检测题目。超过等待时间仍无法确认时，请按提示检查。';
-    const setMessage = (message: string) => { if (selection.op === 'batch' || selection.op === 'batches') setBatchMessage(message); else setReportMessage(message); };
-    const failureMessage = (e: unknown) => `读取最新状态未完成：${problem(e)}。${lastStatusConfirmed.current ? `以下保留${displayTime(lastStatusConfirmed.current, true)}最后确认的结果，` : ''}请重试读取；这不表示检测已失败。`;
+    const setMessage = (message: string) => {
+      if (selection.op === 'batch' || selection.op === 'batches') setBatchMessage(message);
+      else if (readSelection.op === 'report') setReportMessage(message, true);
+    };
+    const pauseReading = (message: string) => {
+      if (readSelection.op === 'report') cancelItemRead();
+      setMessage(message);
+    };
+    const failureMessage = (e: unknown) => {
+      const saved = readSelection.op === 'report'
+        ? lastReport.current?.reportId === readSelection.params.reportId ? '以下保留上次读到的报告内容，' : ''
+        : lastStatusConfirmed.current ? `以下保留${displayTime(lastStatusConfirmed.current, true)}最后确认的结果，` : '';
+      return `读取最新状态未完成：${problem(e)}。${saved}请重试读取；这不表示检测已失败。`;
+    };
     const fixedBusy = (deadline?: unknown) => {
       const fallback = Date.now() + 40000;
       const known = typeof deadline === 'number' && deadline > 0 ? deadline - serverDelta.current : fallback;
@@ -357,14 +420,15 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       const inSelection = intent && (selection.op === 'report' && selection.params.reportId === intent.reportId || selection.op === 'batch' && stopIntentBatch.current === selection.params.batchId);
       if (!intent || !inSelection || Date.now() < intent.confirmationDeadlineMs) return false;
       if (intent.ack === 'accepted') setIntent({...intent, ack: 'unknown'});
-      setMessage(stopUnknown); setError(stopUnknown); return true;
+      pauseReading(stopUnknown); setError(stopUnknown); return true;
     };
     const schedule = () => { if (current()) loop.timer = setTimeout(() => { if (current()) loop.promise = poll(); }, 2000); };
     const poll = async () => {
       if (!current()) return;
       if (readSelection.op === 'report' && singleWaiter.current === readSelection.params.reportId) { schedule(); return; }
       const id = readSelection.params.reportId as string | undefined;
-      const reportSaving = id && ['saving_end','saving_cancel','paused','unknown','stopping'].includes(lastReport.current?.executionPhase ?? '');
+      const selected = lastReport.current;
+      const reportSaving = id && selected && pausesItemReads(selected);
       const priorityEligible = ['report','batch','runtime'].includes(readSelection.op);
       const afterStop = priorityEligible && Boolean(stopIntentRef.current || reportSaving || busyDeadline > 0);
       const options: HubCallOptions = { signal: loop.controller.signal, afterStop };
@@ -374,11 +438,15 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           const observed = await loadRuntime({ ...options, afterStop: afterStop || busyDeadline > 0 });
           if (!current()) return;
           observeRuntime(observed, readSelection.op === 'report');
-          if (observed.queryState === 'retained') { setMessage(observed.reason || '查询程序退出状态无法确认，请核查运行环境。'); setError(observed.reason || '环境已暂停，请检查本实例systemd与原进程。'); return; }
+          if (observed.queryState === 'retained') {
+            pauseReading(observed.reason || '查询程序退出状态无法确认，请核查运行环境。');
+            setError(observed.reason || '环境已暂停，请检查本实例systemd与原进程。');
+            return;
+          }
           if (!manualFirst && stopExpired()) return;
           if (observed.queryState === 'busy') {
             fixedBusy(observed.recoveryDeadlineMs);
-            if (Date.now() >= busyDeadline) { setMessage(`状态待确认：${observed.reason || '等待时间已到'}。请检查运行环境后重试读取。`); return; }
+            if (Date.now() >= busyDeadline) { pauseReading(`状态待确认：${observed.reason || '等待时间已到'}。请检查运行环境后重试读取。`); return; }
             if (stopExpired()) return; manualFirst = false; setMessage(waitRead); readRuntimeFirst = true; schedule(); return;
           }
         }
@@ -390,17 +458,44 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           if (result.queryState === 'busy') { fixedBusy(result.recoveryDeadlineMs); if (Date.now() >= busyDeadline) { setError(`状态待确认：${result.reason || '等待时间已到'}。请检查运行环境后重试读取。`); return; } }
           else busyDeadline = 0;
         } else if (readSelection.op === 'report') {
-          const value = initial as HubReport | undefined ?? await call<HubReport>('report', readSelection.params, undefined, options); initial = undefined;
-          if (!current()) return;
-          acceptedReport(value, String(id), scope); observeStop(value);
-          const decision = applyReportState(value, true);
-          if (value.runtime) { applyRuntime(value.runtime); observeRuntime(value.runtime); }
-          lastStatusConfirmed.current = Date.now();
-          if (stopExpired()) return;
-          if (!stopIntentRef.current && (forceItems || !['saving_end','saving_cancel','paused','unknown','stopping'].includes(value.executionPhase ?? ''))) { await loadItems(value.reportId, false, forceItems); forceItems = false; }
+          let value: HubReport, decision: ReturnType<typeof reportPollDecision>, finished: boolean;
+          let pendingReader: Promise<void> | undefined;
+          let releaseReport: () => void = () => {};
+          loop.reportApplied = new Promise<void>(resolve => { releaseReport = resolve; });
+          try {
+            value = initial as HubReport | undefined ?? await call<HubReport>('report', readSelection.params, undefined, options); initial = undefined;
+            if (!current()) return;
+            acceptedReport(value, String(id), scope); observeStop(value);
+            decision = applyReportState(value, true);
+            if (value.runtime) { applyRuntime(value.runtime); observeRuntime(value.runtime); }
+            lastStatusConfirmed.current = Date.now();
+            if (stopExpired()) return;
+            finished = reportFinishConfirmed(value);
+            const reader = itemReader.current;
+            if (finished && reader?.promise && (reader.controller.signal.aborted || reader.version !== reportVersion(value))) {
+              cancelItemRead();
+              pendingReader = reader.promise;
+            }
+          } finally {
+            loop.reportApplied = undefined;
+            releaseReport();
+          }
+          if (!stopIntentRef.current && !pausesItemReads(value)) {
+            if (finished) {
+              if (pendingReader) {
+                await pendingReader;
+                if (!current()) return;
+              }
+              await loadItems(value.reportId, false, forceItems);
+              forceItems = false;
+            } else if (decision.poll && !itemReader.current?.promise) {
+              void loadItems(value.reportId, false, forceItems);
+              forceItems = false;
+            }
+          }
           if (!current()) return;
           if (!decision.poll) {
-            if (!reportFinishConfirmed(value)) { if (!value.runtime && value.executionPhase) { const observed = await loadRuntime({ ...options, afterStop: true }); if (current()) observeRuntime(observed); } return; }
+            if (!finished) { if (!value.runtime && value.executionPhase) { const observed = await loadRuntime({ ...options, afterStop: true }); if (current()) observeRuntime(observed); } return; }
             void loadHistory(); readSelection = runtimeSelection;
           }
         } else if (readSelection.op === 'batch') {
@@ -431,30 +526,31 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       } catch (e) {
         if (!current()) return;
         if (stopExpired()) return;
-        if (e instanceof HubRequestError && e.details.queryState === 'retained') { setMessage(failureMessage(e)); setError(problem(e)); return; }
+        if (e instanceof HubRequestError && e.details.queryState === 'retained') { pauseReading(failureMessage(e)); setError(problem(e)); return; }
         if (e instanceof HubRequestError && e.details.queryState === 'busy' && (afterStop || e.status === 429)) {
           fixedBusy(e.details.recoveryDeadlineMs); readRuntimeFirst = true;
-          if (Date.now() >= busyDeadline) { setMessage(failureMessage(e)); setError(problem(e)); return; }
+          if (Date.now() >= busyDeadline) { pauseReading(failureMessage(e)); setError(problem(e)); return; }
           setMessage(waitRead); schedule(); return;
         }
         const message = failureMessage(e); setMessage(message); setError(message);
-        if (++failures < 3) schedule(); else setMessage(`${message} 连续三次无法读取运行状态，已停止自动读取；请点击核查运行状态，不会自动重复检测。`);
+        if (++failures < 3) schedule();
+        else pauseReading(`${message} 连续三次无法读取运行状态，已停止自动读取；请点击核查运行状态，不会自动重复检测。`);
       } finally { if (current()) setStatusLoading(false); }
     };
     loop.promise = poll(); return loop.promise;
-  }, [call, loadRuntime, loadItems, loadHistory, applyRuntime, applyReportState]);
+  }, [call, loadRuntime, loadItems, loadHistory, applyRuntime, applyReportState, cancelItemRead, setReportMessage]);
   const openReport = useCallback(async (id: string, known?: HubReport, fromBatch?: BatchReturn) => {
     if (!/^[0-9a-f]{32}$/.test(id)) { setError('请输入完整32位报告编号后查看已保存结果。'); return; }
     if (settingsOpenRef.current) { if (dirty.current && !confirm('检测设置有未保存的修改，确定关闭并放弃吗？')) return; settingsOpenRef.current = false; setSettingsOpen(false); }
     const same = lastReport.current?.reportId === id;
     if (fromBatch?.reportId === id) batchNav.current = fromBatch;
     else if (batchNav.current?.reportId !== id) batchNav.current = null;
-    reportRequest.current++; itemReader.current = null; setItemBusy(false); setItemError(''); setReportLookup('');
-    if (!same) { setRetryPending(null); setReport(null); lastReport.current = null; setItemsComplete(false); setItemsReadVersion(''); setItems([]); terminalSince.current = null; }
+    invalidateReportItems(); setItemError(''); setReportLookup('');
+    if (!same) { setRetryPending(null); setReport(null); lastReport.current = null; setItemsComplete(false); setItems([]); terminalSince.current = null; }
     setReportTarget(id); setError(''); if (!same) setReportMessage(''); changeView('report');
     const selection: StatusSelection = { op: 'report', params: { reportId: id } }; desiredStatus.current = selection;
     return beginStatus(selection, true, known);
-  }, [beginStatus, changeView]);
+  }, [beginStatus, changeView, invalidateReportItems]);
   const openBatch = useCallback((id: string, known?: HubBatchDetail, filter: HubBatchFilter = {...emptyBatchFilter}) => {
     if (!/^[0-9a-f]{32}$/.test(id)) { setError('请输入完整32位批次编号后查看已保存任务。'); return; }
     if (settingsOpenRef.current) { if (dirty.current && !confirm('检测设置有未保存的修改，确定关闭并放弃吗？')) return; settingsOpenRef.current = false; setSettingsOpen(false); }
@@ -476,7 +572,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     alive.current = true;
     const receiveVisibility = (next: boolean) => {
       visibleRef.current = next; setVisible(next);
-      if (!next) { discardChecks(); batchApprovalEpoch.current++; statusLoop.current?.controller.abort(); if (statusLoop.current?.timer) clearTimeout(statusLoop.current.timer); statusLoop.current = null; }
+      if (!next) { discardChecks(); batchApprovalEpoch.current++; invalidateReportItems(); statusLoop.current?.controller.abort(); if (statusLoop.current?.timer) clearTimeout(statusLoop.current.timer); statusLoop.current = null; }
     };
     const instance = createHubBridge(value => {
       const previous = scopeRef.current;
@@ -492,7 +588,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       batchApprovalEpoch.current++; batchModelCache.current.clear(); modeRef.current = 'single'; setMode('single'); setBatchOpened(false); setBatch(null); setBatchId(''); setBatchFilter({...emptyBatchFilter}); batchNav.current = null; setBatchHistory({items: []}); setArchiveBatches({items: []}); setBatchMessage(''); setReportTarget(''); setBatchLookup(''); setSettingsOpen(initialView === 'settings'); settingsOpenRef.current = initialView === 'settings';
       setRuntime(null); setActive(null); setArchive({ items: [] }); setTargets([]); setArchiveTarget(''); setReportLookup('');
       setSettings(null); setBankStats(null); setHistory({ items: [] }); setHistoryError(''); setStatsRefreshKey('');
-      setRetryBusy(false); setRetryPending(null); setBusy(false);
+      retryAction.current = null; setRetryBusy(false); setRetryPending(null); setBusy(false);
       actionsRef.current = {}; setActions(actionsRef.current); pendingRef.current = {}; setPending(pendingRef.current);
       if (previous) changeView(initialView);
       setError('');
@@ -514,7 +610,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       if (!scopeRef.current) setError(old => old || '请从调度站中的“模型检测”按钮打开此页面。页面本身不会启动检测。');
     }, 10000);
     return () => { alive.current = false; reportRequest.current++; clearTimeout(standalone); statusLoop.current?.controller.abort(); if (statusLoop.current?.timer) clearTimeout(statusLoop.current.timer); statusLoop.current = null; if (stopTimer.current) clearTimeout(stopTimer.current); instance.dispose(); bridge.current = null; scopeRef.current = null; };
-  }, [changeView, discardChecks, initialView, openReport]);
+  }, [changeView, discardChecks, initialView, invalidateReportItems, openReport]);
 
   useEffect(()=>{if(boot?.target.reportId && /^[0-9a-f]{32}$/.test(boot.target.reportId)) void openReport(boot.target.reportId);},[boot,openReport]);
   useEffect(() => { if (boot && visible) void loadHistory(); }, [boot, visible, loadHistory]);
@@ -713,7 +809,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       if (scopeRef.current !== scope || current?.reportId !== id || current.expectedRetryId !== expectedRetryId) return;
       // Preserve pending until the actual POST returns; a timeout cannot permit another Stop call.
       const selected = desiredStatus.current;
-      if (selected.op === 'report' && selected.params.reportId === id || selected.op === 'batch' && selected.params.batchId === stopIntentBatch.current) { setError(stopUnknown); if (selected.op === 'report') setReportMessage(stopUnknown); else setBatchMessage(stopUnknown); statusLoop.current?.controller.abort(); if (statusLoop.current?.timer) clearTimeout(statusLoop.current.timer); statusLoop.current = null; setStatusLoading(false); }
+      if (selected.op === 'report' && selected.params.reportId === id || selected.op === 'batch' && selected.params.batchId === stopIntentBatch.current) { setError(stopUnknown); if (selected.op === 'report') setReportMessage(stopUnknown, true); else setBatchMessage(stopUnknown); cancelItemRead(); statusLoop.current?.controller.abort(); if (statusLoop.current?.timer) clearTimeout(statusLoop.current.timer); statusLoop.current = null; setStatusLoading(false); }
     }, 15000);
     const same = () => scopeRef.current === scope && stopIntentRef.current?.reportId === id && stopIntentRef.current?.expectedRetryId === expectedRetryId;
     const control = call<HubReport>('cancel', { reportId: id, expectedRetryId });
@@ -747,26 +843,53 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     catch (e) { if (scopeRef.current === scope) setError(`核查并重试保存未完成：${problem(e)}。已保存回答保留，不会重新发送检测题目。`); }
     finally { if (scopeRef.current === scope) { recoverBusyRef.current = false; setRecoverBusy(false); } }
   };
-  const retryItems = async (ids: string[]) => {
-    if (!report || retryBusy) return;
-    const confirming = retryPending?.reportId === report.reportId;
-    if (!confirming && (!itemsComplete || !reportFinishConfirmed(report) || report.batchId && !report.batchFirstFinishedAtMs)) return;
-    const id = report.reportId;
-    const payload = retryPending?.reportId === id ? retryPending : { reportId: id, retryId: newHubID(), expectedRetryId: report.retry?.id ?? '', itemIds: ids };
+  const currentReportItems = (version: string) => {
+    const selected = lastReport.current, reader = itemReader.current;
+    return Boolean(selected && reader?.state.complete && !reader.controller.signal.aborted &&
+      reader.request === reportRequest.current && reader.version === version && reportVersion(selected) === version &&
+      reportFinishConfirmed(selected) && isWritableHubReport(selected) && !reportNoticeRef.current.unconfirmed &&
+      !runtimeChecks.current && stopIntentRef.current?.reportId !== selected.reportId &&
+      alive.current && visibleRef.current && latestView.current === 'report' && scopeRef.current === boot);
+  };
+  const selectedReportRequest = reportRequest.current;
+  const mayJudgeReport = (version: string) => selectedReportRequest === reportRequest.current && currentReportItems(version) && !retryAction.current && !retryPendingRef.current;
+  const refreshSelectedReport = async (expectedReportId: string) => {
+    const selected = lastReport.current;
+    if (!report || report.reportId !== expectedReportId || !selected || !alive.current || !visibleRef.current || latestView.current !== 'report' || scopeRef.current !== boot ||
+        selectedReportRequest !== reportRequest.current || reportVersion(selected) !== reportVersion(report)) return;
+    return openReport(report.reportId);
+  };
+  const submitRetry = async (payload: NonNullable<typeof retryPending>) => {
+    if (retryAction.current) return;
+    const id = payload.reportId, scope = scopeRef.current;
+    retryAction.current = payload;
     setRetryPending(payload); setRetryBusy(true); setError('');
+    const current = () => alive.current && scopeRef.current === scope && retryAction.current === payload;
     try {
       await call('retry', payload);
-      if (!alive.current) return;
+      if (!current()) return;
       setRetryPending(null);
       if (lastReport.current?.reportId === id && latestView.current === 'report') await openReport(id);
       await loadHistory();
     } catch (e) {
-      if (alive.current && lastReport.current?.reportId === id) {
+      if (current() && lastReport.current?.reportId === id) {
         const rejected = e instanceof HubRequestError && [400, 401, 403, 404, 409, 422, 429].includes(e.status);
         if (rejected) setRetryPending(null);
         setError(rejected ? tr('补测未受理：{reason}。成功结果保留，请核查并重新读取报告后再操作。', { reason: problem(e) }) : tr('补测受理尚未确认：{reason}。请点击“用原操作确认补测受理”，不会创建新报告或重复已受理的补测。', { reason: problem(e) }));
       }
-    } finally { if (alive.current) setRetryBusy(false); }
+    } finally { if (current()) { retryAction.current = null; setRetryBusy(false); } }
+  };
+  const retryItems = (ids: string[]) => {
+    const selected = lastReport.current;
+    if (!report || !selected || selectedReportRequest !== reportRequest.current || retryPendingRef.current || !ids.length ||
+        !currentReportItems(reportVersion(report)) || selected.batchId && !selected.batchFirstFinishedAtMs) return;
+    return submitRetry({ reportId: report.reportId, retryId: newHubID(), expectedRetryId: retryRound(selected), itemIds: ids });
+  };
+  const confirmRetry = (payload: NonNullable<typeof retryPending>) => {
+    if (!alive.current || !visibleRef.current || latestView.current !== 'report' || scopeRef.current !== boot ||
+        selectedReportRequest !== reportRequest.current || report?.reportId !== payload.reportId ||
+        lastReport.current?.reportId !== payload.reportId || retryPendingRef.current !== payload) return;
+    return submitRetry(payload);
   };
   const findArchive = (cursor = '', type = archiveType) => {
     // Pagination continues the last applied filters, not unsubmitted edits in the date/account controls.
@@ -800,7 +923,19 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const isChecking = Boolean(actions.report?.target || actions.single?.target);
   const hasDraft = Boolean(account && draft.model.trim());
   const reportStop = report && stopAction({...report, phase: report.executionPhase ?? (report.status === 'queued' ? 'queued' : reportFinishConfirmed(report) ? 'ended' : 'running')}, Date.now() + serverDelta.current, stopIntent);
-  const retryAllowed = Boolean(report && isWritableHubReport(report) && reportFinishConfirmed(report) && (!report.batchId || report.batchFirstFinishedAtMs));
+  const itemsReady = Boolean(report && itemsComplete && itemsReadVersion === reportVersion(report));
+  const itemReadPaused = runtimeChecking || reportNotice.unconfirmed || Boolean(report && (pausesItemReads(report) || stopIntent?.reportId === report.reportId));
+  const itemResumeBlocked = itemReadPaused || itemReader.current?.request !== selectedReportRequest;
+  const reportReadHold = itemReadPaused || Boolean(report && !reportFinishConfirmed(report) && isHubTerminal(report.status));
+  const retryAllowed = Boolean(report && isWritableHubReport(report) && reportFinishConfirmed(report) && !reportReadHold && (!report.batchId || report.batchFirstFinishedAtMs));
+  const activeStatus = active && (reportNotice.unconfirmed && report?.reportId === active.reportId && retryRound(report) === retryRound(active) ? '状态待确认' : active.executionPhase ? phaseLabel(active.executionPhase) : reportStatus(active.status));
+  const itemReadCount = `已读取${items.length}项回答`;
+  let itemReadStatus = itemsReady ? `${itemReadCount}；本次回答已读完。` : `${itemReadCount}；继续读取已保存的结果。`;
+  if (itemBusy && !items.length) itemReadStatus = '正在读取本次报告的题目与回答…';
+  if (itemReadPaused) {
+    itemReadStatus = itemsComplete ? `上次读取：${itemReadCount}；本次回答已读完。` : `${itemReadCount}。`;
+    itemReadStatus += '请先核查运行状态，再读取最新题目和回答。';
+  }
   const sectionPicker = <details className="fold hub-section-picker" open>
           <summary>{tr('本次检测内容')}</summary>
           <p className="muted">本浏览器会记住这个工作区上次勾选的项目。再次新建时可以继续调整，勾选不会修改主站。</p>
@@ -843,11 +978,20 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
         {historyError && <p role="alert" className="sidebar-empty">{historyError}</p>}
       </div><div className="sidebar-bottom"><p className="sidebar-retention">只显示当前工作区今天和昨天的记录；更早报告仍可查找。</p></div>
     </aside>
-    <main className="main hub-main" id="main-content"><div className="top-tools"><KnowledgeDates /><button type="button" className="theme-trigger docs-entry" onClick={()=>navigate('docs')}><Icon name="layers" /><span className="tool-label">{tr('接口文档')}</span></button><button type="button" className="theme-trigger" onClick={showSettings}><Icon name="layers"/><span className="tool-label">{tr('设置与全部题目')}</span></button><LanguageMenu /><ThemeMenu /><Feedback /><GitHubLink /></div><div className={"page-shell" + (view === 'report' ? ' history-page' : '')}><header hidden={view === 'report'} className="hub-page-heading">{boot && <HubStats key={boot.workspaceId} call={call} active={visible} refreshKey={statsRefreshKey} />}<p className="muted">此页只做检测和保存结果，不会修改主站账号或调度设置。</p><p className="muted">收起或关闭页面不会停止已开始的检测；需要中止请点击停止检测。</p></header>
+    <main className="main hub-main" id="main-content">
+      <header className="app-topbar hub-topbar">
+        <div className="topbar-tools">
+          <KnowledgeDates />
+          <button type="button" className="theme-trigger docs-entry" onClick={() => navigate('docs')}><Icon name="layers" /><span className="tool-label">{tr('接口文档')}</span></button>
+          <button type="button" className="theme-trigger" onClick={showSettings}><Icon name="layers" /><span className="tool-label">{tr('设置与全部题目')}</span></button>
+          <LanguageMenu /><ThemeMenu describeLocalPreference /><Feedback /><GitHubLink />
+        </div>
+      </header>
+      <div className={"page-shell" + (view === 'report' ? ' history-page' : '')}><header hidden={view === 'report'} className="hub-page-heading">{boot && <HubStats key={boot.workspaceId} call={call} active={visible} refreshKey={statsRefreshKey} />}<p className="muted">此页只做检测和保存结果，不会修改主站账号或调度设置。</p><p className="muted">收起或关闭页面不会停止已开始的检测；需要中止请点击停止检测。</p></header>
       {!boot && <section className="hero-card hub-card"><h1>正在连接调度站…</h1><p>请从调度站中的模型检测入口打开此页。静态页面不会启动检测程序。</p></section>}
       {runtime && (!runtime.available || runtime.queueBlocked || runtime.queryState === 'retained') && <section className="hero-card hub-card"><p className="hub-error" role="alert">{runtime.reason || (runtime.busy ? '当前已有检测正在执行，请等待后点击核查运行状态；仍可查看自己的历史和设置。' : '检测环境或结束状态需要核查。请检查运行诊断后重试。')}</p><div className="actions hub-wrap"><button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button>{runtime.recoverable && <button type="button" className="btn-secondary" disabled={recoverBusy} onClick={() => void recoverRuntime()}>核查并重试保存</button>}</div>{runtime.recoverable && <p className="muted">程序已确认结束时，只重试保存，不重新检测或修改主站；退出状态无法确认时须先检查运行环境，此按钮不能解除暂停。</p>}</section>}
       {runtime?.queryState === 'retained' && <p className="hub-error">无法确认查询程序已退出，已保留位置并暂停后续检测。请检查本实例systemd与原进程后按审核重新启动本调度站后端；已保存回答保留，原等待任务不自动重跑。</p>}
-      {runtime?.otherActive ? <div className="hub-note" role="status">当前有其他检测正在执行。<button type="button" className="hub-text-button" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button></div> : active ? <div className="hub-note" role="status">当前任务：{active.batchId ? `批次 ${active.batchId} · ` : ''}{active.accountName} · {active.model} · {active.executionPhase ? phaseLabel(active.executionPhase) : reportStatus(active.status)}。切换账号不会改变此任务。{(view !== 'report' || report?.reportId !== active.reportId) && <button type="button" className="hub-text-button" onClick={() => void openReport(active.reportId)}>查看该任务</button>}</div> : runtime?.busy ? <div className="hub-note" role="status">当前已有检测正在执行，新报告可加入等待队列，不会与它同时执行。<button type="button" className="hub-text-button" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button></div> : null}
+      {runtime?.otherActive ? <div className="hub-note" role="status">当前有其他检测正在执行。<button type="button" className="hub-text-button" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button></div> : active ? <div className="hub-note" role="status">当前任务：{active.batchId ? `批次 ${active.batchId} · ` : ''}{active.accountName} · {active.model} · {activeStatus}。切换账号不会改变此任务。{(view !== 'report' || report?.reportId !== active.reportId) && <button type="button" className="hub-text-button" onClick={() => void openReport(active.reportId)}>查看该任务</button>}</div> : runtime?.busy ? <div className="hub-note" role="status">当前已有检测正在执行，新报告可加入等待队列，不会与它同时执行。<button type="button" className="hub-text-button" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button></div> : null}
       {view !== 'report' && <CheckedMemory report={runtime?.active} />}
       {error && <p role="alert" className="hub-error hub-alert">{error}</p>}
       {settingsOpen && boot && <div className="hub-settings-overlay" onClick={e => {if (e.target === e.currentTarget) dismissSettings();}}><section className="hub-settings-dialog" role="dialog" aria-modal="true" aria-label="检测设置"><div className="hub-settings-dialog-head"><strong>检测设置与全部题目</strong><button type="button" className="btn-secondary" onClick={dismissSettings}>关闭设置</button></div><HubSettings call={call} onDirtyChange={onDirtyChange} onSettingsSaved={setSettings} /></section></div>}
@@ -926,33 +1070,37 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           {report.batchId && <p className="muted">{batchNav.current?.reportId === report.reportId && batchNav.current.id === report.batchId ? '返回原批次及刚才的筛选位置，后台检测继续执行。' : '查看本报告所属批次，后台检测继续执行。'}</p>}
           <details className="fold"><summary>按编号查找其他报告</summary><p className="muted">输入报告编号后查看已保存结果，不会开始检测或修改主站。</p><form className="report-lookup" onSubmit={e => { e.preventDefault(); if (reportLookup.trim()) void openReport(reportLookup.trim()); }}><label className="sr-only" htmlFor="hub-report-id">检测 ID</label><input id="hub-report-id" value={reportLookup} placeholder="粘贴检测 ID" onChange={e => setReportLookup(e.target.value)} /><button type="submit" className="btn-primary">查看报告</button></form></details>
           <h1 className="hero-title">{report.model}</h1>
-          <p className="report-meta">{new Date(report.createdAtMs).toLocaleString('zh-CN')} · {report.executionPhase ? phaseLabel(report.executionPhase) : reportStatus(report.status)} · 账号：{report.accountName} · 分组：{report.groupName}</p>
+          <p className="report-meta">{new Date(report.createdAtMs).toLocaleString('zh-CN')} · {reportNotice.unconfirmed ? '状态待确认' : report.executionPhase && report.executionPhase !== 'ended' ? phaseLabel(report.executionPhase) : reportStatus(report.status)} · 账号：{report.accountName} · 分组：{report.groupName}</p>
           <ReportShare id={report.reportId} identityLabel="报告编号" reportHref={(()=>{if(typeof window==='undefined')return '';const url=new URL(window.parent.location.href);url.searchParams.set('detectorReport',report.reportId);return url.href;})()} actions={<>            <button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button>
             {reportStop && <button type="button" className="btn-secondary" disabled={busy || reportStop.disabled} onClick={() => void stop()}>{reportStop.label}</button>}
-            <button type="button" className="btn-secondary" disabled={retryBusy || (!retryPending && (!itemsComplete || !retryAllowed || !items.some(canRetryHubItem)))} onClick={() => void retryItems(items.filter(canRetryHubItem).map(item => item.itemId))}>{retryBusy ? tr('正在确认补测…') : retryPending ? tr('用原操作确认补测受理') : tr('补测失败项（{count}）', { count: items.filter(canRetryHubItem).length })}</button>
+            <button type="button" className="btn-secondary" disabled={retryBusy || (!retryPending && (!itemsReady || !retryAllowed || !items.some(canRetryHubItem)))}
+              onClick={retryBusy ? undefined : retryPending
+                ? () => void confirmRetry(retryPending)
+                : () => void retryItems(items.filter(canRetryHubItem).map(item => item.itemId))}>
+              {retryBusy ? tr('正在确认补测…') : retryPending ? tr('用原操作确认补测受理') : tr('补测失败项（{count}）', { count: items.filter(canRetryHubItem).length })}
+            </button>
             <button type="button" className="btn-secondary" onClick={() => { chooseDraft({ targetId: report.targetId, groupId: report.groupId }, true); switchMode('single'); changeView('new'); }}>重新检测（新任务）</button>
 </>} />
           <p className="muted">报告链接通过本站登录和当前工作区权限校验；复制链接不会公开报告。报告长期保存在磁盘，可在原报告补测失败项。</p>
-          <p className="muted">{tr('补测只重新提问失败或未完成项，成功结果保留，结果更新到本报告；可能产生请求费用，不修改主站。')}{!itemsComplete ? tr('题目还未读完，请先等待读取完成。') : !isHubTerminal(report.status) ? tr('本轮正在运行或等待，结束后可再补测。') : !reportFinishConfirmed(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !items.some(canRetryHubItem) ? tr('当前没有需要补测的失败项目。') : ''}</p>
+          <p className="muted">只重新读取任务状态，不会开始检测或修改主站。</p>
+          <p className="muted">{tr('补测只重新提问失败或未完成项，成功结果保留，结果更新到本报告；可能产生请求费用，不修改主站。')}{reportNotice.unconfirmed || pausesItemReads(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !isHubTerminal(report.status) ? tr('本轮正在运行或等待，结束后可再补测。') : !reportFinishConfirmed(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !itemsReady ? '本轮题目和回答还没读齐。请等待读取完成，或按提示继续读取后再补测或人工判定。' : !items.some(canRetryHubItem) ? tr('当前没有需要补测的失败项目。') : ''}</p>
           {report.batchId && !report.batchFirstFinishedAtMs && <p className="muted">{tr('请先等本批首次执行结束，再补测这份报告的失败或未完成项；已保存回答保留。')}</p>}
           {reportStop && <p className="muted">{reportStop.label === '取消等待' ? '只取消这一份尚未开始的任务，不发送检测题目；其他任务继续保留。' : reportStop.label === '再次停止' ? '只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。上次调用未返回时请先检查环境。' : '只停止这一份检测，已保存回答保留，不修改主站；其他等待任务在结束处理完成后继续。'}</p>}
           {report.status === 'queued' && (!report.executionPhase || report.executionPhase === 'queued') && typeof report.queuePosition === 'number' && <p role="status" className="muted">已加入等待，前面还有{Math.max(0, report.queuePosition)}份报告；轮到后自动开始，此时尚未发送检测题目。</p>}
           {report.status === 'cancelled' && reportFinishConfirmed(report) && <p className="muted">已停止，已保存回答保留；未执行题目不作答错。</p>}
-          {reportMessage && <p role="status" className="muted">{reportMessage}</p>}
+          {report.status === 'interrupted' && reportFinishConfirmed(report) && <p className="muted">检测已中断。可以查看已保存的结果；补测按钮可用后，可补测失败或未完成的项目。</p>}
+          {reportNotice.message && <p role="status" className="muted">{reportNotice.message}</p>}
           {report.diagnostic && <p className="error-box" role="alert">{report.diagnostic}</p>}
           {reportError(report.error) && <p className="error-box" role="alert">{reportError(report.error)}</p>}
-          <div className="hub-read-status" role={itemError ? 'alert' : 'status'}>{itemError || (itemBusy && !items.length ? '正在读取本次报告的题目与回答…' : `已读取${items.length}项回答${itemsComplete ? '；本次回答已读完。' : '；继续读取已保存的结果。'}`)}</div>
-          {itemError && <button type="button" className="btn-secondary" disabled={itemBusy} title="只读取已保存的回答，不重新检测。" onClick={() => void loadItems(report.reportId, true, true)}>继续读取回答</button>}
+          <div className="hub-read-status" role={itemError ? 'alert' : 'status'}>{itemError || itemReadStatus}</div>
+          {itemError && <button type="button" className="btn-secondary" disabled={itemBusy || itemResumeBlocked} title="只读取已保存的回答，不重新检测。" onClick={() => void loadItems(report.reportId, true, true)}>继续读取回答</button>}
+          {itemError && itemResumeBlocked && <p className="muted">请先核查运行状态，再读取最新题目和回答。</p>}
           <details className="fold"><summary>运行与资源详情</summary><CheckedMemory report={report} /><p className="muted">结果只供人工检阅，不会自动降权、停用或恢复账号。配置不同的报告不宜只比较总分。</p></details>
         </section>
         <HubReportContent key={report.reportId} report={report} items={items} complete={itemsComplete} itemsReadVersion={itemsReadVersion}
-          retryHold={retryBusy || retryPending?.reportId === report.reportId} readHold={runtimeChecking || Boolean(stopIntent?.reportId === report.reportId) || !reportFinishConfirmed(report) && isHubTerminal(report.status)}
-          onRefresh={async expectedReportId => {
-            if (expectedReportId && (!alive.current || latestView.current !== 'report' || lastReport.current?.reportId !== expectedReportId)) return;
-            setItemsReadVersion('');
-            return openReport(report.reportId);
-          }}
-          readFailed={Boolean(itemError) || itemBusy} call={call} onRetry={ids => void retryItems(ids)} retryDisabled={retryBusy || !itemsComplete || !retryAllowed || Boolean(retryPending)} />
+          retryHold={retryBusy || retryPending?.reportId === report.reportId} readHold={reportReadHold}
+          statusUnconfirmed={reportNotice.unconfirmed} itemReadFailed={Boolean(itemError)} mayJudge={mayJudgeReport} onRefresh={refreshSelectedReport}
+          readFailed={Boolean(itemError) || itemBusy} call={call} onRetry={ids => void retryItems(ids)} retryDisabled={retryBusy || !itemsReady || !retryAllowed || Boolean(retryPending)} />
       </>}
       {view === 'docs' && <><p className="hub-note">{tr('以下说明本站已登录用户和当前工作区的检测接口；查看说明不会发起检测或修改主站。')}</p><UpstreamApiDocs referenceOnly /></>}
       {view === 'report' && !report && boot && <section className="hero-card hub-card"><h1>查看已保存报告</h1><p>{statusLoading ? '正在读取报告…' : '尚未读取报告，请核查运行状态。'}</p><button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button><form className="report-lookup" onSubmit={e => {e.preventDefault(); if(reportLookup.trim()) void openReport(reportLookup.trim());}}><label className="sr-only">报告编号</label><input value={reportLookup} placeholder="粘贴报告编号" onChange={e => setReportLookup(e.target.value)} /><button type="submit" className="btn-primary">查看报告</button></form></section>}

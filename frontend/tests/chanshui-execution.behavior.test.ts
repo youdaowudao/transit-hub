@@ -252,26 +252,34 @@ describe('检测执行入口与停止后的结果保持', () => {
     const d = reportPollDecision({ status: 'queued', processExited: true }, null, 0)
     expect(d.poll).toBe(true); expect(d.message).toContain('等待'); expect(d.message).not.toContain('已退出')
   })
-  it('排队报告显示前方数量且不把等待时间当检测耗时', async () => {
+  it.each([
+    { label: '旧报告没有进程和相位', processExited: true },
+    { label: '新报告带排队相位', executionPhase: 'queued' as const, finishConfirmed: false, processExited: false },
+  ])('排队报告显示前方数量且不把等待时间当检测耗时（$label）', async ({ label: _label, ...execution }) => {
     const s = await boot()
-    Object.assign(s.report, { status: 'queued', startedAtMs: 0, processExited: true, queuePosition: 1, itemCounts: { queued: 3 }, summary: {} })
+    Object.assign(s.report, { status: 'queued', startedAtMs: 0, queuePosition: 1, itemCounts: { queued: 3 }, summary: {}, ...execution })
     s.items = s.items.map(item => ({ ...item, status: 'queued', result: undefined }))
     await act(() => button(s.report.accountName).click()); await settle()
     expect(container.textContent).toContain('前面还有1份报告')
     expect(container.textContent).toContain('等待执行，尚未开始计时')
     expect(container.textContent).not.toContain('检测总耗时')
     expect(container.textContent).not.toContain('检测程序已退出')
+    expect(container.textContent).not.toContain('检测状态待确认')
     expect(button('取消等待')).toBeTruthy()
   })
   it('停止后保存状态失败仍保留只重试保存的入口，不重复停止或检测', async () => {
     const s = await boot()
-    Object.assign(s.report, { status: 'running', processExited: true, stopRequested: true, executionPhase: 'paused', finishConfirmed: false, recoveryReason: '程序已退出，但报告状态尚未保存，请重试保存。' }); s.recoverable = true
+    Object.assign(s.report, { status: 'running', processExited: false, executionPhase: 'running', finishConfirmed: false })
     await act(() => button(s.report.accountName).click()); await settle()
+    expect(container.textContent).toContain('已保存回答1')
+    const itemReads = s.calls.filter(c => c.op === 'items').length
+    Object.assign(s.report, { processExited: true, stopRequested: true, executionPhase: 'paused', recoveryReason: '程序已退出，但报告状态尚未保存，请重试保存。' }); s.recoverable = true
     await act(() => button('核查运行状态').click()); await settle()
     const retry = button('核查并重试保存')
     expect(retry).toBeTruthy(); expect(retry.disabled).toBe(false)
     expect(button('停止检测')).toBeUndefined()
     expect(container.textContent).toContain('已保存回答1')
+    expect(s.calls.filter(c => c.op === 'items')).toHaveLength(itemReads)
     await act(() => retry.click()); await settle()
     expect(s.calls.filter(c => c.op === 'recover-runtime')).toHaveLength(1)
     expect(s.calls.some(c => c.op === 'cancel')).toBe(false)

@@ -234,6 +234,38 @@ func assertDescendantGone(t *testing.T, pidFile string) {
 	t.Fatalf("descendant %s survived task shutdown", pid)
 }
 
+func actualResourceDataDir(t *testing.T, root, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(filepath.Join(root, ".cache"), prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func actualFrozenQuestion(t *testing.T, raw []byte, id string) (prompt, expected string) {
+	t.Helper()
+	var page struct {
+		Items []struct {
+			ID       string `json:"itemId"`
+			Prompt   string `json:"prompt"`
+			Expected string `json:"expected"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != id || page.Items[0].Prompt == "" || page.Items[0].Expected == "" {
+		t.Fatalf("expected one frozen %s with its prompt and answer: %s", id, raw)
+	}
+	return page.Items[0].Prompt, page.Items[0].Expected
+}
+
 func actualSlice(t *testing.T) *dbus.Conn {
 	t.Helper()
 	conn, err := dbus.Dial("unix:path=/run/user/" + strconv.Itoa(os.Getuid()) + "/bus")

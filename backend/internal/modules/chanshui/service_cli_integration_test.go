@@ -1,6 +1,7 @@
 package chanshui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +30,245 @@ func (f actualServiceTargets) ListAuditTargets(context.Context, string) ([]conne
 }
 func (f actualServiceTargets) ResolveAuditContext(context.Context, string, string, string, bool) (connection_health.AuditContext, error) {
 	return f.audit, nil
+}
+
+type rejectFirstServiceRun struct {
+	*Runner
+	starts atomic.Int32
+}
+
+const isolatedStartRefusal = "隔离夹具明确拒绝首次启动；本次尚未发送检测请求"
+
+func (r *rejectFirstServiceRun) Start(ctx context.Context, env Envelope, cred Credential, memoryMiB, seconds int) (*Job, error) {
+	if r.starts.Add(1) == 1 {
+		return nil, problem(503, "startup", isolatedStartRefusal)
+	}
+	return r.Runner.Start(ctx, env, cred, memoryMiB, seconds)
+}
+
+func TestChanshuiActualServiceRecoversRejectedRunAndRetriesOriginalReport(t *testing.T) {
+	if os.Getenv("TRANSITHUB_CHANSHUI_RESOURCE_TEST") != "1" {
+		t.Skip("explicit actual Service/Runner/CLI recovery only")
+	}
+	root, err := filepath.Abs("../../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(root, "chanshui/.artifacts/bin/transithub-chanshui")
+	if staged := os.Getenv("TRANSITHUB_CHANSHUI_BATCH_STAGED_BINARY"); staged != "" {
+		if !within(filepath.Join(root, ".cache"), staged) {
+			t.Fatal("staged CLI must be inside this worktree's .cache")
+		}
+		binary = staged
+	}
+	dir := actualResourceDataDir(t, root, "chanshui-service-recovery-")
+	conn := actualSlice(t)
+	assertActualEmpty(t, conn)
+	const key = "isolated-start-recovery-fixture-key"
+	type question struct {
+		ID       string          `json:"itemId"`
+		Prompt   string          `json:"prompt"`
+		Expected string          `json:"expected"`
+		Status   string          `json:"status"`
+		Attempts int             `json:"attempts"`
+		Result   json.RawMessage `json:"result"`
+	}
+	var upstreamMu sync.Mutex
+	var upstreamCalls []string
+	byPrompt := map[string]question{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Messages []struct{ Role, Content string } `json:"messages"`
+			Stream   bool                             `json:"stream"`
+		}
+		upstreamMu.Lock()
+		defer upstreamMu.Unlock()
+		if req.Method != http.MethodPost || req.URL.Path != "/v1/chat/completions" || req.Header.Get("Authorization") != "Bearer "+key ||
+			json.NewDecoder(req.Body).Decode(&body) != nil || !body.Stream || len(body.Messages) != 2 ||
+			body.Messages[0].Role != "system" || body.Messages[0].Content == "" || body.Messages[1].Role != "user" {
+			upstreamCalls = append(upstreamCalls, "unexpected request")
+			http.Error(w, "isolated fixture: unexpected request shape", http.StatusBadRequest)
+			return
+		}
+		q, ok := byPrompt[body.Messages[1].Content]
+		if !ok {
+			upstreamCalls = append(upstreamCalls, "unexpected question")
+			http.Error(w, "isolated fixture: question outside the frozen report", http.StatusBadRequest)
+			return
+		}
+		upstreamCalls = append(upstreamCalls, q.ID)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"choices":[{"delta":{"content":%q},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}
+
+data: [DONE]
+
+`, "最终答案: "+q.Expected)
+	}))
+	t.Cleanup(up.Close)
+	owner := Owner{UserID: "service-recovery-fixture", WorkspaceID: "workspace-a"}
+	audit := connection_health.AuditContext{
+		WorkspaceID: owner.WorkspaceID, TargetID: "fixture-account", AccountID: "fixture-account", AccountName: "隔离恢复验收",
+		GroupID: "fixture-group", GroupName: "Fixture", BaseURL: up.URL, Protocol: "chat", CanRun: true,
+		Credential: upstream.ProbeCredential{BaseURL: up.URL, Key: key, AnthropicAuth: "x_api_key"},
+	}
+	runner := &rejectFirstServiceRun{Runner: NewRunner(RunnerConfig{
+		DisableBankSync: true, BinaryPath: binary, DataDir: dir, ProjectDir: root, Manager: "user", AllowPrivateTargets: true,
+	})}
+	s := &Service{cfg: config.Config{ChanshuiEnabled: true}, workspace: fakeWorkspace{}, targets: actualServiceTargets{audit}, runner: runner, initialized: true}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+		assertActualEmpty(t, conn)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	const id = "ac000000000000000000000000000000"
+	args := map[string]any{"reportId": id}
+	query := func(op string, args map[string]any, value any) json.RawMessage {
+		t.Helper()
+		raw, err := s.queryJSON(ctx, op, owner, args, nil, false)
+		if err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+		if value != nil {
+			if err := json.Unmarshal(raw, value); err != nil {
+				t.Fatalf("%s result: %v", op, err)
+			}
+		}
+		return raw
+	}
+	readItems := func() map[string]question {
+		t.Helper()
+		var page struct{ Items []question }
+		query("list-items", args, &page)
+		items := make(map[string]question, len(page.Items))
+		for _, item := range page.Items {
+			items[item.ID] = item
+		}
+		if len(page.Items) != 2 || items["Q2"].Expected == "" || items["Q3"].Expected == "" ||
+			items["Q2"].Prompt == "" || items["Q3"].Prompt == "" || items["Q2"].Prompt == items["Q3"].Prompt {
+			t.Fatal("expected two distinct frozen questions and answers")
+		}
+		return items
+	}
+	assertCalls := func(want ...string) {
+		t.Helper()
+		upstreamMu.Lock()
+		defer upstreamMu.Unlock()
+		if !slices.Equal(upstreamCalls, want) {
+			t.Fatalf("actual fixture calls %v, want %v", upstreamCalls, want)
+		}
+	}
+	readFinished := func(status, round string, attempts int64) map[string]any {
+		t.Helper()
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			s.mu.Lock()
+			idle := s.active == nil && !s.recoveryRunning && len(s.waiting) == 0 && len(s.blocked) == 0
+			s.mu.Unlock()
+			if idle {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("report did not settle after %s: %v", status, ctx.Err())
+			case <-ticker.C:
+			}
+		}
+		before := s.captureRuntime(owner)
+		raw := query("read-report", args, nil)
+		report, err := decodeReport(raw, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.decorateReadReport(owner, id, report, before)
+		summary, _ := report["summary"].(map[string]any)
+		if report["status"] != status || report["finishConfirmed"] != true || retryID(report) != round || numberField(summary, "attempts") != attempts {
+			t.Fatalf("report %s status=%v confirmed=%v round=%s attempts=%d; want status=%s round=%s attempts=%d", id, report["status"], report["finishConfirmed"], retryID(report), numberField(summary, "attempts"), status, round, attempts)
+		}
+		return report
+	}
+	var settings map[string]any
+	query("read-settings", map[string]any{}, &settings)
+	settings["protocol"], settings["retries"], settings["memoryLimitMiB"] = "chat", 0, 128
+	query("save-settings", settings, nil)
+	conversation := false
+	input := StartInput{ReportID: id, TargetID: audit.TargetID, GroupID: audit.GroupID, Model: "fixture-model", Conversation: &conversation,
+		SelectedQuestionIDs: []string{"Q2", "Q3"}, ExpectedContext: expected(audit)}
+	if _, err := s.Start(ctx, owner, input); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := readFinished("interrupted", "", 0)
+	issue, _ := interrupted["error"].(map[string]any)
+	if issue["operationResult"] != "not_started" || issue["message"] != isolatedStartRefusal || runner.starts.Load() != 1 {
+		t.Fatalf("explicit start rejection was not preserved: error=%v starts=%d", issue, runner.starts.Load())
+	}
+	assertCalls()
+	initial := query("read-report", args, nil)
+	if _, err := s.RecoverRuntime(ctx, owner); err == nil || asProblem(err).Status != 409 || asProblem(err).Step != "recovery" ||
+		!strings.Contains(asProblem(err).Message, "没有可重新保存") {
+		t.Fatalf("a confirmed interruption must not schedule another save: %v", err)
+	}
+	if after := query("read-report", args, nil); !bytes.Equal(initial, after) {
+		t.Fatal("checking an already saved interruption rewrote the original report")
+	}
+	assertCalls()
+	t.Log("original report confirmed interrupted, 0 attempts and 0 requests; recovery check did not write")
+	frozen := readItems()
+	upstreamMu.Lock()
+	for _, item := range frozen {
+		byPrompt[item.Prompt] = item
+	}
+	upstreamMu.Unlock()
+	for _, item := range frozen {
+		if item.Status != "queued" || item.Attempts != 0 {
+			t.Fatalf("item %s unexpectedly executed before recovery: %s/%d", item.ID, item.Status, item.Attempts)
+		}
+	}
+	first := RetryInput{RetryID: "ab000000000000000000000000000001", ItemIDs: []string{"Q2"}}
+	if _, err := s.Retry(ctx, owner, id, first); err != nil {
+		t.Fatal(err)
+	}
+	readFinished("partial", first.RetryID, 1)
+	partial := readItems()
+	assertCalls("Q2")
+	if partial["Q2"].Status != "done" || partial["Q2"].Attempts != 1 || len(partial["Q2"].Result) == 0 || partial["Q3"].Status != "queued" || partial["Q3"].Attempts != 0 {
+		t.Fatalf("first retry: Q2 status=%s attempts=%d, Q3 status=%s attempts=%d", partial["Q2"].Status, partial["Q2"].Attempts, partial["Q3"].Status, partial["Q3"].Attempts)
+	}
+	t.Log("first retry saved only Q2, 1 attempt and 1 request")
+	second := RetryInput{RetryID: "ab000000000000000000000000000002", ExpectedRetryID: first.RetryID, ItemIDs: []string{"Q3"}}
+	if _, err := s.Retry(ctx, owner, id, second); err != nil {
+		t.Fatal(err)
+	}
+	readFinished("done", second.RetryID, 2)
+	assertCalls("Q2", "Q3")
+	if _, err := s.Retry(ctx, owner, id, second); err != nil {
+		t.Fatalf("same retry must confirm the saved result: %v", err)
+	}
+	readFinished("done", second.RetryID, 2)
+	final := readItems()
+	if final["Q2"].Status != "done" || final["Q2"].Attempts != 1 || !bytes.Equal(final["Q2"].Result, partial["Q2"].Result) ||
+		final["Q3"].Status != "done" || final["Q3"].Attempts != 1 {
+		t.Fatal("retry changed the saved Q2 or did not complete Q3 once")
+	}
+	var reports struct {
+		Items []struct {
+			ID string `json:"reportId"`
+		} `json:"items"`
+		NextCursor string `json:"nextCursor"`
+	}
+	query("list-reports", map[string]any{}, &reports)
+	if len(reports.Items) != 1 || reports.Items[0].ID != id || reports.NextCursor != "" || runner.starts.Load() != 3 {
+		t.Fatalf("recovery created another report or launched again: numReports=%d starts=%d", len(reports.Items), runner.starts.Load())
+	}
+	assertCalls("Q2", "Q3")
+	t.Log("confirmed interruption with zero calls, read-only outcome of checking saved interruption, two selective real CLI retries, same report and zero replayed requests")
 }
 
 // This boundary is intentionally exercised through Service, not directly Runner:

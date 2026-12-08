@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"path"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // StrictnessCheck is one Anthropic Messages API conformance probe. A real
@@ -28,11 +31,85 @@ type strictProbe struct {
 	status       int
 	body         string
 	keys         []string
+	fields       map[string]json.RawMessage
 	answer       string
 	id           string
 	usagePresent bool
 	usageKeys    []string
 	inputTokens  int
+}
+
+func (p strictProbe) errorMessage() string {
+	if !utf8.ValidString(p.body) {
+		return ""
+	}
+	const redacted = "[redacted]"
+	normalize := func(message string) string {
+		message = strings.TrimLeftFunc(message, func(r rune) bool {
+			return r == '\uFEFF' || unicode.IsSpace(r)
+		})
+		if len(message) >= len(redacted) && strings.EqualFold(message[:len(redacted)], redacted) {
+			return redacted
+		}
+		return message
+	}
+	fields := p.fields
+	if fields == nil {
+		body := normalize(p.body)
+		if body == "" {
+			return ""
+		}
+		if body == redacted {
+			return redacted
+		}
+
+		// Validate one complete JSON value without converting numeric values.
+		// Only a string or a structured error message carries diagnostic text.
+		var value json.RawMessage
+		if json.Unmarshal([]byte(body), &value) != nil {
+			if strings.ContainsRune(`{["`, rune(body[0])) {
+				return ""
+			}
+			return body
+		}
+		switch value[0] {
+		case '"':
+			var message string
+			_ = json.Unmarshal(value, &message)
+			return normalize(message)
+		case '{':
+			_ = json.Unmarshal(value, &fields)
+		default:
+			return ""
+		}
+	}
+
+	var upstream struct{ Message string }
+	if json.Unmarshal(fields["error"], &upstream) == nil {
+		if message := normalize(upstream.Message); message != "" {
+			return message
+		}
+	}
+	var message string
+	_ = json.Unmarshal(fields["message"], &message)
+	return normalize(message)
+}
+
+func (p strictProbe) errorDetail(key string, limit int) string {
+	if detail := strictDetail(p.errorMessage(), key, limit); detail != "" {
+		return detail
+	}
+	return "上游未提供可读取的错误说明，请核查上游响应后补测。"
+}
+
+func strictDetail(message, key string, limit int) string {
+	if key != "" {
+		encoded, _ := json.Marshal(key)
+		// Some gateways echo the credential as an already-escaped string.
+		message = redactKey(message, string(encoded[1:len(encoded)-1]))
+		message = redactKey(message, key)
+	}
+	return clipText(Redact(strings.TrimSpace(message)), limit)
 }
 
 type strictOutcome struct {
@@ -59,10 +136,7 @@ func (c *Client) ProbeStrictness(ctx context.Context, model string, timeoutSecon
 			}, timeoutSeconds)
 		},
 		func() strictOutcome {
-			return c.strictStatus(ctx, strictSpec{
-				name: "zero_max_tokens", title: "max_tokens=0",
-				body: map[string]any{"model": model, "max_tokens": 0, "messages": user},
-			}, timeoutSeconds)
+			return c.zeroMaxTokens(ctx, model, user, timeoutSeconds)
 		},
 		func() strictOutcome {
 			return c.strictStatus(ctx, strictSpec{
@@ -123,7 +197,7 @@ func (c *Client) ProbeStrictness(ctx context.Context, model string, timeoutSecon
 			errBodies = append(errBodies, r.errBody)
 		}
 	}
-	out = append(out, errorLanguage(errBodies))
+	out = append(out, errorLanguage(errBodies, c.Key))
 	return out
 }
 
@@ -156,13 +230,13 @@ func (c *Client) paramName(ctx context.Context, model string, timeoutSeconds int
 	}
 	switch {
 	case strings.Contains(p.body, "[redacted]"), strings.Contains(p.body, "***.***"), strings.Contains(p.body, "******"):
-		check.Detail = "报错里的参数名被打码：" + clipText(p.body, 160)
+		check.Detail = "报错里的参数名被打码：" + p.errorDetail(c.Key, 160)
 	case strings.Contains(strings.ToLower(p.body), "thinking"):
 		check.Pass = true
 		check.Detail = "报错保留了参数名 thinking.type"
 	default:
 		check.Skipped = true
-		check.Detail = "报错里没有参数名可供判断：" + clipText(p.body, 120)
+		check.Detail = "报错里没有参数名可供判断：" + p.errorDetail(c.Key, 120)
 	}
 	return strictOutcome{check: check, errBody: p.body}
 }
@@ -189,10 +263,65 @@ func (c *Client) strictStatus(ctx context.Context, spec strictSpec, timeoutSecon
 	}
 	check.Pass = p.status == 400
 	if !check.Pass {
-		check.Detail = strings.TrimSpace(fmt.Sprintf("HTTP %d %s", p.status, clipText(p.body, 160)))
+		check.Detail = fmt.Sprintf("HTTP %d %s", p.status, p.errorDetail(c.Key, 160))
 		return strictOutcome{check: check}
 	}
 	return strictOutcome{check: check, errBody: p.body}
+}
+
+func (c *Client) zeroMaxTokens(ctx context.Context, model string, user []any, timeoutSeconds int) strictOutcome {
+	check := StrictnessCheck{Name: "zero_max_tokens", Title: "max_tokens=0"}
+	p, err := c.strictPost(ctx, map[string]any{"model": model, "max_tokens": 0, "messages": user}, "", timeoutSeconds)
+	if err != nil {
+		check.Skipped = true
+		check.Detail = err.Error()
+		return strictOutcome{check: check}
+	}
+	check.Status = p.status
+	switch {
+	case strictUnstable(p.status):
+		check.Skipped = true
+		check.Detail = fmt.Sprintf("上游不可用/限流（HTTP %d），按不定处理", p.status)
+	case p.status == 400:
+		check.Pass = true
+		return strictOutcome{check: check, errBody: p.body}
+	case p.status == 200:
+		const unreadable = "上游返回 HTTP 200，但%s，无法确认是否遵守零输出要求。请核查上游响应后补测。"
+		if !utf8.ValidString(p.body) {
+			check.Skipped = true
+			check.Detail = fmt.Sprintf(unreadable, "响应正文含无效的 UTF-8 字节")
+			return strictOutcome{check: check}
+		}
+		var content []json.RawMessage
+		var stopReason, responseType string
+		_ = json.Unmarshal(p.fields["type"], &responseType)
+		rawError := p.fields["error"]
+		switch {
+		case responseType == "error" || len(rawError) > 0 && string(rawError) != "null":
+			check.Skipped = true
+			check.Detail = fmt.Sprintf(unreadable, "返回了错误结果")
+			if reason := strictDetail(p.errorMessage(), c.Key, 160); reason != "" {
+				check.Detail += " " + reason
+			}
+		case json.Unmarshal(p.fields["content"], &content) != nil || content == nil:
+			check.Skipped = true
+			check.Detail = fmt.Sprintf(unreadable, "缺少有效的内容数组")
+		case len(content) != 0:
+			check.Detail = fmt.Sprintf("要求输出 0 token 时，上游仍返回了 %d 个内容块，检查未通过。请核查上游是否改写了输出上限。", len(content))
+		case json.Unmarshal(p.fields["stop_reason"], &stopReason) != nil || strings.TrimSpace(stopReason) == "":
+			check.Skipped = true
+			check.Detail = fmt.Sprintf(unreadable, "缺少有效的结束原因")
+		case stopReason == "max_tokens":
+			check.Pass = true
+			check.Detail = "上游按零输出要求返回空内容，检查通过。"
+		default:
+			reason := strictDetail(stopReason, c.Key, 80)
+			check.Detail = fmt.Sprintf("要求输出 0 token 时，上游返回空内容，但结束原因是「%s」，检查未通过。请核查上游返回格式。", reason)
+		}
+	default:
+		check.Detail = fmt.Sprintf("HTTP %d %s", p.status, p.errorDetail(c.Key, 160))
+	}
+	return strictOutcome{check: check}
 }
 
 func (c *Client) systemRole(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
@@ -473,7 +602,7 @@ func (c *Client) countTokens(ctx context.Context, model string, timeoutSeconds i
 	case p.status == 200:
 		check.Detail = "HTTP 200 但缺少有效 input_tokens"
 	default:
-		check.Detail = strings.TrimSpace(fmt.Sprintf("HTTP %d %s", p.status, clipText(p.body, 140)))
+		check.Detail = fmt.Sprintf("HTTP %d %s", p.status, p.errorDetail(c.Key, 140))
 	}
 	return strictOutcome{check: check}
 }
@@ -504,7 +633,7 @@ func (c *Client) responseFields(ctx context.Context, model string, timeoutSecond
 		issues = append(issues, "含非官方 OpenAI 字段：choices")
 	}
 	if p.id != "" && !strings.HasPrefix(p.id, "msg_") {
-		issues = append(issues, "message id 非 msg_ 形态："+clipText(p.id, 40))
+		issues = append(issues, "message id 非 msg_ 形态："+strictDetail(p.id, c.Key, 40))
 	}
 	if p.usagePresent {
 		missing := []string{}
@@ -521,7 +650,7 @@ func (c *Client) responseFields(ctx context.Context, model string, timeoutSecond
 	if len(issues) == 0 {
 		check.Pass = true
 		if p.id != "" {
-			check.Detail = "id=" + clipText(p.id, 36) + "，字段符合官方形态"
+			check.Detail = "id=" + strictDetail(p.id, c.Key, 36) + "，字段符合官方形态"
 		}
 		return strictOutcome{check: check}
 	}
@@ -555,18 +684,85 @@ func (c *Client) betaDocs(ctx context.Context, model string, timeoutSeconds int)
 		check.Detail = fmt.Sprintf("非法 beta 未返回 400（HTTP %d）", p.status)
 		return strictOutcome{check: check}
 	}
-	lower := strings.ToLower(p.body)
+	message := p.errorMessage()
+	lower := strings.ToLower(message)
 	switch {
-	case strings.Contains(lower, "docs.anthropic.com"):
+	case officialClaudeDocs(message):
 		check.Pass = true
-	case strings.Contains(p.body, "***.***.com") || strings.Contains(p.body, "[redacted]"):
+	case strings.Contains(lower, "***.***.com") || strings.Contains(lower, "[redacted]"):
 		check.Detail = "报错里的官方文档域名被打码"
 	case strings.Contains(lower, "documentation"):
 		check.Detail = "报错提到文档但没有官方链接"
 	default:
-		check.Detail = clipText(p.body, 160)
+		check.Detail = "报错里没有可确认的官方文档链接，请核查上游错误响应后补测。"
+		if reason := strictDetail(message, c.Key, 160); reason != "" {
+			check.Detail += " " + reason
+		}
 	}
 	return strictOutcome{check: check, errBody: p.body}
+}
+
+func officialClaudeDocs(message string) bool {
+	for _, word := range strings.Fields(message) {
+		address := claudeDocsAddress(word)
+		if !strings.Contains(address, ".") || strings.Contains(address, "\\") {
+			continue
+		}
+		scheme, _, hasScheme := strings.Cut(address, "://")
+		if !hasScheme || strings.ContainsAny(scheme, "/?#") {
+			address = "https://" + address
+		}
+		link, err := url.Parse(address)
+		if err != nil || link.User != nil || (link.Scheme != "https" && link.Scheme != "http") {
+			continue
+		}
+		switch strings.ToLower(link.Hostname()) {
+		case "docs.claude.com", "docs.anthropic.com":
+			return true
+		case "platform.claude.com":
+			docsPath := path.Clean(link.Path)
+			if docsPath == "/docs" || strings.HasPrefix(docsPath, "/docs/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func claudeDocsAddress(word string) string {
+	const punctuation = ",;:!?，。；：！？"
+	word = strings.TrimLeft(word, punctuation)
+	address := word
+	pairs := [...][2]string{
+		{"<", ">"}, {"(", ")"}, {"[", "]"}, {"{", "}"},
+		{"\"", "\""}, {"'", "'"}, {"\x60", "\x60"},
+		{"（", "）"}, {"「", "」"}, {"《", "》"}, {"“", "”"}, {"‘", "’"},
+	}
+unwrap:
+	for {
+		wrapped := strings.TrimRight(address, "."+punctuation)
+		for _, pair := range pairs {
+			open, close := pair[0], pair[1]
+			if len(wrapped) >= len(open)+len(close) && strings.HasPrefix(wrapped, open) && strings.HasSuffix(wrapped, close) {
+				address = wrapped[len(open) : len(wrapped)-len(close)]
+				continue unwrap
+			}
+		}
+		break
+	}
+	if address != word {
+		return address
+	}
+	// Without paired delimiters, punctuation in the path, query or fragment
+	// belongs to the URL. A standalone host can end a sentence.
+	authority := word
+	if scheme, rest, ok := strings.Cut(word, "://"); ok && !strings.ContainsAny(scheme, "/?#") {
+		authority = rest
+	}
+	if !strings.ContainsAny(authority, "/?#") {
+		return strings.TrimSuffix(strings.TrimRight(word, punctuation), ".")
+	}
+	return word
 }
 
 func (c *Client) contextInjection(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
@@ -591,7 +787,7 @@ func (c *Client) contextInjection(ctx context.Context, model string, timeoutSeco
 		okCount++
 		answer := strings.TrimSpace(p.answer)
 		if !strings.HasPrefix(strings.ToUpper(answer), "NONE") {
-			hits = append(hits, clipText(answer, 80))
+			hits = append(hits, strictDetail(answer, c.Key, 80))
 		}
 	}
 	if okCount == 0 {
@@ -610,7 +806,7 @@ func (c *Client) contextInjection(ctx context.Context, model string, timeoutSeco
 // errorLanguage inspects the 400 error bodies already collected by the rejection
 // probes without issuing an extra upstream request. Official Anthropic errors
 // are always English; Chinese text indicates gateway error rewriting.
-func errorLanguage(errBodies []string) StrictnessCheck {
+func errorLanguage(errBodies []string, key string) StrictnessCheck {
 	check := StrictnessCheck{Name: "error_language", Title: "报错无中文改写"}
 	if len(errBodies) == 0 {
 		check.Skipped = true
@@ -620,7 +816,12 @@ func errorLanguage(errBodies []string) StrictnessCheck {
 	check.Status = 400
 	for _, body := range errBodies {
 		if containsHan(body) {
-			check.Detail = "报错含中文，疑似网关改写：" + clipText(strings.TrimSpace(body), 120)
+			check.Detail = "报错含中文，疑似网关改写"
+			probe := strictProbe{body: body}
+			_ = json.Unmarshal([]byte(body), &probe.fields)
+			if reason := strictDetail(probe.errorMessage(), key, 120); reason != "" {
+				check.Detail += "：" + reason
+			}
 			return check
 		}
 	}
@@ -673,14 +874,14 @@ func (c *Client) strictPostPath(ctx context.Context, path string, body map[strin
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return out, fmt.Errorf("%s", Redact(err.Error()))
+		return out, fmt.Errorf("%s", strictDetail(err.Error(), c.Key, 300))
 	}
 	defer resp.Body.Close()
 	payload, readErr := readResponseBody(resp.Body)
 	out.status = resp.StatusCode
 	if readErr != nil {
 		c.recordRawUsage(nil, "messages", false, out.status)
-		return out, fmt.Errorf("读取协议校验响应中断：%s；本项结果和完整用量尚未确认，请核查后补测", Redact(readErr.Error()))
+		return out, fmt.Errorf("读取协议校验响应中断：%s；本项结果和完整用量尚未确认，请核查后补测", strictDetail(readErr.Error(), c.Key, 200))
 	}
 	out.body = string(payload)
 	var parsed struct {
@@ -694,6 +895,7 @@ func (c *Client) strictPostPath(ctx context.Context, path string, body map[strin
 		} `json:"content"`
 	}
 	if json.Unmarshal(payload, &parsed.Keys) == nil {
+		out.fields = parsed.Keys
 		for key := range parsed.Keys {
 			out.keys = append(out.keys, key)
 		}

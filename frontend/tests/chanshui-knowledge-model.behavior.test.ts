@@ -49,7 +49,7 @@ it('型号核对展示结果、折叠未提问题并只补测失败题', async (
     expect(card.textContent).toContain('与该型号不符')
 
     const pending = { ...knowledge, reason: '型号题组尚未完成，可查看检测状态和已保存的回答。', boundary_review: { method: 'model_group', status: 'unconfirmed', reason: 'pending' }, rows: [] }
-    const pendingReport = restorationReport({ model: 'gpt-6.1-sol', status: 'running', summary: { verdict: { scoring_version:"2026-12-05-v11-hub", knowledge: pending } } })
+    const pendingReport = restorationReport({ model: 'gpt-6.1-sol', status: 'running', processExited: false, summary: { verdict: { scoring_version:"2026-12-05-v11-hub", knowledge: pending } } })
     const waiting: HubItem = { ...failed, itemId: 'knowledge:c', status: 'queued', definition: { ...failed.definition, id: 'knowledge:c', title: '等待候选事件' }, result: {} }
     const probe = hubReportView(pendingReport, [waiting, skipped], false).probes?.find(p => p.id === 'knowledge')
     expect(probe?.name).toBe('知识检测按型号核对')

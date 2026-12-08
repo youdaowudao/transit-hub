@@ -52,12 +52,17 @@ it('离开原面板中止前端读取，不把关闭转换成停止或另发模�
   expect(send.mock.calls[0][1].aborted).toBe(true); expect(send).toHaveBeenCalledTimes(1)
 })
 
-for (const scenario of ['start-response-lost', 'retry-response-lost'] as const) it(`单问单答${scenario}仍使用同一记录，不重复发送成功问题`, async () => {
+for (const [scenario, upstreamVersion] of [
+  ['start-response-lost', '2023b9ea39b9b10f965d32f236d8a8d461164956'],
+  ['retry-response-lost', '2023b9ea39b9b10f965d32f236d8a8d461164956'],
+  ['retry-response-lost', '360b505a4f4e35473288371e04592206db391d22'],
+  ['retry-response-lost', 'older'],
+] as const) it(`单问单答${scenario}（${upstreamVersion.slice(0, 6)}）按版本使用同一报告`, async () => {
   vi.stubGlobal('React', React); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
   const node = document.createElement('div'); document.body.append(node); const root = createRoot(node)
   const starts: any[] = [], retries: any[] = []; let checks = 0, reportId = '', failed = scenario === 'retry-response-lost'
-  const report = () => ({ reportId, targetId: 'a', accountName: '原账号', groupName: 'Claude', model: 'claude-opus-5-5', status: failed ? 'partial' : 'done', processExited: true, createdAtMs: Date.now(), updatedAtMs: failed ? 1 : 2, summary: { singleAsk: true, upstreamVersion:"2023b9ea39b9b10f965d32f236d8a8d461164956" } })
+  const report = () => ({ reportId, targetId: 'a', accountName: '原账号', groupName: 'Claude', model: 'claude-opus-5-5', status: failed ? 'partial' : 'done', processExited: true, createdAtMs: Date.now(), updatedAtMs: failed ? 1 : 2, summary: { singleAsk: true, upstreamVersion } })
   const respond = (data: unknown) => window.dispatchEvent(new MessageEvent('message', { source: window, origin: location.origin, data }))
   const catalog = { workspaceId: 'w', groups: [{ id: 'g', name: 'Claude', accounts: [{ targetId: 'a', accountId: '1', accountName: '原账号', models: 'claude-opus-5-5', protocol: 'anthropic' }] }] }
   const server = (event: MessageEvent) => {
@@ -107,6 +112,14 @@ for (const scenario of ['start-response-lost', 'retry-response-lost'] as const) 
       expect(starts).toHaveLength(1); expect(checks - selectionChecks).toBe(1)
       expect(retries).toHaveLength(0)
       await click('查看原问答记录')
+      if (upstreamVersion === 'older') {
+        const retryButton = [...node.querySelectorAll('button')].find(button => button.textContent === '补测失败项（1）')
+        expect(retryButton?.disabled).toBe(true)
+        await act(() => retryButton!.click())
+        expect(starts).toHaveLength(1)
+        expect(retries).toHaveLength(0)
+        return
+      }
       await click('补测失败项（1）')
       expect(retries).toHaveLength(1); expect(retries[0]).toMatchObject({ reportId: firstId, itemIds: ['custom:' + firstId] })
       await click('核查运行状态'); expect(starts).toHaveLength(1); expect(retries).toHaveLength(1)

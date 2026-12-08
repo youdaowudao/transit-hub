@@ -3,8 +3,6 @@ package upstream
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"log"
 	"math"
 	"reflect"
@@ -235,13 +233,7 @@ func (s *Service) sampleGroupCostsContext(parent context.Context, original Site,
 		class := groupCostFailureClass(fetchErr)
 		state.RecordSummaryFailure(class, startedAt)
 		outcome.nextAllowed = state.SummaryNextAllowedAt
-		state.LastReason = formatCostFailure("站点“"+safeCostReason(original.Name)+"”分组指定日费用读取", fetchErr)
-		if class == "cost_changed" {
-			var changed *costChangedError
-			if errors.As(fetchErr, &changed) {
-				state.LastReason = fmt.Sprintf("读取期间费用从 %.12g 变为 %.12g，本轮未更新。", changed.Before, changed.After)
-			}
-		}
+		state.LastReason = groupCostFailureReason(fetchErr)
 		outcome.kind, outcome.reason = "failed", class
 		if saveCtx.Err() != nil {
 			outcome.kind, outcome.reason = "cancelled", "cancelled"

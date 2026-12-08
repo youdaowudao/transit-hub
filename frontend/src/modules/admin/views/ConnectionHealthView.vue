@@ -37,7 +37,7 @@ import type { UpstreamSiteResponse } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { canOpenManualProbeHistory, connectionHealthMessageKey, formatConnectionHealthTime, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
 import { createRefreshCoordinator } from '../utils/connectionHealthRefresh'
-import { collectConnectionHealthSiteIssues, isSiteLevelPriorityFailure, isSub2APIBinding, siteWebsiteLink, type BoundSiteRateState } from '../utils/connectionHealthSiteIssues'
+import { collectConnectionHealthSiteIssues, isSiteLevelPriorityFailure, siteWebsiteLink, type BoundSiteRateState } from '../utils/connectionHealthSiteIssues'
 import { publishChanshuiCatalog } from '../composables/chanshuiCatalog'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import AdminGroupHealthDetail from '../components/dashboard/AdminGroupHealthDetail.vue'
@@ -911,9 +911,6 @@ const siteIssueText = (site: (typeof siteIssues.value)[number]): string => {
     advice: t(`${siteIssuesPrefix}.advice.${site.category}`),
   })
 }
-const staleConnectionCount = computed(() => currentAccount.value?.platform === 'sub2api' && boundSiteRateState.value.kind === 'ready'
-  ? boundSiteRateState.value.connections.filter(connection => connection?.status === 'missing' && isSub2APIBinding(connection)).length
-  : 0)
 const boundSite = (siteId: string): UpstreamSiteResponse | undefined => boundSiteRateState.value.kind === 'ready'
   ? boundSiteRateState.value.sites.find(site => site?.id === siteId)
   : undefined
@@ -1996,9 +1993,6 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
         </li>
       </ul>
     </div>
-    <p v-if="staleConnectionCount" class="text-xs text-warning">
-      <RouterLink to="/admin/group-rates?cleanup=stale" class="underline">{{ t(`${siteIssuesPrefix}.staleConnections`, { count: staleConnectionCount }) }}</RouterLink>
-    </p>
 
 		<div v-if="prioritySyncStatus?.actionDiagnostics?.length" data-testid="remote-action-diagnostics" class="mb-4 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300" role="status">
         <p v-for="diagnostic in prioritySyncStatus.actionDiagnostics" :key="diagnostic.accountId" class="whitespace-pre-wrap break-words">

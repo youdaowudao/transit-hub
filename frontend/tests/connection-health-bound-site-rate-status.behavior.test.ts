@@ -426,7 +426,7 @@ describe('bound upstream site rate status on group health', () => {
   })
 })
 
-it('manual inventory updates the saved missing count without triggering the old full refresh', async () => {
+it('manual inventory confirms missing links after readback without a daily cleanup prompt or full refresh', async () => {
   harness.currentAccount.value={id:'ws1',platform:'sub2api',createdAt:'2026-11-27T01:00:00Z',displayName:'测试工作区'}
   const w=await mountView()
   harness.checkInventory.mockImplementationOnce(async()=>{
@@ -434,7 +434,11 @@ it('manual inventory updates the saved missing count without triggering the old 
   })
   await w.get('[data-testid="health-check-main-accounts"]').trigger('click');await flushPromises()
   expect(harness.checkInventory).toHaveBeenCalledWith({workspaceAdminAccountId:'ws1',workspaceCreatedAt:'2026-11-27T01:00:00Z',mode:'inventory',workspaceWide:true},expect.any(AbortSignal))
-  expect(w.text()).toContain('1 条已删除');expect(w.text()).toContain('有 1 条对接已被标记为主站账号不存在');expect(harness.refreshAdminGroups).not.toHaveBeenCalled()
+  expect(w.text()).toContain('1 条已删除')
+  expect(w.text()).toContain('已核对 1 条失效关联。')
+  expect(w.text()).not.toContain('日常列表已更新')
+  expect(w.text()).not.toContain('有 1 条对接已被标记为主站账号不存在')
+  expect(harness.refreshAdminGroups).not.toHaveBeenCalled()
 })
 
 it('manual inventory renders confirmed presence and registration independently without full refresh', async () => {

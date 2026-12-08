@@ -52,6 +52,10 @@ vi.mock('@/modules/admin/api/mySites', () => ({
   ScopedCheckApiError: class extends Error {},
   listRealConnections: harness.listRealConnections,
   listScopedRealConnections: async (...args: unknown[]) => ({ workspaceAdminAccountId: 'workspace-c5', items: await harness.listRealConnections(...args) }),
+  listConnectionsNeedingAttention: vi.fn(async ({ mode }: { mode?: string }) => {
+    const items = mode === 'maintenance' ? [{ connection: connections[1], reason: 'account_missing', detail: '上次核对时主站账号已不存在', lastSyncedAt: null }] : []
+    return { workspaceAdminAccountId: 'workspace-c5', total: items.length, page: 1, pageSize: 30, totalPages: items.length, items }
+  }),
   realDisconnect: harness.realDisconnect,
   getMySiteMappingOptions: harness.getMySiteMappingOptions,
   realConnect: harness.realConnect,
@@ -138,7 +142,7 @@ afterEach(() => {
 })
 
 describe('group rates missing main account behavior', () => {
-  it('loads locally before checking, renders confirmed missing separately and preserves local cleanup', async () => {
+  it('loads locally before checking and keeps historical local cleanup in maintenance', async () => {
     const wrapper = await mountView()
 
     expect(harness.calls[0]).toBe('rates')
@@ -150,30 +154,31 @@ describe('group rates missing main account behavior', () => {
     expect(activeRow.text()).not.toContain('主站账号已删除')
 
     const missingRow = rowByGroup(wrapper, '失效分组')
-    expect(missingRow.text()).toContain('主站账号已删除')
+    expect(missingRow.text()).toContain('可重新对接')
     expect(missingRow.text()).not.toContain('已对接')
     expect(missingRow.text()).toContain('已用于调价')
-    expect(wrapper.text()).not.toContain('admin.groupRates.status.mainAccountMissing')
+    expect(missingRow.text()).not.toContain('清理本地失效对接')
+    expect(missingRow.text()).not.toContain('主站账号已删除')
 
-    await missingRow.findAll('button').at(-1)!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '查看已有对接')!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-attention-connection-id="connection-missing"]').findAll('button').find(button => button.text() === '处理对接')!.trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
-    expect(dialog.text()).toContain('仅清理本地记录')
+    expect(dialog.text()).toContain('仅解除本地对接')
     expect(dialog.text()).not.toContain('删除账号和 Key')
-    expect((dialog.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(true)
-
-    await dialog.get('input[type="checkbox"]').setValue(false)
     expect((dialog.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
 
     const confirm = dialog.findAll('button').find(button => button.text().trim() === '确定')
     if (!confirm) throw new Error('missing cleanup confirm button')
     await confirm.trigger('click')
     await flushPromises()
-    expect(harness.realDisconnect).toHaveBeenCalledWith({
+    expect(harness.realDisconnect).toHaveBeenCalledWith(expect.objectContaining({
       connectionId: 'connection-missing',
       mode: 'unlink',
       removePricingMapping: false,
-    })
+      expectedConnection: expect.objectContaining({ adminAccountId: 'account-missing', status: 'missing' }),
+    }))
     expect(harness.listGroupRates).toHaveBeenCalledTimes(3)
     expect(harness.listRealConnections).toHaveBeenCalledTimes(3)
   })
@@ -236,10 +241,10 @@ describe('group rates missing main account behavior', () => {
     const wrapper = await mountView()
     const duplicateRow = rowByGroup(wrapper, '失效分组')
     expect(duplicateRow.text()).toContain('已对接')
-    expect(duplicateRow.text()).not.toContain('主站账号已删除')
+    expect(duplicateRow.text()).not.toContain('可重新对接')
   })
 
-  it('reads locally before manual checking and retains rows with disabled cleanup after a lost result', async () => {
+  it('reads locally before manual checking and requires reconfirmation after a lost result', async () => {
     const wrapper = await mountView()
     harness.calls.splice(0)
     harness.checkRealConnections.mockImplementationOnce(async () => {
@@ -255,8 +260,14 @@ describe('group rates missing main account behavior', () => {
     expect(harness.calls[0]).toBe('rates')
     expect(harness.checkRealConnections).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('刷新')
-    expect(rowByGroup(wrapper, '失效分组').findAll('button').at(-1)!.element).toHaveProperty('disabled', true)
-    expect(rowByGroup(wrapper, '失效分组').text()).toContain('主站账号已删除')
+    const missingRow = rowByGroup(wrapper, '失效分组')
+    expect(missingRow.text()).toContain('可重新对接')
+    expect(missingRow.text()).not.toContain('清理本地失效对接')
+    harness.checkRealConnections.mockRejectedValueOnce(new Error('inventory unavailable'))
+    await missingRow.findAll('button').find(button => button.text().trim() === '重新对接')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(harness.realConnect).not.toHaveBeenCalled()
   })
 
   it('keeps refresh locked until the refreshed connection snapshot finishes loading', async () => {

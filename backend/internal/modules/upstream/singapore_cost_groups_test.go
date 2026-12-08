@@ -75,7 +75,7 @@ func TestSingaporeCostGroupSampleProjectionOnlyUsesIDs(t *testing.T) {
 		svc.now = func() time.Time { return now.Add(2 * time.Minute) }
 		response = svc.toResponse(t.Context(), site)
 		group := response.Metrics.Groups[0]
-		if group.CostMode != GroupCostModeRetained || group.TodayCost == nil || *group.TodayCost != 4 || !strings.Contains(group.CostReason, "沿用截至") || !strings.Contains(group.CostReason, "读取期间费用变化") {
+		if group.CostMode != GroupCostModeRetained || group.TodayCost == nil || *group.TodayCost != 4 || !strings.Contains(group.CostReason, "暂用 2031-02-03 12:00:00 的分组金额") || !strings.Contains(group.CostReason, "读取期间费用变化") {
 			t.Fatal("latest failure must mark even a fresh earlier sample retained with its failure cause")
 		}
 	}

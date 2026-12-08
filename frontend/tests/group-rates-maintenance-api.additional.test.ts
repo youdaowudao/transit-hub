@@ -13,6 +13,20 @@ describe('maintenance local API confirms pagination, scope and actual outcomes',
     const url = new URL(String(fetcher.mock.calls[0]![0]), 'http://local')
     expect(url.searchParams.get('workspaceAdminAccountId')).toBe('ws'); expect(url.searchParams.get('siteId')).toBe('site')
   })
+  it('accepts an account-missing reason only for a missing row in maintenance mode', async () => {
+    const value = payload()
+    value.items[0]!.reason = 'account_missing'
+    value.items[0]!.connection.status = 'missing'
+    const fetcher = vi.fn(async (_url: string) => response(value))
+    vi.stubGlobal('fetch', fetcher)
+    const result = await listConnectionsNeedingAttention({ ...query, mode: 'maintenance' })
+    expect(new URL(fetcher.mock.calls[0]![0], 'http://local').searchParams.get('mode')).toBe('maintenance')
+    expect(result.items[0]!.reason).toBe('account_missing')
+    await expect(listConnectionsNeedingAttention(query)).rejects.toThrow('资料不完整')
+    await expect(listConnectionsNeedingAttention({ ...query, mode: 'active' })).rejects.toThrow('资料不完整')
+    value.items[0]!.connection.status = 'active'
+    await expect(listConnectionsNeedingAttention({ ...query, mode: 'maintenance' })).rejects.toThrow('资料不完整')
+  })
   it.each(['workspace', 'pagination', 'secret', 'shape'])('rejects %s damage rather than reporting zero records', async variant => {
     const value = payload()
     if (variant === 'workspace') value.workspaceAdminAccountId = 'other'

@@ -13,7 +13,10 @@ const deferred = <T>() => { let resolve!: (v: T) => void; const promise = new Pr
 const record = (id: string, site = 'site-a', status = '') => ({ connection: { id, upstreamSiteId: site, siteName: site === 'site-a' ? '维护网站甲' : '维护网站乙', upstreamGroupId: 'gone', upstreamGroupName: '维护组' + id, upstreamKeyId: 'key-' + id, adminAccountId: 'account-' + id, adminAccountName: '原账号' + id, ownGroupIds: ['10'], ownGroupNames: ['自有组'], groupType: 'openai', status, adminPlatform: 'sub2api', upstreamPlatform: 'sub2api', provisioningMode: 'managed', pricingMappingEnabled: true, canDeleteRemote: true, createdAt: '2031-01-01T00:00:00Z' }, reason: 'group_not_found', detail: '保存资料未找到分组', lastSyncedAt: null })
 const attentionResponse = (query: URLSearchParams, workspace = h.workspace.value.id) => {
   const page = Number(query.get('page'))
-  const values = h.records.filter(item => !query.get('siteId') || item.connection.upstreamSiteId === query.get('siteId'))
+  const values = h.records.filter(item =>
+    (!query.get('siteId') || item.connection.upstreamSiteId === query.get('siteId'))
+    && (query.get('mode') !== 'active' || item.connection.status !== 'missing'),
+  )
   return json({ workspaceAdminAccountId: workspace, total: values.length, page, pageSize: 30, totalPages: Math.ceil(values.length / 30), items: values.slice((page - 1) * 30, page * 30) })
 }
 const button = (w: VueWrapper, text: string) => w.findAll('button').find(x => x.text().trim() === text)!
@@ -41,6 +44,22 @@ beforeEach(() => {
 afterEach(() => { wrappers.splice(0).forEach(w => w.unmount()); vi.unstubAllGlobals(); document.body.innerHTML = '' })
 
 describe('maintenance scope, confirmed identity and outcomes', () => {
+  it('keeps a daily zero-count entry openable and only shows deleted accounts in maintenance', async () => {
+    h.records = [{ ...record('gone', 'site-a', 'missing'), reason: 'account_missing', detail: '上次核对时主站账号已不存在。保留这条历史登记，可在这里查看或解除本地关联。' }, record('orphan', 'site-removed', 'missing')]
+    const w = await open()
+    expect(h.calls.filter(x => x.path.includes('/needs-attention')).map(x => new URL(x.path, 'http://local').searchParams.get('mode'))).toEqual(['active'])
+    expect(w.text()).not.toContain('上游分组资料目前无法对应')
+    await click(w, '查看已有对接')
+    expect(w.text()).toContain('当前范围有 2 条维护记录')
+    expect(w.text()).toContain('上次核对时主站账号已不存在')
+    expect(w.find('option[value="site-removed"]').exists()).toBe(false)
+    expect(w.get('[data-attention-connection-id="orphan"]').text()).toContain('处理对接')
+    await click(w, '收起已有对接')
+    expect(w.text()).not.toContain('当前范围有 2 条维护记录')
+    expect(w.text()).not.toContain('上游分组资料目前无法对应')
+    await click(w, '查看已有对接')
+    expect(w.get('select[aria-label="维护网站"]').element).toHaveProperty('value', '')
+  })
   it('paginates 31 records independently and retains its website when rate sorting changes', async () => {
     h.records = Array.from({ length: 31 }, (_, i) => record(String(i + 1), 'site-b'))
     const w = await open(); await click(w, '查看已有对接')
@@ -53,6 +72,110 @@ describe('maintenance scope, confirmed identity and outcomes', () => {
     expect(h.calls.filter(x => x.path.includes('/needs-attention'))).toHaveLength(attentionCalls)
     expect(w.get('select[aria-label="维护网站"]').element).toHaveProperty('value', 'site-b')
     expect(w.text()).toContain('原账号31')
+  })
+  it('reports only confirmed missing accounts and waits for the local readback', async () => {
+    h.records = [record('101', 'site-a', 'active'), record('102', 'site-a', 'active')]
+    const w = await open()
+    await click(w, '查看已有对接')
+    h.check = async (body: any) => {
+      h.records[0].connection.status = 'missing'
+      return json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: 2, confirmedConnectionIds: ['101', '102'], unconfirmedConnectionIds: [], skippedConnectionIds: [], changedConnectionIds: [], confirmedStatuses: { '101': 'missing', '102': 'active' }, issues: [], storageUncertain: false })
+    }
+    const pending = deferred<Response>()
+    h.attention = () => pending.promise
+    await button(w, '核对本站账号').trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('日常列表已更新')
+    pending.resolve(attentionResponse(new URLSearchParams({ page: '1', mode: 'maintenance' })))
+    await flushPromises()
+    expect(w.text()).toContain('已核对 1 条失效关联。')
+    expect(w.text()).not.toContain('日常列表已更新')
+    expect(w.text()).not.toContain('已核对 2 条失效关联')
+    h.attention = attentionResponse
+    await click(w, '收起已有对接')
+    expect(w.text()).toContain('有1条已有对接需要查看')
+    expect(w.text()).not.toContain('当前范围有 2 条维护记录')
+  })
+  it('reports the daily list as updated only after the active list reads back', async () => {
+    const w = await open()
+    h.check = async (body: any) => {
+      h.records[0].connection.status = 'missing'
+      return json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: 1, confirmedConnectionIds: ['101'], confirmedStatuses: { '101': 'missing' }, unconfirmedConnectionIds: [], skippedConnectionIds: [], changedConnectionIds: [], issues: [], storageUncertain: false })
+    }
+    const pending = deferred<Response>()
+    h.attention = () => pending.promise
+    await button(w, '刷新数据').trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('日常列表已更新')
+    const lastRequest = h.calls.filter(call => call.path.includes('/needs-attention')).at(-1)
+    expect(new URL(lastRequest!.path, 'http://local').searchParams.get('mode')).toBe('active')
+    pending.resolve(attentionResponse(new URLSearchParams({ page: '1', mode: 'active' })))
+    await flushPromises()
+    expect(w.text()).toContain('已核对 1 条失效关联。日常列表已更新')
+  })
+  it('shows the daily read failure instead of counting unconfirmed deletions', async () => {
+    const w = await open()
+    h.check = async (body: any) => {
+      h.records[0].connection.status = 'missing'
+      return json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: 1, confirmedConnectionIds: ['101'], confirmedStatuses: { '101': 'missing' }, unconfirmedConnectionIds: [], skippedConnectionIds: [], changedConnectionIds: [], issues: [], storageUncertain: false })
+    }
+    h.attention = () => json({ message: '已有对接读取失败' }, 503)
+    await click(w, '刷新数据')
+    expect(w.text()).not.toContain('已核对 1 条失效关联。')
+    expect(w.text()).toContain('已有对接读取失败')
+    expect(w.text()).not.toContain('日常列表已更新')
+  })
+  it.each([false, true])('excludes restored off-page records after a whole-site check (other missing: %s)', async otherMissing => {
+    h.records = []
+    const w = await open()
+    h.check = async (body: any) => {
+      h.records = [record('restored', 'site-a', 'active')]
+      const ids = otherMissing ? ['restored', 'still-missing'] : ['restored']
+      return json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: ids.length,
+        confirmedConnectionIds: ids, confirmedStatuses: Object.fromEntries(ids.map(id => [id, 'missing'])),
+        unconfirmedConnectionIds: [], skippedConnectionIds: [], changedConnectionIds: [], issues: [], storageUncertain: false })
+    }
+    await click(w, '刷新数据')
+    expect(w.text()).toContain('有1条已有对接需要查看')
+    expect(w.text()).toContain('旧结果没有确认最新资料')
+    if (otherMissing) expect(w.text()).toContain('已核对 1 条失效关联。日常列表已更新')
+    else expect(w.text()).not.toContain('条失效关联。日常列表已更新')
+    expect(w.text()).not.toContain('已核对 2 条失效关联')
+    expect(w.text()).not.toMatch(/本次确认[12]条账号对接记录/)
+  })
+  it.each(['failed daily read', 'expanded maintenance'])('does not report a stale off-page total after %s', async scenario => {
+    h.records = []
+    const w = await open()
+    if (scenario === 'expanded maintenance') await click(w, '查看已有对接')
+    h.check = async (body: any) => {
+      h.records = [record('restored', 'site-a', 'active')]
+      return json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: 1, confirmedConnectionIds: ['restored'],
+        confirmedStatuses: { restored: 'missing' }, unconfirmedConnectionIds: [], skippedConnectionIds: [],
+        changedConnectionIds: [], issues: [], storageUncertain: false })
+    }
+    if (scenario === 'failed daily read') h.attention = () => json({ message: '日常登记读取失败' }, 503)
+    await click(w, '刷新数据')
+    h.attention = attentionResponse
+    await click(w, scenario === 'failed daily read' ? '重试读取已有对接' : '收起已有对接')
+    expect(w.text()).toContain('有1条已有对接需要查看')
+    expect(w.text()).not.toContain('本次确认1条账号对接记录')
+    expect(w.text()).not.toContain('已核对 1 条失效关联')
+  })
+  it('does not add an attention request after refreshing without any confirmed deletion', async () => {
+    const w = await open()
+    const reads = h.calls.filter(call => call.path.includes('/needs-attention')).length
+    await click(w, '刷新数据')
+    expect(h.calls.filter(call => call.path.includes('/needs-attention'))).toHaveLength(reads)
+    expect(w.text()).not.toContain('日常列表已更新')
+  })
+  it('does not describe an account as missing if maintenance reads it back as active', async () => {
+    h.records = [record('101', 'site-a', 'active')]
+    const w = await open()
+    await click(w, '查看已有对接')
+    h.check = async (body: any) => json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: 1, confirmedConnectionIds: ['101'], confirmedStatuses: { '101': 'missing' }, unconfirmedConnectionIds: [], skippedConnectionIds: [], changedConnectionIds: [], issues: [], storageUncertain: false })
+    await click(w, '核对本站账号')
+    expect(w.text()).toContain('本页有0条对接的账号状态已确认')
+    expect(w.text()).not.toContain('已核对 1 条失效关联')
   })
   it('cannot let a late old-workspace local read replace new records', async () => {
     const pending = deferred<Response>(); h.attention = () => pending.promise

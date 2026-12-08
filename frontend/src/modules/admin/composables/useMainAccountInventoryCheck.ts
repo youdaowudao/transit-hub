@@ -7,9 +7,16 @@ import { groupRegistrationLines } from '../utils/newAPIGroupRegistration'
 
 type Account = { id: string; createdAt?: string; platform?: string } | null | undefined
 const safe = (value: unknown) => { const text = typeof value === 'string' ? value : ''; return safeScopedErrorText(te(text) ? t(text) : text) }
+export const confirmedMissingConnectionIds = (statuses: ScopedCheckResult['confirmedStatuses'] = {}, changed?: ReadonlySet<string>) =>
+  Object.keys(statuses).filter(id => statuses[id] === 'missing' && !changed?.has(id))
+export const missingCheckSummary = (count: number, dailyListUpdated = false) =>
+  `已核对 ${count} 条失效关联。${dailyListUpdated
+    ? '日常列表已更新，历史登记可在“查看已有对接”查阅。'
+    : '历史登记可在分组倍率的“查看已有对接”查阅。'}`
+
 export const accountInventorySummary = (result: ScopedCheckResult) => {
   const statuses = Object.values(result.confirmedStatuses)
-  return `本次确认 ${statuses.filter(v => v === 'active').length} 条对接的主站账号仍在、${statuses.filter(v => v === 'missing').length} 条已删除；${result.unconfirmedConnectionIds.length + result.changedConnectionIds.length} 条未确认，${result.skippedConnectionIds.length} 条未检查。未删除任何记录，未修改成本倍率、账号名称、调度或上游 Key。`
+  return `本次确认 ${statuses.filter(v => v === 'active').length} 条对接的主站账号仍在、${confirmedMissingConnectionIds(result.confirmedStatuses).length} 条已删除；${result.unconfirmedConnectionIds.length + result.changedConnectionIds.length} 条未确认，${result.skippedConnectionIds.length} 条未检查。未删除任何记录，未修改成本倍率、账号名称、调度或上游 Key。`
 }
 
 /** The same explicit inventory operation is used on all three buttons; no polling. */
@@ -68,7 +75,12 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
       let read = false
       try { read = await reload(current) } catch { /* reload failure is reported below */ }
       if (!current()) return
-      if (!read) {
+      if (read) {
+        const confirmedMissing = confirmedMissingConnectionIds(result?.confirmedStatuses).length
+        if (confirmedMissing && !result?.storageUncertain) {
+          summary.value = `${missingCheckSummary(confirmedMissing)} ${summary.value}`
+        }
+      } else {
         const reason = result?.confirmedConnectionIds.length && !result.storageUncertain
           ? '账号状态已保存，但页面未能读取最新状态；请重新打开或点击刷新，未执行重新对接。'
           : '页面未能读取最新对接状态，请重新打开并检查Hub连接；本次没有执行重新对接。'

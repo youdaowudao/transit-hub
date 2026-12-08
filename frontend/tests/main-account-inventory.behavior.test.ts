@@ -31,7 +31,7 @@ describe('手动主站核对与原分组入口',()=>{
     h.check.mockImplementationOnce(async()=>{h.list.mockResolvedValue([connection('missing')]);return result()})
     await w.get('[data-testid="check-site-main-accounts"]').trigger('click');await flushPromises()
     expect(h.check).toHaveBeenCalledWith({...scope,mode:'inventory',siteId:'site'},expect.any(AbortSignal));expect(h.stream.mock.calls.length).toBe(streamCount)
-    expect(card(w).text()).toContain('主站账号已删除 · 可重新对接');expect(card(w).text()).not.toContain('已调度');expect(w.text()).toContain('1 条已删除')
+    expect(card(w).text()).toContain('可重新对接');expect(card(w).text()).not.toContain('主站账号已删除');expect(card(w).text()).not.toContain('已调度');expect(w.text()).toContain('1 条已删除')
     await card(w).trigger('click');await flushPromises();expect(h.push).toHaveBeenCalledWith({name:'AdminGroupRates',query:{siteId:'site',focusGroup:'验收分组',focusGroupId:'1'}})
   })
   it('全站按钮及混合旧失效/新有效连接只定位新账号',async()=>{
@@ -49,7 +49,7 @@ describe('手动主站核对与原分组入口',()=>{
     h.groups.mockResolvedValue(health(['102']))
     const w=await mountUpstream();if(layout==='list')await w.get('button[aria-label="列表模式"]').trigger('click');await open(w)
     const named=(name:string)=>w.get('[role="dialog"]').findAll('button').find(b=>b.text().includes(name))!
-    expect(named(first.name).text()).toContain('主站账号已删除 · 可重新对接');expect(named(second.name).text()).not.toContain('已删除')
+    expect(named(first.name).text()).toContain('可重新对接');expect(named(first.name).text()).not.toContain('主站账号已删除');expect(named(second.name).text()).not.toContain('可重新对接')
     await named(first.name).trigger('click');await flushPromises();expect(h.push).toHaveBeenLastCalledWith({name:'AdminGroupRates',query:{siteId:'site',focusGroup:first.name,focusGroupId:undefined}})
     await open(w);await named(second.name).trigger('click');await flushPromises();expect(h.push).toHaveBeenLastCalledWith({name:'AdminConnectionHealth',query:{focusGroupId:'10',focusGroupName:'旧组',focusAccountIds:'102',focusWorkspace:'ws'}})
   })

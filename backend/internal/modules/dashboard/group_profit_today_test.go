@@ -145,6 +145,52 @@ func TestGroupProfitTodayPerGroupAmountsAndIdentity(t *testing.T) {
 	}
 }
 
+func TestGroupProfitReconciliationShowsFeeWithoutAddingItAgain(t *testing.T) {
+	f := newProfitFixture(nil, nil)
+	f.liveRow(120, 60, 80, 10, 30, "exact")
+	f.repo.latestSnapshot.RechargeFee = ptrFloat64(12)
+	response := GroupProfitTodayResponse{
+		AttributedRevenue: 120, AttributedCost: 60,
+		Groups: []GroupProfitItem{{GroupID: "1", Profit: 50}, {GroupID: "0", Profit: 10}},
+	}
+	raw, err := json.Marshal(reconcileGroupProfit(f.repo.latestSnapshot, nil, response))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var amounts map[string]any
+	if err := json.Unmarshal(raw, &amounts); err != nil {
+		t.Fatal(err)
+	}
+	if amounts["rechargeFee"] != float64(12) || amounts["otherCost"] != float64(-20) || amounts["total"] != float64(30) || amounts["matched"] != true {
+		t.Fatalf("fee must be visible while the total counts group zero and only the parent cost: %s", raw)
+	}
+	f.repo.latestSnapshot.RechargeFee = nil
+	raw, err = json.Marshal(reconcileGroupProfit(f.repo.latestSnapshot, nil, response))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "rechargeFee") {
+		t.Fatalf("unknown fee is omitted: %s", raw)
+	}
+}
+
+func TestGroupProfitReconciliationSeparatesTheDashboardAdjustments(t *testing.T) {
+	f := newProfitFixture(nil, nil)
+	f.liveRow(1401.2288979758, 564.933199148, 586.23, 70.23, 744.7688979758, "exact")
+	f.repo.latestSnapshot.RechargeFee = ptrFloat64(21.296800852)
+	response := GroupProfitTodayResponse{
+		AttributedRevenue: 1401.248011564, AttributedCost: 561.850267941,
+		Groups: []GroupProfitItem{{GroupID: "1", Profit: 839.397743623}},
+	}
+	got := reconcileGroupProfit(f.repo.latestSnapshot, nil, response)
+	if !got.Checkable || got.Matched == nil || !*got.Matched ||
+		!approx(*got.Total, 744.7688979758) || !approx(*got.Discount, -70.23) ||
+		!approx(*got.OtherCost, -21.296800852) || !approx(*got.UngroupedRevenue, -0.0191135882) ||
+		!approx(*got.UnassignedCost, -3.082931207) || !approx(*got.RechargeFee, 21.296800852) {
+		t.Fatalf("expected the original net profit and separate adjustments: %+v", got)
+	}
+}
+
 // 账号用了主站清单里没有的分组、无分组（0 号）用量；账号 20 只登记在成本为 0 的 Key 上，不应被读取。
 func TestGroupProfitTodayUnlistedGroupUngroupedAndZeroCostKey(t *testing.T) {
 	f := newProfitFixture(

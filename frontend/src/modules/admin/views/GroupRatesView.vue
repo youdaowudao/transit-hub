@@ -12,6 +12,7 @@ import { healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegis
 import { costFailureText, upstreamWebsiteLink } from '../utils/upstream'
 import { useGroupRates } from '../composables/useGroupRates'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
+import { confirmedMissingConnectionIds, missingCheckSummary } from '../composables/useMainAccountInventoryCheck'
 import type { GroupRate, GroupRateHistoryRow } from '../types/groupRates'
 import type { ConnectionMainSiteGroups, MainSiteGroupMutationResult, OwnGroupRate, AdminResourceOption, ConnectionCapabilities, ImportAccountSettings, ImportConfiguration, ImportDiagnostic, ImportFailure, MySiteMapping, MySiteMappingOwnGroupOption, RealConnectRequest, RealConnectResponse, RealConnection, ConnectionNeedingAttention, ExpectedRealConnection, ScopedCheckIssue, ScopedCheckRequest, ScopedCheckResult, ScopedGroupRef, UpstreamKeyItem } from '../types/mySites'
 import type { ImportApiError } from '../api/mySites'
@@ -818,10 +819,9 @@ const siteMenuHealthItems = computed<SiteMenuHealthItem[]>(() => {
   const cells = ownGroupCells(rate)
   let disabledReason = ''
   if (cells.kind === 'unknown') disabledReason = '对接资料还没读到，请点‘刷新数据’后再试。'
-  else if (isMainAccountMissing(rate)) disabledReason = rate.deleted
-    ? '对接的主站账号已不存在，这个上游分组也已删除，分组健康里没有可查看的内容。'
-    : canReconnectRate(rate) ? '对接的主站账号已不存在，分组健康里看不到它；可点右侧‘重新对接’，尚未确认时会先核对。'
-    : '对接的主站账号已不存在，分组健康里看不到它；可点右侧‘清理本地失效对接’。'
+  else if (isMainAccountMissing(rate)) disabledReason = canReconnectRate(rate)
+    ? '当前没有在用的对接。需要时可点右侧“重新对接”，尚未确认时会先核对。'
+    : '当前没有可查看的主站账号。历史登记可在“查看已有对接”查阅。'
   else if (cells.kind === 'blank') disabledReason = rate.deleted
     ? '这个上游分组已删除，也没有对接主站账号，分组健康里没有可查看的内容。'
     : '这个上游分组还没对接主站账号，分组健康里没有它；需要时点右侧‘配置对接’。'
@@ -955,10 +955,10 @@ const loadLocalPage = async (options: { generation?: number; focus?: boolean; is
   } finally { if (isCurrent()) isLoading.value = false }
 }
 const sameConnectionIdentity = (before: RealConnection, after: RealConnection) => before.id === after.id && before.adminAccountId === after.adminAccountId && before.upstreamSiteId === after.upstreamSiteId && before.upstreamGroupId === after.upstreamGroupId && before.upstreamGroupName === after.upstreamGroupName && (before.adminPlatform || '') === (after.adminPlatform || '')
-const revokeChangedPermissions = (connections: RealConnection[]) => {
+const revokeChangedPermissions = (connections: RealConnection[], additionalConfirmedIds: readonly string[] = []) => {
   const current = new Map(connections.map(connection => [connection.id, connection]))
   const changed = new Set(changedIds.value)
-  for (const id of new Set([...confirmedIds.value, ...skippedIds.value])) {
+  for (const id of new Set([...confirmedIds.value, ...skippedIds.value, ...additionalConfirmedIds])) {
     const latest = current.get(id)
     if (!latest) continue
     const frozen = checkIdentities.get(id)
@@ -1033,6 +1033,7 @@ const runScopedCheck = async (mode: 'automatic' | 'manual', scope: Omit<ScopedCh
   } else checkSummary.value = `本次确认0条账号对接记录，${unconfirmedIds.value.size}条仍显示上次状态。标签数量按本地保存结果统计，不代表所有账号刚刚检查过；未确认的账号可点击刷新重试。`
   connectionCheckError.value = [failure, ...(result?.issues.map(issue => connectionCheckIssueText(issue, before)) ?? [])].filter(Boolean).join(' ')
   isCheckingConnections.value = false
+  return reread && !result?.storageUncertain ? confirmedMissingConnectionIds(result?.confirmedStatuses, changedIds.value) : []
 }
 const enterPage = async () => {
   const generation = invalidatePage(true)
@@ -1068,7 +1069,24 @@ const checkThenLoadRates = async () => {
   const loaded = await loadLocalPage({ generation })
   if (generation !== pageGeneration || !pageIsMounted) return
   isCheckingConnections.value = false
-  if (loaded) await runScopedCheck('manual', scope, before, generation)
+  if (loaded) {
+    const confirmedMissing = await runScopedCheck('manual', scope, before, generation)
+    if (generation !== pageGeneration || !pageIsMounted) return
+    if (confirmedMissing?.length) {
+      checkSummary.value = ''
+      if (attentionExpanded.value) return
+      isCheckingConnections.value = true
+      try {
+        const dailyListUpdated = await loadAttention(undefined, confirmedMissing)
+        if (generation !== pageGeneration || !pageIsMounted || !dailyListUpdated) return
+        const observed = new Set(attentionItems.value.map(item => item.connection.id))
+        const count = confirmedMissing.filter(id => !observed.has(id)).length
+        if (count) checkSummary.value = missingCheckSummary(count, true)
+      } finally {
+        if (generation === pageGeneration && pageIsMounted) isCheckingConnections.value = false
+      }
+    }
+  }
 }
 
 const filteredRates = computed(() => {
@@ -1366,7 +1384,7 @@ const missingRowsConfirmed = (rate: GroupRate) => canReconnectRate(rate) && real
   return confirmedIds.value.has(row.id) && !unconfirmedIds.value.has(row.id) && !changedIds.value.has(row.id) && !!before && sameConnectionIdentity(before, row) && before.status === row.status
 })
 const openReconnect = async (rate: GroupRate) => {
-  if (!canReconnectRate(rate) || isCheckingConnections.value || isActionLoading.value || isAnyDialogOpen.value || reconnectChecking.value) return
+  if (!canReconnectRate(rate) || isCheckingConnections.value || isActionLoading.value || isAnyDialogOpen.value || reconnectChecking.value || (attentionLoading.value && !attentionExpanded.value)) return
   const generation = pageGeneration
   const workspace = currentAccount.value?.id
   const current = () => pageIsMounted && generation === pageGeneration && workspace === currentAccount.value?.id && !isAnyDialogOpen.value
@@ -1899,11 +1917,7 @@ const submitGroupEditor = async (sync = false) => {
   await readGroupEditor()
 }
 const attentionSiteName = (connection: RealConnection) => connection.siteName || siteOptions.value.find(site => site.id === connection.upstreamSiteId)?.name || connection.upstreamSiteId
-const attentionSiteOptions = computed(() => {
-  const options = new Map(siteOptions.value.map(site => [site.id, site.name]))
-  for (const item of attentionItems.value) if (!options.has(item.connection.upstreamSiteId)) options.set(item.connection.upstreamSiteId, attentionSiteName(item.connection))
-  return Array.from(options, ([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name))
-})
+const attentionSiteOptions = computed(() => [...upstreamSiteOptions.value].sort((a, b) => a.name.localeCompare(b.name)))
 const invalidateAttention = (clear = false) => {
   attentionGeneration++
   attentionController?.abort()
@@ -1917,26 +1931,41 @@ const invalidateAttention = (clear = false) => {
     attentionCheckSummary.value = ''
   }
 }
-const loadAttention = async (additionalCurrent: () => boolean = () => true): Promise<boolean> => {
+const loadAttention = async (additionalCurrent: () => boolean = () => true, confirmedMissing: readonly string[] = []): Promise<boolean> => {
   const workspace = currentAccount.value?.id ?? ''
   if (!workspace) { invalidateAttention(true); return false }
   const generation = ++attentionGeneration
   const controller = new AbortController()
   attentionController?.abort()
   attentionController = controller
+  const mode = attentionExpanded.value ? 'maintenance' : 'active'
+  if (mode === 'active' && !confirmedMissing.length) checkSummary.value = ''
+  if (attentionSiteFilter.value && !attentionSiteOptions.value.some(site => site.id === attentionSiteFilter.value)) {
+    attentionSiteFilter.value = ''
+    attentionPage.value = 1
+  }
   const siteId = attentionSiteFilter.value
   const requestedPage = attentionPage.value
-  const isCurrent = () => pageIsMounted && !controller.signal.aborted && generation === attentionGeneration && workspace === (currentAccount.value?.id ?? '') && additionalCurrent()
+  const ownsRequest = () => pageIsMounted && !controller.signal.aborted && generation === attentionGeneration
+  const isCurrent = () => ownsRequest() && workspace === (currentAccount.value?.id ?? '')
+    && attentionExpanded.value === (mode === 'maintenance')
+    && attentionSiteFilter.value === siteId && attentionPage.value === requestedPage && additionalCurrent()
+  attentionKnown.value = false
+  attentionError.value = ''
   attentionLoading.value = true
   try {
-    const response = await listConnectionsNeedingAttention({ workspaceAdminAccountId: workspace, siteId, page: requestedPage }, controller.signal)
+    const response = await listConnectionsNeedingAttention({ workspaceAdminAccountId: workspace, siteId, page: requestedPage, mode }, controller.signal)
     if (!isCurrent()) return false
+    if (mode === 'active') {
+      const previousChangedCount = changedIds.value.size
+      revokeChangedPermissions(response.items.map(item => item.connection), confirmedMissing)
+      if (changedIds.value.size > previousChangedCount) checkSummary.value = ''
+    }
     attentionItems.value = response.items
     attentionTotal.value = response.total
     attentionTotalPages.value = response.totalPages
     attentionKnown.value = true
     attentionError.value = ''
-    if (response.total === 0 && !siteId) attentionExpanded.value = false
     return true
   } catch (error) {
     if (!isCurrent()) return false
@@ -1945,8 +1974,16 @@ const loadAttention = async (additionalCurrent: () => boolean = () => true): Pro
     return false
   } finally {
     if (attentionController === controller && !controller.signal.aborted) attentionController = null
-    if (isCurrent()) attentionLoading.value = false
+    if (ownsRequest()) attentionLoading.value = false
   }
+}
+const toggleAttention = () => {
+  if (attentionLoading.value || isCheckingConnections.value || isAnyDialogOpen.value) return
+  invalidateAttention(true)
+  attentionExpanded.value = !attentionExpanded.value
+  attentionSiteFilter.value = ''
+  attentionPage.value = 1
+  void loadAttention()
 }
 const changeAttentionSite = async () => {
   if (isCheckingConnections.value || isAnyDialogOpen.value) return
@@ -2006,15 +2043,28 @@ const checkAttentionSite = async (connection: RealConnection) => {
       else changed.add(current.id)
     }
   }
+  for (const id of changed) {
+    confirmed.delete(id)
+    checkIdentities.delete(id)
+  }
   confirmedIds.value = confirmed
   changedIds.value = changed
   skippedIds.value = new Set(result?.skippedConnectionIds ?? [])
   unconfirmedIds.value = new Set([...before.filter(applicableConnection).map(connection => connection.id), ...(result?.unconfirmedConnectionIds ?? [])].filter(id => !confirmed.has(id) && !skippedIds.value.has(id)))
+  const confirmedMissing = confirmedMissingConnectionIds(result?.confirmedStatuses, changed).length
   const attentionConfirmed = attentionItems.value.filter(item => confirmed.has(item.connection.id)).length
   attentionCheckSummary.value = reread
     ? `本站账号核对已结束，本页有${attentionConfirmed}条对接的账号状态已确认；其他记录仍显示上次状态，可重新核对。核对覆盖这个网站全部已有对接，本次没有创建、删除或修改主站账号。`
     : '本站账号核对已结束，但最新已有对接暂时无法读取，当前不能确认本页状态；请重试读取，并查看Hub后端账号检查记录。本次没有创建、删除或修改主站账号。'
-  connectionCheckError.value = [failure, ...(result?.issues.map(issue => connectionCheckIssueText(issue, before)) ?? [])].filter(Boolean).join(' ')
+  if (confirmedMissing && reread && ratesRead && !result?.storageUncertain) {
+    attentionCheckSummary.value = `${missingCheckSummary(confirmedMissing)} ${attentionCheckSummary.value}`
+  }
+  const incomplete = (!result && failure) || result?.issues.some(issue => issue.step === 'inventory' || issue.step === 'detail')
+  connectionCheckError.value = [
+    incomplete ? `未能确认 ${attentionSiteName(connection)} 的部分主站账号是否已删除。本次保留未确认的本地关联，请稍后重新核对。` : '',
+    failure,
+    ...(result?.issues.map(issue => connectionCheckIssueText(issue, before)) ?? []),
+  ].filter(Boolean).join(' ')
   isCheckingConnections.value = false
   attentionCheckingSite.value = ''
 }
@@ -2287,13 +2337,16 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
       <p class="break-words">{{ attentionError }}</p>
       <Button variant="secondary" size="sm" class="mt-3" :disabled="attentionLoading || isCheckingConnections || isAnyDialogOpen" @click="loadAttention()">重试读取已有对接</Button>
     </div>
-    <section v-if="attentionKnown && attentionTotal > 0 || attentionExpanded" class="shrink-0 overflow-hidden rounded-xl border border-border/50 bg-card" aria-label="已有对接维护">
+    <section class="shrink-0 overflow-hidden rounded-xl border border-border/50 bg-card" aria-label="已有对接维护">
       <div class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-        <p v-if="attentionKnown && attentionTotal > 0" class="min-w-0 break-words text-sm text-muted-foreground">有{{ attentionTotal }}条已有对接需要查看。上游分组资料目前无法对应这些记录，主站账号和对接仍保留；查看后可核对或解除对接。</p>
-        <p v-else class="min-w-0 text-sm text-muted-foreground">{{ attentionKnown ? '当前筛选没有需要查看的已有对接，可调整网站筛选。' : '已有对接资料尚未确认，请重试读取。' }}</p>
-        <Button variant="secondary" size="sm" class="shrink-0" :disabled="attentionLoading || isCheckingConnections || isAnyDialogOpen" :aria-expanded="attentionExpanded" aria-controls="group-rates-attention" @click="attentionExpanded = !attentionExpanded">{{ attentionExpanded ? '收起已有对接' : '查看已有对接' }}</Button>
+        <div class="min-w-0 space-y-1 break-words text-muted-foreground">
+          <p v-if="attentionKnown && attentionExpanded" class="text-sm">当前范围有 {{ attentionTotal }} 条维护记录，包含历史失效关联和需要核对的登记。各条原因见下方明细。</p>
+          <p v-else-if="attentionKnown && attentionTotal > 0" class="text-sm">有{{ attentionTotal }}条已有对接需要查看。上游分组资料目前无法对应这些记录，主站账号和对接仍保留；查看后可核对或解除对接。</p>
+          <p v-else-if="attentionLoading && !attentionExpanded" class="text-sm">正在读取已有对接</p>
+          <p class="text-xs">只打开本地历史和需核对的登记，可按原方式查看或处理单条。只查看不会修改主站。</p>
+        </div>
+        <Button variant="secondary" size="sm" class="shrink-0" :disabled="attentionLoading || isCheckingConnections || isAnyDialogOpen" :aria-expanded="attentionExpanded" aria-controls="group-rates-attention" @click="toggleAttention">{{ attentionExpanded ? '收起已有对接' : '查看已有对接' }}</Button>
       </div>
-      <p class="px-4 pb-4 text-xs text-muted-foreground">只读取Hub保存的资料，不修改主站。</p>
       <div v-if="attentionExpanded" id="group-rates-attention" class="border-t border-border/50">
         <div class="space-y-3 p-4">
           <label class="block text-sm text-muted-foreground">维护网站
@@ -2317,7 +2370,12 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 <td class="px-4 py-3"><div class="max-w-56 break-words font-medium">{{ attentionSiteName(item.connection) }}</div><div class="mt-1 max-w-56 break-words text-muted-foreground">{{ item.connection.upstreamGroupName || item.connection.upstreamGroupId || '分组名称暂缺' }}</div></td>
                 <td class="px-4 py-3"><div class="max-w-56 break-words font-medium">{{ displayAccountName(item.connection.adminAccountName) }}</div><div class="mt-1 text-xs text-muted-foreground">{{ item.connection.status === 'missing' ? '上次核对时主站账号未找到' : item.connection.status === 'active' ? '已保存对接' : '旧对接状态尚未确认' }}</div><div class="mt-1 text-xs text-muted-foreground">对接编号 {{ item.connection.id }}</div></td>
                 <td class="px-4 py-3 text-muted-foreground">{{ formatDateTime(item.lastSyncedAt) }}</td>
-                <td class="px-4 py-3"><p class="max-w-md break-words text-xs leading-5 text-muted-foreground">{{ item.reason === 'group_not_found' ? 'Hub保存的上游分组资料里未找到这个分组，不能据此确认上游删除。已有对接仍保留，你可以核对主站账号或解除本地对接。' : `这个对接对应的上游分组资料暂时无法确认：${item.detail}。对接和主站账号未改变，请到上游管理核查网站资料。` }}</p>
+                <td class="px-4 py-3">
+                  <p class="max-w-md break-words text-xs leading-5 text-muted-foreground">
+                    <template v-if="item.reason === 'account_missing'">{{ item.detail }}</template>
+                    <template v-else-if="item.reason === 'group_not_found'">Hub保存的上游分组资料里未找到这个分组，不能据此确认上游删除。已有对接仍保留，你可以核对主站账号或解除本地对接。</template>
+                    <template v-else>这个对接对应的上游分组资料暂时无法确认：{{ item.detail }}。对接和主站账号未改变，请到上游管理核查网站资料。</template>
+                  </p>
                   <div class="mt-3 flex flex-wrap gap-2">
                     <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isAnyDialogOpen || !upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" title="检查这个网站全部已有对接的主站账号，只更新调度站的对接状态，不登记主站上游分组，不创建、删除或修改主站账号" @click="checkAttentionSite(item.connection)">核对本站账号</Button>
                     <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isDisconnecting || isAnyDialogOpen" title="打开解除本地对接选项，不会删除主站账号或上游Key" @click="openAttentionDisconnect(item.connection)">处理对接</Button>
@@ -2328,7 +2386,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </tbody>
           </table>
         </div>
-        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 p-4 text-sm text-muted-foreground">
+        <div v-if="attentionKnown && attentionTotalPages > 0" class="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 p-4 text-sm text-muted-foreground">
           <span>共{{ attentionTotal }}条，每页30条，第{{ attentionPage }} / {{ attentionTotalPages }}页</span>
           <div class="flex gap-2"><Button variant="secondary" size="sm" :disabled="attentionPage <= 1 || attentionLoading || isCheckingConnections || isAnyDialogOpen" @click="goToAttentionPage(attentionPage - 1)">上一页已有对接</Button><Button variant="secondary" size="sm" :disabled="attentionPage >= attentionTotalPages || attentionLoading || isCheckingConnections || isAnyDialogOpen" @click="goToAttentionPage(attentionPage + 1)">下一页已有对接</Button></div>
         </div>
@@ -2502,7 +2560,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 <div class="flex flex-col items-start gap-1">
                   <span class="break-words font-medium text-foreground">{{ rate.groupName }}</span>
                   <span v-if="!connectionDataKnown" class="text-xs text-muted-foreground">对接状态暂时未知，请刷新读取资料</span>
-                  <span v-else-if="isMainAccountMissing(rate)" class="inline-flex rounded-md border border-red-500/20 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-red-600 dark:text-red-300">{{ t('admin.groupRates.status.mainAccountMissing') }}</span>
+                  <span v-else-if="canReconnectRate(rate)" class="inline-flex rounded-md border border-border/50 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">可重新对接</span>
                   <span v-else-if="isRealConnected(rate)" class="inline-flex rounded-md border border-emerald-500/20 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-300">{{ t('admin.groupRates.status.mapped') }}</span>
                   <span v-if="!rate.deleted && isPricingMapped(rate)" class="inline-flex rounded-md border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">{{ t('admin.groupRates.status.pricingMapped') }}</span>
                 </div>
@@ -2565,7 +2623,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               <td class="px-4 py-2.5 text-muted-foreground tabular-nums">{{ formatDateTime(rate.updatedAt) }}</td>
               <td class="px-4 py-2.5 text-right">
                 <div v-if="!rate.deleted && connectionDataKnown" class="flex flex-col items-end gap-1">
-                  <span v-if="connectionOperationBlocked(rate)" class="max-w-56 text-xs text-muted-foreground">{{ operationBlockedReason }}</span>
+                  <span v-if="!canReconnectRate(rate) && connectionOperationBlocked(rate)" class="max-w-56 text-xs text-muted-foreground">{{ operationBlockedReason }}</span>
                   <div class="flex flex-col items-stretch gap-1.5">
                   <Button
                     v-if="canEditMainSiteGroups(rate)"
@@ -2576,22 +2634,12 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                     :title="connectionOperationBlocked(rate) ? operationBlockedReason : t('admin.groupRates.groupEditor.actionHint')"
                     @click="openGroupEditor(rate)"
                   >{{ t('admin.groupRates.groupEditor.action') }}</Button>
-                  <Button v-if="canReconnectRate(rate)" variant="secondary" size="sm" class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs text-primary" :disabled="isActionLoading || isCheckingConnections || reconnectChecking || isAnyDialogOpen" @click="openReconnect(rate)">
-                    <Link2 class="h-3 w-3" />重新对接
-                  </Button>
-                  <span v-if="canReconnectRate(rate)" class="max-w-48 text-xs text-muted-foreground">{{ catalogImportBlocked(rate) ? t('admin.groupCatalog.missingAccountRate') : '旧主站账号已删除，可以直接新建或绑定一个账号，旧记录不会被删除。' }}</span>
-                  <Button
-                    v-if="isMainAccountMissing(rate)"
-                    variant="destructive"
-                    size="sm"
-                    class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs"
-                    :disabled="isActionLoading || isDisconnecting || connectionOperationBlocked(rate)"
-                    :title="connectionOperationBlocked(rate) ? operationBlockedReason : undefined"
-                    @click="openDisconnect(rate)"
-                  >
-                    <X class="h-3 w-3" />
-                    {{ t('admin.groupRates.disconnect.cleanupMissing') }}
-                  </Button>
+                  <template v-if="canReconnectRate(rate)">
+                    <Button variant="secondary" size="sm" class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs text-primary" :disabled="isActionLoading || isCheckingConnections || reconnectChecking || isAnyDialogOpen || (attentionLoading && !attentionExpanded)" @click="openReconnect(rate)">
+                      <Link2 class="h-3 w-3" />重新对接
+                    </Button>
+                    <span class="max-w-48 text-xs text-muted-foreground">{{ catalogImportBlocked(rate) ? '可绑定已有账号。历史登记可在“查看已有对接”查阅。' : '可新建或绑定已有账号。历史登记可在“查看已有对接”查阅。' }}</span>
+                  </template>
                   <Button
                     v-else-if="isRealConnected(rate)"
                     variant="destructive"
@@ -2605,7 +2653,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                     {{ t('admin.groupRates.disconnect.action') }}
                   </Button>
                   <Button
-                    v-else
+                    v-else-if="!isMainAccountMissing(rate)"
                     variant="secondary"
                     size="sm"
                     class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs text-primary hover:text-primary"

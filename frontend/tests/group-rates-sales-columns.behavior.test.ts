@@ -45,6 +45,7 @@ beforeEach(() => {
             return json({ workspaceAdminAccountId: h.currentAccount.value.id, items: h.attention, total: h.attention.length, page: 1, pageSize: 30, totalPages: h.attention.length ? 1 : 0 });
         if (path.includes('/real-disconnect')) {
             h.connections = [];
+            h.attention = h.attention.filter(item => item.connection.id !== body?.connectionId);
             return json({ ok: true });
         }
         if (path.includes('/real-connections/check'))
@@ -84,7 +85,7 @@ const fail = () => { h.ownGroups = async () => json({ message: '读取主站分�
 const attach = (ids: any = ['10'], names: any = ['旧名']) => { h.connections = [{ ...conn('101', '1', '分组甲'), ownGroupIds: ids, ownGroupNames: names }]; };
 describe('sales columns confirmed contract', () => {
     it.each(['none', 'pricing', 'missing'])('V1 blank columns for %s', async (mode) => { h.connections = mode === 'missing' ? [conn('101', '1', '分组甲', 'missing')] : []; h.rates[0].pricingMapped = mode === 'pricing'; const w = await open(); expect(cells(w).map(c => c.text())).toEqual(['', '']); if (mode === 'missing')
-        expect(row(w).text()).toContain('主站账号已删除'); });
+        expect(row(w).text()).toContain('可重新对接'); });
     it('V2 current name and multiplier', async () => { attach(); const w = await open(); expect(cells(w).map(c => c.text())).toEqual(['新名', '1.2x']); expect(cells(w)[0]!.text()).not.toContain('旧名'); });
     it('V3 deduplicates, sorts and aligns multiple groups', async () => { attach(['10', '11']); h.connections.push({ ...conn('102', '1', '分组甲'), ownGroupIds: ['11', '12'] }); groups([{ id: '10', name: '乙', multiplier: 1, status: '' }, { id: '11', name: '甲', multiplier: 2, status: '' }, { id: '12', name: '丙', multiplier: 3, status: '' }]); const w = await open(); expect(cells(w)[0]!.findAll('[data-own-group-line]').map(c => c.text())).toEqual(['甲', '乙', '丙'].sort((a, b) => a.localeCompare(b))); const order = cells(w)[0]!.findAll('[data-own-group-line]').map(c => c.text()); expect(cells(w)[1]!.findAll('[data-sales-line]').map(c => c.text())).toEqual(order.map(n => ({ 甲: '2x', 乙: '1x', 丙: '3x' })[n])); });
     it('V4 null rates and inactive suffixes', async () => { attach(['10', '11', '12']); groups([{ id: '10', name: 'A', multiplier: null, status: 'active' }, { id: '11', name: 'B', multiplier: .8, status: 'inactive' }, { id: '12', name: 'C', multiplier: null, status: 'inactive' }]); const w = await open(); expect(cells(w)[1]!.findAll('[data-sales-line]').map(c => c.text())).toEqual(['主站未返回倍率', '0.8x（已停用）', '主站未返回倍率（已停用）']); expect(cells(w)[1]!.text()).not.toContain('0x'); });
@@ -220,7 +221,18 @@ describe('sales columns confirmed contract', () => {
         expect(row(w).text()).toContain('已对接');
         expect(profitCell(w).text()).toBe('16.67%');
     });
-    it('V25 missing-row cleanup rereads sales', async () => { h.connections[0].status = 'missing'; const w = await open(); await click(w, '清理本地失效对接'); await click(w, '确定'); expect(salesCalls()).toHaveLength(2); });
+    it('V25 cleaning a missing account in maintenance keeps sales read-only', async () => {
+        h.connections[0].status = 'missing';
+        const w = await open();
+        expect(row(w).text()).not.toContain('清理本地失效对接');
+        h.attention = [{ connection: h.connections[0], reason: 'account_missing', detail: '上次核对时主站账号已不存在', lastSyncedAt: null }];
+        await click(w, '查看已有对接');
+        await click(w, '处理对接');
+        await click(w, '确定');
+        expect(salesCalls()).toHaveLength(1);
+        expect(h.calls.filter(c => c.path.includes('/real-disconnect'))).toHaveLength(1);
+        expect(cells(w).map(c => c.text())).toEqual(['', '']);
+    });
     it('V26 trims IDs and status, deduplicates name-only entries', async () => { attach([' 10 ', '', '11'], ['旧', '同名', '旧乙']); h.connections.push({ ...conn('102', '1', '分组甲'), ownGroupIds: [], ownGroupNames: ['同名'] }); groups([{ id: '10', name: 'A', multiplier: 1, status: ' Inactive ' }, { id: '11', name: 'B', multiplier: 2, status: 'ACTIVE' }]); const w = await open(); expect(cells(w)[0]!.findAll('[data-own-group-line]').map(c => c.text())).toEqual(['A', 'B', '同名']); expect(cells(w)[1]!.findAll('[data-sales-line]').map(c => c.text())).toEqual(['1x（已停用）', '2x', '对接记录没有分组编号']); });
     it('V27 both failures remain consistent', async () => { fail(); h.local = async () => json({}, 500); const w = await open(); expect(cells(w).map(c => c.text())).toEqual(['暂时未知', '暂时未知']); expect(w.text()).toContain('本页对接资料暂时无法读取'); expect(w.text()).toContain('销售倍率暂时读不到'); expect(w.text()).not.toContain('仍按 Hub 记录显示'); });
     it.each(['admin.mySites.errors.request', 'admin.nonexistent.key'])('V28 translates or falls back error keys %s', async (message) => { h.ownGroups = async () => json({ message }, 500); const w = await open(); expect(w.text()).not.toContain(message); expect(w.text()).toContain(message.includes('nonexistent') ? '主站分组读取没有完成' : '导入参数无效，请检查平台和分组后重试。'); });

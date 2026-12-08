@@ -22,7 +22,7 @@ export interface GroupProfitRow {
   otherRevenue: number
 }
 
-export type GroupProfitBarKind = 'group' | 'others' | 'unattributed'
+export type GroupProfitBarKind = 'group' | 'others'
 
 export interface GroupProfitBar {
   kind: GroupProfitBarKind
@@ -37,8 +37,7 @@ export interface GroupProfitView {
   rows: GroupProfitRow[]
   bars: GroupProfitBar[]
   reconciliation: GroupProfitReconciliation
-  /** 可核对时，4 项之和（没算进分组的部分）；不可核对时为 null。 */
-  unattributedTotal: number | null
+  ungrouped: GroupProfitRow | undefined
   issues: GroupProfitIssue[]
 }
 
@@ -76,12 +75,9 @@ export const groupProfitDisplayName = (groupId: string, groupName: string): stri
   return groupName
 }
 
-/**
- * 把后端返回的分组利润整理成页面要画的内容。所有金额直接来自后端，这里不重新计算 4 项和合计，
- * 只做排序、取前 5 名、合并其余分组，以及把可核对时的 4 项相加成图里的最后一根柱子。
- */
+/** 只对真实分组排序和绘制柱子。0 号分组的用量单独展示。 */
 export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupProfitView => {
-  const rows: GroupProfitRow[] = (response.groups ?? [])
+  const allRows: GroupProfitRow[] = (response.groups ?? [])
     .map((group) => {
       const revenue = finite(group.revenue) ? group.revenue : 0
       const cost = finite(group.cost) ? group.cost : 0
@@ -97,6 +93,8 @@ export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupP
         otherRevenue: finite(group.otherRevenue) ? group.otherRevenue : 0,
       }
     })
+  const ungrouped = allRows.find(row => row.groupId === '0')
+  const rows = allRows.filter(row => row.groupId !== '0')
     .map((row, index) => ({ row, index }))
     .sort((a, b) => b.row.profit - a.row.profit || a.index - b.index)
     .map(({ row }) => row)
@@ -116,14 +114,5 @@ export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupP
   }
 
   const reconciliation: GroupProfitReconciliation = response.reconciliation ?? { checkable: false }
-  let unattributedTotal: number | null = null
-  if (reconciliation.checkable) {
-    const items = [reconciliation.discount, reconciliation.otherCost, reconciliation.ungroupedRevenue, reconciliation.unassignedCost]
-    if (items.every(finite)) {
-      unattributedTotal = (items as number[]).reduce((sum, value) => sum + value, 0)
-      bars.push({ kind: 'unattributed', name: t('admin.dashboard.groups.unattributedBar'), value: unattributedTotal })
-    }
-  }
-
-  return { rows, bars, reconciliation, unattributedTotal, issues: sortGroupProfitIssues(response.issues ?? []) }
+  return { rows, bars, reconciliation, ungrouped, issues: sortGroupProfitIssues(response.issues ?? []) }
 }

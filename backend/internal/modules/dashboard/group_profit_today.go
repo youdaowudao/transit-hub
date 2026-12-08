@@ -551,7 +551,8 @@ func reconcileGroupProfit(row *DailySnapshot, readErr error, response GroupProfi
 	return GroupProfitReconciliation{
 		Checkable: true, LiveObservedAt: row.ObservedAt, CostMode: row.CostQualityMode,
 		Discount: &discountItem, OtherCost: &otherItem, UngroupedRevenue: &ungroupedItem, UnassignedCost: &unassignedItem,
-		Total: &total, NetProfit: &net, Matched: &matched,
+		RechargeFee: row.RechargeFee,
+		Total:       &total, NetProfit: &net, Matched: &matched,
 	}
 }
 

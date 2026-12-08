@@ -467,7 +467,7 @@ describe('upstream site and binding problem guidance', () => {
     expect(wrapper.text()).toContain('出错站点: 上游站点同步：网络不可达')
     expect(wrapper.text().match(/站点问题见上方/g)).toHaveLength(1)
     expect(wrapper.text()).toContain('上游找不到这个 Key（可能已删除）')
-    expect(wrapper.get('a[href="/admin/group-rates?cleanup=stale"]').text()).toContain('有 1 条对接已被标记为主站账号不存在')
+    expect(wrapper.find('a[href="/admin/group-rates?cleanup=stale"]').exists()).toBe(false)
   })
 
   it('explains the missing group and lists replacements while retaining scoped links', async () => {

@@ -27,6 +27,14 @@ beforeEach(() => {
     const path = String(url); const body = init.body ? JSON.parse(String(init.body)) : null; h.calls.push({ path, body })
     if (path.includes('/real-connections/check')) return h.check(body)
     if (path.includes('/real-connections/list-scoped')) return h.local(body)
+    if (path.includes('/needs-attention')) {
+      const query = new URL(path, 'http://local').searchParams
+      const items = query.get('mode') === 'maintenance' ? h.connections.filter(c => c.status === 'missing').map(connection => ({
+        connection, lastSyncedAt: null, reason: 'account_missing', detail: '上次核对时主站账号已不存在',
+      })) : []
+      return json({ workspaceAdminAccountId: 'ws-scoped', items, total: items.length, page: 1, pageSize: 30, totalPages: items.length ? 1 : 0 })
+    }
+    if (path.includes('/real-disconnect')) return json({ ok: true })
     if (path.endsWith('/real-connections')) return json(h.connections)
     if (path.includes('/upstream-sites/options')) return h.optionsFail ? json({ message: '网站名称缓存无法读取，请刷新重试' }, 500) : json({ workspaceAdminAccountId: 'ws-scoped', items: [{ id: 'site-a', name: '范围甲' }, { id: 'site-b', name: '范围乙' }] })
     if (path.includes('/upstream-sites')) return json([{ id: 'site-a', name: '范围甲' }, { id: 'site-b', name: '范围乙' }])
@@ -106,6 +114,18 @@ describe('scoped group rates additional interaction evidence', () => {
     expect(manual.groupRefs).toEqual([{ siteId: 'site-a', groupId: '1', groupName: '分组甲' }])
     expect(checks()).toHaveLength(2)
   })
+  it('keeps a newer automatic check summary when the initial daily list read finishes late', async () => {
+    const readback = deferred<Response>()
+    const originalFetch = fetch
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/needs-attention') ? readback.promise : originalFetch(input, init)))
+    const w = await open()
+    expect(w.text()).toContain('本次确认1条账号对接记录')
+    readback.resolve(json({ workspaceAdminAccountId: 'ws-scoped', page: 1, pageSize: 30,
+      total: 0, totalPages: 0, items: [] }))
+    await flushPromises()
+    expect(w.text()).toContain('本次确认1条账号对接记录')
+  })
   it('a confirmed active duplicate keeps priority over an unconfirmed missing duplicate', async () => {
     h.connections.push(conn('102', '1', '分组甲', 'missing'))
     h.check = async () => json(result([h.connections[0]]))
@@ -119,8 +139,90 @@ describe('scoped group rates additional interaction evidence', () => {
   it('a status changed before the reread cannot inherit the old confirmation', async () => {
     h.check = async () => { const saved = result(); h.connections = [{ ...h.connections[0], status: 'missing' }]; return json(saved) }
     const w = await open()
-    expect(row(w).findAll('button').find(b => b.text().includes('清理'))!.element).toHaveProperty('disabled', true)
+    expect(row(w).text()).not.toMatch(/取消对接|清理本地失效对接/)
     expect(w.text()).toContain('关联资料在检查期间发生变化')
+    h.check = async () => json(result([]))
+    await button(row(w), '重新对接').trigger('click'); await flushPromises()
+    expect(checks().map(check => check.body.mode)).toEqual(['automatic', 'manual'])
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+  })
+  it('does not describe a recovered account as missing or reread attention after the manual check', async () => {
+    const w = await open()
+    const records = h.calls.filter(c => c.path.includes('/needs-attention')).length
+    h.check = async () => json({ ...result(), confirmedStatuses: { '101': 'missing' } })
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
+    expect(w.text()).toContain('本次确认0条账号对接记录')
+    expect(w.text()).not.toContain('已核对 1 条失效关联')
+    expect(h.calls.filter(c => c.path.includes('/needs-attention'))).toHaveLength(records)
+  })
+  it('requires another account check before reconnecting a row restored in the daily list', async () => {
+    const active = h.connections[0]
+    const w = await open()
+    const response = deferred<Response>()
+    const originalFetch = fetch
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/needs-attention') ? response.promise : originalFetch(input, init)))
+    h.check = async () => {
+      h.connections = [{ ...active, status: 'missing', canDeleteRemote: false }]
+      return json(result())
+    }
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
+    const reconnect = button(row(w), '重新对接')
+    expect(reconnect.element).toHaveProperty('disabled', true)
+    response.resolve(json({ workspaceAdminAccountId: 'ws-scoped', page: 1, pageSize: 30, total: 1, totalPages: 1, items: [
+      { connection: active, reason: 'group_not_found', detail: '当地目录没有分组', lastSyncedAt: null },
+    ] }))
+    await flushPromises()
+    expect(w.text()).not.toContain('已核对 1 条失效关联')
+    expect(w.text()).toContain('旧结果没有确认最新资料')
+    expect(w.text()).not.toContain('本次确认1条账号对接记录')
+    h.check = async () => {
+      h.connections = [active]
+      return json(result())
+    }
+    await button(row(w), '重新对接').trigger('click'); await flushPromises()
+    expect(checks().map(check => check.body.mode)).toEqual(['automatic', 'manual', 'manual'])
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+    expect(w.text()).toContain('主站账号仍存在，本次没有新建账号')
+  })
+  it('does not reuse the missing confirmation after a failed daily read and a successful retry', async () => {
+    const active = h.connections[0]
+    const w = await open()
+    const originalFetch = fetch
+    let failed = false
+    const readback = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes('/needs-attention')) return originalFetch(input, init)
+      if (!failed) {
+        failed = true
+        return Promise.resolve(json({ message: '首次日常读取失败' }, 503))
+      }
+      return readback.promise
+    }))
+    h.check = async () => {
+      h.connections = [{ ...active, status: 'missing', canDeleteRemote: false }]
+      return json(result())
+    }
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
+    expect(w.text()).toContain('首次日常读取失败')
+    expect(w.text()).not.toContain('本次确认1条账号对接记录')
+    expect(w.text()).not.toContain('已核对 1 条失效关联')
+    await button(w, '重试读取已有对接').trigger('click'); await flushPromises()
+    expect(button(row(w), '重新对接').element).toHaveProperty('disabled', true)
+    readback.resolve(json({ workspaceAdminAccountId: 'ws-scoped', page: 1, pageSize: 30, total: 1, totalPages: 1, items: [
+      { connection: active, reason: 'group_not_found', detail: '本次读回了恢复的记录', lastSyncedAt: null },
+    ] }))
+    await flushPromises()
+    expect(w.text()).not.toContain('首次日常读取失败')
+    expect(w.text()).not.toContain('已核对 1 条失效关联')
+    expect(w.text()).not.toContain('本次确认1条账号对接记录')
+    h.check = async () => {
+      h.connections = [active]
+      return json(result())
+    }
+    await button(row(w), '重新对接').trigger('click'); await flushPromises()
+    expect(checks().map(check => check.body.mode)).toEqual(['automatic', 'manual', 'manual'])
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
   })
   it.each([500, 503])('HTTP %s keeps buttons blocked and performs one local reread', async status => {
     h.check = async () => json({ ...result([]), storageUncertain: status === 503, message: status === 503 ? '保存结果尚未确认' : '保存失败并已回滚', detail: '本次未修改主站', next: '请刷新核对' }, status)
@@ -170,8 +272,13 @@ describe('Review1 scoped regression from actual page entrances', () => {
     h.connections = [{ ...h.connections[0], ...(field === 'account' ? { adminAccountId: '909' } : field === 'platform' ? { adminPlatform: 'newapi' } : { status: 'missing' }) }]
     const sort = w.findAll('select').find(s => s.find('option[value="groupNameAsc"]').exists())!
     await sort.setValue('groupNameAsc'); await flushPromises()
-    const operation = row(w).findAll('button').find(b => /取消对接|清理/.test(b.text()))!
-    expect(operation.element).toHaveProperty('disabled', true)
+    const operation = row(w).findAll('button').find(b => b.text().includes('取消对接'))
+    if (field === 'status') {
+      expect(operation).toBeUndefined()
+      expect(button(row(w), '重新对接').exists()).toBe(true)
+    } else {
+      expect(operation!.element).toHaveProperty('disabled', true)
+    }
     expect(w.text()).toContain('关联资料')
     expect(checks()).toHaveLength(1)
   })
@@ -188,36 +295,42 @@ describe('Review1 scoped regression from actual page entrances', () => {
     expect(checks()).toHaveLength(1)
   })
 
-  it('does not reopen unconfirmed old website cleanup when the next website list fails', async () => {
+  it('does not reopen old website actions when the next website list fails', async () => {
     h.connections = [conn('101', '1', '分组甲', 'missing')]
     h.check = async () => json(result([]))
     const w = await open()
-    expect(row(w).findAll('button').find(b => b.text().includes('清理'))!.element).toHaveProperty('disabled', true)
+    expect(row(w).text()).not.toMatch(/取消对接|清理本地失效对接/)
+    expect(button(row(w), '重新对接').exists()).toBe(true)
     const original = fetch
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/group-rates?') ? json({ message: '范围乙倍率暂时无法读取', detail: '数据库读取中断，未取得新范围资料', next: '请查看Hub后端倍率读取记录' }, 500) : original(input, init)))
     h.route.query = { siteId: 'site-b' }; await flushPromises()
-    for (const operation of w.findAll('tbody button').filter(b => /取消对接|清理|配置对接/.test(b.text()))) expect(operation.element).toHaveProperty('disabled', true)
+    for (const operation of w.findAll('tbody button').filter(b => /取消对接|清理|配置对接|重新对接/.test(b.text()))) expect(operation.element).toHaveProperty('disabled', true)
     expect(w.text()).toContain('范围乙倍率暂时无法读取')
     expect(checks()).toHaveLength(1)
   })
 
-  it('freezes missing cleanup object and options when a previously queued search timer expires', async () => {
+  it('freezes maintenance unlink identity and options while a queued search expires', async () => {
     vi.useFakeTimers()
     h.connections = [conn('101', '1', '分组甲', 'missing')]
     const w = await open()
+    await button(w, '查看已有对接').trigger('click'); await flushPromises()
     await w.get('input[type="text"]').setValue('不存在的分组')
-    await row(w).findAll('button').find(b => b.text().includes('清理'))!.trigger('click'); await flushPromises()
+    await button(w.get('[data-attention-connection-id="101"]'), '处理对接').trigger('click'); await flushPromises()
     const dialog = w.get('[role="dialog"]')
-    expect(dialog.text()).toContain('仅清理本地记录')
+    expect(dialog.text()).toContain('仅解除本地对接')
     await dialog.get('input[type="checkbox"]').setValue(false)
     h.rates = []; h.connections = []
     await vi.advanceTimersByTimeAsync(300); await flushPromises()
-    expect(dialog.text()).toContain('仅清理本地记录')
+    expect(dialog.text()).toContain('仅解除本地对接')
     expect(dialog.text()).not.toContain('删除账号和 Key')
     expect(dialog.find('input[value="full"]').exists()).toBe(false)
     expect((dialog.get('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
     await dialog.findAll('button').find(b => b.text().trim() === '确定')!.trigger('click'); await flushPromises()
-    expect(h.calls.filter(c => c.path.includes('/real-disconnect')).map(c => c.body)).toEqual([{ connectionId: '101', mode: 'unlink', removePricingMapping: false }])
+    expect(h.calls.filter(c => c.path.includes('/real-disconnect')).map(c => c.body)).toEqual([{
+      connectionId: '101', mode: 'unlink', removePricingMapping: false,
+      expectedConnection: expect.objectContaining({ workspaceAdminAccountId: 'ws-scoped', id: '101', upstreamSiteId: 'site-a',
+        upstreamGroupId: '1', upstreamKeyId: 'key-101', adminAccountId: '101', status: 'missing', pricingMappingEnabled: true }),
+    }])
     expect(checks()).toHaveLength(1)
   })
 

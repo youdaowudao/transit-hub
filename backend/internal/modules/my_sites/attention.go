@@ -19,6 +19,7 @@ type NeedsAttentionQuery struct {
 	WorkspaceAdminAccountID string `json:"workspaceAdminAccountId"`
 	SiteID                  string `json:"siteId,omitempty"`
 	Page                    int    `json:"page"`
+	Mode                    string `json:"mode,omitempty"`
 }
 
 type NeedsAttentionItem struct {
@@ -61,6 +62,9 @@ func normalizeAttentionQuery(query NeedsAttentionQuery) (NeedsAttentionQuery, er
 	}
 	if query.Page < 1 || query.Page > 2147483647 {
 		return query, attentionInvalid("页码必须是1到2147483647之间的整数")
+	}
+	if query.Mode != "" && query.Mode != "active" && query.Mode != "maintenance" {
+		return query, attentionInvalid("只能读取日常列表或维护记录")
 	}
 	return query, nil
 }
@@ -119,7 +123,10 @@ func (h *Handler) listConnectionsNeedingAttention(w http.ResponseWriter, r *http
 		}
 		page = int(parsed)
 	}
-	result, err := h.service.ListConnectionsNeedingAttention(r.Context(), userID, NeedsAttentionQuery{WorkspaceAdminAccountID: params.Get("workspaceAdminAccountId"), SiteID: params.Get("siteId"), Page: page})
+	result, err := h.service.ListConnectionsNeedingAttention(r.Context(), userID, NeedsAttentionQuery{
+		WorkspaceAdminAccountID: params.Get("workspaceAdminAccountId"),
+		SiteID:                  params.Get("siteId"), Page: page, Mode: params.Get("mode"),
+	})
 	if err != nil {
 		writeScopedError(w, err)
 		return

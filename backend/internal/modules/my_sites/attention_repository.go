@@ -27,6 +27,7 @@ WITH source AS (
  WHERE connection_row.user_id=$1 AND connection_row.workspace_admin_account_id=$2
    AND ($3='' OR connection_row.upstream_site_id=$3)
    AND connection_row.status IN ('','active','missing')
+   AND ($5<>'active' OR connection_row.status<>'missing')
 ), examined AS (
  SELECT source.*, CASE
    WHEN source_site_id IS NULL THEN '对应的网站已无法在当前工作区找到'
@@ -53,7 +54,8 @@ WITH source AS (
    ELSE '' END AS source_issue
  FROM source
 ), compared AS (
- SELECT examined.*, matches.exact_count, matches.name_count, matches.compatible_count
+ SELECT examined.*, matches.name_count,
+        (matches.exact_count=1 OR (matches.name_count=1 AND matches.compatible_count=1)) AS group_found
  FROM examined
  CROSS JOIN LATERAL (
    SELECT count(*) FILTER (WHERE examined.upstream_group_id<>'' AND COALESCE(value->>'id','')<>'' AND value->>'id'=examined.upstream_group_id)::int AS exact_count,
@@ -62,12 +64,15 @@ WITH source AS (
    FROM jsonb_array_elements(examined.groups) AS entry(value)
  ) matches
 ), pending AS (
- SELECT *, CASE WHEN source_issue<>'' OR name_count>1 THEN 'source_unconfirmed' ELSE 'group_not_found' END AS attention_reason,
+ SELECT *, CASE WHEN source_issue='' AND group_found THEN 'account_missing'
+                WHEN source_issue<>'' OR name_count>1 THEN 'source_unconfirmed'
+                ELSE 'group_not_found' END AS attention_reason,
         CASE WHEN source_issue<>'' THEN source_issue
+             WHEN group_found THEN '上次核对时主站账号已不存在。保留这条历史登记，可在这里查看或解除本地关联。'
              WHEN name_count>1 THEN '网站保存的同名分组不唯一，无法确认这个对接对应哪一个分组'
              ELSE 'Hub保存的上游分组资料里未找到这个分组，不能据此确认上游删除。已有对接仍保留，你可以核对账号或解除本地对接' END AS attention_detail
  FROM compared
- WHERE source_issue<>'' OR NOT (exact_count=1 OR (name_count=1 AND compatible_count=1))
+ WHERE source_issue<>'' OR NOT group_found OR ($5='maintenance' AND status='missing')
 ), metadata AS (
  SELECT (SELECT count(*)::int FROM pending) AS total,
         ($3='' OR EXISTS(SELECT 1 FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2 AND id=$3)) AS site_owned
@@ -107,7 +112,7 @@ func (r *Repository) ListConnectionsNeedingAttention(ctx context.Context, userID
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	rows, err := r.db.Query(ctx, listConnectionsNeedingAttentionSQL, userID, workspaceID, query.SiteID, int64(query.Page-1)*needsAttentionPageSize)
+	rows, err := r.db.Query(ctx, listConnectionsNeedingAttentionSQL, userID, workspaceID, query.SiteID, int64(query.Page-1)*needsAttentionPageSize, query.Mode)
 	if err != nil {
 		return NeedsAttentionResponse{}, err
 	}

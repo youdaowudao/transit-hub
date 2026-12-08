@@ -1860,7 +1860,8 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		}
 		return Metrics{}, failure
 	}
-	amount, observedAt, costFailure := s.fetchAccountCostForDateContext(context.Background(), session, date)
+	var costDirect bool
+	amount, observedAt, costFailure := s.fetchAccountCostWithOrigin(context.Background(), session, date, &costDirect)
 	var todayCost *float64
 	if costFailure == nil {
 		todayCost = &amount
@@ -1912,6 +1913,7 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	metrics := Metrics{
 		Balance:              metric(quotaToUSDWithUnit(quota, qpu)),
 		TodayConsume:         metric(todayCost),
+		todayConsumeDirect:   costDirect,
 		TotalConsume:         metric(quotaToUSDWithUnit(usedQuota, qpu)),
 		TodayConsumeDate:     date,
 		HistoryRecharge:      metric(quotaToUSDWithUnit(estimatedGranted, qpu)),

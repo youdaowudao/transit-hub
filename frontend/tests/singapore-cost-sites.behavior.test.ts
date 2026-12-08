@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent } from 'vue'
+import { useUpstreamSites } from '@/modules/admin/composables/useUpstreamSites'
 import UpstreamView from '@/modules/admin/views/UpstreamView.vue'
+import type { UpstreamSiteForm } from '@/modules/admin/types/upstream'
 
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('@/modules/admin/api/settings', () => ({ getStrategySettings: async () => ({ enableRefreshInterval: false, refreshInterval: 60 }) }))
 vi.mock('@/modules/admin/api/connectionHealth', () => ({ getConnectionHealthAdminGroups: async () => [] }))
 vi.mock('@/modules/admin/api/mySites', () => ({ listRealConnections: async () => [] }))
-const harness = vi.hoisted(() => ({ list: vi.fn(), sync: vi.fn(), stream: vi.fn() }))
-vi.mock('@/modules/admin/api/upstream', () => ({ listUpstreamSites: harness.list, streamSyncAllUpstreamSites: harness.stream, syncAllUpstreamSites: vi.fn(), syncUpstreamSite: harness.sync, createUpstreamSite: vi.fn(), updateUpstreamSite: vi.fn(), updateUpstreamSiteEnabled: vi.fn(), updateSiteSettings: vi.fn(), removeUpstreamSite: vi.fn() }))
+const harness = vi.hoisted(() => ({ list: vi.fn(), sync: vi.fn(), stream: vi.fn(), all: vi.fn(), update: vi.fn() }))
+vi.mock('@/modules/admin/api/upstream', () => ({ listUpstreamSites: harness.list, streamSyncAllUpstreamSites: harness.stream, syncAllUpstreamSites: harness.all, syncUpstreamSite: harness.sync, createUpstreamSite: vi.fn(), updateUpstreamSite: harness.update, updateUpstreamSiteEnabled: vi.fn(), updateSiteSettings: vi.fn(), removeUpstreamSite: vi.fn() }))
 
 let wrapper: VueWrapper | undefined
 const metric = { value: 3, display: '3.00' }
@@ -23,7 +26,147 @@ const mountSites = async () => {
  await flushPromises()
  return wrapper
 }
+const netSite = (value: number | null, checkedAt: number) => {
+ const site = { ...siteFixture(), platform: 'newapi', baseUrl: 'https://suanliai.top' }
+ Object.assign(site.metrics, { todayNetConsume: { date: '2031-02-03', checkedAt, value } })
+ return site
+}
+const siteUpdateForm = (site: ReturnType<typeof netSite>, accessToken = ''): UpstreamSiteForm => ({
+ name: site.name, siteUrl: site.baseUrl, platform: 'newapi', authMode: 'user_key',
+ account: site.account, password: '', accessToken, refreshToken: '', tokenType: '', userId: '',
+ rechargeRate: site.rechargeRate, remark: site.remark,
+})
 describe('Singapore site proofs and transient save outcomes', () => {
+ it('expires the net value and its sort position at midnight without fetching', async () => {
+  vi.setSystemTime(new Date('2031-02-03T15:59:58Z'))
+  const net = netSite(9.99, Date.now())
+  harness.list.mockResolvedValue([net, { ...siteFixture(), id: 'regular', name: '普通站点' }])
+  const w = await mountSites()
+  expect(w.get('div.group.bg-card').text()).toContain('9.99')
+  await w.get('button[aria-label="列表模式"]').trigger('click')
+  expect(w.get('tbody tr').text()).toContain(net.name)
+  const reads = harness.list.mock.calls.length
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(w.get('tbody tr').text()).toContain('普通站点')
+  expect(w.text()).not.toContain('9.99')
+  await w.get('button[aria-label="卡片模式"]').trigger('click')
+  expect(w.text()).not.toContain('9.99')
+  expect(harness.list.mock.calls.length).toBe(reads)
+ })
+ it.each([true, false])('keeps the newer net when the edit finishes first = %s', async (editFirst) => {
+  const before = netSite(3.96, Date.now() - 10000)
+  const edited = { ...before, name: '已修改站点' }
+  const newer = netSite(0, Date.now())
+  harness.list.mockResolvedValue([before])
+  let finishEdit!: () => void
+  let finishStream!: () => void
+  harness.update.mockImplementationOnce(() => new Promise(resolve => { finishEdit = () => resolve(edited) }))
+  harness.stream.mockImplementationOnce((emit) => new Promise<void>(resolve => {
+   finishStream = () => {
+    emit({ event: 'done', siteId: before.id, site: newer })
+    emit({ event: 'complete' })
+    resolve()
+   }
+  }))
+  let model!: ReturnType<typeof useUpstreamSites>
+  wrapper = mount(defineComponent({ setup() { model = useUpstreamSites(); return () => null } }))
+  await flushPromises()
+  const sync = model.streamRefreshSites()
+  const edit = model.updateSite(before.id, siteUpdateForm(edited))
+  if (editFirst) {
+   finishEdit()
+   expect(await edit).toBe(true)
+   finishStream()
+   await sync
+  } else {
+   finishStream()
+   await sync
+   finishEdit()
+   expect(await edit).toBe(true)
+  }
+  expect(model.sites.value[0]?.name).toBe('已修改站点')
+  expect(model.sites.value[0]?.metrics.todayConsume.value).toBe(0)
+ })
+ it.each([true, false])('prefers the confirmed amount at the same sync time, failure first = %s', async (failureFirst) => {
+  const confirmed = netSite(0, Date.now())
+  const failure = netSite(null, Date.now())
+  const first = failureFirst ? failure : confirmed
+  const second = failureFirst ? confirmed : failure
+  harness.list.mockResolvedValue([first])
+  harness.update.mockResolvedValueOnce(first)
+  let finishStream!: () => void
+  harness.stream.mockImplementationOnce((emit) => new Promise<void>(resolve => {
+   finishStream = () => {
+    emit({ event: 'done', siteId: first.id, site: second })
+    emit({ event: 'complete' })
+    resolve()
+   }
+  }))
+  let model!: ReturnType<typeof useUpstreamSites>
+  wrapper = mount(defineComponent({ setup() { model = useUpstreamSites(); return () => null } }))
+  await flushPromises()
+  const sync = model.streamRefreshSites()
+  expect(await model.updateSite(first.id, siteUpdateForm(first))).toBe(true)
+  finishStream()
+  await sync
+  expect(model.sites.value[0]?.metrics.todayConsume.value).toBe(0)
+  harness.list.mockResolvedValue([failure])
+  await model.loadSites()
+  expect(model.sites.value[0]?.metrics.todayConsume.value).toBe(0)
+ })
+ it.each([
+  { mode: 'stream', keepAmount: true },
+  { mode: 'stream', keepAmount: false },
+  { mode: 'batch', keepAmount: true },
+ ])('does not bring back a refusal from a superseded $mode sync, keep prior amount = $keepAmount', async ({ mode, keepAmount }) => {
+  const refusal = '读取本站扣退款失败：上游未接受当前登录资料。请同步这个站点重试。'
+  const waiting = '尚未取得今日扣退款，请同步这个站点确认净成本。'
+  const failed = netSite(null, Date.now())
+  Object.assign(failed.metrics, { todayNetConsume: { date: '2031-02-03', checkedAt: Date.now(), value: null, error: refusal } })
+  const saved = keepAmount ? netSite(0, Date.now() - 10000) : netSite(null, 0)
+  if (!keepAmount) Object.assign(saved.metrics, { todayNetConsume: { date: '2031-02-03', value: null, error: waiting } })
+  harness.list.mockResolvedValue([keepAmount ? saved : failed])
+  harness.update.mockResolvedValueOnce(saved)
+  let finishSync!: () => void
+  if (mode === 'stream') harness.stream.mockImplementationOnce((emit) => new Promise<void>(resolve => {
+   finishSync = () => {
+    emit({ event: 'done', siteId: saved.id, site: failed })
+    emit({ event: 'complete' })
+    resolve()
+   }
+  }))
+  else harness.all.mockImplementationOnce(() => new Promise(resolve => { finishSync = () => resolve([failed]) }))
+  let model!: ReturnType<typeof useUpstreamSites>
+  wrapper = mount(defineComponent({ setup() { model = useUpstreamSites(); return () => null } }))
+  await flushPromises()
+  const sync = mode === 'stream' ? model.streamRefreshSites() : model.refreshSites()
+  expect(await model.updateSite(saved.id, siteUpdateForm(saved, 'fixture-new'))).toBe(true)
+  expect(model.sites.value[0]?.metrics.todayConsumeErrorDetail).not.toBe(refusal)
+  finishSync()
+  await sync
+  expect(model.sites.value[0]?.metrics.todayConsume.value).toBe(keepAmount ? 0 : null)
+  expect(model.sites.value[0]?.metrics.todayConsumeErrorDetail).toBe(keepAmount ? undefined : waiting)
+ })
+ it.each(['key save', 'list reload'])('shows the confirmed amount from a %s after a local cache write error', async (entry) => {
+  const detail = '保存本站净成本失败：缓存暂时不可用。'
+  const confirmed = netSite(0, Date.now() - 10000)
+  const failed = netSite(null, Date.now())
+  Object.assign(failed.metrics, { todayNetConsume: { date: '2031-02-03', checkedAt: Date.now(), value: null, error: detail } })
+  harness.list.mockResolvedValue([confirmed])
+  harness.sync.mockResolvedValueOnce(failed)
+  let model!: ReturnType<typeof useUpstreamSites>
+  wrapper = mount(defineComponent({ setup() { model = useUpstreamSites(); return () => null } }))
+  await flushPromises()
+  await model.syncSite(confirmed.id)
+  expect(model.sites.value[0]?.metrics.todayConsume.value).toBeNull()
+  expect(model.sites.value[0]?.metrics.todayConsumeErrorDetail).toBe(detail)
+  if (entry === 'key save') {
+   harness.update.mockResolvedValueOnce(confirmed)
+   expect(await model.updateSite(confirmed.id, siteUpdateForm(confirmed, 'fixture-new'))).toBe(true)
+  } else await model.loadSites()
+  expect(model.sites.value[0]?.metrics.todayConsume.value).toBe(0)
+  expect(model.sites.value[0]?.metrics.todayConsumeErrorDetail).toBeUndefined()
+ })
  it('displays zero after a full suanliai refund in both site layouts', async () => {
   const site = siteFixture()
   Object.assign(site.metrics, {

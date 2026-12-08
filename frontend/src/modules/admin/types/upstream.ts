@@ -63,7 +63,7 @@ export interface UpstreamGroupInfo {
 export interface UpstreamMetrics {
   balance: UpstreamMetricValue
   todayConsume: UpstreamMetricValue
-  todayNetConsume?: { date: string; value?: number | null; error?: string }
+  todayNetConsume?: { date: string; checkedAt?: number; value?: number | null; error?: string }
   totalConsume?: UpstreamMetricValue
   todayConsumeDate?: string
  todayConsumeTimezone?: string

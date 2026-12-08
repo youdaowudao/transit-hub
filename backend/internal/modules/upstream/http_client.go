@@ -43,6 +43,8 @@ type requestOptions struct {
 	ImportDiagnostics bool
 	// PreserveJSONNumbers retains numeric spelling for callers that validate an enum.
 	PreserveJSONNumbers bool
+	// NoRedirect keeps requests tied to their original endpoint.
+	NoRedirect bool
 	// Scoped to the new account metadata contract; old callers retain their wire format.
 	standardAccountContract bool
 	// Optional synchronous observation of the existing response bytes. A failed
@@ -57,6 +59,7 @@ type jsonResponse struct {
 	ReceivedAt        time.Time
 	StatusCode        int
 	SafeImportMessage string
+	Direct            bool
 }
 
 func NewHTTPClient(client *http.Client) *HTTPClient {
@@ -152,7 +155,7 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	client := c.client
-	if options.standardAccountContract && method == http.MethodPut {
+	if options.NoRedirect || options.standardAccountContract && method == http.MethodPut {
 		// A conditional write must not follow a redirect and replay against a
 		// different endpoint. Preserve the shared client's older behavior.
 		direct := *client
@@ -196,6 +199,9 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 		return jsonResponse{}, requestErr
 	}
 	defer response.Body.Close()
+	if options.NoRedirect && response.StatusCode >= 300 && response.StatusCode < 400 {
+		return jsonResponse{}, &RequestError{MessageKey: ErrorRequest, StatusCode: response.StatusCode, UpstreamMessage: "上游接口返回跳转，无法确认返回的是本站账单"}
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		log.Printf("[http-client] 非 2xx 响应 method=%s %s status=%d", method, safeHTTPDiagnostic(reqURL), response.StatusCode)
 		key := ErrorRequest
@@ -308,7 +314,8 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 			return jsonResponse{}, requestErr
 		}
 	}
-	return jsonResponse{Payload: payload, Header: response.Header, ReceivedAt: receivedAt, StatusCode: response.StatusCode, SafeImportMessage: safeImportMessage}, nil
+	direct := response.Request != nil && response.Request.Response == nil && response.Request.URL.String() == req.URL.String()
+	return jsonResponse{Payload: payload, Header: response.Header, ReceivedAt: receivedAt, StatusCode: response.StatusCode, SafeImportMessage: safeImportMessage, Direct: direct}, nil
 }
 
 func encodeBody(body any) (io.Reader, error) {

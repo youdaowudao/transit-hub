@@ -148,8 +148,9 @@ type Metrics struct {
 	Balance               MetricValue            `json:"balance"`
 	TodayConsume          MetricValue            `json:"todayConsume"`
 	TodayNetConsume       *TodayNetConsume       `json:"todayNetConsume,omitempty"`
-	TotalConsume          MetricValue            `json:"totalConsume"`
-	HistoryRecharge       MetricValue            `json:"historyRecharge"`
+	todayConsumeDirect    bool
+	TotalConsume          MetricValue `json:"totalConsume"`
+	HistoryRecharge       MetricValue `json:"historyRecharge"`
 	// SubscriptionExpireAt 是 New API 有效订阅中最近的到期时间；没有订阅时为空。
 	SubscriptionExpireAt *time.Time  `json:"subscriptionExpireAt,omitempty"`
 	Group                GroupInfo   `json:"group"`
@@ -283,7 +284,10 @@ type Response struct {
 	Settings          SiteSettings       `json:"settings"`
 	LastSyncedAt      *int64             `json:"lastSyncedAt"`
 
-	syncTimedOut bool
+	syncTimedOut         bool
+	netCostSyncStartedAt time.Time
+	netCostSummaryDirect bool
+	netCostSession       *Session
 }
 
 func enabledOrDefault(enabled *bool) bool {

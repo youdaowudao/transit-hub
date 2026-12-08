@@ -50,7 +50,7 @@ const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | unde
   const singaporeDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
   const usable = metrics?.todayConsumeTimezone === 'Asia/Singapore' && metrics.todayConsumeDate === singaporeDate && metrics.todayConsume?.value != null && Number.isFinite(metrics.todayConsume.value) && metrics.todayConsume.value >= 0
   const legacy = metrics?.todayConsumeTimezone !== 'Asia/Singapore'
-  return {
+  const displayed: UpstreamMetrics = {
     todayConsumeDate: metrics?.todayConsumeDate,
     todayConsumeTimezone: metrics?.todayConsumeTimezone,
     todayConsumeErrorDetail: legacy ? "旧费用尚未按新加坡日期重新读取，请同步这个站点；此操作不会修改主站。" + (metrics?.todayConsumeErrorDetail ? " " + metrics.todayConsumeErrorDetail : metrics?.todayConsumeErrorKey ? " " + costFailureText(metrics.todayConsumeErrorKey) : "") : metrics?.todayConsumeErrorDetail,
@@ -68,6 +68,17 @@ const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | unde
     group: metrics?.group ?? { id: '', name: '-', platform: null, multiplier: null, multiplierDisplay: '-' },
     groups: Array.isArray(metrics?.groups) ? metrics.groups : [],
   }
+  const netCost = metrics?.todayNetConsume
+  if (netCost) {
+    const value = netCost.date === singaporeDate ? netCost.value : null
+    const available = value != null && Number.isFinite(value) && value >= 0
+    displayed.todayConsume = available ? { value, display: value.toFixed(2) } : emptyMetric()
+    displayed.todayConsumeStatus = available ? 'ok' : 'unreadable'
+    displayed.todayConsumeErrorDetail = available ? undefined :
+      (netCost.date === singaporeDate && safeScopedErrorText(netCost.error)) ||
+      '尚未取得今日扣退款，请同步这个站点确认净成本。不会修改主站。'
+  }
+  return displayed
 }
 
 const normalizeSite = (site: UpstreamSiteResponse, logoBg: string): UpstreamSite => ({

@@ -27,34 +27,66 @@ type newAPIRawUsage struct {
 }
 
 func (s *PlatformService) fetchNewAPIRawUsage(ctx context.Context, session Session, date string) (newAPIRawUsage, error) {
-	fail := func(reason string) (newAPIRawUsage, error) {
-		return newAPIRawUsage{}, datedCostError(PlatformNewAPI, "metrics", "原始消费日志："+reason)
-	}
-	start, end, err := businessDayUnixBounds(date)
-	if err != nil {
-		return fail("指定日期无效")
+	fail := func(reason string) error {
+		return datedCostError(PlatformNewAPI, "metrics", "原始消费日志："+reason)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	result := newAPIRawUsage{groups: map[string]int64{}, keys: map[string]int64{}}
+	seen := map[string]bool{}
+	var totalQuota int64
+	err := s.readNewAPICostLog(ctx, session, date, "2", fail, func(row map[string]any, start, end int64) error {
+		kind, kindOK := strictNumericID(row["type"], false)
+		ts, tsOK := strictNumericID(row["created_at"], false)
+		at, _ := strconv.ParseInt(ts, 10, 64)
+		quota, quotaOK := strictNumericID(row["quota"], true)
+		q, _ := strconv.ParseInt(quota, 10, 64)
+		group, groupOK := row["group"].(string)
+		id, idOK := row["request_id"].(string)
+		if !kindOK || kind != "2" || !tsOK || at < start || at > end || !quotaOK || !groupOK ||
+			!idOK || strings.TrimSpace(id) == "" || seen[id] || q > maxNewAPILogQuota-totalQuota {
+			return errors.New("消费日期、金额、分组或请求标识无效或重复")
+		}
+		seen[id] = true
+		totalQuota += q
+		result.groups[strings.TrimSpace(group)] += q
+		key, keyOK := strictNumericID(row["token_id"], false)
+		if keyOK {
+			result.keys[key] += q
+		} else {
+			result.unidentifiedKeyQuota += q
+		}
+		return nil
+	})
+	if err != nil {
+		return newAPIRawUsage{}, err
+	}
+	return result, nil
+}
+
+const maxNewAPILogQuota = int64(9007199254740991)
+
+// readNewAPICostLog applies the existing pagination checks to one type and day.
+func (s *PlatformService) readNewAPICostLog(ctx context.Context, session Session, date, logType string, fail func(string) error, visit func(map[string]any, int64, int64) error) error {
+	start, end, err := businessDayUnixBounds(date)
+	if err != nil {
+		return fail("指定日期无效")
+	}
 	const pageSize = 100
 	const maxRows = 10000 // Upstream may cap its advertised count; equality is not proof of completeness.
-	const maxExactQuota = int64(9007199254740991)
-	seen := map[string]bool{}
 	declared, count := -1, 0
-	var totalQuota int64
 	for page := 1; page <= maxRows/pageSize; page++ {
 		siteID := datedUsageSiteID(ctx)
 		if s.datedUsagePaused(siteID) {
-			return newAPIRawUsage{}, datedUsagePauseError()
+			return datedUsagePauseError()
 		}
-		path := session.BaseURL + "/api/log/self?type=2&start_timestamp=" + strconvInt(start) + "&end_timestamp=" + strconvInt(end) + "&p=" + strconv.Itoa(page) + "&page_size=" + strconv.Itoa(pageSize)
+		path := session.BaseURL + "/api/log/self?type=" + logType + "&start_timestamp=" + strconvInt(start) + "&end_timestamp=" + strconvInt(end) + "&p=" + strconv.Itoa(page) + "&page_size=" + strconv.Itoa(pageSize)
 		reqCtx, stop := context.WithTimeout(ctx, keyUsageRequestTimeout)
 		response, readErr := s.httpClient.requestJSONWithContextLimit(reqCtx, path, newAPIAuthOptions(session), 8*1024*1024)
 		stop()
 		s.recordDatedUsageRateLimit(siteID, path, response, readErr)
 		if readErr != nil {
-			return newAPIRawUsage{}, readErr
+			return readErr
 		}
 		envelope, ok := response.Payload.(map[string]any)
 		if !ok || envelope["success"] != true {
@@ -85,30 +117,13 @@ func (s *PlatformService) fetchNewAPIRawUsage(ctx context.Context, session Sessi
 			if !ok {
 				return fail("消费记录格式不正确")
 			}
-			kind, kindOK := strictNumericID(row["type"], false)
-			ts, tsOK := strictNumericID(row["created_at"], false)
-			at, _ := strconv.ParseInt(ts, 10, 64)
-			quota, quotaOK := strictNumericID(row["quota"], true)
-			q, _ := strconv.ParseInt(quota, 10, 64)
-			group, groupOK := row["group"].(string)
-			id, idOK := row["request_id"].(string)
-			if !kindOK || kind != "2" || !tsOK || at < start || at > end || !quotaOK || !groupOK ||
-				!idOK || strings.TrimSpace(id) == "" || seen[id] || q > maxExactQuota-totalQuota {
-				return fail("消费日期、金额、分组或请求标识无效或重复")
-			}
-			seen[id] = true
-			totalQuota += q
-			result.groups[strings.TrimSpace(group)] += q
-			key, keyOK := strictNumericID(row["token_id"], false)
-			if keyOK {
-				result.keys[key] += q
-			} else {
-				result.unidentifiedKeyQuota += q
+			if err := visit(row, start, end); err != nil {
+				return fail(err.Error())
 			}
 			count++
 		}
 		if count == declared {
-			return result, nil
+			return nil
 		}
 	}
 	return fail("分页达到读取上限")

@@ -950,6 +950,9 @@ func (s *Service) Update(ctx context.Context, userID, id string, dto UpdateReque
 		}
 		candidate.Session = &result.Session
 		candidate.Metrics = mergeCostReadStatus(result.Metrics, current.Metrics)
+		if current.Session != nil && current.Session.UserID == result.Session.UserID && !domainChanged {
+			candidate.Metrics.TodayNetConsume = current.Metrics.TodayNetConsume
+		}
 		candidate.Status = StatusConnected
 		candidate.ErrorKey = nil
 		observed := s.keyUsageNow().UnixMilli()
@@ -1489,6 +1492,10 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 	metrics := Metrics{}
 	if fetchErr == nil {
 		metrics, fetchErr = s.platformService.FetchMetricsForDate(refreshed, syncDate)
+		if fetchErr == nil && isSuanliaiCostSite(original.Platform, original.BaseURL) &&
+			isSuanliaiCostSite(refreshed.Platform, refreshed.BaseURL) {
+			metrics.TodayNetConsume = s.platformService.readSuanliaiTodayCost(ctx, refreshed, syncDate)
+		}
 	}
 	audit := metrics.GroupSnapshotAudit
 	rateInput := currentRateNoticeInput(metrics, fetchErr, s.keyUsageNow())
@@ -2028,6 +2035,12 @@ func (s *Service) toResponse(ctx context.Context, site *Site) Response {
 
 func toResponse(site *Site) Response { return toResponseForDate(site, businesstime.Today()) }
 func toResponseForDate(site *Site, date string) Response {
+	metrics := maskUnverifiedTodayCost(site.Metrics, date)
+	if !isSuanliaiCostSite(site.Platform, site.BaseURL) {
+		metrics.TodayNetConsume = nil
+	} else if metrics.TodayNetConsume == nil || metrics.TodayNetConsume.Date != date {
+		metrics.TodayNetConsume = &TodayNetConsume{Date: date, Error: "尚未取得今日扣退款，请同步这个站点确认净成本。不会修改主站。"}
+	}
 	return Response{
 		ID:                site.ID,
 		UserID:            site.UserID,
@@ -2046,7 +2059,7 @@ func toResponseForDate(site *Site, date string) Response {
 		Pinned:            site.Pinned,
 		Status:            site.Status,
 		ErrorKey:          site.ErrorKey,
-		Metrics:           maskUnverifiedTodayCost(site.Metrics, date),
+		Metrics:           metrics,
 		Settings:          site.Settings,
 		LastSyncedAt:      site.LastSyncedAt,
 	}

@@ -24,6 +24,34 @@ const mountSites = async () => {
  return wrapper
 }
 describe('Singapore site proofs and transient save outcomes', () => {
+ it('displays zero after a full suanliai refund in both site layouts', async () => {
+  const site = siteFixture()
+  Object.assign(site.metrics, {
+   todayConsume: { value: 3.96, display: '3.96' },
+   todayNetConsume: { date: '2031-02-03', value: 0 },
+  })
+  harness.list.mockResolvedValue([site])
+  const w = await mountSites()
+  const card = w.get('div.group.bg-card')
+  expect(card.text()).toContain('0.00')
+  expect(card.text()).not.toContain('3.96')
+  await w.get('button[aria-label="列表模式"]').trigger('click')
+  await flushPromises()
+  expect(w.get('tbody tr').text()).toContain('0.00')
+  expect(w.get('tbody tr').text()).not.toContain('3.96')
+ })
+ it('does not show gross cost as net when the refund read fails', async () => {
+  const site = siteFixture()
+  const detail = '读取本站扣退款失败：分页不完整。今日净成本暂无法确认，请同步这个站点重试。'
+  Object.assign(site.metrics, {
+   todayConsume: { value: 3.96, display: '3.96' },
+   todayNetConsume: { date: '2031-02-03', error: detail },
+  })
+  harness.list.mockResolvedValue([site])
+  const w = await mountSites()
+  expect(w.get('div.group.bg-card').text()).toContain(detail)
+  expect(w.get('div.group.bg-card').text()).not.toContain('3.96')
+ })
  it('masks an old backend amount without timezone proof and retains its concrete prior refusal guidance', async () => {
   const site = siteFixture()
   Object.assign(site.metrics, { todayConsume: { value: 9, display: '9.00' }, todayConsumeTimezone: undefined, todayConsumeErrorKey: 'admin.upstream.errors.announcementAckRequired' })

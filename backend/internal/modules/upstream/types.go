@@ -147,6 +147,7 @@ type Metrics struct {
 	RateNoticeObservation *RateNoticeObservation `json:"rateNoticeObservation,omitempty"`
 	Balance               MetricValue            `json:"balance"`
 	TodayConsume          MetricValue            `json:"todayConsume"`
+	TodayNetConsume       *TodayNetConsume       `json:"todayNetConsume,omitempty"`
 	TotalConsume          MetricValue            `json:"totalConsume"`
 	HistoryRecharge       MetricValue            `json:"historyRecharge"`
 	// SubscriptionExpireAt 是 New API 有效订阅中最近的到期时间；没有订阅时为空。

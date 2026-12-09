@@ -11,6 +11,12 @@ import { restorationReport, restorationItems } from './fixtures/chanshui-report-
 import { resultCell, memberTimes, validBatchCounts } from '../../chanshui/web/lib/hub-batch-view'
 import type { HubCatalog, HubBatchDetail, HubBatchMember } from '../../chanshui/web/lib/hub-types'
 
+const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存；知识与 Token 膨胀不计分，专项暂时失败时 totalScore 为 null。旧报告保留原题和原分数，可在补测接口说明中查看操作条件。'
+const retryNote = 'V11、V12 普通报告和 v0.1.99、v0.1.100、v0.1.106 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
+const judgeNote = '已结束的 V11、V12 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'
+const singleAskNote = '这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。'
+const ordinaryVersion = '2026-12-09-v12-hub'
+
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react'), { createRoot } = require('react-dom/client')
 let root: ReturnType<typeof createRoot>, container: HTMLDivElement, dispose: (() => void) | undefined
@@ -171,6 +177,12 @@ it('复用单次已读模型，跨组同账号同模型先选组，后页已选�
 it('显示未知、暂计0和原分项，不以0分判错；补测旧timing不造本轮倒计时', () => {
   expect(resultCell({totalScore:null,total:{complete:false,parts:[{key:'cache',applicable:true,known:false,points:0,max_points:1}]}},'cache')).toContain('暂计0分');
   expect(resultCell({totalScore:null,total:{complete:false}},'total')).not.toContain('0 分');
+  const reason = '总分按本报告适用项目的分数汇总。展开项目可查看依据。'
+  const en = (source: string, vars?: Record<string, string | number>) => translate('en', source, vars)
+  expect(resultCell({ totalScore: 0, total: { complete: true, reason } }, 'total', en)).toBe('0 pts')
+  expect(resultCell({ totalScore: null, total: { complete: false, reason } }, 'total', en)).toBe(
+    'Total score unconfirmed (The total combines the scores of the applicable checks in this report. Expand each check to view its evidence.)',
+  )
   expect(resultCell({total:{parts:[{key:'iq',applicable:true,known:true,points:0,max_points:5,contribution:0}]}},'iq')).toBe('0/5（计入总分 0）');
   const member: HubBatchMember = {reportId:'a',status:'running',phase:'running',finishConfirmed:false,retryId:'r',retryAcceptedAtMs:10000,totalTimeoutSeconds:60,timing:{started_at:new Date(1000).toISOString(),total_ms:5000,last_run_ms:5000,runs:1}};
   expect(memberTimes(member,0,20000)).toMatchObject({elapsed:expect.stringContaining('以前累计'),budget:'本轮尚未开始或起点待确认'});
@@ -309,7 +321,13 @@ it('shows localized batch confirmation and recovery actions and localized authen
   expect(container.textContent).toContain('Authorization: Bearer <Transit Hub access token>')
   expect(container.textContent).toContain('X-Chanshui-Workspace')
   expect(container.textContent).toContain('pass the returned expectedContext unchanged')
-  expect(container.textContent).toContain('Retry failed or unfinished itemIds')
+  expect(container.textContent).toContain('New standard audit reports use scoring_version 2026-12-09-v12-hub.')
+  expect(container.textContent).not.toContain('{version}')
+  expect(container.textContent).not.toContain('2026-12-05-v11-hub')
+  const endpointNote = (endpoint: string) =>
+    [...container.querySelectorAll('tr')].find(row => row.querySelector('code')?.textContent === endpoint)?.lastElementChild?.textContent
+  expect(endpointNote('POST /reports/{reportId}/retry')).toBe(translate('en', retryNote))
+  expect(endpointNote('POST /reports/{reportId}/retry?action=judge-item')).toBe(translate('en', judgeNote))
   expect(container.textContent).not.toContain('调度站登录令牌')
   expect(sent).toHaveLength(1)
 })
@@ -317,12 +335,22 @@ it('shows localized batch confirmation and recovery actions and localized authen
 it('has translations for core batch and API guidance in all six supported languages', () => {
   const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
     '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数',
-    '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。',
-    '新报告显式补测失败/未完成 itemIds；使用 retryId、expectedRetryId，不重问成功项；缓存补测独立六轮。']
+    '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。']
   for (const key of keys) {
     const labels = (['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const).map(lang => translate(lang, key))
     expect(labels.every(Boolean)).toBe(true)
     for (const label of labels.slice(2)) expect(label).not.toBe(key)
+  }
+  for (const lang of ['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const) {
+    const version = translate(lang, versionNote, { version: ordinaryVersion })
+    expect(version).toContain(ordinaryVersion)
+    expect(version).not.toContain('{version}')
+    for (const key of [versionNote, retryNote, judgeNote, singleAskNote]) {
+      const label = translate(lang, key)
+      expect(label).toBeTruthy()
+      if (lang === 'zh') expect(label).toBe(key)
+      else expect(label).not.toBe(key)
+    }
   }
 })
 

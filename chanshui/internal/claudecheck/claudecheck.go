@@ -60,6 +60,7 @@ type Options struct {
 	ThinkingText        string
 	PriorUser           string
 	EffortMaxTokens     int
+	UseV12ProbeRules    bool
 }
 
 const (
@@ -89,7 +90,7 @@ func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, t
 		func() Check { return behaviorInjection(ctx, c, model, timeoutSeconds) },
 		func() Check { return signatureFresh(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return systemPassthrough(ctx, c, model, timeoutSeconds) },
-		func() Check { return structuredOutput(ctx, c, model, timeoutSeconds) },
+		func() Check { return structuredOutput(ctx, c, model, timeoutSeconds, opts.UseV12ProbeRules) },
 		func() Check { return effortScaling(ctx, c, model, timeoutSeconds, opts.EffortMaxTokens) },
 		func() Check { return contextManagement(ctx, c, model, timeoutSeconds) },
 		func() Check { return pdfBilling(ctx, c, model, timeoutSeconds) },

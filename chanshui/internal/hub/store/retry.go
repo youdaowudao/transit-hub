@@ -238,7 +238,9 @@ func (s *Store) RetryReport(ctx context.Context, o Owner, r RetryRequest) (Repor
 				summary["totalScore"] = nil
 			}
 		}
-		if verdict, ok := summary["verdict"].(map[string]any); ok && verdict["scoring_version"] == api.HubScoringVersion && kinds["cache"] {
+		verdict, _ := summary["verdict"].(map[string]any)
+		version, _ := verdict["scoring_version"].(string)
+		if api.SupportsHubScoringVersion(version) && kinds["cache"] {
 			clearCacheRetryPart(summary["parts"])
 			for _, parent := range []map[string]any{summary, verdict} {
 				total, _ := parent["total"].(map[string]any)

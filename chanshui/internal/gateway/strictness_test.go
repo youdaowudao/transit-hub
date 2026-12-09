@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -185,5 +186,28 @@ func TestPostMessagesRawParsesCompactionAndAppliedEdits(t *testing.T) {
 	}
 	if !res.HasCompaction || res.AppliedEdits != 1 || res.ClearedInputTokens != 2478 || res.ThinkingTokens != 8 {
 		t.Fatalf("unexpected raw parsed fields: %+v", res)
+	}
+}
+
+func TestV12MessagesStrictnessAllowsOnlyOfficialResponseFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, extra string
+		v12, want   bool
+	}{
+		{"v11 input transformations", `,"input_transformations":[]`, false, false},
+		{"v12 input transformations", `,"input_transformations":[]`, true, true},
+		{"v12 choices and input transformations", `,"input_transformations":[],"choices":[]`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Client{BaseURL: "https://fixture.invalid", UseV12ProbeRules: tc.v12,
+				HTTP: &http.Client{Transport: aliasTransport(func(*http.Request) (*http.Response, error) {
+					body := `{"id":"msg_fixture","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":3,"output_tokens":1}` + tc.extra + "}"
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}}
+			check := c.responseFields(t.Context(), "claude-opus-4-6", 1).check
+			if check.Pass != tc.want || check.Skipped || check.Status != 200 {
+				t.Fatalf("response fields verdict: %+v", check)
+			}
+		})
 	}
 }

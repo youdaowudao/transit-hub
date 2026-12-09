@@ -291,7 +291,7 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 			return err
 		}
 	} else {
-		verdict := api.Verdict{ScoringVersion: api.HubScoringVersion}
+		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV12}
 		initial := map[string]any{}
 		if group, ok := knowledge.GroupForModel(r.Model); ok && questions.MatchesModelKnowledge(snap.Questions) {
 			initialKnowledge := knowledge.ModelGroupVerdict(group, nil, "", 0)

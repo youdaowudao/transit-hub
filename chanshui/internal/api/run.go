@@ -150,6 +150,8 @@ func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []think
 	return out
 }
 
+func (a thinkAdapter) UseV12SignatureRules() bool { return a.g.UseV12ProbeRules }
+
 func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) (thinking.Metrics, error) {
 	req := gateway.CallRequest{
 		Model: q.Model, MaxTokens: q.MaxTokens, Stream: q.Stream, Effort: q.Effort, Temperature: q.Temperature,
@@ -194,6 +196,10 @@ func (a behaviorAdapter) Call(ctx context.Context, model, prompt string, max int
 	return m.Answer, nil
 }
 func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any, error) {
+	return s.numericWithCompleteSamples(ctx, g, q, nil)
+}
+
+func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Client, q Request, completeSamples *[]int) (any, error) {
 	bank := s.currentBank()
 	if !familyHasNumericBaseline(bank, q.Model) {
 		b, e := fingerprint.CompareBehavior(ctx, behaviorAdapter{g, q.Timeout}, q.Model, bank, fingerprint.Attribution{LowConfidence: true})
@@ -225,11 +231,12 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 			batch = room
 		}
 		type slot struct {
-			out       fingerprint.Output
-			ev        any
-			ok        bool
-			err       string
-			permanent bool
+			out              fingerprint.Output
+			ev               any
+			ok               bool
+			err              string
+			permanent        bool
+			completeMessages bool
 		}
 		slots := make([]slot, batch)
 		var batchWG sync.WaitGroup
@@ -255,11 +262,12 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 					answer = ""
 				}
 				slots[i] = slot{
-					out:       fingerprint.Output{Text: answer, ExpectedCount: ch.ExpectedCount},
-					ev:        map[string]any{"id": ch.ID, "expected_count": ch.ExpectedCount, "parsed_count": len(fingerprint.ParseNumbers(m.Answer)), "answer": m.Answer, "error": errText, "ms": m.Ms, "usable": ok, "http_status": m.Status, "attempts": m.Attempts, "protocol": m.Protocol},
-					ok:        ok,
-					err:       errText,
-					permanent: errText != "" && gateway.PermanentRequestError(m.Status),
+					out:              fingerprint.Output{Text: answer, ExpectedCount: ch.ExpectedCount},
+					ev:               map[string]any{"id": ch.ID, "expected_count": ch.ExpectedCount, "parsed_count": len(fingerprint.ParseNumbers(m.Answer)), "answer": m.Answer, "error": errText, "ms": m.Ms, "usable": ok, "http_status": m.Status, "attempts": m.Attempts, "protocol": m.Protocol},
+					ok:               ok,
+					err:              errText,
+					permanent:        errText != "" && gateway.PermanentRequestError(m.Status),
+					completeMessages: completeSamples != nil && completeNumericMessages(m, ok),
 				}
 			}(i, ch)
 		}
@@ -267,6 +275,9 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 		requests += batch
 		failedRequests, permanent := 0, false
 		for _, sl := range slots {
+			if sl.completeMessages {
+				*completeSamples = append(*completeSamples, len(evidence))
+			}
 			evidence = append(evidence, sl.ev)
 			if sl.err != "" {
 				failedRequests++
@@ -1784,7 +1795,7 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	cachePoints, cacheKnown := 0, false
 	if cacheApply {
 		cachePoints, cacheKnown = boolPart(v.Cache)
-		if v.ScoringVersion == HubScoringVersion {
+		if SupportsHubScoringVersion(v.ScoringVersion) {
 			evidence, _ := v.Cache.(map[string]any)
 			_, hasPass := evidence["pass"].(bool)
 			reportError, _ := evidence["error"].(string)

@@ -133,7 +133,8 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 		if m.ReceivedAtMs > 0 {
 			reference = time.UnixMilli(m.ReceivedAtMs)
 		}
-		anatomy, class := signatureAnatomy(m.Signature, reference)
+		rules, hasRules := c.(interface{ UseV12SignatureRules() bool })
+		anatomy, class := signatureAnatomyWithRules(m.Signature, reference, hasRules && rules.UseV12SignatureRules())
 		if class != "" {
 			v.SigClass = class
 			v.SigFieldCount = anatomy.Fields

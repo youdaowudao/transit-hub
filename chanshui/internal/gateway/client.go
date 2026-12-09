@@ -181,6 +181,7 @@ type Client struct {
 	AnthropicAuth       string
 	DiscardSSEFrames    bool
 	PreserveErrorReason bool
+	UseV12ProbeRules    bool
 
 	Mode string
 	// DefaultEffort is used when a request does not set one. Detection runs at

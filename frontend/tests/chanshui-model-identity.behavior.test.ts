@@ -8,6 +8,7 @@ import HubSettings, { HubQuestionEditor } from '../../chanshui/web/components/Hu
 import type { HubItem, HubQuestion, HubReport } from '../../chanshui/web/lib/hub-types'
 import { hubReportView, reportVersion } from '../../chanshui/web/lib/hub-report-view'
 import { HubRequestError } from '../../chanshui/web/lib/hub-bridge'
+import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12 } from '../../chanshui/web/lib/report-view'
 vi.mock('../../chanshui/web/components/Select', () => ({ default: (p: any) => (globalThis as any).React.createElement('select', { value: p.value, onChange: p.onChange }, p.children) }))
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react'), { createRoot } = require('react-dom/client')
@@ -84,12 +85,13 @@ describe('报告中的人工自报判定', () => {
   await act(() => root.render(React.createElement(HubReportContent, { report, items: [item], complete: true, itemsReadVersion: reportVersion(report), retryHold: false, readHold: false, call: reportCall, onRefresh, onRetry: vi.fn() })))
   await settle()
  }
- it('saves a pending answer, disables both actions during the request and refreshes the same report', async () => {
+ it.each([HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12])('%s saves a pending answer, disables both actions during the request and refreshes the same report', async scoring_version => {
   const { report, item } = fixture(false)
+  Object.assign(report.summary!.verdict as object, { scoring_version })
   let resolve!: (value: HubReport) => void
   const call = vi.fn(() => new Promise<HubReport>(done => { resolve = done })), onRefresh = vi.fn()
   await show(report, item, call, onRefresh)
-  expect(container.textContent).toContain('模型自报检查尚未确认，请展开查看回答，点「人工判为通过」或「人工判为不通过」')
+  expect(container.querySelector('.score-hero')?.textContent).toContain('模型自报检查尚未确认，请展开查看回答，点「人工判为通过」或「人工判为不通过」')
   expect(container.textContent).toContain('只改本报告这一题并重算推理分和总分，不重新提问、不产生请求费用、不修改主站；之后可以改判。')
   await click(pass)
   expect(call).toHaveBeenCalledWith('judge-item', { reportId: report.reportId, itemId: 'Q10', verdict: 'pass' })

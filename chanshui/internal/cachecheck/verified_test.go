@@ -287,3 +287,46 @@ func TestVerifiedCacheCustomTemplateUsesOnlyFinalSuccessfulAttempt(t *testing.T)
 		t.Fatalf("invalid first attempt escaped into saved evidence: %+v", r.Second)
 	}
 }
+
+func TestV12VerifiedCacheUsesLongerBuiltInPrefixOnlyFor4096Tier(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		v12, custom bool
+		want        int
+	}{
+		{"V11 opus 4.6", "claude-opus-4-6", false, false, 170},
+		{"V12 opus 4.6", "anthropic/claude-opus-4.6", true, false, 360},
+		{"V12 opus 4.7", "claude-opus-4-7", true, false, 170},
+		{"V12 custom template", "claude-opus-4-6", true, true, 170},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			var templates *HubTemplates
+			if tc.custom {
+				templates = &HubTemplates{Heading: "Custom", Line: "Custom line {{index}}", Turn: "Custom turn {{turn}}"}
+			}
+			c := gateway.Client{BaseURL: "https://fixture.invalid", Mode: "anthropic", UseV12ProbeRules: tc.v12,
+				HTTP: &http.Client{Transport: cacheTransport(func(req *http.Request) (*http.Response, error) {
+					calls++
+					var body struct {
+						System []struct{ Text string }
+					}
+					if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.System) != 1 {
+						t.Fatalf("request %d lost its system prefix: %v", calls, err)
+					}
+					line := "Cache prefix sentence "
+					if tc.custom {
+						line = "Custom line "
+					}
+					if got := strings.Count(body.System[0].Text, line); got != tc.want {
+						t.Errorf("turn %d contains %d sentences, want %d", calls, got, tc.want)
+					}
+					return cacheReply(200, "application/json", cacheJSON("messages", `{"input_tokens":5000,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`)), nil
+				})}}
+			got, err := MeasureVerified(t.Context(), c, tc.model, 1, templates)
+			if err != nil || calls != 6 || got.Pass == nil || *got.Pass {
+				t.Fatalf("six observed zero-cache turns should fail measured cache: calls=%d error=%v result=%+v", calls, err, got)
+			}
+		})
+	}
+}

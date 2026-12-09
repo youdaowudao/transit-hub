@@ -2,6 +2,7 @@
 
 import { HUB_KINDS } from '../lib/hub-policy';
 import { useI18n } from '../lib/i18n';
+import { HUB_SCORING_VERSION_V12 } from '../lib/report-view';
 
 const endpoints = [
   ['GET /targets?catalog=1', '读取当前工作区的分组账号名单。用分组的 id 和账号的 targetId，账号数字编号不能代替 targetId。'],
@@ -14,8 +15,8 @@ const endpoints = [
   ['POST /batches', '冻结一批1～32份报告；conversation 适用于整批，每份使用独立题目快照。'],
   ['GET /reports/{reportId}', '读取保存的进度、总分、计分规则与已知用量。'],
   ['GET /reports/{reportId}/items', '分页读取逐题结果，包含新专项 evidence 与 conversation_turns。'],
-  ['POST /reports/{reportId}/retry', '新报告显式补测失败/未完成 itemIds；使用 retryId、expectedRetryId，不重问成功项；缓存补测独立六轮。'],
-  ['POST /reports/{reportId}/retry?action=judge-item', '按已有 itemId 人工核对模型自报或完整缓存；升级前报告和名单报告只读。'],
+  ['POST /reports/{reportId}/retry', 'V11、V12 普通报告和 v0.1.99、v0.1.100、v0.1.106 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'],
+  ['POST /reports/{reportId}/retry?action=judge-item', '已结束的 V11、V12 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'],
   ['POST /reports/{reportId}/cancel', '停止或取消现有报告，保留已保存内容；不会修改主站账号或调度设置。'],
 ] as const;
 
@@ -51,7 +52,7 @@ export default function UpstreamApiDocs({ referenceOnly: _referenceOnly = false 
     <h2>{tr('全部板块')}</h2>
     <ul>{HUB_KINDS.map(k => <li key={k.value}><code>{k.value}</code> — {tr(k.label)}</li>)}</ul>
     <p>{tr('普通题使用所选接口；Claude 签名、17项协议校验、10项深度体检和强制缓存使用 Messages，DeepSeek、Kimi 专项使用 Chat 等原生路径。模型不适用时不发送专项请求，接口缺失或证据不足不能算通过。')}</p>
-    <p>{tr('新报告 scoring_version 为 2026-12-05-v11-hub。总分由服务端统一保存；知识与 Token 膨胀不计分，专项暂时失败时 totalScore 为 null。旧报告保留原题和原分数，请新建新版检测。')}</p>
+    <p>{tr('新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存；知识与 Token 膨胀不计分，专项暂时失败时 totalScore 为 null。旧报告保留原题和原分数，可在补测接口说明中查看操作条件。', { version: HUB_SCORING_VERSION_V12 })}</p>
     <p>{tr('verdict.usage（单问为顶层 usage）含 input_tokens、output_tokens、cache_read_tokens、cache_write_tokens、total_tokens、requests、known_requests。只合计实际回传的已知用量；known_requests 小于 requests 时缺失部分未知，并非零消耗。补测累加原用量。')}</p>
     <p>{tr('命中上游名单的报告保存 blacklist、blocked 逐题依据与 domain_blocked_zero_score 信号，总分0且不发送检测请求。接口错误包含已知具体原因、步骤、影响和下一步；不确定受理时先按原编号查询。')}</p>
   </section>;

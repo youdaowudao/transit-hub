@@ -88,7 +88,7 @@ func writableReportVersion(snapshotRaw, summaryRaw string) bool {
 	if json.Unmarshal([]byte(summaryRaw), &v) != nil || v.Blocked != nil {
 		return false
 	}
-	return v.Verdict.Version == api.HubScoringVersion
+	return api.SupportsHubScoringVersion(v.Verdict.Version)
 }
 
 func clearRetryScoreParts(summary map[string]any, kinds map[string]bool) {

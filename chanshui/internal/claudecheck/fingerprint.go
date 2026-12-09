@@ -289,17 +289,17 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 
 	samples := make([]sigSample, 0, 3)
 	if s := strings.TrimSpace(first.Signature); s != "" {
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, firstAt)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureWithRules(s, firstAt, opts.UseV12ProbeRules)})
 	}
 	if s := strings.TrimSpace(second.Signature); s != "" {
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, secondAt)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureWithRules(s, secondAt, opts.UseV12ProbeRules)})
 	}
 	if s := strings.TrimSpace(opts.Signature); s != "" {
 		at := opts.SignatureCapturedAt
 		if at.IsZero() {
 			at = firstAt
 		}
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, at)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureWithRules(s, at, opts.UseV12ProbeRules)})
 	}
 	if len(samples) == 0 {
 		check.Skipped = true

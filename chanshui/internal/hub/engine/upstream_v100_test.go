@@ -233,7 +233,8 @@ func upstreamSavedCheck(list any, name string) map[string]any {
 }
 
 func TestUpstream100SingleAskVersion(t *testing.T) {
-	for _, version := range []string{upstream99, upstream100, "older", ""} {
+	const upstream106 = "5322846049ec9c41f93c42f069223a2b73a85281"
+	for _, version := range []string{upstream99, upstream100, upstream106, "older", ""} {
 		t.Run("snapshot "+version, func(t *testing.T) {
 			ctx := t.Context()
 			s, owner, _, credential := setup(t, []string{"Q2"}, "chat")
@@ -242,6 +243,9 @@ func TestUpstream100SingleAskVersion(t *testing.T) {
 			if version == upstream100 {
 				credential.Key = "360b"
 			}
+			if version == upstream106 {
+				credential.Key = "5322"
+			}
 			if _, err := s.CreateReport(ctx, owner, store.CreateRequest{ReportID: id, TargetID: "1", Model: "fixture", SingleAsk: &api.SingleAskInput{Prompt: "fixture question"}, Target: store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol}}); err != nil {
 				t.Fatal(err)
 			}
@@ -249,8 +253,8 @@ func TestUpstream100SingleAskVersion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if snap.UpstreamVersion != upstream100 || asMapValue(report.Summary.Summary)["upstreamVersion"] != upstream100 {
-				t.Errorf("new single ask does not carry frozen .100: %s", snap.UpstreamVersion)
+			if snap.UpstreamVersion != upstream106 || asMapValue(report.Summary.Summary)["upstreamVersion"] != upstream106 {
+				t.Errorf("new single ask does not carry frozen .106: %s", snap.UpstreamVersion)
 			}
 			if _, err = s.RuntimeDB().ExecContext(ctx, "UPDATE hub_reports SET snapshot_json=json_set(snapshot_json,'$.upstreamVersion',?),summary_json=json_set(summary_json,'$.upstreamVersion',?) WHERE report_id=?", version, version, id); err != nil {
 				t.Fatal(err)
@@ -271,7 +275,7 @@ func TestUpstream100SingleAskVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 			retry := store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{"custom:" + id}}
-			if version != upstream99 && version != upstream100 {
+			if version != upstream99 && version != upstream100 && version != upstream106 {
 				if _, err = s.RetryReport(ctx, owner, retry); err == nil || calls != 0 || report.Status != "interrupted" {
 					t.Fatalf("unsupported report started or became writable: %s, calls=%d, err=%v", report.Status, calls, err)
 				}

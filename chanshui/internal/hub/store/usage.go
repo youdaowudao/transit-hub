@@ -4,29 +4,35 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/kiss-kedaya/chanshui/internal/api"
+	"strings"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/api"
 )
 
 // Reconcile only lost response accounting, in the same stop/recovery transaction.
 func repairUsageRequests(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	placeholders := func(versions []string) string {
+		for _, version := range versions {
+			args = append(args, version)
+		}
+		return strings.Repeat("?,", len(versions)-1) + "?"
+	}
+	ordinary, singleAsk := placeholders(api.HubScoringVersions()), placeholders(api.SingleAskVersions())
 	query := `UPDATE hub_reports SET summary_json=json_set(summary_json,
  CASE WHEN json_type(snapshot_json,'$.singleAsk')='object' THEN '$.usage.requests' ELSE '$.verdict.usage.requests' END,
  MAX(COALESCE(json_extract(summary_json,CASE WHEN json_type(snapshot_json,'$.singleAsk')='object' THEN '$.usage.requests' ELSE '$.verdict.usage.requests' END),0),(SELECT coalesce(sum(attempts),0) FROM hub_items WHERE hub_items.report_id=hub_reports.report_id)))
  WHERE (` + where + `) AND (
-  (coalesce(json_type(snapshot_json,'$.singleAsk'),'null')!='object' AND json_extract(summary_json,'$.verdict.scoring_version')=?) OR
-  (json_type(snapshot_json,'$.singleAsk')='object' AND json_extract(snapshot_json,'$.upstreamVersion') IN (?,?))
+  (coalesce(json_type(snapshot_json,'$.singleAsk'),'null')!='object' AND json_extract(summary_json,'$.verdict.scoring_version') IN (` + ordinary + `)) OR
+  (json_type(snapshot_json,'$.singleAsk')='object' AND json_extract(snapshot_json,'$.upstreamVersion') IN (` + singleAsk + `))
  )`
-	args = append(args, api.HubScoringVersion, api.UpstreamVersion, api.PreviousUpstreamVersion)
 	_, err := tx.ExecContext(ctx, query, args...)
 	return err
 }
 func usageProjectionRepair(summary map[string]any, snapshot Snapshot, attempts int) {
-	current := false
 	v, _ := summary["verdict"].(map[string]any)
-	if v != nil {
-		current = v["scoring_version"] == api.HubScoringVersion
-	}
+	version, _ := v["scoring_version"].(string)
+	current := api.SupportsHubScoringVersion(version)
 	parent := v
 	if snapshot.SingleAsk != nil {
 		current = api.SupportsSingleAskVersion(snapshot.UpstreamVersion)

@@ -37,7 +37,11 @@ type SignatureInfo struct {
 
 // InspectSignature decodes one thinking signature at reference time now.
 func InspectSignature(signature string, now time.Time) SignatureInfo {
-	a, class := signatureAnatomy(signature, now)
+	return InspectSignatureWithRules(signature, now, false)
+}
+
+func InspectSignatureWithRules(signature string, now time.Time, useV12Rules bool) SignatureInfo {
+	a, class := signatureAnatomyWithRules(signature, now, useV12Rules)
 	info := SignatureInfo{
 		Class:        class,
 		Version:      a.Version,
@@ -109,6 +113,10 @@ func IsForgedPrefix(signature string) bool {
 // outer.field2 -> container.field1 -> channel, with channel.field21 holding a
 // Unix timestamp and channel.field2 the serving infrastructure.
 func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
+	return signatureAnatomyWithRules(signature, now, false)
+}
+
+func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules bool) (sigAnatomy, string) {
 	trimmed := strings.TrimSpace(signature)
 	if trimmed == "" {
 		return sigAnatomy{}, "无签"
@@ -166,7 +174,7 @@ func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
 	// payload level, so only follow field1 when it looks like a full channel.
 	if ch := lastBytes(middle, 1); ch != nil {
 		if cf, ok := parseProtoFields(ch); ok {
-			if len(cf) >= 6 || hasIntField(cf, 21) || hasIntField(cf, 2) {
+			if len(cf) >= 6 || hasIntField(cf, 21) || hasIntField(cf, 2) || (useV12Rules && hasBytesLen(cf, 5, 64)) {
 				fields = cf
 				followedChannel = true
 			}
@@ -215,7 +223,8 @@ func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
 	// ciphertext). Hand-crafted synthetic envelopes miss these wire types/sizes.
 	validLegacyEnvelope := (a.Version == 0 || a.Version == 2) &&
 		followedChannel && middleHasValidAEAD && headerHasRole &&
-		hasBytesLen(fields, 5, 64) && hasBytesMinLen(fields, 11, 8) && a.HasTimestamp
+		hasBytesLen(fields, 5, 64) && hasBytesMinLen(fields, 11, 8) && (a.HasTimestamp || useV12Rules)
+	validBedrockEnvelope := useV12Rules && isBedrockEnvelope(middle)
 
 	a.Complete = validLegacyEnvelope
 	if !a.Complete {
@@ -234,7 +243,7 @@ func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
 	// 3. Mixed channel+AEAD envelopes that fail real Anthropic v0/v2 wire-type
 	//    and cryptographic field-size checks (e.g. varint f5/f8/f11) are forged.
 	if (a.Version == 4 && a.HasTimestamp) ||
-		(a.Version != 4 && a.Version != 2 && a.Version != 0 && outerHasField3) ||
+		(!validBedrockEnvelope && a.Version != 4 && a.Version != 2 && a.Version != 0 && outerHasField3) ||
 		(!validLegacyEnvelope && followedChannel && middleHasEnvelope && (a.HasTimestamp || channelHasModelName)) ||
 		(!validLegacyEnvelope && a.Version == 0 && outerHasField3 && (a.HasTimestamp || channelHasModelName)) {
 		a.Forged = true
@@ -244,6 +253,17 @@ func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
 	}
 
 	if !a.HasTimestamp {
+		if useV12Rules && validLegacyEnvelope {
+			a.Authentic = true
+			return a, fmt.Sprintf("标准信封（无时间戳，密文 %d 字节）", a.CipherLen)
+		}
+		if validBedrockEnvelope {
+			a.Authentic = true
+			if a.Infra == "" {
+				a.Infra = "infra_aws"
+			}
+			return a, fmt.Sprintf("标准信封（Bedrock，密文 %d 字节）", a.CipherLen)
+		}
 		if a.Version == 4 && (a.CipherLen >= 200 || (middleHasValidAEAD && headerHasRole)) {
 			a.Authentic = true
 			return a, fmt.Sprintf("标准信封（无时间戳，密文 %d 字节）", a.CipherLen)
@@ -271,6 +291,23 @@ func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
 	}
 	a.Authentic = true
 	return a, "真签(现生成)"
+}
+
+func isBedrockEnvelope(middle []protoField) bool {
+	hasMidF1Three := false
+	sixteenByteFields := 0
+	hasCipher := false
+	for _, f := range middle {
+		switch {
+		case f.Num == 1 && f.Wire == 0 && f.Int == 3:
+			hasMidF1Three = true
+		case f.Wire == 2 && len(f.Data) == 16:
+			sixteenByteFields++
+		case f.Wire == 2 && len(f.Data) >= 64:
+			hasCipher = true
+		}
+	}
+	return hasMidF1Three && sixteenByteFields >= 5 && hasCipher
 }
 
 func decodeNestedBase64(raw []byte) []byte {

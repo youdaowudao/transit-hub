@@ -5,7 +5,7 @@ import Hint from "./Hint";
 import ResultSkeleton from "./ResultSkeleton";
 import { DetectVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
-import { channelChips, deepseekChannelChips, FingerprintState, kimiChannelChips, reportVerdict } from "../lib/report-view";
+import { channelChips, deepseekChannelChips, FingerprintState, HUB_SCORING_VERSION_V12, kimiChannelChips, reportVerdict } from "../lib/report-view";
 import { formatLocaleNumber, useI18n } from "../lib/i18n";
 import { formatTokenTotal } from "../lib/token-usage";
 
@@ -57,6 +57,7 @@ export default function ScoreHero({
 }) {
   const { t: tr, lang, locale } = useI18n();
   const blocked = Boolean(verdict.blacklist);
+  const hubV12 = !blocked && verdict.scoring_version === HUB_SCORING_VERSION_V12;
   const total = verdict.total;
   const usage = verdict.usage;
   const result = reportVerdict(verdict, fp);
@@ -123,7 +124,16 @@ export default function ScoreHero({
       </section>
     );
   }
-  if(total.score===null || total.complete===false || total.parts.some(p=>p.applicable&&!p.known)) return <section className="result-card score-hero is-pending"><h2>{tr("总分尚未确认")}</h2><p>{tr("仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p><p className="muted">{total.reason}</p><ul className="sh-parts">{total.parts.filter(p=>p.applicable).map(p=><li key={p.key} className="sh-part"><span>{tr(p.label)}</span><b>{p.known ? p.contribution+' / '+p.coefficient : tr('尚未确认')}</b></li>)}</ul></section>;
+  if (total.score === null || total.complete === false || total.parts.some(p => p.applicable && !p.known)) {
+    return <section className="result-card score-hero is-pending">
+      <h2>{tr("总分尚未确认")}</h2>
+      <p>{tr("仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p>
+      <p className="muted">{hubV12 ? tr(total.reason) : total.reason}</p>
+      <ul className="sh-parts">{total.parts.filter(p => p.applicable).map(p => (
+        <li key={p.key} className="sh-part"><span>{tr(p.label)}</span><b>{p.known ? p.contribution + " / " + p.coefficient : tr("尚未确认")}</b></li>
+      ))}</ul>
+    </section>;
+  }
   const real = result.findings.filter((item) => item.tone !== "note").length;
   const shown = blocked ? [] : result.findings.slice(0, SHOWN);
   const more = blocked ? 0 : result.findings.length - shown.length;
@@ -145,11 +155,16 @@ export default function ScoreHero({
   const headlineText = blocked ? tr("名单判零、未发检测请求") : cheated
     ? tr("检测到针对性作假")
     : tr(HEADLINE[result.level], { n: Math.max(1, real) });
-  const ledeText = blocked ? tr("此地址命中上游项目列出的作假名单；本次未向该地址发送检测请求，0分来自名单规则。") : cheated
-    ? tr("探针原始证据命中回放、伪造签名或查表特征，对应作假板块已按 0 分计入。")
-    : result.level === "ok" && scopedAbilityOnly
-      ? tr("本次仅检测识图与推理，未发现异常。这不是型号证明。")
-      : tr(LEDE[result.level]);
+  let lede: string = LEDE[result.level];
+  if (blocked) lede = "此地址命中上游项目列出的作假名单；本次未向该地址发送检测请求，0分来自名单规则。";
+  else if (hubV12 && (cheated || result.level === "fake")) lede = "已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。";
+  else if (cheated) lede = "探针原始证据命中回放、伪造签名或查表特征，对应作假板块已按 0 分计入。";
+  else if (result.level === "ok" && scopedAbilityOnly) lede = "本次仅检测识图与推理，未发现异常。这不是型号证明。";
+  const scoreExplanation = blocked
+    ? "本报告按上游名单规则判0分，不代表已执行各项探测；名单来源和原因保存在逐题明细。"
+    : hubV12
+      ? total.reason || "总分按本报告适用项目的分数汇总。展开项目可查看依据。"
+      : "总分按各板块权重加权，没有适用的板块不占分，其余按比例补足到 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分。知识截止日期与 Token 膨胀检测只展示，不计分。";
   const scoreMax = total.max || 100;
   const scoreRatio = Math.min(1, Math.max(0, total.score / scoreMax));
   const gaugeR = 58;
@@ -162,7 +177,7 @@ export default function ScoreHero({
           {tr("检测结论")}
           <Hint
             label="总分说明"
-            text={blocked ? "本报告按上游名单规则判0分，不代表已执行各项探测；名单来源和原因保存在逐题明细。" : "总分按各板块权重加权，没有适用的板块不占分，其余按比例补足到 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分。知识截止日期与 Token 膨胀检测只展示，不计分。"}
+            text={scoreExplanation}
           />
         </h2>
       </div>
@@ -212,7 +227,7 @@ export default function ScoreHero({
         </div>
         <div className="sh-summary">
           <p className="sh-headline">{headlineText}</p>
-          <p className="sh-lede">{ledeText}</p><p className="muted">{tr(total.reason)}</p>
+          <p className="sh-lede">{tr(lede)}</p><p className="muted">{tr(total.reason)}</p>
           {shown.length > 0 && (
             <ul className="sh-findings">
               {shown.map((item, index) => (

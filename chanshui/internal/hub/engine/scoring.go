@@ -11,6 +11,9 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/iq"
 )
 
+const hubV12TotalReason = "总分按本报告适用项目的分数汇总。展开项目可查看依据。"
+const hubV12AntiCheatSummary = "已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。"
+
 // RescoreSummary uses only the report's saved questions and item results.
 func RescoreSummary(defs []questions.Generated, items map[string]store.Item, model, scoringVersion string) (map[string]any, error) {
 	if scoringVersion == "" {
@@ -38,7 +41,7 @@ func RescoreSummary(defs []questions.Generated, items map[string]store.Item, mod
 func finishedScores(defs []questions.Generated, results map[string]itemResult, model, scoringVersion string) map[string]any {
 	summary := summarizeForVersion(defs, results, model, scoringVersion)
 	total, _ := summary["total"].(map[string]any)
-	complete := scoringVersion != api.HubScoringVersion || total["complete"] != false
+	complete := !api.SupportsHubScoringVersion(scoringVersion) || total["complete"] != false
 	for _, result := range results {
 		if result.Error != "" || result.Judgment.Status == "unknown" {
 			complete = false
@@ -91,6 +94,39 @@ func restoreScorePartKeys(source, cleaned map[string]any) {
 	}
 }
 
+// Only the fixed code and section vocabulary may be restored after redaction.
+func restoreNumericSignalKeys(source api.HubAntiCheatEvidence, cleaned map[string]any) {
+	signals := slice(cleaned["signals"])
+	for i, sig := range source.Signals {
+		if i < len(signals) && sig.Section == "fingerprint" && api.IsNumericFingerprintSignal(sig.Code) {
+			if after, ok := signals[i].(map[string]any); ok {
+				after["code"], after["section"] = sig.Code, sig.Section
+			}
+		}
+	}
+}
+
+func restoreSummaryNumericSignalKeys(source, cleaned map[string]any) {
+	sourceVerdict, _ := source["verdict"].(map[string]any)
+	cleanedVerdict, _ := cleaned["verdict"].(map[string]any)
+	before, _ := sourceVerdict["anticheat"].(map[string]any)
+	after, _ := cleanedVerdict["anticheat"].(map[string]any)
+	if before == nil || after == nil {
+		return
+	}
+	var evidence api.HubAntiCheatEvidence
+	raw, _ := json.Marshal(before["signals"])
+	if json.Unmarshal(raw, &evidence.Signals) == nil {
+		restoreNumericSignalKeys(evidence, after)
+	}
+	parts := slice(after["penalized_parts"])
+	for i, part := range slice(before["penalized_parts"]) {
+		if i < len(parts) && part == "fingerprint" {
+			parts[i] = part
+		}
+	}
+}
+
 // summarize delegates IQ, integrity and total calculation to the original API.
 func summarize(defs []questions.Generated, results map[string]itemResult, models ...string) map[string]any {
 	model := "fixture"
@@ -102,7 +138,7 @@ func summarize(defs []questions.Generated, results map[string]itemResult, models
 
 func summarizeForVersion(defs []questions.Generated, results map[string]itemResult, model, scoringVersion string) map[string]any {
 	v := api.Verdict{ScoringVersion: scoringVersion}
-	verifiedCache := scoringVersion == api.HubScoringVersion
+	verifiedCache := api.SupportsHubScoringVersion(scoringVersion)
 	selected := map[string]bool{}
 	paper := []iq.Question{}
 	answers := map[string]api.QuestionResult{}
@@ -228,11 +264,20 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	if cachePending {
 		v.Cache = map[string]any{"pass": nil}
 	}
-	v.AntiCheat = api.AssembleHubAntiCheat(observations, earned, model)
+	antiCheat := api.AssembleHubAntiCheat(observations, earned, model)
+	if scoringVersion == api.HubScoringVersionV12 && antiCheat != nil {
+		antiCheat.Summary = hubV12AntiCheatSummary
+	}
+	v.AntiCheat = antiCheat
 	if len(conversationTurns) > 0 {
 		v.Conversation = conversationSummary(conversationTurns, conversationComplete)
 	}
 	v = api.AssembleVerdict(v, paper, answers, model, selected)
+	if scoringVersion == api.HubScoringVersionV12 {
+		composed := v.Total.(integrity.Total)
+		composed.Reason = hubV12TotalReason
+		v.Total = composed
+	}
 	if identityPending {
 		if m, ok := v.IQ.(map[string]any); ok {
 			m["score"], m["complete"], m["note"] = nil, false, questions.ModelIdentityPending
@@ -267,7 +312,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		}
 		verdict["total"] = total
 	}
-	if scoringVersion == api.HubScoringVersion {
+	if api.SupportsHubScoringVersion(scoringVersion) {
 		for _, raw := range slice(total["parts"]) {
 			p, _ := raw.(map[string]any)
 			key, _ := p["key"].(string)

@@ -18,7 +18,7 @@ const (
 // structuredOutput verifies Anthropic JSON-schema structured output support
 // (structured-outputs-2025-11-13). Tries output_config.format first and falls
 // back once to top-level output_format for older beta implementations.
-func structuredOutput(ctx context.Context, c Caller, model string, timeoutSeconds int) Check {
+func structuredOutput(ctx context.Context, c Caller, model string, timeoutSeconds int, useV12Rules bool) Check {
 	check := Check{Name: "structured_output", Title: "结构化输出"}
 	schema := map[string]any{
 		"type": "json_schema",
@@ -75,7 +75,8 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 		check.Detail = "返回非严格 JSON：" + clip(raw, 100)
 		return check
 	}
-	if out.Status != "ok" || out.Sum != 42 {
+	statusOK := out.Status == "ok" || (useV12Rules && strings.EqualFold(out.Status, "ok"))
+	if !statusOK || out.Sum != 42 {
 		check.Detail = "JSON 内容不符合 schema：" + clip(raw, 100)
 		return check
 	}

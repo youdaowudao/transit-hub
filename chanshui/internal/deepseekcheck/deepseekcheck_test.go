@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -190,5 +191,30 @@ func TestReviewInterruptedChatDoesNotSupplyFingerprintOrProtocolEvidence(t *test
 		if (check.Name == "sse_wire" || check.Name == "system_fingerprint") && (check.Pass || !check.Skipped) {
 			t.Fatalf("incomplete evidence became a decision: %+v", check)
 		}
+	}
+}
+
+func TestV12DeepSeekSystemFingerprintKeepsAvailabilityAndSnapshotSemantics(t *testing.T) {
+	const prod = "fp_012345abcdef_prod_v41"
+	const hex = "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name, observed, expected, detail    string
+		available, v12, pass, skipped, soft bool
+	}{
+		{"no response", "", "", "无有效响应", false, true, false, true, false},
+		{"missing field", "", "", "请核对上游回包后补测", true, true, false, false, false},
+		{"v11 prod shape", prod, "", "格式非官方 32 位 hex", true, false, false, false, false},
+		{"v12 prod no snapshot", prod, "", "fp_*_prod* 格式", true, true, true, false, true},
+		{"v12 hex no snapshot", hex, "", "32 位十六进制 格式", true, true, true, false, true},
+		{"v12 invalid", "fp_012345ab_prod", "", "格式无效", true, true, false, false, false},
+		{"v12 mismatch", prod, hex, "作佐证参考", true, true, false, false, true},
+		{"v12 matching snapshot", hex, hex, "命中官方现网指纹基线", true, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evalSystemFingerprint(tc.observed, tc.expected, tc.available, tc.v12)
+			if got.Status != 0 || got.Pass != tc.pass || got.Skipped != tc.skipped || got.Soft != tc.soft || !strings.Contains(got.Detail, tc.detail) {
+				t.Fatalf("fingerprint check=%+v", got)
+			}
+		})
 	}
 }

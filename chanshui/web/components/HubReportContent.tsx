@@ -320,13 +320,13 @@ export default function HubReportContent({
   if(singleAsk){const item=items[0],raw=object(object(item?.result?.evidence).single_ask);return <>
     {!currentReport && <p className="hub-note">{tr('这是升级前的记录，保留原问题与回答；如需再次请求，请新建单问单答。')}</p>}
     <HubUsage usage={object(object(report.summary).usage)}/>
-    <section className="result-card"><h3>单问单答</h3><p className="muted">{tr('这是当前账号的一次独立问答，不计推理或总分；展开查看原问题、完整回答和用量，新版记录失败可在本记录补测。')}</p>
+    <section className="result-card"><h3>单问单答</h3><p className="muted">{tr('这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。')}</p>
     {item && <details className="question" data-item-id={item.itemId}><summary><span>本次问题与回答</span><b>{item.status === 'error' ? '请求失败' : pendingLabel && ['queued', 'running'].includes(item.status) ? pendingLabel : ended ? item.status === 'queued' ? '本次未执行' : item.status === 'running' ? '未完成' : '已结束' : '等待回答'}</b></summary><pre>{item.prompt}</pre>{item.result?.error && <p className="error-box" role="alert">{item.result.error}</p>}<SingleAnswer model={report.model} answer={Object.keys(raw).length?raw as Metrics:null} />{extras(item.itemId)}</details>}
     </section><ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel} timing={view.verdict.timing||timing} progress={progress}/></>;
   }
   return <>
     {view.native && items.some(item=>item.status==='done'&&!isBlockedHubItem(item)&&item.definition.judge.type!=='model_identity'&&!hasOriginalItemDTO(item)&&!['not_asked','not_applicable'].includes(itemJudgment(item).status??'')) && <p className="muted">本报告含自定义或旧格式结果，已保存回答可逐项展开；旧版未保存的原诊断不能补回，成功结果不会重新提问。</p>}
-    {!blocked && !view.native && ended && <p className="muted">这是旧版接入保存的报告；已有回答保留，但当时未保存的原版诊断不能补回。如需新版检测，请新建一份。</p>}
+    {!blocked && !currentReport && !view.native && ended && <p className="muted">这是旧版接入保存的报告；已有回答保留，但当时未保存的原版诊断不能补回。如需新版检测，请新建一份。</p>}
     {!currentReport && <p className="hub-note">{tr('这是升级前的报告，保留原题和原分数；如需新版检测，请新建一份。')}</p>}
     {blocked && <p className="error-box">名单判零、未发检测请求。此地址命中上游项目列出的作假名单；来源与原因可在逐题明细查看。</p>}
     <HubUsage usage={object(singleAsk?object(report.summary).usage:object(object(report.summary).verdict).usage)} />

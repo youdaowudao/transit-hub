@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 )
@@ -51,7 +52,7 @@ func main() {
 		"numeric_count": len(bank.Numeric.Models), "behavioral_count": len(bank.Behavioral.Models),
 		"families":         []string{"GPT", "Claude", "Gemini", "DeepSeek", "Grok", "GLM"},
 		"numeric_families": families, "source": bank.Source,
-		"upstream_sha": "360b505a4f4e35473288371e04592206db391d22",
+		"upstream_sha": api.UpstreamVersion,
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 		"preset_count": len(presetIDs), "preset_ids": presetIDs,
 		"preset_summaries": presetSummaries, "preset_definitions": presets,

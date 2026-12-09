@@ -211,7 +211,7 @@ func TestFullAbsorbPrimaryAllFamiliesPersistNewKindsAndConserveAttempts(t *testi
 				t.Fatal(err)
 			}
 			verdict, _ := summary["verdict"].(map[string]any)
-			if verdict["scoring_version"] != "2026-12-05-v11-hub" {
+			if verdict["scoring_version"] != "2026-12-09-v12-hub" {
 				t.Errorf("新报告未使用本轮评分版本：%v", verdict["scoring_version"])
 			}
 			if tc.blocked && summary["totalScore"] != float64(0) {

@@ -1,18 +1,19 @@
 import type { DetectVerdict, Probe, TotalPart } from './api';
 import type { HubItem, HubReport } from './hub-types';
 import { isHubTerminal, reportStatus } from './hub-policy';
-import { hasUnconfirmedIQ, HUB_SCORING_VERSION } from './report-view';
+import { hasUnconfirmedIQ, isVerifiedHubScoringVersion } from './report-view';
 
 export const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const earnedIQNote = '百分制按各题实际得到的分数计算。逐题可以查看得分、半分和保留的模型回答。';
 
 export function isVerifiedHubReport(report: HubReport): boolean {
-  return object(object(report.summary).verdict).scoring_version === HUB_SCORING_VERSION;
+  return isVerifiedHubScoringVersion(object(object(report.summary).verdict).scoring_version);
 }
 const HUB_SINGLE_ASK_VERSIONS = new Set([
   '2023b9ea39b9b10f965d32f236d8a8d461164956',
   '360b505a4f4e35473288371e04592206db391d22',
+  '5322846049ec9c41f93c42f069223a2b73a85281',
 ]);
 
 export function isCurrentHubReport(report: HubReport): boolean {
@@ -100,7 +101,7 @@ function legacyHubReportView(report: HubReport, items: HubItem[], complete: bool
   const v: DetectVerdict = { injection: null, hidden: null, fingerprint: null, thinking: null, iq: null,
     total: { score: scoreKnown && (!verified || summary.totalScore !== null) ? total.score : verified ? null : 0, max: total.max ?? 100, reason: total.reason ?? '', parts },
   };
-  if (verified) v.scoring_version = HUB_SCORING_VERSION;
+  if (verified) v.scoring_version = saved.scoring_version;
   v.iq = { score: finite(summary.iqScore) ? summary.iqScore : null, max: 100, paper_max: finite(summary.iqMax) ? summary.iqMax : 0, complete: finite(summary.iqScore), per_question: [], note: verified ? earnedIQNote : total.reason ?? '' };
   if (complete && !groups.iq?.length) messages.iq = '本次没有推理题，不计算推理分。';
   else if (complete && groups.iq?.every(item => item.definition.judge.type === 'manual')) messages.iq = '本次推理题仅供人工查看，不计算推理分。';

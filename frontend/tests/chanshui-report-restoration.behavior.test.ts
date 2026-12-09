@@ -6,6 +6,7 @@ import HubApp, { HubItemCard } from '../../chanshui/web/components/HubApp'
 import { detailedRestorationItems, restorationItems, restorationReport, restorationSettings } from './fixtures/chanshui-report-restoration'
 import type { HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
 import { hubReportView, newItemRead, readReportItems, reportError } from '../../chanshui/web/lib/hub-report-view'
+import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12 } from '../../chanshui/web/lib/report-view'
 
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react'), { createRoot } = require('react-dom/client')
@@ -62,6 +63,72 @@ async function openReport(report: HubReport = restorationReport(), items: HubIte
 }
 
 describe('原版报告恢复的业务回归', () => {
+  it.each([57, 0, null])('V12 数字异常与保存分数 %s 独立展示', async score => {
+    const reason = score === 57 ? '保留报告的实际得分依据。' : '总分按本报告适用项目的分数汇总。展开项目可查看依据。'
+    const anomaly = '已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。'
+    const failure = '上游工具调用临时失败，请核对回包后补测。'
+    const failureDetail = '上游说明：工具结果的回包缺少有效内容。'
+    const expected = score !== null
+    const parts = [
+      { key: 'fingerprint', label: '模型指纹归因', applicable: true, known: true, points: 0, max_points: 10, contribution: 0, coefficient: 43 },
+      { key: 'tools', label: '工具调用', applicable: true, known: expected, points: score ? 1 : 0, max_points: 1, contribution: score ?? 0, coefficient: 57 },
+    ]
+    const total = { score, max: 100, complete: expected, reason, parts }
+    const report = restorationReport({ status: expected ? 'done' : 'partial', summary: { totalScore: score, total, verdict: {
+      scoring_version: HUB_SCORING_VERSION_V12, total,
+      anticheat: { detected: true, summary: anomaly, signals: [
+        { code: 'fp_cyclic_wrap', section: 'fingerprint', title: '隔离回绕证据', detail: '样本 1 的保存依据' },
+      ], penalized_parts: ['fingerprint'] },
+    } } })
+    const items = detailedRestorationItems().filter(item => ['fingerprint_numeric', 'tools'].includes(item.definition.kind))
+    const [numeric, tools] = items
+    numeric.result!.evidence = { basis: 'numeric', family: 'claude', family_name: 'Claude', family_prob: 1,
+      top_model: 'claude-haiku-5-5', top_display: 'Claude Haiku 验收型号', top_prob: 1, used_outputs: 3,
+      evidence: [{ id: '1', expected_count: 300, parsed_count: 300, answer: '1,2,3', ms: 100 }] }
+    if (!expected) {
+      tools.status = 'error'
+      const error = failure + '\n' + failureDetail
+      tools.result = { judgment: { status: 'unknown' }, error, evidence: { error, status: 'unknown' } }
+    }
+    const before = JSON.stringify({ report, items })
+    const calls = await openReport(report, items)
+    const view = hubReportView(report, items, true)
+    expect(view.verdict.scoring_version).toBe(HUB_SCORING_VERSION_V12)
+    expect(view.verdict.total?.score).toBe(score)
+    const hero = container.querySelector('.score-hero')!
+    expect(hero.textContent).toContain(reason)
+    expect(hero.textContent).not.toContain('按 0 分计入')
+    expect(hero.textContent).not.toContain('Claude Haiku 验收型号')
+    const antiCheat = container.querySelector('.anticheat-card')!
+    expect(antiCheat.textContent).toContain(anomaly)
+    expect(antiCheat.textContent).toContain('样本 1 的保存依据')
+    const fingerprint = container.querySelector('.fingerprint-bad')!
+    expect(fingerprint.querySelector('.model-claim')?.textContent).toContain('Claude Haiku 验收型号')
+    expect(fingerprint.textContent).toContain('新版四项异常判定只使用完整的非流式 Messages 回包。其他回包仍可用原指纹归因查看。')
+    const hint = hero.querySelector<HTMLButtonElement>('button[aria-label="总分说明"]')
+    if (score === null) {
+      expect(hero.textContent).toContain('总分尚未确认')
+      expect(hero.querySelector('.sh-score')).toBeNull()
+      expect(hint).toBeNull()
+      const toggle = [...container.querySelectorAll<HTMLButtonElement>('.result-card .error-toggle')]
+        .find(button => button.textContent?.includes(failure))!
+      expect(toggle?.getAttribute('aria-expanded')).toBe('false')
+      expect(toggle.parentElement?.textContent).not.toContain(failureDetail)
+      await act(() => toggle.click())
+      expect(toggle.getAttribute('aria-expanded')).toBe('true')
+      expect(toggle.parentElement?.textContent).toContain(failureDetail)
+    } else {
+      expect(hero.querySelector('.sh-score .sr-only')?.textContent).toBe(String(score))
+      expect(hero.querySelector('.sh-lede')?.textContent).toBe(anomaly)
+      expect(hero.textContent).not.toContain('总分尚未确认')
+      expect(hint).toBeTruthy()
+      await act(() => hint!.click())
+      expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(reason)
+    }
+    expect(calls.some(c => ['start', 'retry', 'judge-item'].includes(c.op))).toBe(false)
+    expect(JSON.stringify({ report, items })).toBe(before)
+  })
+
   it('新版多道缓存的待确认分项不会被任何一道已通过的逐题证据覆盖', async () => {
     const base = detailedRestorationItems().find(item => item.definition.kind === 'cache')!
     const saved = base.result!.evidence as Record<string, unknown>
@@ -88,6 +155,7 @@ describe('原版报告恢复的业务回归', () => {
     const card = (title: string) => cards.find(c => c.querySelector('h3')?.textContent === title)!
     expect(card('模型指纹归因').textContent).toContain('顶部概率达到 90%，已提前停止采样。')
     expect(card('模型指纹归因').querySelector('.model-claim')?.textContent).toContain('GPT 原版名称')
+    expect(card('模型指纹归因').textContent).not.toContain('新版四项异常判定')
     expect(card('注入大小').querySelector('.fold > summary')?.textContent).toContain('采样明细与评分标准')
     expect(card('注入大小').querySelectorAll('table tbody tr')).toHaveLength(1)
     expect(card('缓存读写验证').querySelector('.cache-table')!.querySelectorAll('tbody tr')).toHaveLength(6)
@@ -170,10 +238,12 @@ describe('原版报告恢复的业务回归', () => {
     expect(row.querySelector('.conv-state')?.textContent).toBe('未确认')
   })
 
-  it('单项补测使用原报告编号，成功结果保留且不创建新报告', async () => {
-    const report = restorationReport({ status: 'partial', summary: { total: { score: null, complete: false, parts: [] } } })
+  it.each([HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12])('%s 单项补测使用原报告编号，成功结果保留', async scoring_version => {
+    const report = restorationReport({ status: 'partial', summary: { total: { score: null, complete: false, parts: [] }, verdict: { scoring_version } } })
     const items = restorationItems(2); items[1].status = 'error'; items[1].result = { error: '上游临时中断', judgment: { status: 'unknown' } }
     const calls = await openReport(report, items)
+    expect(hubReportView(report, items, true).verdict.scoring_version).toBe(scoring_version)
+    expect(container.textContent).not.toMatch(/这是旧版接入|这是升级前的报告/)
     const fold = container.querySelector<HTMLDetailsElement>('[data-item-id="custom:2"]')!
     await act(() => fold.querySelector('summary')!.click())
     const button = [...fold.querySelectorAll('button')].find(b => b.textContent?.includes('补测此项'))
@@ -184,6 +254,7 @@ describe('原版报告恢复的业务回归', () => {
     expect(retries[0].params.reportId).toBe(report.reportId)
     expect(retries[0].params.itemIds).toEqual(['custom:2'])
     expect(retries[0].params.retryId).toMatch(/^[a-f0-9]{32}$/)
+    expect(retries[0].params.expectedRetryId).toBe('')
     expect(calls.some(c => c.op === 'start')).toBe(false)
     expect(container.textContent).toContain('已保存回答1')
   })

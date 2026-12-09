@@ -58,6 +58,10 @@ const cacheBeta1h = "extended-cache-ttl-2025-04-11"
 // the replay shows whether it reads back. Three stages: no cache_control, 5m
 // ephemeral, and 1h ephemeral.
 func Run(ctx context.Context, c Caller, model string, timeoutSeconds int) Verdict {
+	return RunWithProbeRules(ctx, c, model, timeoutSeconds, false)
+}
+
+func RunWithProbeRules(ctx context.Context, c Caller, model string, timeoutSeconds int, useV12Rules bool) Verdict {
 	v := Verdict{Note: "每步换唯一 nonce，正文约 8000 token，max_tokens=16。无 cache_control 时 input 很小却出现大额 cache write/read = 强制写缓存；正常透传应是大额 input、write=0、read=0。"}
 	stages := []struct {
 		key   string
@@ -101,11 +105,18 @@ func Run(ctx context.Context, c Caller, model string, timeoutSeconds int) Verdic
 		}
 	}
 	plain := v.Steps[0]
-	if plain.Input <= 16 && (plain.Write5m+plain.Write1h+plain.Read) >= bodyTokens/4 {
+	// The adapter has already validated these counts and the usage total.
+	cached := int64(plain.Write5m) + int64(plain.Write1h) + int64(plain.Read)
+	forcedCache := cached >= bodyTokens/4 && plain.Input <= 16
+	if useV12Rules {
+		// cached > 4*input without overflowing the multiplication.
+		forcedCache = cached >= bodyTokens/4 && int64(plain.Input) <= (cached-1)/4
+	}
+	if forcedCache {
 		forced := true
 		v.Forced = &forced
 		v.Conclusion = "强制写缓存：没带 cache_control 也被记成 cache write/read"
-	} else if plain.Write5m+plain.Write1h+plain.Read == 0 && plain.Input >= bodyTokens/2 {
+	} else if cached == 0 && plain.Input >= bodyTokens/2 {
 		forced := false
 		v.Forced = &forced
 		v.Conclusion = "透传：第 1 步不写不读"

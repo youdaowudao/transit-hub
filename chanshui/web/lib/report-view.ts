@@ -3,6 +3,11 @@ import type { DetectVerdict } from "@/lib/api";
 // Formatting only: scoring and fingerprint inference remain on the Go backend.
 
 export const HUB_SCORING_VERSION = '2026-12-05-v11-hub';
+export const HUB_SCORING_VERSION_V12 = '2026-12-09-v12-hub';
+
+export function isVerifiedHubScoringVersion(version: unknown): boolean {
+  return version === HUB_SCORING_VERSION || version === HUB_SCORING_VERSION_V12;
+}
 
 /** Read the existing unknown-IQ fields emitted for an unfinished self report. */
 export function hasUnconfirmedIQ(verdict: DetectVerdict): boolean {
@@ -391,8 +396,10 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
     }
   }
 
+  const hubV12 = v.scoring_version === HUB_SCORING_VERSION_V12 && !v.blacklist;
   const f = v.fingerprint;
-  if (f && !f.error && fp !== "match") {
+  const hasFingerprintFinding = f && !f.error && fp !== "match";
+  if (!hubV12 && hasFingerprintFinding) {
     const top = f.top_display || f.top_model || f.family_name || "?";
     if (fp === "fake") add("bad", "指纹显示实际是 {model}（{p}%）", { model: top, p: ((f.top_prob ?? 0) * 100).toFixed(1) });
     else add("warn", "指纹更像 {model}，证据不足以判假", { model: top });
@@ -514,7 +521,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
   }
   const failedParts = parts.filter((p) => errored[p.key]);
   const failedWeight = failedParts.reduce((n, p) => n + (p.coefficient || 0), 0);
-  if (failedParts.length > 0) add("note", "{n} 项请求失败，按 0 分计入", { n: failedParts.length });
+  if (!hubV12 && failedParts.length > 0) add("note", "{n} 项请求失败，按 0 分计入", { n: failedParts.length });
 
   const order: Record<FindingTone, number> = { bad: 0, warn: 1, note: 2 };
   findings.sort((a, b) => order[a.tone] - order[b.tone]);
@@ -524,7 +531,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
       ? "fake"
       : weight > 0 && failedWeight / weight >= 0.4
         ? "unknown"
-        : fp === "suspicious" || findings.some((item) => item.tone !== "note")
+        : fp === "suspicious" || hasFingerprintFinding || findings.some((item) => item.tone !== "note")
           ? "caution"
           : "ok";
   const tone: ReportVerdict["tone"] =

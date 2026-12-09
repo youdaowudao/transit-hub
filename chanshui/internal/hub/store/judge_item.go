@@ -127,7 +127,7 @@ func writeManualJudgment(ctx context.Context, tx *sql.Tx, req JudgeRequest, mode
 		return err
 	}
 	identityJudge := judge == questions.ModelIdentityJudge && strings.TrimSpace(answer) != "" && questions.ModelIdentityApplies(model)
-	cacheJudge := kind == "cache" && scoringVersion == api.HubScoringVersion
+	cacheJudge := kind == "cache" && api.SupportsHubScoringVersion(scoringVersion)
 	if status != "done" || requestError != "" || !identityJudge && !cacheJudge {
 		return ineligible
 	}

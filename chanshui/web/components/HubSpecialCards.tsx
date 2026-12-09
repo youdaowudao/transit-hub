@@ -11,13 +11,14 @@ import {
   effectiveInjection,
   fingerprintState,
   formatSigAgeParts,
+  HUB_SCORING_VERSION_V12,
   modelFamily,
   presentedTotal,
   probabilityVisible,
   thinkingHasFreshSignature,
   thinkingHasStaleSignature,
 } from "../lib/report-view";
-import { DetectVerdict, Probe, TokenInflationVerdict } from "../lib/api";
+import { DeepSeekOfficialCheck, DetectVerdict, Probe, TokenInflationVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
 import { formatLocaleDate, useI18n } from "../lib/i18n";
 
@@ -41,6 +42,15 @@ function trAntiCheatSummary(summary: string, tr: Translator): string {
   const m2 = summary.match(/^目标域名命中已确认针对本站作假规则（(.+)），未发起上游请求，直接按 0 分处置。$/);
   if (m2) return tr("目标域名命中已确认针对本站作假规则（{host}），未发起上游请求，直接按 0 分处置。", { host: m2[1] });
   return tr(summary);
+}
+
+function deepSeekCheckState(check: DeepSeekOfficialCheck, scoringVersion?: string) {
+  if (check.skipped) return { label: "跳过", cls: "skip" };
+  // A valid V12 fingerprint format without a matching snapshot is reference evidence.
+  const fingerprintReference = scoringVersion === HUB_SCORING_VERSION_V12 && check.name === "system_fingerprint" && check.soft;
+  if (check.pass && !fingerprintReference) return { label: "通过", cls: "ok" };
+  if (check.soft) return { label: "参考", cls: "skip" };
+  return { label: "未通过", cls: "no" };
 }
 
 function trForceCacheConclusion(conclusion: string, tr: Translator): string {
@@ -662,24 +672,11 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                   )}
                   <div className="check-list">
                     {(dso.checks ?? []).map((c) => {
-                      const stateCls = c.skipped
-                        ? "skip"
-                        : c.pass
-                          ? "ok"
-                          : c.soft
-                            ? "skip"
-                            : "no";
-                      const stateLabel = c.skipped
-                        ? tr("跳过")
-                        : c.pass
-                          ? tr("通过")
-                          : c.soft
-                            ? tr("参考")
-                            : tr("未通过");
+                      const state = deepSeekCheckState(c, v.scoring_version);
                       return (
                         <span key={c.name} className="check-item" title={c.detail ? translateError(c.detail, tr) : ""}>
                           <i>{tr(c.title || c.name)}</i>
-                          <b className={stateCls}>{stateLabel}</b>
+                          <b className={state.cls}>{tr(state.label)}</b>
                         </span>
                       );
                     })}
@@ -691,7 +688,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                       value={(dso.checks ?? [])
                         .filter((c) => Boolean(c.detail))
                         .map((c) => {
-                          const tag = c.skipped ? tr("跳过") : c.pass ? tr("通过") : c.soft ? tr("参考") : tr("未通过");
+                          const tag = tr(deepSeekCheckState(c, v.scoring_version).label);
                           return `${tr(c.title || c.name)} [${tag}]: ${translateError(c.detail || "", tr)}`;
                         })
                         .join("\n")}

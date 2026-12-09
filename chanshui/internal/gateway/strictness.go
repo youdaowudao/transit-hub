@@ -625,8 +625,8 @@ func (c *Client) responseFields(ctx context.Context, model string, timeoutSecond
 		return strictOutcome{check: check}
 	}
 	issues := []string{}
-	// diagnostics is an official Message field; input_transformations and choices are not.
-	if containsKey(p.keys, "input_transformations") {
+	// V12 also recognizes the official input_transformations Message field.
+	if !c.UseV12ProbeRules && containsKey(p.keys, "input_transformations") {
 		issues = append(issues, "含非官方字段：input_transformations")
 	}
 	if containsKey(p.keys, "choices") {

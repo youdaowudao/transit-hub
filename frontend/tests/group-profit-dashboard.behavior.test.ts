@@ -293,26 +293,42 @@ describe('group profit table on the dashboard', () => {
       profitIssue({ kind: 'duplicate_connection_same_group', accountName: '老六', siteName: '站点甲', keyName: '同名 Key（416）', count: 2, upstreamGroups: ['上游组一'] }),
       profitIssue({ kind: 'unlinked_key_cost', siteName: '站点甲', keyName: 'Key甲', amount: 0.0000000008 }),
       profitIssue({ kind: 'unlinked_key_cost', siteName: '站点乙', keyName: 'Key乙', amount: 0.0054 }),
-      profitIssue({ kind: 'cost_without_usage', sites: ['站点甲'], keys: ['Key甲'], accounts: ['账号乙'], amount: 9 }),
+      profitIssue({ kind: 'cost_without_usage', sites: ['站点甲'], keys: ['站点甲 / Key甲'], accounts: ['账号乙'], amount: 0.0025, requestEvidence: 'no_requests' }),
+      profitIssue({ kind: 'cost_without_usage', sites: ['站点乙'], keys: ['站点乙 / Key乙'], accounts: ['账号丙'], amount: 0.0075, requestEvidence: 'has_requests' }),
     ] }))
     const wrapper = await mountDashboard()
     const issues = wrapper.get('[data-testid="group-profit-issues"]')
     const across = issues.get('[data-issue-kind="duplicate_connection"]').text()
     const within = issues.get('[data-issue-kind="duplicate_connection_same_group"]').text()
-    expect(across).toContain('3 条登记，分布在上游分组 “上游组一”、“上游组二”')
-    expect(within).toContain('在上游分组“上游组一”有 2 条登记')
-    expect(within).not.toContain('上游组二')
-    for (const text of [across, within]) {
-      for (const part of ['老六', '站点甲', '同名 Key（416）', '费用只计一次', '保留截图并反馈']) expect(text).toContain(part)
-    }
+    const duplicateAdvice = '这把 Key 只计一次费用。要清理时先核对每条登记是否还用于调价，分组倍率行无法指定解除哪一条。'
+    expect(across).toBe('主站账号「老六」在站点甲的 Key「同名 Key（416）」有 3 条登记，涉及 “上游组一”、“上游组二”。' + duplicateAdvice)
+    expect(within).toBe('主站账号「老六」在站点甲的 Key「同名 Key（416）」在上游分组「上游组一」有 2 条登记。' + duplicateAdvice)
     for (const text of ['仅取消关联', '同时移除调价数据源', '在另一个上游分组那一行', '先点', '按上面重复记录']) expect(issues.text()).not.toContain(text)
-    expect(issues.text()).toContain('登记提醒（5）')
-    expect(issues.text()).toContain('2 条缺少关联的小额提醒')
+    expect(issues.text()).toContain('登记提醒（6）')
+    const unlinked = issues.get('[data-issue-kind="unlinked_key_cost"]')
+    const costWithoutUsage = issues.get('[data-issue-kind="cost_without_usage"]')
+    expect(unlinked.text()).toContain('有 2 条缺少关联的小额提醒。每条少于 0.01，仍计入上游总成本。')
+    expect(costWithoutUsage.text()).toContain('有 2 条有费用但标准价为零的小额提醒。每条少于 0.01，仍计入上游总成本。')
     expect(issues.text()).not.toContain('站点乙')
-    await issues.get('button[aria-expanded="false"]').trigger('click')
-    expect(issues.text()).toContain('小于 0.00000001')
-    expect(issues.text()).toContain('站点乙')
-    expect(issues.text()).toContain('0.0054')
+    expect(unlinked.get('button').text()).toBe('查看小额提醒')
+    await unlinked.get('button[aria-expanded="false"]').trigger('click')
+    expect(unlinked.get('button').text()).toBe('收起小额提醒')
+    expect(unlinked.text()).toContain('小于 0.00000001')
+    expect(unlinked.text()).toContain('站点乙')
+    expect(unlinked.text()).toContain('0.0054')
+    expect(costWithoutUsage.text()).not.toContain('0.0025')
+    await costWithoutUsage.get('button[aria-expanded="false"]').trigger('click')
+    const details = costWithoutUsage.findAll('li')
+    const noRequests = details.find(detail => detail.text().includes('站点甲'))?.text()
+    const hasRequests = details.find(detail => detail.text().includes('站点乙'))?.text()
+    expect(noRequests).toContain('“站点甲 / Key甲”对应 0.0025 上游成本')
+    expect(noRequests).toContain('“账号乙” 今天没有用量记录')
+    expect(noRequests).not.toContain('中有账号今天有请求')
+    expect(hasRequests).toContain('“站点乙 / Key乙”对应 0.0075 上游成本')
+    expect(hasRequests).toContain('“账号丙” 中有账号今天有请求')
+    expect(hasRequests).not.toContain('今天没有用量记录')
+    await costWithoutUsage.get('button[aria-expanded="true"]').trigger('click')
+    expect(costWithoutUsage.text()).not.toContain('0.0075')
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({
       date: '2026-10-06',
       issues: [profitIssue({ kind: 'unlinked_key_cost', siteName: '站点乙', keyName: 'Key乙', amount: 0.0054 })],
@@ -323,9 +339,7 @@ describe('group profit table on the dashboard', () => {
 
   it.each([
     [profitIssue({ kind: 'unlinked_key_cost', siteName: '站点甲', keyName: 'Key甲', amount: 3.5 }),
-      ['站点甲', 'Key甲', '3.50 成本，暂未归到分组', '核实实际用它的主站账号后，再到分组倍率处理关联']],
-    [profitIssue({ kind: 'cost_without_usage', sites: ['站点甲'], keys: ['Key甲', 'Key乙'], accounts: ['账号乙'], amount: 9 }),
-      ['站点 “站点甲” 的 Key “Key甲”、“Key乙” 今天共有 9.00 成本', '主站账号 “账号乙” 今天标准价合计为 0', '请保留截图并反馈']],
+      ['按现有用量比例，站点甲的 Key「Key甲」对应 3.50 上游成本。这把 Key 目前没有在用登记，费用已计入上游总成本，暂未分到分组。先核对实际使用的主站账号，再到分组倍率查看已有对接。有旧登记时可在维护列表中核对。']],
     [profitIssue({ kind: 'share_estimated', siteName: '站点甲', basis: '2026-08-21' }),
       ['站点“站点甲”今天没有读到最新的逐 Key 成本，按 2026-08-21 的各 Key 比例分摊', '不需要操作']],
     [profitIssue({ kind: 'site_unsplittable', siteName: '站点甲', amount: 4 }),
@@ -347,6 +361,19 @@ describe('group profit table on the dashboard', () => {
     const text = wrapper.get(`[data-issue-kind="${issue.kind}"]`).text()
     for (const phrase of phrases) expect(text).toContain(phrase)
     expect(text).not.toMatch(/\{[a-z]+\}/) // 没有残留的占位符
+  })
+
+  it.each([
+    ['no_requests', '登记的主站账号 “账号乙” 今天没有用量记录。请核对这些账号的用量，以及调度站检测或其他直接使用 Key 的记录。'],
+    ['has_requests', '登记的主站账号 “账号乙” 中有账号今天有请求，但标准价合计为 0。请在主站核对请求的模型和计费记录。'],
+    [undefined, '登记的主站账号 “账号乙” 标准价合计为 0，当前无法确认请求笔数。请在主站核对账号用量。'],
+  ] as const)('says only what is known about request volume (%s)', async (requestEvidence, explanation) => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ issues: [
+      profitIssue({ kind: 'cost_without_usage', keys: ['站点甲 / Key甲', '站点乙 / Key乙'], accounts: ['账号乙'], amount: 9, requestEvidence }),
+    ] }))
+    const wrapper = await mountDashboard()
+    const text = wrapper.get('[data-issue-kind="cost_without_usage"]').text()
+    expect(text).toBe('按现有用量比例，“站点甲 / Key甲”、“站点乙 / Key乙”对应 9.00 上游成本。这笔钱已计入总成本，暂未分到主站分组。' + explanation)
   })
 
   it('says no issues were found when there are none', async () => {

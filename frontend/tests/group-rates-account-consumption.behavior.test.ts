@@ -216,9 +216,12 @@ describe('saved upstream account consumption', () => {
  });
  it('preserves zero and distinguishes legacy missing cumulative amount', async () => {
   h.today.keys[0].todayAmount=0; h.totals.items[0].totalAmount=0;
+  Object.assign(h.today.sites[0], { siteName: '范围甲', coverageEnd: '2031-01-01T00:00:00Z' });
   const w = await open();
   expect(siteCell(w).text()).toContain('今日消费：0.00');
   expect(siteCell(w).text()).toContain('累计消费：0.00');
+  expect(siteCell(w).get('[data-account-today-consume]').attributes('title')).toContain('范围甲的费用截至 2031/01/01 08:00。');
+  expect(siteCell(w).get('[data-account-total-consume]').attributes('title')).not.toContain('费用截至');
   h.totals.items=[];
   await click(w,'刷新数据');
   expect(siteCell(w).text()).toContain('累计消费：—');
@@ -233,19 +236,24 @@ describe('saved upstream account consumption', () => {
  });
  it('keeps today failure reason and retained marker, cumulative remains readable', async () => {
   h.today.sites[0].status='retained'; h.today.sites[0].errorKey='network';
+  Object.assign(h.today.sites[0], { siteName: '范围甲', collectedAt: '2031-01-01T00:03:00Z', coverageEnd: '2031-01-01T00:01:00Z' });
   const w = await open();
   expect(siteCell(w).text()).toContain('今日消费：6.25（上次读取）');
   expect(siteCell(w).text()).toContain('累计消费：40.00');
   const daily = siteCell(w).find('[data-account-today-consume]');
   expect(daily.attributes('title')).toContain('上游');
   expect(daily.attributes('title')).toContain('上游管理');
+  expect(daily.attributes('title')).toContain('范围甲的费用截至 2031/01/01 08:01。');
+  expect(daily.attributes('title')).not.toContain('08:03');
   expect(button(w,'取消对接').element).toHaveProperty('disabled',false);
  });
  it('does not display an expired daily amount, cumulative is not cleared', async () => {
   h.today.date = '2030-12-31';
+  Object.assign(h.today.sites[0], { siteName: '范围甲', coverageEnd: '2030-12-31T00:00:00Z' });
   const w = await open();
   expect(siteCell(w).text()).toContain('今日消费：—');
   expect(siteCell(w).text()).not.toContain('6.25');
+  expect(siteCell(w).get('[data-account-today-consume]').attributes('title')).not.toContain('费用截至');
   expect(siteCell(w).text()).toContain('累计消费：40.00');
  });
  it('refresh reads updated saved values, pagination and search add no money request', async () => {

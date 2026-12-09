@@ -46,6 +46,8 @@ type requestOptions struct {
 	PreserveJSONNumbers bool
 	// NoRedirect keeps requests tied to their original endpoint.
 	NoRedirect bool
+	// Use a fresh HTTP/1 connection to avoid replay after a request was written.
+	freshHTTP1Connection bool
 	// Scoped to the new account metadata contract; old callers retain their wire format.
 	standardAccountContract bool
 	// Optional synchronous observation of the existing response bytes. A failed
@@ -81,6 +83,25 @@ func (c *HTTPClient) requestJSONWithTimeout(reqURL string, options requestOption
 
 func (c *HTTPClient) requestJSONWithContext(ctx context.Context, reqURL string, options requestOptions) (jsonResponse, error) {
 	return c.requestJSONWithContextLimit(ctx, reqURL, options, 0)
+}
+
+func freshHTTP1Transport(existing http.RoundTripper) http.RoundTripper {
+	if existing == nil {
+		existing = http.DefaultTransport
+	}
+	base, ok := existing.(*http.Transport)
+	if !ok {
+		return existing
+	}
+	transport := base.Clone()
+	transport.DisableKeepAlives = true
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.TLSNextProto = nil
+	if transport.TLSClientConfig != nil {
+		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	return transport
 }
 
 // requestJSONWithContextLimit keeps one bounded read isolated to callers that
@@ -157,13 +178,18 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	client := c.client
 	directImport := options.NoRedirect && options.ImportDiagnostics
-	if options.NoRedirect || (options.standardAccountContract && method == http.MethodPut) {
-		// Keep the redirect policy local to this request.
-		direct := *client
-		direct.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
+	noRedirect := options.NoRedirect || (options.standardAccountContract && method == http.MethodPut)
+	if noRedirect || options.freshHTTP1Connection {
+		local := *client
+		if noRedirect {
+			local.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
 		}
-		client = &direct
+		if options.freshHTTP1Connection {
+			local.Transport = freshHTTP1Transport(local.Transport)
+		}
+		client = &local
 	}
 	response, err := client.Do(req)
 	receivedAt := time.Now().UTC()

@@ -185,13 +185,19 @@ func (s *Service) collectKeyUsageSnapshot(site Site) {
 	if UsableSingaporeTodayCost(site.Metrics, date) {
 		value.SyncedRawCost = site.Metrics.TodayConsume.Value
 	}
+	pilot := err == nil && site.Platform == PlatformNewAPI && session.Platform == PlatformNewAPI &&
+		isAimonikerKeyUsageOrigin(site.BaseURL) && isAimonikerKeyUsageOrigin(session.BaseURL) && s.keyUsageDate() == date
 	if err == nil {
 		var total float64
-		var collectedAt time.Time
-		value.Items, total, collectedAt, err = s.platformService.fetchDatedKeyCollection(ctx, session, site.Metrics.Groups, date)
+		var coverageEnd *time.Time
+		if pilot {
+			value.Items, total, coverageEnd, err = s.platformService.fetchAimonikerKeyCollection(ctx, session, site.Metrics.Groups, date, startedAt)
+		} else {
+			value.Items, total, _, err = s.platformService.fetchDatedKeyCollection(ctx, session, site.Metrics.Groups, date)
+		}
 		if err == nil {
 			value.CollectedRawCost = &total
-			value.CollectedAt = collectedAt
+			value.CoverageEnd = coverageEnd
 			value.Timezone = businesstime.Timezone
 			value.ConsumeDate = date
 		}
@@ -202,7 +208,9 @@ func (s *Service) collectKeyUsageSnapshot(site Site) {
 	} else {
 		reason := siteErrorKey(err)
 		value.FailureReason = taskErrorDetail(err)
-		if value.FailureReason == "" {
+		if errors.Is(err, errAimonikerKeyStatisticsPending) {
+			value.FailureReason = errAimonikerKeyStatisticsPending.Error()
+		} else if value.FailureReason == "" {
 			value.FailureReason = formatCostFailure("站点“"+safeCostReason(site.Name)+"”逐Key指定日费用读取", err)
 		}
 		value.FailureAt = &value.CollectedAt
@@ -226,6 +234,9 @@ func (s *Service) collectKeyUsageSnapshot(site Site) {
 	defer saveCancel()
 	current, cacheErr := s.cache.Get(saveCtx, site.ID)
 	if cacheErr != nil || !keyUsageSiteMatches(current, site) || value.Complete && SiteReadAuthError(current) != nil {
+		return
+	}
+	if pilot && (current.BaseURL != site.BaseURL || s.keyUsageDate() != date) {
 		return
 	}
 	// An in-flight attempt must not publish results for a replaced session.
@@ -334,6 +345,9 @@ func (s *Service) CachedKeyUsageForDate(ctx context.Context, userID, adminAccoun
 				item.Complete = true
 				collected := snapshot.CollectedAt
 				item.CollectedAt = &collected
+				if snapshot.CollectedRawCost != nil {
+					item.CoverageEnd = snapshot.CoverageEnd
+				}
 				for _, stat := range snapshot.Items {
 					group := strings.TrimSpace(stat.GroupName)
 					if group == "" {

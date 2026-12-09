@@ -10,6 +10,7 @@ import type { UpstreamSiteOption } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
 import { costFailureText, upstreamWebsiteLink } from '../utils/upstream'
+import { formatDateTime as formatSnapshotTime } from '../utils/dashboard'
 import { useGroupRates } from '../composables/useGroupRates'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { confirmedMissingConnectionIds, missingCheckSummary } from '../composables/useMainAccountInventoryCheck'
@@ -560,6 +561,7 @@ const accountConsumptionCell = (rate: GroupRate, field: ConsumptionField): Consu
   if (!connections.length) return { amount: null, hint: '该分组还没有对接账号' }
   const seen = new Set<string>()
   let amount = 0, retained = false
+  let coverageHint = ''
   const hints = new Set<string>()
   for (const connection of connections) {
     const siteId = connection.upstreamSiteId, keyId = connection.upstreamKeyId
@@ -578,6 +580,10 @@ const accountConsumptionCell = (rate: GroupRate, field: ConsumptionField): Consu
       if (item?.merged) return { amount: null, hint: '该 Key 与其他 Key 合并统计，无法拆分到单个账号' }
       if (!item || typeof item.todayAmount !== 'number' || !Number.isFinite(item.todayAmount) || item.todayAmount < 0) return { amount: null, hint: missingKeyToday }
       amount += item.todayAmount
+      if (site.coverageEnd && !coverageHint) {
+        const coverageTime = formatSnapshotTime(Date.parse(site.coverageEnd))
+        if (coverageTime) coverageHint = `${site.siteName}的费用截至 ${coverageTime}。`
+      }
       if (site.status === 'retained') { retained = true; hints.add(reason || '无法确认原因，请到上游管理查看该站点的同步结果') }
     } else {
       const response = totalConsumption.data.value
@@ -592,7 +598,8 @@ const accountConsumptionCell = (rate: GroupRate, field: ConsumptionField): Consu
   const error = field === 'todayConsume' ? todayConsumption.error.value : totalConsumption.error.value
   if (error) { retained = true; hints.add(error) }
   if (!Number.isFinite(amount)) return { amount: null, hint: '金额超出可显示范围，请查看 Hub 后端记录并重试；本次没有修改主站。' }
-  return { amount, retained, hint: (field === 'todayConsume' ? '该主站账号对应上游 Key 今天已保存的消费金额，已按充值系数换算。' : '') + [...hints].join('；') }
+  const todayHint = field === 'todayConsume' ? '该主站账号对应上游 Key 今天已保存的消费金额，已按充值系数换算。' + coverageHint : ''
+  return { amount, retained, hint: todayHint + [...hints].join('；') }
 }
 const accountConsumptionDisplay = (rate: GroupRate, field: ConsumptionField): string => {
   const cell = accountConsumptionCell(rate, field)

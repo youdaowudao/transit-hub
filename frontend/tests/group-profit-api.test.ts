@@ -37,6 +37,25 @@ describe('getGroupProfitToday', () => {
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer fixture-token')
   })
 
+  it.each([
+    ['no_requests', 'no_requests'],
+    ['has_requests', 'has_requests'],
+    ['future_value', undefined],
+    [0, undefined],
+    [null, undefined],
+    [undefined, undefined],
+  ])('accepts compatible profit responses with request evidence %s', async (requestEvidence, expected) => {
+    const response = profitResponse()
+    const issues = [{ kind: 'cost_without_usage', amount: 2, requestEvidence }]
+    const fetchMock = vi.fn(async () => jsonResponse(200, { ...response, issues }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await getGroupProfitToday()
+    expect(result.issues).toEqual([{ kind: 'cost_without_usage', amount: 2, ...(expected ? { requestEvidence: expected } : {}) }])
+    expect(result.attributedCost).toBe(response.attributedCost)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('reports a network failure when the connection drops while the response body is being downloaded', async () => {
     const brokenBody = { ok: true, status: 200, text: async () => { throw new TypeError('network error') } } as unknown as Response
     vi.stubGlobal('fetch', vi.fn(async () => brokenBody))

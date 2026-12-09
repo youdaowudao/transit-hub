@@ -600,6 +600,7 @@ export interface GroupProfitIssue {
   sites?: string[]
   keys?: string[]
   accounts?: string[]
+  requestEvidence?: 'no_requests' | 'has_requests'
   upstreamGroups?: string[]
   amount?: number
   count?: number
@@ -639,6 +640,11 @@ export const getGroupProfitToday = (signal?: AbortSignal): Promise<GroupProfitTo
     const response = await requestJson<GroupProfitTodayResponse>('/dashboard/group-profit-today', { signal: requestSignal })
     // 空正文或缺字段的 200 响应不能当成成功：否则页面会静默保留旧数据，或把缺失的金额显示成 0。
     if (!isGroupProfitResponse(response)) throw new Error('invalid group profit response')
+    for (const issue of response.issues) {
+      if (issue.kind !== 'cost_without_usage' || (issue.requestEvidence !== 'no_requests' && issue.requestEvidence !== 'has_requests')) {
+        delete issue.requestEvidence
+      }
+    }
     return response
   }, signal)
 
@@ -695,6 +701,7 @@ export interface UpstreamKeyUsageSnapshotSite {
   siteName: string
   status: 'ok' | 'retained' | 'missing'
   collectedAt: string | null
+  coverageEnd?: string | null
   errorKey?: string | null
 }
 

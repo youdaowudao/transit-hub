@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { AlertTriangle, ArrowDownWideNarrow, ArrowUpWideNarrow, Loader2, RefreshCw, ShoppingCart, X } from 'lucide-vue-next'
-import { getUpstreamKeyUsageToday, type UpstreamKeyUsageTodayItem, type UpstreamKeyUsageSnapshotSite } from '../../api/dashboardAdmin'
-import { costFailureText } from '../../utils/upstream'
+import { authUnauthorizedErrorKey } from '@/modules/auth/api/auth'
+import { t, te } from '@/locales'
+import { getUpstreamKeyUsageToday, type UpstreamKeyUsageTodayResponse, type UpstreamKeyUsageSnapshotSite } from '../../api/dashboardAdmin'
+import { costFailureText, nextSingaporeMidnight, singaporeDay } from '../../utils/upstream'
 import { formatAmount, formatDateTime } from '../../utils/dashboard'
+import { safeScopedErrorText } from '../../utils/scopedErrorText'
 
 const props = defineProps<{
   open: boolean
@@ -13,20 +16,47 @@ const emit = defineEmits<{
   (event: 'close'): void
 }>()
 
-import { t } from '@/locales'
+const prefix = 'admin.dashboard.upstreamKeyUsage'
+const statisticsPendingReason = '上游还在统计今天各 Key 的费用'
 const loading = ref(false)
 const error = ref<string | null>(null)
-const keys = ref<UpstreamKeyUsageTodayItem[]>([])
-const total = ref(0)
-const failedSites = ref(0)
-const totalSites = ref(0)
-const sites = ref<UpstreamKeyUsageSnapshotSite[]>([])
-const autoRefreshEnabled = ref<boolean | undefined>()
+const snapshot = ref<UpstreamKeyUsageTodayResponse | null>(null)
+const keys = computed(() => snapshot.value?.keys ?? [])
+const failedSites = computed(() => snapshot.value?.failedSites ?? 0)
+const totalSites = computed(() => snapshot.value?.totalSites ?? 0)
+const autoRefreshEnabled = computed(() => snapshot.value?.autoRefreshEnabled)
 const siteStatus = (status: UpstreamKeyUsageSnapshotSite['status']) => ({ ok: '读取完整', retained: '保留', missing: '不可用' }[status])
 const successfulSites = computed(() => Math.max(totalSites.value - failedSites.value, 0))
 const allMissing = computed(() => totalSites.value > 0 && successfulSites.value === 0)
+const total = computed(() => allMissing.value ? null : snapshot.value?.total ?? null)
 // 默认按金额从高到低排序；toggle 后按金额从低到高，金额相同时用 key 名排序，均不触发新的请求。
 const sortAsc = ref(false)
+
+const siteFailureText = (site: UpstreamKeyUsageSnapshotSite, collectedTime: string | null): string => {
+  if (site.status === 'ok') return ''
+  const retained = site.status === 'retained'
+  if (site.errorKey === statisticsPendingReason) {
+    const pending = t(`${prefix}.statisticsPending`, { site: site.siteName })
+    if (retained && collectedTime) return pending + t(`${prefix}.pendingRetained`, { time: collectedTime })
+    return pending + t(`${prefix}.${retained ? 'retainedWithoutTime' : 'pendingMissing'}`)
+  }
+  if (!site.errorKey && !retained) return t(`${prefix}.missing`)
+  const reason = safeScopedErrorText(costFailureText(site.errorKey ?? undefined)).replace(/[。！？.!?]+$/, '')
+  const detail = reason && !/^(?:admin|auth|dashboard)\.[A-Za-z0-9_.]+$/.test(reason) ? reason : t(`${prefix}.siteReasonUnknown`)
+  const failed = t(`${prefix}.siteReadFailed`, { site: site.siteName, reason: detail })
+  if (retained && collectedTime) return failed + t(`${prefix}.retained`, { time: collectedTime })
+  return failed + t(`${prefix}.${retained ? 'retainedWithoutTime' : 'missing'}`)
+}
+const siteRows = computed(() => (snapshot.value?.sites ?? []).map(site => {
+  const collectedTime = site.status === 'missing' ? null : formatDateTime(Date.parse(site.collectedAt ?? ''))
+  return {
+    ...site,
+    collectedTime,
+    coverageTime: site.status === 'missing' ? null : formatDateTime(Date.parse(site.coverageEnd ?? '')),
+    failure: siteFailureText(site, collectedTime),
+  }
+}))
+const syncHelp = computed(() => t(`${prefix}.${autoRefreshEnabled.value ? 'automaticSyncHelp' : 'manualSyncHelp'}`))
 
 const sortedKeys = computed(() => {
   return [...keys.value].sort((a, b) => {
@@ -42,37 +72,58 @@ const toggleSort = () => {
 
 const platformLabel = (platform: string): string => t(`admin.upstream.modal.form.platforms.${platform}`)
 
-const loadErrorKey = (err: unknown): string => {
-  if (!(err instanceof Error)) return 'admin.dashboard.upstreamKeyUsage.loadError'
-  if (err.message.startsWith('admin.dashboard.upstreamKeyUsage.')) return err.message
-  return 'admin.dashboard.upstreamKeyUsage.loadError'
+const loadErrorText = (err: unknown): string => {
+  if (err instanceof Error) {
+    if (err.message === 'admin.dashboard.adminAuth.errors.network') return t(`${prefix}.loadNetworkError`)
+    if (err.message === authUnauthorizedErrorKey || (err.message.startsWith(`${prefix}.`) && te(err.message))) return t(err.message)
+  }
+  return t(`${prefix}.loadError`)
 }
 
 // 仅展示掩码后的 key 名称（后端已保证不会返回真实密钥/token），前端不做额外处理。
+let readGeneration = 0
 const loadData = async () => {
+  const generation = ++readGeneration
   loading.value = true
   error.value = null
-  failedSites.value = 0
-  totalSites.value = 0
+  snapshot.value = null
   try {
     const response = await getUpstreamKeyUsageToday()
-    keys.value = response.keys ?? []
-    total.value = response.total ?? 0
-    failedSites.value = response.failedSites ?? 0
-    totalSites.value = response.totalSites ?? 0
-    sites.value = response.sites ?? []
-    autoRefreshEnabled.value = response.autoRefreshEnabled
+    if (generation !== readGeneration) return
+    if (response.date !== singaporeDay(Date.now())) error.value = t(`${prefix}.dateChanged`)
+    else snapshot.value = response
   } catch (err) {
-    error.value = loadErrorKey(err)
+    if (generation === readGeneration) error.value = loadErrorText(err)
   } finally {
-    loading.value = false
+    if (generation === readGeneration) loading.value = false
   }
 }
 
-watch(() => props.open, (isOpen) => {
-  if (isOpen) {
-    void loadData()
+watch(() => props.open, (isOpen, _previous, onCleanup) => {
+  if (!isOpen) return
+  onCleanup(() => {
+    readGeneration++
+    snapshot.value = null
+  })
+  void loadData()
+}, { immediate: true })
+
+watch(snapshot, (value, _previous, onCleanup) => {
+  if (!value) return
+  const expire = () => {
+    if (snapshot.value !== value || value.date === singaporeDay(Date.now())) return
+    snapshot.value = null
+    error.value = t(`${prefix}.dateChanged`)
   }
+  const now = Date.now()
+  expire()
+  if (!snapshot.value) return
+  const timer = setTimeout(expire, nextSingaporeMidnight(now) - now)
+  document.addEventListener('visibilitychange', expire)
+  onCleanup(() => {
+    clearTimeout(timer)
+    document.removeEventListener('visibilitychange', expire)
+  })
 })
 </script>
 
@@ -95,9 +146,9 @@ watch(() => props.open, (isOpen) => {
             </div>
             <div class="min-w-0">
               <p class="text-xs text-muted-foreground">费用按新加坡日期统计，使用最近一次同步结果；暂缺的费用不会计作零。</p>
- <h2 class="text-lg font-semibold text-foreground">{{ t('admin.dashboard.upstreamKeyUsage.title') }}</h2>
+              <h2 class="text-lg font-semibold text-foreground">{{ t('admin.dashboard.upstreamKeyUsage.title') }}</h2>
               <p class="break-words text-sm text-muted-foreground">
-                {{ t('admin.dashboard.upstreamKeyUsage.subtitle', { count: keys.length, total: formatAmount(allMissing ? null : total), successful: successfulSites, failed: failedSites }) }}
+                {{ t('admin.dashboard.upstreamKeyUsage.subtitle', { count: keys.length, total: formatAmount(total), successful: successfulSites, failed: failedSites }) }}
               </p>
             </div>
           </div>
@@ -132,7 +183,8 @@ watch(() => props.open, (isOpen) => {
             v-else-if="error"
             class="flex flex-col items-center justify-center gap-3 py-12 text-center"
           >
-            <p class="text-sm text-muted-foreground">{{ t(error) }}</p>
+            <p class="text-sm text-muted-foreground">{{ error }}</p>
+            <p class="text-xs text-muted-foreground">{{ t(`${prefix}.retryHelp`) }}</p>
             <button
               type="button"
               class="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
@@ -188,10 +240,24 @@ watch(() => props.open, (isOpen) => {
               </tbody>
             </table>
           </div>
-          <div v-if="!loading && !error && sites.length" class="mt-4 max-h-[25vh] overflow-y-auto rounded-xl border border-border/60">
+          <div v-if="!loading && !error && siteRows.length" class="mt-4 max-h-[25vh] overflow-y-auto rounded-xl border border-border/60">
             <table class="w-full text-sm">
-              <thead class="bg-surface/90 text-left text-xs text-muted-foreground"><tr><th class="px-4 py-3">上游站点</th><th class="px-4 py-3">读取状态</th><th class="px-4 py-3">采集时间</th></tr></thead>
-              <tbody><tr v-for="site in sites" :key="site.siteId" class="border-t border-border/40"><td class="px-4 py-3">{{ site.siteName }}</td><td class="px-4 py-3">{{ siteStatus(site.status) }}<p v-if="site.errorKey" class="text-xs text-muted-foreground">{{ costFailureText(site.errorKey) }}</p></td><td class="px-4 py-3 text-muted-foreground">{{ site.collectedAt ? formatDateTime(Date.parse(site.collectedAt)) : '暂无今日采集记录' }}</td></tr></tbody>
+              <thead class="bg-surface/90 text-left text-xs text-muted-foreground">
+                <tr><th class="px-4 py-3">上游站点</th><th class="px-4 py-3">读取状态</th><th class="px-4 py-3">采集时间</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="site in siteRows" :key="site.siteId" class="border-t border-border/40 align-top">
+                  <td class="px-4 py-3">{{ site.siteName }}</td>
+                  <td class="px-4 py-3">
+                    {{ siteStatus(site.status) }}
+                    <p v-if="site.failure" class="text-xs text-muted-foreground">{{ site.failure }} {{ syncHelp }}</p>
+                  </td>
+                  <td class="px-4 py-3 text-muted-foreground">
+                    {{ site.collectedTime ?? '暂无今日采集记录' }}
+                    <p v-if="site.coverageTime" class="text-xs">{{ t(`${prefix}.coverageEnd`, { time: site.coverageTime }) }}</p>
+                  </td>
+                </tr>
+              </tbody>
             </table>
           </div>
         </div>

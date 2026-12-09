@@ -250,6 +250,94 @@ func TestGroupProfitTodayFailedAccountIsReportedAndExcluded(t *testing.T) {
 	}
 }
 
+func TestGroupProfitTodayRequestEvidenceOnEstimatedSharedCost(t *testing.T) {
+	zero, positive := int64(0), int64(5)
+	zeroRows := []upstream.AccountGroupStat{{GroupID: "1", Requests: &zero}, {GroupID: "2", Requests: &zero}}
+	positiveRows := []upstream.AccountGroupStat{{GroupID: "1", Requests: &positive}}
+	unknownRows := []upstream.AccountGroupStat{{GroupID: "1"}}
+	cases := []struct {
+		name         string
+		first        []upstream.AccountGroupStat
+		second       []upstream.AccountGroupStat
+		secondErr    error
+		wantEvidence string
+		attributed   float64
+	}{
+		{name: "explicit empty and zero", first: []upstream.AccountGroupStat{}, second: zeroRows, wantEvidence: "no_requests"},
+		{name: "all rows zero", first: zeroRows, second: zeroRows, wantEvidence: "no_requests"},
+		{name: "positive overrides unknown", first: unknownRows, second: positiveRows, wantEvidence: "has_requests"},
+		{name: "old row prevents zero claim", first: zeroRows, second: unknownRows},
+		{name: "failed account takes priority", first: positiveRows, secondErr: &upstream.RequestError{MessageKey: upstream.ErrorRequest, UpstreamMessage: "合成读取失败"}},
+		{name: "zero revenue and positive standard price still allocate", first: []upstream.AccountGroupStat{{GroupID: "1", StandardCost: 3, Requests: &positive}}, second: zeroRows, attributed: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inactive := profitConn("s", "k2", "30", "历史账号")
+			inactive.Status = "unlinked"
+			f := newProfitFixture([]profitSite{{ID: "s", Cost: 8}}, []my_sites.RealConnection{
+				profitConn("s", "k1", "10", "账号十"), profitConn("s", "k1", "20", "账号二十"), inactive,
+			})
+			f.upstreams.result.Sites[0].Status = "missing"
+			f.upstreams.result.Sites[0].Complete = false
+			f.repo.keyCostsBySite = []SiteKeyDayCost{
+				{BusinessDate: "2031-02-01", SiteID: "s", KeyID: "k1", KeyName: "甲", Cents: 100, Status: "ok"},
+				{BusinessDate: "2031-02-01", SiteID: "s", KeyID: "k2", KeyName: "乙", Cents: 300, Status: "ok"},
+			}
+			f.platform.adminGroups = []upstream.AdminGroupInfo{{ID: "1", Name: "分组一"}, {ID: "2", Name: "分组二"}}
+			f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 10}}
+			f.platform.accountGroupStats = map[string][]upstream.AccountGroupStat{"10": tc.first, "20": tc.second}
+			f.platform.accountGroupErr = map[string]error{"20": tc.secondErr}
+			f.liveRow(10, 8, 8, 0, 2, "exact")
+			response := f.run(t)
+			if response.AttributedCost != tc.attributed || response.Reconciliation.UnassignedCost == nil ||
+				*response.Reconciliation.UnassignedCost != tc.attributed-8 ||
+				response.Reconciliation.Matched == nil || !*response.Reconciliation.Matched {
+				t.Fatalf("cost=%v reconciliation=%+v", response.AttributedCost, response.Reconciliation)
+			}
+			calls := f.platform.accountGroupCalls
+			if len(calls) != 2 || calls[0] == calls[1] || (calls[0] != "10" && calls[1] != "10") || (calls[0] != "20" && calls[1] != "20") {
+				t.Fatalf("account requests = %v", calls)
+			}
+			estimated := profitIssues(response, issueShareEstimated)
+			unlinked := profitIssues(response, issueUnlinkedKeyCost)
+			if len(estimated) != 1 || len(unlinked) != 1 || unlinked[0].KeyName != "乙" || unlinked[0].Amount != 6 {
+				t.Fatalf("estimated and historical-link issues = %+v", response.Issues)
+			}
+
+			cost := profitIssues(response, issueCostWithoutUsage)
+			failed := profitIssues(response, issueAccountReadFailed)
+			switch {
+			case tc.secondErr != nil:
+				if len(cost) != 0 || len(failed) != 1 || failed[0].RequestEvidence != "" ||
+					failed[0].AccountName != "账号二十" || failed[0].Amount != 2 || !strings.Contains(failed[0].Reason, "合成读取失败") {
+					t.Fatalf("failure and cost issues = %+v", response.Issues)
+				}
+			case tc.attributed > 0:
+				group := profitGroup(t, response, "1")
+				if len(cost) != 0 || len(failed) != 0 || group.Cost != 2 ||
+					len(group.Accounts) != 1 || group.Accounts[0].Revenue != 0 || group.Accounts[0].Cost != 2 {
+					t.Fatalf("allocated groups=%+v issues=%+v", response.Groups, response.Issues)
+				}
+			default:
+				if len(cost) != 1 || cost[0].Amount != 2 || cost[0].RequestEvidence != tc.wantEvidence ||
+					len(cost[0].Accounts) != 2 || len(cost[0].Keys) != 1 || cost[0].Keys[0] != "站点s / 甲" || len(failed) != 0 {
+					t.Fatalf("expected request evidence %q on one shared cost: %+v", tc.wantEvidence, response.Issues)
+				}
+				encoded, err := json.Marshal(cost[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.wantEvidence == "" && strings.Contains(string(encoded), "requestEvidence") {
+					t.Fatalf("unknown request evidence must be omitted: %s", encoded)
+				}
+				if tc.wantEvidence != "" && !strings.Contains(string(encoded), `"requestEvidence":"`+tc.wantEvidence+`"`) {
+					t.Fatalf("expected request evidence in JSON: %s", encoded)
+				}
+			}
+		})
+	}
+}
+
 // 所有成本都没分进分组（没有任何对接记录）：每个分组的利润等于营收，合计仍然一致。
 func TestGroupProfitTodayNoConnectionsStillReconciles(t *testing.T) {
 	f := newProfitFixture(

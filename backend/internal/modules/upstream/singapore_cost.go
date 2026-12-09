@@ -75,11 +75,14 @@ func (s *PlatformService) fetchAccountCostForDateContext(ctx context.Context, se
 }
 
 func (s *PlatformService) fetchAccountCostWithOrigin(ctx context.Context, session Session, date string, direct *bool) (float64, time.Time, error) {
-	if _, _, err := businessDayUnixBounds(date); err != nil {
+	return s.fetchAccountCost(ctx, session, date, direct, nil)
+}
+
+func (s *PlatformService) fetchAccountCost(ctx context.Context, session Session, date string, direct *bool, pilotEnd *int64) (float64, time.Time, error) {
+	start, end, err := businessDayUnixBounds(date)
+	if err != nil {
 		return 0, time.Time{}, datedCostError(session.Platform, "metrics", "指定的新加坡日期格式不正确")
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, keyUsageRequestTimeout)
-	defer cancel()
 	var endpoint string
 	var options requestOptions
 	switch session.Platform {
@@ -93,13 +96,23 @@ func (s *PlatformService) fetchAccountCostWithOrigin(ctx context.Context, sessio
 		if !session.IsAuthenticated() {
 			return 0, time.Time{}, datedCostError(session.Platform, "metrics", "当前登录资料没有用户编号或用户登录凭据，无法读取新加坡指定日费用；请核查上游登录资料后同步这个站点重试")
 		}
-		start, end, _ := businessDayUnixBounds(date)
-		endpoint = session.BaseURL + "/api/log/self/stat?type=2&start_timestamp=" + strconvInt(start) + "&end_timestamp=" + strconvInt(end)
+		if pilotEnd != nil {
+			end = *pilotEnd
+		}
+		endpoint = newAPIStatisticsURL(session, start, end)
 		options = newAPIAuthOptions(session)
 	default:
 		return 0, time.Time{}, newRequestError(ErrorUnsupported, session.Platform)
 	}
-	response, err := s.httpClient.requestJSONWithContext(reqCtx, endpoint, options)
+	request := s.httpClient.requestJSONWithContext
+	if pilotEnd != nil {
+		request = s.requestNewAPIKeyPilotJSON
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, keyUsageRequestTimeout)
+		defer cancel()
+	}
+	response, err := request(ctx, endpoint, options)
 	if err != nil {
 		return 0, time.Time{}, withFailureStage(err, "metrics", session.Platform)
 	}
@@ -211,14 +224,22 @@ func validateDatedKeyCollection(date string, a, b float64, items []KeyUsageToday
 	return nil
 }
 func (s *PlatformService) fetchDatedKeyCollection(ctx context.Context, session Session, groups []GroupInfo, date string) ([]KeyUsageTodayStat, float64, time.Time, error) {
+	return s.fetchDatedKeyCollectionWithDirectory(ctx, session, groups, date, nil)
+}
+
+func (s *PlatformService) fetchDatedKeyCollectionWithDirectory(ctx context.Context, session Session, groups []GroupInfo, date string, preRead *newAPIKeyDirectory) ([]KeyUsageTodayStat, float64, time.Time, error) {
 	a, _, err := s.fetchAccountCostForDateContext(ctx, session, date)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
 	var items, catalog []KeyUsageTodayStat
 	allowFallback := session.Platform == PlatformNewAPI && date == businesstime.DateAt(s.keyUsageNow())
+	var fallbackCatalog *[]KeyUsageTodayStat
 	if allowFallback {
-		items, err = s.fetchNewAPIKeyUsageToday(ctx, session, groups, true, date, &catalog)
+		fallbackCatalog = &catalog
+	}
+	if session.Platform == PlatformNewAPI {
+		items, err = s.fetchNewAPIKeyUsage(ctx, session, true, date, preRead, fallbackCatalog)
 	} else {
 		items, err = s.fetchKeyUsageForDate(ctx, session, groups, date)
 	}

@@ -308,18 +308,19 @@ type GroupProfitIssue struct {
 	// Kind: unlinked_key_cost | duplicate_connection | duplicate_connection_same_group |
 	// cost_without_usage | share_estimated | site_unsplittable | site_cost_missing |
 	// account_read_failed | merged_key_unsplittable | multi_key_pool
-	Kind           string   `json:"kind"`
-	SiteName       string   `json:"siteName,omitempty"`
-	KeyName        string   `json:"keyName,omitempty"`
-	AccountName    string   `json:"accountName,omitempty"`
-	Sites          []string `json:"sites,omitempty"`    // T12：池内全部站点
-	Keys           []string `json:"keys,omitempty"`     // T12：池内全部 Key，每项写成“站点 / Key 名”，多个站点时也能分清
-	Accounts       []string `json:"accounts,omitempty"` // T12：池内全部账号
-	UpstreamGroups []string `json:"upstreamGroups,omitempty"`
-	Amount         float64  `json:"amount,omitempty"`
-	Count          int      `json:"count,omitempty"`
-	Basis          string   `json:"basis,omitempty"` // T13：沿用的比例来自哪个时间或日期
-	Reason         string   `json:"reason,omitempty"`
+	Kind            string   `json:"kind"`
+	SiteName        string   `json:"siteName,omitempty"`
+	KeyName         string   `json:"keyName,omitempty"`
+	AccountName     string   `json:"accountName,omitempty"`
+	Sites           []string `json:"sites,omitempty"`           // T12：池内全部站点
+	Keys            []string `json:"keys,omitempty"`            // T12：池内全部 Key，每项写成“站点 / Key 名”，多个站点时也能分清
+	Accounts        []string `json:"accounts,omitempty"`        // T12：池内全部账号
+	RequestEvidence string   `json:"requestEvidence,omitempty"` // T12：no_requests 或 has_requests，无法确认时省略
+	UpstreamGroups  []string `json:"upstreamGroups,omitempty"`
+	Amount          float64  `json:"amount,omitempty"`
+	Count           int      `json:"count,omitempty"`
+	Basis           string   `json:"basis,omitempty"` // T13：沿用的比例来自哪个时间或日期
+	Reason          string   `json:"reason,omitempty"`
 }
 
 type GroupMetricCacheItem struct {
@@ -375,6 +376,7 @@ type UpstreamKeyUsageSite struct {
 	SiteName    string     `json:"siteName"`
 	Status      string     `json:"status"`
 	CollectedAt *time.Time `json:"collectedAt,omitempty"`
+	CoverageEnd *time.Time `json:"coverageEnd,omitempty"`
 	ErrorKey    string     `json:"errorKey,omitempty"`
 }
 

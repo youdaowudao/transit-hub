@@ -2,9 +2,11 @@ package dashboard
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
+	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/businesstime"
 )
 
@@ -78,5 +80,104 @@ func TestLatestCompleteKeyCostsBySiteReturnsNewestCompleteRunPerSite(t *testing.
 	empty, err := repo.LatestCompleteKeyCostsBySite(ctx, "user-1", "workspace-1", "2031-01-27", "2031-02-02", nil)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("没有站点时返回空：%+v err=%v", empty, err)
+	}
+}
+
+func TestPartialDailySettlementPreservesAccountSnapshotAndUpdatesCompleteSiteCosts(t *testing.T) {
+	pool := accountAssetTestPool(t)
+	ctx := t.Context()
+	repo := NewMetricsRepository(pool)
+	if err := repo.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE admin_accounts(id text PRIMARY KEY,user_id text NOT NULL); INSERT INTO admin_accounts VALUES('workspace-1','user-1')`); err != nil {
+		t.Fatal(err)
+	}
+	businessDay := time.Date(2031, 2, 2, 0, 0, 0, 0, time.UTC)
+	date := businessDay.Format("2006-01-02")
+	before := businessDay.Add(12 * time.Hour)
+	after := businessDay.Add(24 * time.Hour)
+	snapshot := DailySnapshot{ID: "expense-snapshot", UserID: "user-1", AdminAccountID: "workspace-1",
+		Date: businessDay, CreatedAt: before, TodayProfit: ptrF64(100), SnapshotSource: SnapshotSourceLiveCache}
+	if err := repo.Upsert(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	batch := repositoryTestBatch("account-batch", "fee-cutoff", before)
+	batch.PurchaseDate, batch.RecognitionStartDate, batch.StatsMode = date, date, StatsModeAutomatic
+	batch.RecognitionMode = RecognitionModeQuota
+	asset := repositoryTestAsset("account", batch.ID, "已保存账号", 1000, before)
+	asset.RecognitionStartDate, asset.StatsMode, asset.RecognitionMode = date, StatsModeAutomatic, RecognitionModeQuota
+	asset.QuotaTotalMicros = int64Pointer(100_000_000)
+	if _, err := repo.CreateAccountBatch(ctx, batch, []AccountAsset{asset}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	earlier := []UpstreamKeyCostRun{
+		keyCostRunFixture("a-manual", date, "site-a", true, before, UpstreamKeyDailyCost{KeyID: "one", AdjustedCostCents: 3000, Status: "ok"}),
+		keyCostRunFixture("b-manual", date, "site-b", true, before, UpstreamKeyDailyCost{KeyID: "two", AdjustedCostCents: 1000, Status: "ok"}),
+	}
+	for index := range earlier {
+		earlier[index].SnapshotRunID = "manual-snapshot"
+	}
+	accountStat := buildAutomaticAccountDailyStat(AutomaticAccountTarget{Asset: asset}, earlier[0], UpstreamKeyDailyCost{
+		RawAmountMicros: 30_000_000, AdjustedCostCents: 3000,
+	}, date, 5000, before)
+	accountStat.UserID, accountStat.AdminAccountID = "user-1", "workspace-1"
+	if err := repo.PublishAccountStatsRefresh(ctx, earlier, []AccountDailyStat{accountStat}); err != nil {
+		t.Fatal(err)
+	}
+	nextDate := after.Format("2006-01-02")
+	beforeStats, err := repo.listAccountDailyStats(ctx, "user-1", "workspace-1", asset.ID, nextDate)
+	if err != nil || len(beforeStats) != 1 || beforeStats[0].RecognizedCostCents != 300 ||
+		beforeStats[0].ReplacementDeductionCents == nil || *beforeStats[0].ReplacementDeductionCents != 3000 {
+		t.Fatalf("initial account record=%+v err=%v", beforeStats, err)
+	}
+	attempts := []SiteDailyCost{
+		{ID: "cost-a", UserID: "user-1", AdminAccountID: "workspace-1", Date: businessDay, SiteID: "site-a", SiteName: "站点甲",
+			Platform: "newapi", RechargeRate: 1, RawCost: ptrF64(45), AdjustedCost: ptrF64(45), Status: "ok", Source: "dated_query",
+			ObservedAt: &after, LastAttemptStatus: "ok", LastAttemptAt: &after, LastAttemptRunID: "daily"},
+		{ID: "cost-b", UserID: "user-1", AdminAccountID: "workspace-1", Date: businessDay, SiteID: "site-b", SiteName: "站点乙",
+			Platform: "newapi", RechargeRate: 1, Status: "missing", Source: "none",
+			LastAttemptStatus: "failed", LastAttemptAt: &after, LastAttemptRunID: "daily"},
+	}
+	for _, site := range attempts {
+		if err := repo.upsertDailyCostTarget(ctx, pool, site); err != nil {
+			t.Fatal(err)
+		}
+	}
+	daily := []UpstreamKeyCostRun{
+		keyCostRunFixture("a-daily", date, "site-a", true, after, UpstreamKeyDailyCost{KeyID: "one", AdjustedCostCents: 4500, Status: "ok"}),
+		keyCostRunFixture("b-daily", date, "site-b", false, after),
+	}
+	for index := range daily {
+		daily[index].SnapshotRunID = "daily"
+	}
+	daily[1].Quality = KeyCostQualityMissing
+	snapshot.SnapshotSource = "dated_query"
+	finalized, err := repo.FinalizeDailySnapshotWithKeyRuns(ctx, snapshot, attempts, daily)
+	if err != nil || finalized.SettlementStatus != SettlementStatusPartial {
+		t.Fatalf("daily settlement=%+v err=%v", finalized, err)
+	}
+	service := &MetricsService{metricsRepo: repo, platform: &fakePlatformClient{}, now: func() time.Time { return after }}
+	accountResults, quality := service.buildAutomaticAccountStatsForTargets(ctx, "user-1", "workspace-1", date, daily, upstream.Session{},
+		[]AutomaticAccountTarget{{Asset: asset, Link: AccountLink{UpstreamSiteID: "site-a", UpstreamKeyID: "one"}}})
+	if len(accountResults) != 0 || quality != KeyCostQualityMissing {
+		t.Fatalf("partial daily completion must not refresh the account's amounts: %+v quality=%s", accountResults, quality)
+	}
+	if err := repo.SaveAutomaticAccountDailyStats(ctx, accountResults); err != nil {
+		t.Fatal(err)
+	}
+	afterStats, err := repo.listAccountDailyStats(ctx, "user-1", "workspace-1", asset.ID, nextDate)
+	if err != nil || !reflect.DeepEqual(beforeStats, afterStats) {
+		t.Fatalf("partial daily completion replaced the saved account record: prior=%+v after=%+v err=%v", beforeStats, afterStats, err)
+	}
+	recorded, err := repo.UpstreamKeyRecordedTotals(ctx, "user-1", "workspace-1")
+	if err != nil || len(recorded) != 2 || recorded[0].SiteID != "site-a" || recorded[0].TotalAmount != 45 ||
+		recorded[1].SiteID != "site-b" || recorded[1].TotalAmount != 10 {
+		t.Fatalf("recorded per-site amounts=%+v err=%v", recorded, err)
+	}
+	history, err := service.loadKeyShareHistory(ctx, "user-1", "workspace-1", nextDate, []string{"site-a", "site-b"})
+	if err != nil || len(history["site-a"]) != 1 || history["site-a"][0].Cents != 4500 ||
+		len(history["site-b"]) != 1 || history["site-b"][0].Cents != 1000 {
+		t.Fatalf("next-day fallback history=%+v err=%v", history, err)
 	}
 }

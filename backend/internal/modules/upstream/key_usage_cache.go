@@ -19,6 +19,7 @@ type KeyUsageSnapshot struct {
 	BusinessDate     string
 	StartedAt        time.Time
 	CollectedAt      time.Time
+	CoverageEnd      *time.Time `json:",omitempty"`
 	AttemptStartedAt time.Time
 	SyncedRawCost    *float64
 	CollectedRawCost *float64

@@ -1868,6 +1868,8 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		todayCost = &amount
 	}
 	groupsPayload, err := s.httpClient.requestJSON(session.BaseURL+"/api/user/self/groups", cookieOptions)
+	// A redirect can land on the public group directory instead.
+	preferUserRates := err == nil && groupsPayload.Direct
 	if err != nil {
 		groupsPayload, err = s.httpClient.requestJSON(session.BaseURL+"/api/user/groups", cookieOptions)
 		if err != nil {
@@ -1897,7 +1899,12 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	} else if value := firstString(loginData, []string{"group"}); value != nil {
 		groupName = *value
 	}
-	groups := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload)
+	groupDirectory := readNewAPIGroupDirectory(groupsPayload.Payload)
+	var userRates map[string]*float64
+	if preferUserRates {
+		userRates = groupDirectory.userRates()
+	}
+	groups := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload, userRates)
 	groupRatio := newAPIGroupRatio(groupName, groups)
 	quota := firstNumber(selfData, []string{"quota", "balance"})
 	// 订阅直接付款购买、不经过钱包，剩余额度和钱包余额合并为上游余额。
@@ -1927,7 +1934,7 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		SubscriptionExpireAt: subscription.ExpireAt,
 		Group:                group,
 		Groups:               groups,
-		GroupSnapshotAudit:   auditNewAPIGroups(groupsPayload.Payload, pricingPayload.Payload, groupsErr, pricingErr, groups, cookieOptions),
+		GroupSnapshotAudit:   auditNewAPIGroups(groupDirectory, pricingPayload.Payload, groupsErr, pricingErr, groups, userRates, cookieOptions),
 	}
 	if catalogComplete && metrics.GroupSnapshotAudit.AllowCleanup {
 		selfRecord, _ := self.Payload.(map[string]any)
@@ -2468,7 +2475,7 @@ func (s *PlatformService) fetchNewAPIAdminGroups(session Session) ([]GroupInfo, 
 		log.Printf("new-api pricing request failed base_url=%s err=%v", safeHost(session.BaseURL), err)
 		pricingPayload = jsonResponse{Payload: map[string]any{}}
 	}
-	return newAPIGroups(groupsPayload.Payload, pricingPayload.Payload), nil
+	return newAPIGroups(groupsPayload.Payload, pricingPayload.Payload, nil), nil
 }
 
 // FetchAdminGroupDailyStats 平台中性的分组今日用量统计。
@@ -2834,7 +2841,7 @@ func (s *PlatformService) fetchNewAPIAdminAllGroupsContext(ctx context.Context, 
 		pricingPayload = jsonResponse{Payload: map[string]any{}}
 	}
 
-	groupInfos := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload)
+	groupInfos := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload, nil)
 	ratioMap := make(map[string]*float64, len(groupInfos))
 	platformMap := make(map[string]*string, len(groupInfos))
 	for _, g := range groupInfos {

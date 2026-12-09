@@ -6,6 +6,7 @@ func TestNewAPIGroupsPreservesAutoGroupWithoutNumericRatio(t *testing.T) {
 	groups := newAPIGroups(
 		map[string]any{},
 		map[string]any{"usable_group": map[string]any{"auto": "automatic routing"}},
+		nil,
 	)
 	if len(groups) != 1 {
 		t.Fatalf("expected auto group to remain visible, got %#v", groups)

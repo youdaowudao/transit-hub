@@ -203,11 +203,95 @@ func TestGroupSnapshotCriticalNewAPIRawEligibility(t *testing.T) {
 				t.Fatal("group eligibility changed independent cost")
 			}
 			got := append([]GroupInfo{}, metrics.Groups...)
-			want := newAPIGroups(groupPayload, pricePayload)
+			want := newAPIGroups(groupPayload, pricePayload, readNewAPIGroupDirectory(groupPayload).userRates())
 			sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
 			sort.Slice(want, func(i, j int) bool { return want[i].ID < want[j].ID })
 			if !reflect.DeepEqual(got, want) {
 				t.Fatal("audit changed shared Groups/auto/model platform interpretation")
+			}
+		})
+	}
+}
+
+func TestNewAPIGroupSiteSyncPrefersAuthenticatedRate(t *testing.T) {
+	groupsWithRate := func(rate string) string {
+		return `{"success":true,"data":{"ccmax-bc":` + rate + `,"free":{"ratio":0},"auto":{"ratio":"auto"}}}`
+	}
+	for _, tt := range []struct {
+		name            string
+		userGroupStatus int
+		groupPayload    string
+		want            float64
+		wantFree        float64
+		fallbackCalls   int
+		allowSnapshot   bool
+	}{
+		{"authenticated user rates", http.StatusOK, groupsWithRate(`{"ratio":1.1}`), 1.1, 0, 0, true},
+		{"legacy group directory fallback", http.StatusNotFound, groupsWithRate(`{"ratio":1.1}`), 1.3, 0.9, 1, true},
+		{"redirect to legacy group directory", http.StatusFound, groupsWithRate(`{"ratio":1.1}`), 1.3, 0.9, 1, true},
+		{"legacy scalar rate retains pricing fallback", http.StatusOK, groupsWithRate(`1.1`), 1.3, 0, 0, true},
+		{"conflicting user aliases cannot override pricing", http.StatusOK, groupsWithRate(`{"ratio":1.1,"rate":2}`), 1.3, 0.9, 0, false},
+		{"explicit empty directory ignores outer groups", http.StatusOK, `{"success":true,"data":[],"ccmax-bc":{"ratio":1.1},"stale":{"ratio":1.2}}`, 1.3, 0.9, 0, true},
+		{"business rejection publishes only price groups", http.StatusOK, `{"code":9,"data":{"ccmax-bc":{"ratio":1.1},"stale":{"ratio":1.2}}}`, 1.3, 0.9, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requests := make(map[string]int)
+			groups := falseAlarmJSON(t, tt.groupPayload)
+			pricing := falseAlarmJSON(t, `{"success":true,"group_ratio":{"ccmax-bc":1.3,"free":0.9,"auto":1,"pricing-only":1.5},"usable_group":{"ccmax-bc":"","free":"","auto":"","pricing-only":""},"data":[]}`)
+			platform := singaporeCostPlatform(t, time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC), func(r *http.Request) (int, any) {
+				requests[r.URL.Path]++
+				switch r.URL.Path {
+				case "/api/user/self":
+					return http.StatusOK, falseAlarmJSON(t, `{"data":{"group":"ccmax-bc","quota":500000,"used_quota":500000}}`)
+				case "/api/log/self/stat":
+					return http.StatusOK, falseAlarmJSON(t, `{"data":{"quota":3500000}}`)
+				case "/api/user/self/groups":
+					return tt.userGroupStatus, groups
+				case "/api/user/groups":
+					return http.StatusOK, groups
+				case "/api/pricing":
+					return http.StatusOK, pricing
+				case "/api/subscription/self":
+					return http.StatusNotFound, falseAlarmJSON(t, `{"success":false}`)
+				default:
+					t.Errorf("unexpected upstream request: %s", r.URL.Path)
+					return http.StatusNotFound, nil
+				}
+			})
+			if tt.userGroupStatus == http.StatusFound {
+				transport := platform.httpClient.client.Transport
+				platform.httpClient.client.Transport = keyUsageRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					response, err := transport.RoundTrip(r)
+					if err == nil && r.URL.Path == "/api/user/self/groups" {
+						response.Header.Set("Location", "/api/user/groups")
+					}
+					return response, err
+				})
+			}
+			session := Session{Platform: PlatformNewAPI, BaseURL: "http://fixture.invalid", Cookie: "fixture-only", UserID: "42"}
+			metrics, err := platform.fetchNewAPIMetrics(session, nil, "2031-01-01")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if audit := metrics.GroupSnapshotAudit; audit == nil || audit.AllowUpdate != tt.allowSnapshot || audit.AllowCleanup != tt.allowSnapshot {
+				t.Errorf("snapshot eligibility = %+v, want update and cleanup %t", audit, tt.allowSnapshot)
+			}
+			if metrics.Group.Multiplier == nil || *metrics.Group.Multiplier != tt.want || metrics.Group.MultiplierDisplay != multiplier(&tt.want) {
+				t.Errorf("site group rate = %s, want %s", metrics.Group.MultiplierDisplay, multiplier(&tt.want))
+			}
+			actual := map[string]float64{}
+			for _, group := range snapshotGroups(metrics.Groups) {
+				if group.Multiplier == nil {
+					t.Fatalf("missing rate for %q", group.Name)
+				}
+				actual[group.Name] = *group.Multiplier
+			}
+			want := map[string]float64{"ccmax-bc": tt.want, "free": tt.wantFree, "auto": 1, "pricing-only": 1.5}
+			if !reflect.DeepEqual(actual, want) {
+				t.Errorf("snapshot rates = %v, want %v", actual, want)
+			}
+			if requests["/api/user/self/groups"] != 1 || requests["/api/pricing"] != 1 || requests["/api/user/groups"] != tt.fallbackCalls {
+				t.Errorf("unexpected directory request counts: %v", requests)
 			}
 		})
 	}

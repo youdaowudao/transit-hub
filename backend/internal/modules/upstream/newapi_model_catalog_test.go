@@ -171,8 +171,8 @@ func TestNewAPIModelCatalogMetrics(t *testing.T) {
 				pricing += `,"data":[]`
 			}
 			metrics := fixtureCatalogMetrics(t, tc.group, `{"data":{"claude":{"ratio":2},"empty":{"ratio":2},"own":{"ratio":1}}}`, pricing+"}")
-			if len(metrics.Groups) != 4 || newAPIGroupRatio("claude", metrics.Groups) == nil || *newAPIGroupRatio("claude", metrics.Groups) != 3 {
-				t.Fatal("old group directory or pricing multiplier changed")
+			if rate := newAPIGroupRatio("claude", metrics.Groups); len(metrics.Groups) != 4 || rate == nil || *rate != 2 {
+				t.Fatalf("want four groups and the signed-in user's Claude rate of 2, got %v", metrics.Groups)
 			}
 			encoded, err := json.Marshal(metrics.Groups)
 			if err != nil {

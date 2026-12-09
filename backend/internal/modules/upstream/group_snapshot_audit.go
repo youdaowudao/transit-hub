@@ -512,24 +512,52 @@ func parseNewAPIPricingDirectory(payload any) (newAPIPricingDirectory, error) {
 	}
 	return top, nil
 }
-func auditNewAPIGroups(groupsPayload, pricingPayload any, groupsErr, pricingErr error, normalized []GroupInfo, options ...requestOptions) (audit *GroupSnapshotAudit) {
-	defer func() { audit = withGroupAuditBusinessHint(audit, options, groupsPayload, pricingPayload) }()
+
+type newAPIGroupDirectory struct {
+	payload  any
+	rates    map[string]*float64
+	complete bool
+	err      error
+}
+
+func readNewAPIGroupDirectory(payload any) newAPIGroupDirectory {
+	rates, complete, err := parseNewAPIGroupDirectory(payload)
+	return newAPIGroupDirectory{payload: payload, rates: rates, complete: complete, err: err}
+}
+
+func (d newAPIGroupDirectory) userRates() map[string]*float64 {
+	userRates := make(map[string]*float64, len(d.rates))
+	if d.err != nil {
+		return userRates
+	}
+	groups := dataRecord(d.payload)
+	for name, rate := range d.rates {
+		// Legacy scalar entries require the same pricing fallback as before.
+		if _, ok := groups[name].(map[string]any); ok && rate != nil {
+			userRates[name] = rate
+		}
+	}
+	return userRates
+}
+
+func auditNewAPIGroups(directory newAPIGroupDirectory, pricingPayload any, groupsErr, pricingErr error, normalized []GroupInfo, userRates map[string]*float64, options ...requestOptions) (audit *GroupSnapshotAudit) {
+	defer func() { audit = withGroupAuditBusinessHint(audit, options, directory.payload, pricingPayload) }()
 	if groupsErr != nil {
 		return rejectedGroupAudit("读取组目录失败：" + costFailureCause(groupsErr))
 	}
 	if pricingErr != nil {
 		return rejectedGroupAudit("读取价格目录失败：" + costFailureCause(pricingErr))
 	}
-	base, groupsComplete, err := parseNewAPIGroupDirectory(groupsPayload)
-	if err != nil {
-		return rejectedGroupAudit("核查组目录失败：" + err.Error())
+	if directory.err != nil {
+		return rejectedGroupAudit("核查组目录失败：" + directory.err.Error())
 	}
 	pricing, err := parseNewAPIPricingDirectory(pricingPayload)
 	if err != nil {
 		return rejectedGroupAudit("核查价格目录失败：" + err.Error())
 	}
+	base := directory.rates
 	for name, rate := range pricing.ratios {
-		base[name] = rate
+		base[name] = selectNewAPIGroupRate(name, userRates[name], rate)
 	}
 	for name := range pricing.usable {
 		if _, exists := base[name]; !exists {
@@ -557,7 +585,7 @@ func auditNewAPIGroups(groupsPayload, pricingPayload any, groupsErr, pricingErr 
 	if !sameAuditedGroups(expected, normalized) {
 		return rejectedGroupAudit("分组转换核对失败：原始分组身份或最终倍率未被完整保留")
 	}
-	cleanup := groupsComplete && pricing.complete && !hasSnapshotPagination(groupsPayload) && !hasSnapshotPagination(pricingPayload)
+	cleanup := directory.complete && pricing.complete && !hasSnapshotPagination(directory.payload) && !hasSnapshotPagination(pricingPayload)
 	return &GroupSnapshotAudit{AllowUpdate: true, AllowCleanup: cleanup, Issue: func() string {
 		if !cleanup {
 			return "价格分组目录尚未完整确认，本轮未清理旧倍率"

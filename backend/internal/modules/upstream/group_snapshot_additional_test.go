@@ -64,8 +64,10 @@ func TestGroupSnapshotAdditionalBusinessHintIsRedactedAndRetained(t *testing.T) 
 func TestGroupSnapshotAdditionalNestedPaginationOnlyReducesCleanup(t *testing.T) {
 	groups := map[string]any{"data": map[string]any{"a": map[string]any{"ratio": 2.0}, "total": "models", "pagination": map[string]any{"page": "unknown"}}}
 	pricing := map[string]any{"group_ratio": map[string]any{"a": 3.0}, "usable_group": map[string]any{"a": "a"}}
-	normalized := newAPIGroups(groups, pricing)
-	audit := auditNewAPIGroups(groups, pricing, nil, nil, normalized)
+	directory := readNewAPIGroupDirectory(groups)
+	userRates := directory.userRates()
+	normalized := newAPIGroups(groups, pricing, userRates)
+	audit := auditNewAPIGroups(directory, pricing, nil, nil, normalized, userRates)
 	if audit == nil || !audit.AllowUpdate || audit.AllowCleanup {
 		t.Fatalf("valid groups with nested pagination must update without cleanup, got %+v", audit)
 	}

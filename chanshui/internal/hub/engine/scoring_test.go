@@ -2,15 +2,191 @@ package engine
 
 import (
 	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+
 	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/iq"
-	"reflect"
-	"testing"
 )
 
 func points(n int) *int { return &n }
+
+func TestFinishedCountTokens404RetainsEarnedProtocolAndThinkingPoints(t *testing.T) {
+	q, _ := questions.Preset("thinking")
+	defs := []questions.Generated{{Definition: q}}
+	const reason = "HTTP 404 endpoint unavailable"
+	for _, tc := range []struct {
+		name, version          string
+		finish, pending, fraud bool
+		otherStatus            int
+		wantScore              any
+	}{
+		{name: "saved V11", version: api.HubScoringVersion, finish: true, otherStatus: 200},
+		{name: "saved V12", version: api.HubScoringVersionV12, finish: true, otherStatus: 200},
+		{name: "V13 finished", version: api.HubScoringVersionV13, finish: true, otherStatus: 200, wantScore: float64(45)},
+		{name: "V13 forged thinking", version: api.HubScoringVersionV13, finish: true, fraud: true, otherStatus: 200, wantScore: float64(26)},
+		{name: "V13 cancelled or still running", version: api.HubScoringVersionV13, otherStatus: 200},
+		{name: "V13 stale evidence still pending", version: api.HubScoringVersionV13, finish: true, pending: true, otherStatus: 200},
+		{name: "V13 another check also unavailable", version: api.HubScoringVersionV13, finish: true, otherStatus: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := itemResult{
+				Judgment: questions.Judgment{Status: "unknown"}, scoringPending: tc.pending,
+				Evidence: map[string]any{"score": 5, "max_score": 12, "strictness": []any{
+					map[string]any{"name": "count_tokens", "status": 404, "pass": false, "detail": reason},
+					map[string]any{"name": "response_fields", "status": tc.otherStatus, "pass": tc.otherStatus == 200},
+				}},
+			}
+			if tc.fraud {
+				result.AntiCheat.Signals = []api.AntiCheatSignal{{Code: "thinking_sig_forged", Section: "thinking", Severity: "confirmed"}}
+			}
+			summary := finishedScores(defs, map[string]itemResult{q.ID: result}, "claude-opus-5-5", tc.version, tc.finish)
+			total := asMap(summary["total"])
+			if summary["totalScore"] != tc.wantScore || total["score"] != tc.wantScore || total["complete"] != false {
+				t.Fatalf("incorrect score, completeness or publication: %v", summary["total"])
+			}
+			if tc.wantScore != nil {
+				verdict := asMap(summary["verdict"])
+				if asMap(verdict["total"])["score"] != tc.wantScore || !strings.Contains(total["reason"].(string), reason) {
+					t.Fatalf("score or failure reason was lost from the saved verdict: %v", verdict)
+				}
+			}
+		})
+	}
+}
+
+func TestFinishedCountTokens404DoesNotDiscardEarlierUnknownThinkingItem(t *testing.T) {
+	thinking, _ := questions.Preset("thinking")
+	custom := questions.Clone(thinking)
+	custom.ID = "custom:44444444444444444444444444444444"
+	defs := []questions.Generated{{Definition: thinking}, {Definition: custom}}
+
+	result := func(status int) itemResult {
+		judgment := "known"
+		if status != 200 {
+			judgment = "unknown"
+		}
+		return itemResult{Judgment: questions.Judgment{Status: judgment}, Evidence: map[string]any{
+			"score": 5, "max_score": 12, "strictness": []any{
+				map[string]any{"name": "count_tokens", "status": status, "pass": status == 200},
+				map[string]any{"name": "response_fields", "status": 200, "pass": true},
+			},
+		}}
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second int
+	}{
+		{name: "earlier failure", first: 404, second: 200},
+		{name: "both fail", first: 404, second: 404},
+		{name: "only displayed result failed", first: 200, second: 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results := map[string]itemResult{thinking.ID: result(tc.first), custom.ID: result(tc.second)}
+			summary := finishedScores(defs, results, "claude-opus-5-5", api.HubScoringVersionV13, true)
+			if total := asMap(summary["total"]); total["score"] != nil || total["complete"] != false {
+				t.Fatalf("unverified earlier evidence was overwritten: %v", total)
+			}
+		})
+	}
+}
+
+func TestCountTokens404KeepsPreviousScoringOutsideTheFinishedReportException(t *testing.T) {
+	thinking, _ := questions.Preset("thinking")
+	tools, _ := questions.Preset("tools")
+	custom := questions.Clone(thinking)
+	custom.ID, custom.Template = "custom:44444444444444444444444444444444", "Independent thinking prompt"
+	result := itemResult{
+		Judgment: questions.Judgment{Status: "unknown"},
+		Evidence: map[string]any{"score": 5, "max_score": 12, "strictness": []any{
+			map[string]any{"name": "count_tokens", "status": 404, "pass": false},
+			map[string]any{"name": "response_fields", "status": 200, "pass": true},
+		}},
+	}
+	for _, tc := range []struct {
+		name                   string
+		definition             questions.Definition
+		finish, addTool, fraud bool
+	}{
+		{name: "preset thinking with another scored failure", definition: thinking, finish: true, addTool: true},
+		{name: "cancelled custom thinking preserves contribution", definition: custom},
+		{name: "cancelled custom thinking preserves anomaly evidence", definition: custom, fraud: true},
+		{name: "failed tools do not change custom thinking's original score", definition: custom, finish: true, addTool: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			currentResult := result
+			if tc.fraud {
+				currentResult.AntiCheat.Signals = []api.AntiCheatSignal{{Code: "thinking_sig_forged", Section: "thinking", Severity: "confirmed"}}
+			}
+			previousResult := currentResult
+			if tc.definition.ID == custom.ID {
+				previousResult.Judgment.Status, previousResult.Judgment.Earned = "known", points(5)
+			}
+			defs := []questions.Generated{{Definition: tc.definition}}
+			previousResults := map[string]itemResult{tc.definition.ID: previousResult}
+			currentResults := map[string]itemResult{tc.definition.ID: currentResult}
+			if tc.addTool {
+				defs = append(defs, questions.Generated{Definition: tools})
+				failedTool := itemResult{Judgment: questions.Judgment{Status: "unknown"}, Error: "fixture tool reply failed"}
+				previousResults[tools.ID], currentResults[tools.ID] = failedTool, failedTool
+			}
+			previous := finishedScores(defs, previousResults, "claude-opus-5-5", api.HubScoringVersionV12, tc.finish)
+			current := finishedScores(defs, currentResults, "claude-opus-5-5", api.HubScoringVersionV13, tc.finish)
+			if previous["totalScore"] != nil || current["totalScore"] != nil ||
+				!reflect.DeepEqual(previous["parts"], current["parts"]) ||
+				!reflect.DeepEqual(asMap(previous["verdict"])["anticheat"], asMap(current["verdict"])["anticheat"]) {
+				t.Fatalf("out-of-scope report gained or lost previous scoring evidence:\nV12 %v\nV13 %v", previous["total"], current["total"])
+			}
+		})
+	}
+}
+
+func TestCancelledV13DoesNotSuppressPreviouslyKnownScores(t *testing.T) {
+	thinking, _ := questions.Preset("thinking")
+	result := itemResult{Judgment: questions.Judgment{Status: "known"}, Evidence: map[string]any{
+		"score": 5, "max_score": 12, "strictness": []any{
+			map[string]any{"name": "count_tokens", "status": 200, "pass": true},
+		},
+	}}
+	defs := []questions.Generated{{Definition: thinking}}
+	results := map[string]itemResult{thinking.ID: result}
+	previous := finishedScores(defs, results, "claude-opus-5-5", api.HubScoringVersionV12, false)
+	current := finishedScores(defs, results, "claude-opus-5-5", api.HubScoringVersionV13, false)
+	if current["totalScore"] != float64(72) || current["totalScore"] != previous["totalScore"] {
+		t.Fatalf("cancellation changed the existing known score: %v", current["total"])
+	}
+}
+
+func TestV13NoApplicableScoreDoesNotSuppressGenuineZero(t *testing.T) {
+	for _, tc := range []struct {
+		kind   string
+		result itemResult
+		want   any
+	}{
+		{kind: "knowledge", result: itemResult{Judgment: questions.Judgment{Status: "reference"}}},
+		{kind: "token_inflation", result: itemResult{Judgment: questions.Judgment{Status: "reference"}}},
+		{kind: "tools", result: itemResult{Judgment: questions.Judgment{Status: "known", Earned: points(0)},
+			Evidence: map[string]any{"pass": false, "status": "fail"}}, want: float64(0)},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			definition, found := questions.Preset(tc.kind)
+			if !found {
+				definition = questions.Definition{ID: tc.kind, Kind: tc.kind}
+			}
+			summary := finishedScores([]questions.Generated{{Definition: definition}},
+				map[string]itemResult{definition.ID: tc.result}, "claude-opus-5-5", api.HubScoringVersionV13, true)
+			total := asMap(summary["total"])
+			if summary["totalScore"] != tc.want || total["score"] != tc.want ||
+				asMap(asMap(summary["verdict"])["total"])["score"] != tc.want || total["complete"] != true {
+				t.Fatalf("incorrect applicable score: %v", total)
+			}
+		})
+	}
+}
+
 func TestSelectedTotalMatchesOriginalAPIIncludingPartialResults(t *testing.T) {
 	q, _ := questions.Preset("Q2")
 	tools, _ := questions.Preset("tools")

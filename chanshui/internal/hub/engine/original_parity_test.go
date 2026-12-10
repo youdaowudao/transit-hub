@@ -133,7 +133,7 @@ func setupLegacyKnowledgeReport(t *testing.T, ids []string) (*store.Store, store
 }
 
 func TestOriginalQuestionBudgetSystemEffortAndEmptyAnswerFallback(t *testing.T) {
-	s, o, id, c := setup(t, []string{"Q2"}, "chat")
+	s, o, id, c := setupReport(t, []string{"Q2"}, "chat", func(s *store.Store, owner store.Owner) { setFixtureRetries(t, s, owner, 1) })
 	calls := 0
 	fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		calls++

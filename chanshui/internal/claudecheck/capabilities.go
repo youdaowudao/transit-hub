@@ -6,7 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"regexp"
 	"strings"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 const (
@@ -15,11 +19,23 @@ const (
 	effortMinRatio      = 1.15
 )
 
+const structuredFormatField = `(?:body\.)?(?:output_config(?:\.format(?:\.\w+)*)?|output_format|structured[ _]output)`
+const optionalFieldQuote = `[\x22\x27\x60]?`
+
+var structuredRejectionBeforeField = regexp.MustCompile(
+	`\b(?:unknown|unrecognized|unsupported|does not support)(?:\s+(?:field|parameter|option))?(?:\s*:\s*|\s+)` +
+		optionalFieldQuote + structuredFormatField + optionalFieldQuote + `(?:$|[^\w.\[\x22\x27\x60])`)
+var structuredRejectionAfterField = regexp.MustCompile(
+	`(?:^|[^\w.])` + optionalFieldQuote + structuredFormatField + optionalFieldQuote +
+		`(?:\s*:\s*extra inputs\b|\s+(?:was rejected|(?:is\s+)?(?:not (?:supported|allowed|permitted|available)|unsupported))\b)`)
+
 // structuredOutput verifies Anthropic JSON-schema structured output support
 // (structured-outputs-2025-11-13). Tries output_config.format first and falls
 // back once to top-level output_format for older beta implementations.
 func structuredOutput(ctx context.Context, c Caller, model string, timeoutSeconds int, useV12Rules bool) Check {
 	check := Check{Name: "structured_output", Title: "结构化输出"}
+	v13 := gateway.UsesLogicalRetryPolicy(ctx)
+	ctx = gateway.WithLogicalRequest(ctx)
 	schema := map[string]any{
 		"type": "json_schema",
 		"schema": map[string]any{
@@ -41,32 +57,59 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 	if err != nil {
 		check.Skipped = true
 		check.Detail = err.Error()
+		if v13 {
+			check.Detail = fmt.Sprintf("结构化请求失败（已尝试 %d 次）：%s。请核查该接口后补测。", gateway.LogicalRequestAttempts(ctx), err)
+		}
 		return check
 	}
-	if res.Status == 400 {
+	fallback := false
+	if v13 && (res.Status == 400 || res.Status == 422) {
+		fallback = structuredFormatRejected(res.Err)
+	} else if !v13 && res.Status == 400 {
 		lower := strings.ToLower(res.Err)
-		if strings.Contains(lower, "output_config") || strings.Contains(lower, "extra inputs") || strings.Contains(lower, "format") {
-			res2, err2 := c.PostMessagesRaw(ctx, map[string]any{
-				"model": model, "max_tokens": 64,
-				"output_format": schema,
-				"messages":      msgs,
-			}, structuredBeta, timeoutSeconds)
-			if err2 == nil {
-				res = res2
-			}
+		fallback = strings.Contains(lower, "output_config") || strings.Contains(lower, "extra inputs") || strings.Contains(lower, "format")
+	}
+	if fallback && gateway.LogicalRequestAllowed(ctx) {
+		res2, err2 := c.PostMessagesRaw(ctx, map[string]any{
+			"model": model, "max_tokens": 64,
+			"output_format": schema,
+			"messages":      msgs,
+		}, structuredBeta, timeoutSeconds)
+		if err2 == nil {
+			res = res2
+		} else if v13 {
+			check.Status = res2.Status
+			check.Skipped = true
+			check.Detail = fmt.Sprintf("结构化旧格式补试失败（已尝试 %d 次）：%s。请核查该接口的回包后补测。", gateway.LogicalRequestAttempts(ctx), err2)
+			return check
 		}
 	}
 	check.Status = res.Status
 	switch {
-	case res.Status != 200 && unstable(res.Status):
-		check.Skipped = true
-		check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(res.Status) + "），按不定处理"
+	case v13 && res.Status != 200:
+		check.Skipped = unstable(ctx, res.Status)
+		check.Detail = fmt.Sprintf("结构化请求失败（已尝试 %d 次）：%s。请核查该接口的回包后补测。", gateway.LogicalRequestAttempts(ctx), res.httpFailure())
 		return check
 	case res.Status != 200:
-		check.Detail = "HTTP " + fmt.Sprint(res.Status) + " " + clip(res.Err, 160)
+		check.rejectHTTP(ctx, res)
 		return check
 	}
 	raw := strings.TrimSpace(res.Answer)
+	if v13 {
+		if reason := res.interruption(); reason != "" {
+			check.Skipped = true
+			check.Detail = "本次结构化输出未能验证：" + reason + "。请核查上游回包后补测。"
+		} else {
+			check.Pass = matchesStructuredSchema(raw)
+			if check.Pass {
+				check.Detail = "严格 JSON 解析通过：" + clip(raw, 80)
+			} else {
+				check.Detail = "JSON 正文须仅包含独立的 status 和 sum 字段，值分别为 ok 和整数 42。实际正文：" + clip(raw, 100)
+			}
+		}
+		return check
+	}
+
 	var out struct {
 		Status string `json:"status"`
 		Sum    int    `json:"sum"`
@@ -83,6 +126,49 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 	check.Pass = true
 	check.Detail = "严格 JSON 解析通过：" + clip(raw, 80)
 	return check
+}
+
+func structuredFormatRejected(reason string) bool {
+	return gateway.MatchesRejectedRequestOption(reason, func(clause string) bool {
+		return structuredRejectionBeforeField.MatchString(clause) || structuredRejectionAfterField.MatchString(clause)
+	})
+}
+
+func matchesStructuredSchema(raw string) bool {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	open, err := decoder.Token()
+	if err != nil || open != json.Delim('{') {
+		return false
+	}
+	var statusOK, sumOK bool
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		switch key {
+		case "status":
+			var status string
+			if statusOK || decoder.Decode(&status) != nil || !strings.EqualFold(status, "ok") {
+				return false
+			}
+			statusOK = true
+		case "sum":
+			var sum int
+			if sumOK || decoder.Decode(&sum) != nil || sum != 42 {
+				return false
+			}
+			sumOK = true
+		default:
+			return false
+		}
+	}
+	close, err := decoder.Token()
+	if err != nil || close != json.Delim('}') {
+		return false
+	}
+	_, err = decoder.Token()
+	return statusOK && sumOK && err == io.EOF
 }
 
 // effortScaling compares reasoning volume on the same short-answer prompt.
@@ -108,18 +194,11 @@ func effortScaling(ctx context.Context, c Caller, model string, timeoutSeconds, 
 		return check
 	}
 	if low.Status != 200 {
-		check.Status = low.Status
-		if unstable(low.Status) {
-			check.Skipped = true
-			check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(low.Status) + "），按不定处理"
-			return check
-		}
-		if effortUnsupported(low.Status, low.Err) {
+		check.rejectHTTP(ctx, low)
+		if effortUnsupported(ctx, low.Status, low.Err) {
 			check.Skipped = true
 			check.Detail = "该型号不支持 effort 参数，跳过"
-			return check
 		}
-		check.Detail = "HTTP " + fmt.Sprint(low.Status) + " " + clip(low.Err, 160)
 		return check
 	}
 	high, err := ask("high")
@@ -130,17 +209,11 @@ func effortScaling(ctx context.Context, c Caller, model string, timeoutSeconds, 
 	}
 	check.Status = high.Status
 	if high.Status != 200 {
-		if unstable(high.Status) {
-			check.Skipped = true
-			check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(high.Status) + "），按不定处理"
-			return check
-		}
-		if effortUnsupported(high.Status, high.Err) {
+		check.rejectHTTP(ctx, high)
+		if effortUnsupported(ctx, high.Status, high.Err) {
 			check.Skipped = true
 			check.Detail = "该型号不支持 effort 参数，跳过"
-			return check
 		}
-		check.Detail = "HTTP " + fmt.Sprint(high.Status) + " " + clip(high.Err, 160)
 		return check
 	}
 	lowCapped, highCapped := low.StopReason == "max_tokens", high.StopReason == "max_tokens"
@@ -178,6 +251,10 @@ func effortScaling(ctx context.Context, c Caller, model string, timeoutSeconds, 
 		check.Detail = "高档达到输出上限，暂时无法确认档位是否生效。请核查输出预算后补测。"
 		return check
 	}
+	if gateway.UsesLogicalRetryPolicy(ctx) {
+		check.Detail = fmt.Sprintf("本次低档和高档的输出分别为 %d 和 %d tokens，未观察到思考或输出用量有明显差异。", low.OutputTokens, high.OutputTokens)
+		return check
+	}
 	check.Detail = fmt.Sprintf("low=%d high=%d tokens，高档未显著增加思考/输出", low.OutputTokens, high.OutputTokens)
 	return check
 }
@@ -186,7 +263,10 @@ func effortIncrease(low, high, minDelta int) bool {
 	return low > 0 && high > low && (high-low >= minDelta || float64(high)/float64(low) >= effortMinRatio)
 }
 
-func effortUnsupported(status int, errText string) bool {
+func effortUnsupported(ctx context.Context, status int, errText string) bool {
+	if gateway.UsesLogicalRetryPolicy(ctx) {
+		return (status == 400 || status == 422) && gateway.RejectsRequestOption(errText, "effort", "output_config", "adaptive")
+	}
 	if status != 400 {
 		return false
 	}
@@ -242,11 +322,8 @@ func contextManagement(ctx context.Context, c Caller, model string, timeoutSecon
 	}
 	check.Status = res.Status
 	switch {
-	case res.Status != 200 && unstable(res.Status):
-		check.Skipped = true
-		check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(res.Status) + "），按不定处理"
 	case res.Status != 200:
-		check.Detail = "HTTP " + fmt.Sprint(res.Status) + " " + clip(res.Err, 160)
+		check.rejectHTTP(ctx, res)
 	case res.AppliedEdits >= 1:
 		check.Pass = true
 		if res.ClearedInputTokens > 0 {
@@ -254,6 +331,9 @@ func contextManagement(ctx context.Context, c Caller, model string, timeoutSecon
 		} else {
 			check.Detail = fmt.Sprintf("applied_edits=%d（输入 %d tokens）", res.AppliedEdits, res.InputTokens)
 		}
+	case gateway.UsesLogicalRetryPolicy(ctx):
+		check.Skipped = true
+		check.Detail = "本次未观察到上下文清理事件。请核查上游回包后补测。"
 	default:
 		check.Detail = fmt.Sprintf("HTTP 200 但 applied_edits=0（输入 %d tokens），疑似静默失效", res.InputTokens)
 	}
@@ -289,11 +369,27 @@ func pdfBilling(ctx context.Context, c Caller, model string, timeoutSeconds int)
 	}
 	check.Status = res.Status
 	switch {
-	case res.Status != 200 && unstable(res.Status):
-		check.Skipped = true
-		check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(res.Status) + "），按不定处理"
 	case res.Status != 200:
-		check.Detail = "HTTP " + fmt.Sprint(res.Status) + " " + clip(res.Err, 160)
+		check.rejectHTTP(ctx, res)
+	case gateway.UsesLogicalRetryPolicy(ctx):
+		total, valid := res.totalInput()
+		switch {
+		case valid && total >= pdfMinPageTokens:
+			check.Pass = true
+			if res.CacheUsageValid {
+				check.Detail = fmt.Sprintf("总输入 %d tokens（未缓存 %d、缓存读取 %d、缓存写入 %d），达到单页用量门槛 %d tokens。", total, res.InputTokens, res.CacheRead, res.CacheCreation5m+res.CacheCreation1h, pdfMinPageTokens)
+			} else {
+				check.Detail = fmt.Sprintf("完整输入用量无法核实，已报告的输入至少 %d tokens，足以达到单页用量门槛 %d tokens。", total, pdfMinPageTokens)
+			}
+		case !valid || !res.CacheUsageValid:
+			check.Skipped = true
+			check.Detail = "回包缺少可核实的完整输入用量。请核查上游用量后补测。"
+			if valid && total > 0 {
+				check.Detail = fmt.Sprintf("已报告的输入至少 %d tokens，完整输入用量无法核实，暂时无法判断是否达到单页用量门槛 %d tokens。请核查上游用量后补测。", total, pdfMinPageTokens)
+			}
+		default:
+			check.Detail = fmt.Sprintf("总输入 %d tokens，低于单页用量门槛 %d tokens。", total, pdfMinPageTokens)
+		}
 	case res.InputTokens <= 0:
 		check.Skipped = true
 		check.Detail = "缺少 input_tokens，按不定处理"

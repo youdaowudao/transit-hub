@@ -27,6 +27,7 @@ afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = 
 
 async function boot(target: Record<string, unknown> = {}) {
   const state = { recoverable: false, report: restorationReport(), items: restorationItems(3), failRead: false, failAfterCancel: false, rejectStart: false, storedStart: false, holdContextResponse: false, releaseContextResponse: undefined as (() => void) | undefined, holdStart: false, holdStartResponse: false, releaseStartResponse: undefined as (() => void) | undefined, startProtocol: 'chat', releaseStart: undefined as (() => void) | undefined, calls: [] as { op: string; params: any }[] }
+  let startIssue: 'unknown' | 'selection' | undefined
   const reply = (m: any) => window.dispatchEvent(new MessageEvent('message', { data: m, source: window, origin: location.origin }))
   const catalog = { workspaceId: 'workspace-a', groups: [
     { id: 'group-a', name: '同名组', accounts: [{ targetId: 'account-a', accountId: 'a', accountName: '账号甲', models: 'model-a', protocol: 'chat' }] },
@@ -57,6 +58,12 @@ async function boot(target: Record<string, unknown> = {}) {
       }
     }
     if (m.op === 'start') {
+      if (startIssue) {
+        const error = startIssue === 'selection'
+          ? { message: '所选型号没有适用项目。', status: 422, step: 'selection', operationResult: 'not_started' }
+          : { message: '首次受理连接中断', status: 503, step: 'query', operationResult: 'unknown' }
+        reply({ kind: 'chanshui.response', v: 1, generation: 1, id: m.id, ok: false, error }); return
+      }
       if (state.storedStart) {
         reply({ kind: 'chanshui.response', v: 1, generation: 1, id: m.id, ok: false, error: { message: '已创建报告，但运行设置或等待状态无法确认；未开始检测，请按原编号查看，不要重复新建', status: 503, step: 'storage', operationResult: 'not_started', reportId: m.params.reportId } }); return
       }
@@ -79,7 +86,7 @@ async function boot(target: Record<string, unknown> = {}) {
   }
   window.addEventListener('message', listener); dispose = () => window.removeEventListener('message', listener)
   await act(() => root.render(React.createElement(HubApp))); await settle()
-  return state
+  return Object.assign(state, { setStartIssue: (issue: typeof startIssue) => { startIssue = issue } })
 }
 
 describe('检测执行入口与停止后的结果保持', () => {
@@ -125,6 +132,22 @@ describe('检测执行入口与停止后的结果保持', () => {
     expect(s.calls.filter(c => c.op === 'context')).toHaveLength(selectionChecks + 2)
     const ids = s.calls.filter(c => c.op === 'start').map(c => c.params.reportId)
     expect(ids).toHaveLength(2); expect(ids[0]).not.toBe(ids[1])
+  })
+  it.each([false, true])('单次适用范围确定拒绝后允许重新选择，原号重放=%s', async replay => {
+    const s = await boot({ targetId: 'account-a', groupId: 'group-a' })
+    s.setStartIssue(replay ? 'unknown' : 'selection')
+    await act(() => button('开始检测').click()); await settle()
+    if (replay) {
+      s.setStartIssue('selection')
+      await act(() => button('用原编号重试受理').click()); await settle()
+      const starts = s.calls.filter(c => c.op === 'start')
+      expect(starts).toHaveLength(2)
+      expect(starts[1].params.reportId).toBe(starts[0].params.reportId)
+    }
+    expect(container.textContent).toContain('服务器拒绝了本次受理，检测没有开始。')
+    expect(container.textContent).toContain('所选型号没有适用项目。')
+    expect(container.textContent).not.toContain('用原编号重试受理')
+    expect(button('开始检测').disabled).toBe(false)
   })
   it('首次明确没开始但已创建记录的 503 保留原编号，只读查询可以打开该报告', async () => {
     const s = await boot({ targetId: 'account-a', groupId: 'group-a' })

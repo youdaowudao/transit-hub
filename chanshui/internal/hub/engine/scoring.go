@@ -15,7 +15,7 @@ const hubV12TotalReason = "总分按本报告适用项目的分数汇总。展�
 const hubV12AntiCheatSummary = "已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。"
 
 // RescoreSummary uses only the report's saved questions and item results.
-func RescoreSummary(defs []questions.Generated, items map[string]store.Item, model, scoringVersion string) (map[string]any, error) {
+func RescoreSummary(defs []questions.Generated, items map[string]store.Item, model, scoringVersion, reportStatus string) (map[string]any, error) {
 	if scoringVersion == "" {
 		scoringVersion = api.DefaultScoringVersion
 	}
@@ -32,14 +32,15 @@ func RescoreSummary(defs []questions.Generated, items map[string]store.Item, mod
 		}
 		if item.Status != "done" {
 			r.Judgment.Status = "unknown"
+			r.scoringPending = true
 		}
 		results[id] = compactResult(q.Definition.Kind, r)
 	}
-	return finishedScores(defs, results, model, scoringVersion), nil
+	return finishedScores(defs, results, model, scoringVersion, reportStatus == "done" || reportStatus == "partial"), nil
 }
 
-func finishedScores(defs []questions.Generated, results map[string]itemResult, model, scoringVersion string) map[string]any {
-	summary := summarizeForVersion(defs, results, model, scoringVersion)
+func finishedScores(defs []questions.Generated, results map[string]itemResult, model, scoringVersion string, normalFinish bool) map[string]any {
+	summary := summarizeForVersion(defs, results, model, scoringVersion, normalFinish)
 	total, _ := summary["total"].(map[string]any)
 	complete := !api.SupportsHubScoringVersion(scoringVersion) || total["complete"] != false
 	for _, result := range results {
@@ -133,12 +134,13 @@ func summarize(defs []questions.Generated, results map[string]itemResult, models
 	if len(models) > 0 {
 		model = models[0]
 	}
-	return summarizeForVersion(defs, results, model, api.DefaultScoringVersion)
+	return summarizeForVersion(defs, results, model, api.DefaultScoringVersion, true)
 }
 
-func summarizeForVersion(defs []questions.Generated, results map[string]itemResult, model, scoringVersion string) map[string]any {
+func summarizeForVersion(defs []questions.Generated, results map[string]itemResult, model, scoringVersion string, normalFinish bool) map[string]any {
 	v := api.Verdict{ScoringVersion: scoringVersion}
 	verifiedCache := api.SupportsHubScoringVersion(scoringVersion)
+	currentScoring := scoringVersion == api.HubScoringVersionV13
 	selected := map[string]bool{}
 	paper := []iq.Question{}
 	answers := map[string]api.QuestionResult{}
@@ -148,17 +150,36 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	observations := map[string]api.HubAntiCheatEvidence{}
 	earned := map[string]int{}
 	conversationTurns := []any{}
+	var strictnessPoints, strictnessMax int
+	var thinkingID, strictnessFailure string
+	thinkingItems := 0
 	conversationComplete := true
 	for _, q := range defs {
 		kind := q.Definition.Kind
 		r := results[q.Definition.ID]
-		if (r.Error != "" || r.Judgment.Status == "unknown") && !((kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual") && r.Judgment.Status != "not_applicable" {
+		scoringStatus := r.Judgment.Status
+		var points, max int
+		var failure string
+		if currentScoring && kind == "thinking" && !r.scoringPending && r.Error == "" && scoringStatus == "unknown" {
+			ev := asMap(r.Evidence)
+			score, hasScore := ev["score"].(float64)
+			maxScore, _ := ev["max_score"].(float64)
+			if hasScore && maxScore > 0 && score >= 0 && score <= maxScore {
+				points, max, failure = api.HubCountTokens404Score(ev)
+			}
+			if failure != "" && !questions.Compatible(q.Definition) {
+				// The saved unknown judgment enables retry. The custom probe's
+				// main score and observations still count under the old policy.
+				scoringStatus = "known"
+			}
+		}
+		if (r.Error != "" || scoringStatus == "unknown") && !((kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual") && scoringStatus != "not_applicable" {
 			for _, part := range api.HubItemParts(kind) {
 				unknownParts[part] = true
 			}
 		}
 
-		if r.Error == "" && r.Judgment.Status != "unknown" {
+		if r.Error == "" && scoringStatus != "unknown" {
 			observations[q.Definition.ID] = r.AntiCheat
 			if r.Judgment.Earned != nil {
 				earned[q.Definition.ID] = *r.Judgment.Earned
@@ -258,31 +279,71 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		case "token_inflation":
 			v.TokenInflation = ev
 		case "thinking":
+			thinkingItems++
+			if normalFinish && thinkingItems > 1 && (strictnessFailure != "" || failure != "") {
+				// Several thinking items use one displayed score. A later result
+				// cannot resolve an unverified check in that group.
+				unknownParts["thinking"], unknownParts["strictness"] = true, true
+			}
 			v.Thinking = ev
+			thinkingID, strictnessPoints, strictnessMax, strictnessFailure = q.Definition.ID, points, max, failure
 		}
 	}
 	if cachePending {
 		v.Cache = map[string]any{"pass": nil}
 	}
-	antiCheat := api.AssembleHubAntiCheat(observations, earned, model)
-	if scoringVersion == api.HubScoringVersionV12 && antiCheat != nil {
-		antiCheat.Summary = hubV12AntiCheatSummary
-	}
-	v.AntiCheat = antiCheat
 	if len(conversationTurns) > 0 {
 		v.Conversation = conversationSummary(conversationTurns, conversationComplete)
 	}
-	v = api.AssembleVerdict(v, paper, answers, model, selected)
-	if scoringVersion == api.HubScoringVersionV12 {
-		composed := v.Total.(integrity.Total)
+	original := v
+	assemble := func() api.Verdict {
+		value := original
+		antiCheat := api.AssembleHubAntiCheat(observations, earned, model)
+		if api.UsesHubV12ProbeRules(scoringVersion) && antiCheat != nil {
+			antiCheat.Summary = hubV12AntiCheatSummary
+		}
+		value.AntiCheat = antiCheat
+		return api.AssembleVerdict(value, paper, answers, model, selected)
+	}
+	v = assemble()
+	composed := v.Total.(integrity.Total)
+	canScoreStrictness := normalFinish && thinkingItems == 1 && strictnessFailure != "" && !identityPending && !cachePending
+	if canScoreStrictness {
+		for _, part := range composed.Parts {
+			if part.Applicable && part.Key != "strictness" && (!part.Known || (part.Key != "thinking" && unknownParts[part.Key])) {
+				canScoreStrictness = false
+				break
+			}
+		}
+	}
+	partialStrictness := false
+	if canScoreStrictness {
+		if _, observed := observations[thinkingID]; !observed && len(results[thinkingID].AntiCheat.Signals) > 0 {
+			observations[thinkingID] = results[thinkingID].AntiCheat
+			v = assemble()
+			composed = v.Total.(integrity.Total)
+		}
+		for i := range composed.Parts {
+			p := &composed.Parts[i]
+			if p.Key == "strictness" && p.Applicable {
+				delete(unknownParts, "thinking")
+				delete(unknownParts, "strictness")
+				p.Points, p.MaxPoints, p.Known = strictnessPoints, strictnessMax, true
+				composed = integrity.Compose(composed.Parts)
+				// The calculation can retain earned points without confirming this probe.
+				composed.Parts[i].Known = false
+				partialStrictness = true
+				break
+			}
+		}
+	}
+	if api.UsesHubV12ProbeRules(scoringVersion) {
 		composed.Reason = hubV12TotalReason
-		v.Total = composed
 	}
 	if identityPending {
 		if m, ok := v.IQ.(map[string]any); ok {
 			m["score"], m["complete"], m["note"] = nil, false, questions.ModelIdentityPending
 		}
-		composed := v.Total.(integrity.Total)
 		for i := range composed.Parts {
 			if composed.Parts[i].Key == "iq" {
 				composed.Parts[i].Known, composed.Parts[i].Points = false, 0
@@ -290,8 +351,8 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		}
 		composed = integrity.Compose(composed.Parts)
 		composed.Reason = questions.ModelIdentityPending
-		v.Total = composed
 	}
+	v.Total = composed
 	// Original question bodies live once in each item, then the frontend joins
 	// those DTOs into per_question. This summary stays below the 64KiB channel.
 	if iqMap, ok := v.IQ.(map[string]any); ok {
@@ -303,6 +364,17 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	}
 	iqMap := asMap(v.IQ)
 	total := asMap(v.Total)
+	if currentScoring && normalFinish {
+		hasApplicable := false
+		for _, part := range composed.Parts {
+			hasApplicable = hasApplicable || part.Applicable
+		}
+		if hasApplicable {
+			total["complete"] = true
+		} else if len(unknownParts) == 0 {
+			total["complete"], total["score"] = true, nil
+		}
+	}
 	if cachePending {
 		total["complete"] = false
 		if identityPending {
@@ -320,8 +392,14 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 				p["known"], p["points"], p["contribution"] = false, 0, 0
 			}
 			if p["applicable"] == true && p["known"] != true {
-				total["score"], total["complete"] = nil, false
+				total["complete"] = false
+				if !(partialStrictness && key == "strictness") {
+					total["score"] = nil
+				}
 			}
+		}
+		if partialStrictness && total["score"] != nil {
+			total["reason"] = strictnessFailure
 		}
 		verdict["total"] = total
 	}

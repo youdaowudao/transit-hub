@@ -71,9 +71,11 @@ func (c *conversationState) turn(ctx context.Context, g gateway.Client, model st
 	if g.ProtocolFor(model) == "messages" {
 		cachecheck.MarkConversation(&req)
 	}
+	ctx = gateway.WithLogicalRequest(ctx)
 	m, err := g.CallMessages(ctx, req)
 	text := conversationText(m, model)
-	if err == nil && m.Err == "" && m.Status == 200 && text == "" && m.StopReason != "length" && m.StopReason != "max_tokens" {
+	if err == nil && m.Err == "" && m.Status == 200 && text == "" && m.StopReason != "length" && m.StopReason != "max_tokens" && gateway.LogicalRequestAllowed(ctx) &&
+		(!gateway.UsesLogicalRetryPolicy(ctx) || m.StopReason != "refusal" && m.RefusalCategory == "") {
 		// The fallback is another real request owned by this item. Keep the
 		// original history and cache breakpoints, and preserve both observations.
 		c.record(m, q, "fallback")

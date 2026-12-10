@@ -1,9 +1,13 @@
 export type HubKind = 'iq' | 'vision' | 'knowledge' | 'tools' | 'cache' | 'injection' | 'web' | 'thinking' | 'fingerprint_numeric' | 'fingerprint_behavior' | 'claude_deep' | 'cache_force' | 'deepseek_official' | 'kimi_kvv' | 'token_inflation';
 export const HUB_MAX_TOTAL_SECONDS = 9223371976;
+export const TOKEN_USAGE_LABEL = 'Token 用量对比';
+export function hubItemTitle(kind: string, title: string) {
+  return kind === 'token_inflation' && ['Token 膨胀', 'Token 膨胀检测'].includes(title) ? TOKEN_USAGE_LABEL : title;
+}
 export const HUB_KINDS: { value: HubKind; label: string }[] = [
   { value: 'iq', label: '推理题' }, { value: 'vision', label: '识图' }, { value: 'knowledge', label: '知识事件' },
   { value: 'tools', label: '工具调用' }, { value: 'cache', label: '缓存读写' }, { value: 'injection', label: '注入大小' },
-  {value:'claude_deep',label:'Claude 深度体检'}, {value:'cache_force',label:'强制缓存'}, {value:'deepseek_official',label:'DeepSeek 渠道校验'}, {value:'kimi_kvv',label:'Kimi 渠道校验'}, {value:'token_inflation',label:'Token 膨胀'},
+  {value:'claude_deep',label:'Claude 深度体检'}, {value:'cache_force',label:'强制缓存'}, {value:'deepseek_official',label:'DeepSeek 渠道校验'}, {value:'kimi_kvv',label:'Kimi 渠道校验'}, {value:'token_inflation',label:TOKEN_USAGE_LABEL},
   { value: 'web', label: '联网' }, { value: 'thinking', label: '思维摘要' },
   { value: 'fingerprint_numeric', label: '数字指纹' }, { value: 'fingerprint_behavior', label: '行为指纹' },
 ];

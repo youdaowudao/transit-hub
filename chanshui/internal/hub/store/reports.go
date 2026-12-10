@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kiss-kedaya/chanshui/internal/api"
@@ -94,6 +95,9 @@ func (s *Store) CreateReport(ctx context.Context, o Owner, r CreateRequest) (Rep
 		if e != nil {
 			return e
 		}
+		if r.SingleAsk == nil && !hasApplicableQuestion(defs, r.Model) {
+			return Fail(422, fmt.Sprintf("模型 %s 没有适用的检测项目，请调整检测项目或更换模型。本次未创建报告，也未发送检测请求。", r.Model), "selection")
+		}
 		if e = createReportTx(ctx, tx, o, r, req, settings, defs, "", 0); e != nil {
 			return e
 		}
@@ -103,6 +107,12 @@ func (s *Store) CreateReport(ctx context.Context, o Owner, r CreateRequest) (Rep
 		return Report{}, errorSQL(e)
 	}
 	return s.Report(ctx, o, r.ReportID)
+}
+
+func hasApplicableQuestion(defs []questions.Definition, model string) bool {
+	return slices.ContainsFunc(defs, func(def questions.Definition) bool {
+		return questions.AppliesToModel(def, model)
+	})
 }
 
 // prepareReport is shared by single and batch creation. Batches freeze the
@@ -291,7 +301,7 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 			return err
 		}
 	} else {
-		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV12}
+		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV13}
 		initial := map[string]any{}
 		if group, ok := knowledge.GroupForModel(r.Model); ok && questions.MatchesModelKnowledge(snap.Questions) {
 			initialKnowledge := knowledge.ModelGroupVerdict(group, nil, "", 0)

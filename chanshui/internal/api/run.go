@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/inject"
 	"github.com/kiss-kedaya/chanshui/internal/integrity"
@@ -127,6 +128,7 @@ func (a deepAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, b
 		StopReason:              raw.StopReason,
 		Transforms:              raw.Transforms,
 		HasInputTransformations: raw.HasInputTransformations,
+		CacheUsageValid:         raw.CacheUsageValid,
 		InputTokens:             raw.InputTokens,
 		OutputTokens:            raw.OutputTokens,
 		ThinkingTokens:          raw.ThinkingTokens,
@@ -1021,6 +1023,8 @@ func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) (bl
 	case gateway.ConfirmedAuthenticationFailure(m.Status, m.Err),
 		m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
 		return "整单失败：" + redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key), ""
+	case gateway.UsesLogicalRetryPolicy(ctx) && gateway.ConfirmedUpstreamRejection(m.Status, m.Err):
+		return "整单失败：" + gateway.UpstreamErrorDetail(m.Err, g.Key), ""
 	case m.Status == 403:
 		return "", "上游拒绝预检，后续检测继续执行。请以各项结果为准。\n" + redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key)
 	}
@@ -1265,6 +1269,7 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		report.Turns = append(report.Turns, turn)
 	}
 	call := func(prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string, int64) {
+		ctx := gateway.WithLogicalRequest(ctx)
 		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: q.Timeout, Thinking: thinking,
 			History: append([]gateway.ConversationMessage(nil), history...), System: system}
 		if protocol == "messages" {
@@ -1281,11 +1286,16 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		}
 		// Same turn retried without thinking keeps the thread intact; a fresh
 		// request would drop the prefix this mode is measuring.
-		if text == "" && m.Err == "" && m.Status == 200 {
+		canTryPlain := m.Err == "" && m.Status == 200
+		if gateway.UsesLogicalRetryPolicy(ctx) {
+			canTryPlain = canTryPlain && m.RefusalCategory == "" && m.StopReason != "refusal" &&
+				m.StopReason != "length" && m.StopReason != "max_tokens"
+		}
+		if text == "" && canTryPlain && gateway.LogicalRequestAllowed(ctx) {
 			plain := req
 			plain.Thinking = nil
 			plain.SuppressDefaultEffort = true
-			if m2, e2 := g.CallMessages(ctx, plain); e2 == nil && m2.Err == "" {
+			if m2, e2 := g.CallMessages(ctx, plain); e2 == nil && (m2.Err == "" || gateway.UsesLogicalRetryPolicy(ctx) && m2.Attempts > m.Attempts) {
 				m = m2
 				text = strings.TrimSpace(m2.Answer)
 				if text == "" && gateway.IsClaude(q.Model) {
@@ -1461,9 +1471,14 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 	if outputTokens == 0 {
 		outputTokens = 8192
 	}
+	requestCtx := gateway.WithLogicalRequest(ctx)
 	ask := func(plain bool) (gateway.Metrics, error) {
 		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: IQSystemPrompt}}, Thinking: iqThinking(q.Model), MaxTokens: outputTokens, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
-			if !truncated(m) && strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "") {
+			empty := strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "" || truncated(m))
+			if empty && gateway.UsesLogicalRetryPolicy(ctx) && !plain && m.StopReason != "refusal" && m.RefusalCategory == "" {
+				return gateway.ErrPlainAnswerRequired
+			}
+			if empty && !truncated(m) {
 				return fmt.Errorf("empty response")
 			}
 			return nil
@@ -1480,7 +1495,7 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			req.Effort = "high"
 			req.SuppressDefaultEffort = false
 		}
-		return g.CallMessages(ctx, req)
+		return g.CallMessages(requestCtx, req)
 	}
 	m, e := ask(false)
 	if e == nil && m.Err != "" {
@@ -1491,9 +1506,13 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 	if strings.TrimSpace(text) == "" && gateway.IsClaude(q.Model) && !truncated(m) {
 		text = m.ThinkingText
 	}
-	if strings.TrimSpace(text) == "" && (e == nil || m.Status == 200) {
-		if m2, e2 := ask(true); e2 == nil && m2.Status == 200 {
-			m, e = m2, nil
+	plainFallback := e == nil || m.Status == 200
+	if gateway.UsesLogicalRetryPolicy(ctx) {
+		plainFallback = errors.Is(e, gateway.ErrPlainAnswerRequired)
+	}
+	if strings.TrimSpace(text) == "" && plainFallback && gateway.LogicalRequestAllowed(requestCtx) {
+		if m2, e2 := ask(true); e2 == nil && m2.Status == 200 || gateway.UsesLogicalRetryPolicy(ctx) && m2.Attempts > m.Attempts {
+			m, e = m2, e2
 			if m.Err != "" {
 				e = fmt.Errorf("%s", m.Err)
 			}
@@ -1502,6 +1521,21 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 				text = m.ThinkingText
 			}
 		}
+	}
+	if errors.Is(e, gateway.ErrPlainAnswerRequired) {
+		reason := "上游返回空正文"
+		if truncated(m) {
+			reason = "上游达到输出上限，未返回正文"
+		}
+		switch {
+		case ctx.Err() != nil:
+			e = ctx.Err()
+		case !gateway.LogicalRequestAllowed(requestCtx):
+			e = fmt.Errorf("%s，已用完本次请求的尝试次数，未再次发送。请核查上游回包后补测", reason)
+		default:
+			e = fmt.Errorf("%s，本题未取得答案，请核查上游回包后补测", reason)
+		}
+		m.Err = e.Error()
 	}
 	if e == nil && strings.TrimSpace(text) == "" {
 		if truncated(m) {
@@ -1539,7 +1573,7 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 		// The chart answer is an exact integer; a self-grade would only make
 		// the correctness half of the vision score softer.
 		if item.ID != "vision" && earned == 0 {
-			grade, ge := g.CallMessages(ctx, gateway.CallRequest{
+			gradeRequest := gateway.CallRequest{
 				Model: q.Model,
 				History: []gateway.ConversationMessage{
 					{Role: "user", Content: item.Prompt},
@@ -1551,12 +1585,25 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 				MaxTokens:      256,
 				Stream:         true,
 				TimeoutSeconds: q.Timeout,
-			})
-			if ge == nil && grade.Err == "" {
+			}
+			parseGrade := func(grade gateway.Metrics) (int, bool) {
 				scored, ok := iq.ParseSelfScore(grade.Answer, item.MaxScore)
 				if !ok && gateway.IsClaude(q.Model) {
 					scored, ok = iq.ParseSelfScore(grade.ThinkingText, item.MaxScore)
 				}
+				return scored, ok
+			}
+			if gateway.UsesLogicalRetryPolicy(ctx) {
+				gradeRequest.Validate = func(grade gateway.Metrics) error {
+					if _, ok := parseGrade(grade); !ok {
+						return fmt.Errorf("上游自评未返回可解析的整数")
+					}
+					return nil
+				}
+			}
+			grade, ge := g.CallMessages(ctx, gradeRequest)
+			if ge == nil && grade.Err == "" {
+				scored, ok := parseGrade(grade)
 				if ok {
 					earned = scored
 					half = false
@@ -1566,6 +1613,12 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 						tags = nil
 					}
 				}
+			} else if gateway.UsesLogicalRetryPolicy(ctx) {
+				reason := grade.Err
+				if ge != nil {
+					reason = ge.Error()
+				}
+				tags = append(tags, "自评未完成，保留首次判分："+redact(reason, q.Key))
 			}
 		}
 		v.Earned = earned

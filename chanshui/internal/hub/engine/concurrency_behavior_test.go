@@ -777,7 +777,7 @@ func TestAttemptAdmissionFailureDoesNotCountAnUnsentHTTPRequest(t *testing.T) {
 }
 
 func TestNotApplicableQuestionHasNoHTTPAttempts(t *testing.T) {
-	s, o, id, c := setup(t, []string{"thinking"}, "chat")
+	s, o, id, c := queuedBeforeApplicabilityCheck(t, "fixture", "claude-opus-5-5", []string{"thinking"})
 	var calls atomic.Int32
 	err := RunOne(t.Context(), s, o, id, c, Config{DisableBankSync: true, Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		calls.Add(1)

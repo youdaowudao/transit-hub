@@ -11,7 +11,7 @@ import (
 )
 
 func TestRetryExecutesOnlyFailureAndRebuildsFullOriginalScore(t *testing.T) {
-	s, o, id, c := setup(t, []string{"Q2", "Q3"}, "chat")
+	s, o, id, c := setupReport(t, []string{"Q2", "Q3"}, "chat", func(s *store.Store, owner store.Owner) { setFixtureRetries(t, s, owner, 1) })
 	ctx := t.Context()
 	_, snap, e := s.LoadRun(ctx, o, id)
 	if e != nil {

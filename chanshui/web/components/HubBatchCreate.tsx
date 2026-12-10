@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import Select from './Select';
 import { catalogAccount, catalogGroup, upstreamModelIds, verifiedContext, modelReadReason } from '../lib/hub-draft';
-import { HUB_KINDS, newHubID } from '../lib/hub-policy';
+import { HUB_KINDS, hubItemTitle, newHubID } from '../lib/hub-policy';
 import {HubEstimate} from './HubUsage';
 import type { HubBatchAccepted, HubBatchDetail, HubBatchRequest, HubCall, HubCatalog, HubContext, HubPage, HubProtocol, HubQuestionSummary, HubSettings } from '../lib/hub-types';
 import { HubRequestError } from '../lib/hub-bridge';
@@ -23,6 +23,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
   const { t: tr } = useI18n();
   const [groupId, setGroupId] = useState(''), [chosen, setChosen] = useState<Chosen[]>([]), [notice, setNotice] = useState(''), [epoch, setEpoch] = useState(0);
   const [frozen, setFrozen] = useState<HubBatchRequest | null>(null), frozenRef = useRef<HubBatchRequest | null>(null);
+  const rejectedBatchId = useRef<string | null>(null);
   const [unknown, setUnknown] = useState(false), [busy, setBusy] = useState(false), busyRef = useRef(false), alive = useRef(true);
   const [partial, setPartial] = useState(false), [selectedQuestions, setSelectedQuestions] = useState<Record<string, HubQuestionSummary>>({});
   const selectedQuestionsRef = useRef(selectedQuestions); selectedQuestionsRef.current = selectedQuestions;
@@ -103,7 +104,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       requestTasks.push({ reportId: newHubID(), targetId: row.targetId, groupId: row.groupId, model, expectedContext: { ...data.context } });
     }
     setNotice(''); setUnknown(false);
-    replaceFrozen({ conversation,batchId: newHubID(), settingsRevision: settings.revision, selectedSectionIds: [...sections], selectedQuestionIds: partial ? Array.from(new Set(actualQuestionIds)) : [], tasks: requestTasks });
+    replaceFrozen({ conversation,batchId: rejectedBatchId.current ?? newHubID(), settingsRevision: settings.revision, selectedSectionIds: [...sections], selectedQuestionIds: partial ? Array.from(new Set(actualQuestionIds)) : [], tasks: requestTasks });
   };
   const submit = async (lookup = false) => {
     const request = frozenRef.current, token = approvalToken();
@@ -112,6 +113,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
     let approved = false;
     const live = () => alive.current && frozenRef.current === request;
     const accepted = (known?: HubBatchDetail) => {
+      rejectedBatchId.current = null;
       replaceFrozen(null); setUnknown(false); setChosen([]); setSelectedQuestions({}); setInvalidQuestions([]); setPartial(false); setNotice(''); onAccepted(request.batchId, known);
     };
     try {
@@ -135,7 +137,19 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       accepted();
     } catch (e) {
       if (!live()) return;
-      if (!lookup && !approved && !unknown) { replaceFrozen(null); setNotice(tr('清单核对未完成：{reason}。本次没有发送问题，请重新核对。', { reason: tr(reason(e)) })); }
+      if (!lookup && e instanceof HubRequestError && e.status === 422 && e.details.step === 'selection' &&
+          e.details.operationResult === 'not_started' && !e.details.batchId) {
+        const members = typeof e.details.detail === 'string' ? e.details.detail.split(',').flatMap(value => {
+          const index = Number(value);
+          const task = Number.isInteger(index) ? request.tasks[index - 1] : undefined;
+          return task ? [`${index}. ${task.model}`] : [];
+        }) : [];
+        rejectedBatchId.current = request.batchId;
+        replaceFrozen(null); setUnknown(false);
+        const rejectedModels = members.length ? tr('不适用的型号：{models}。', { models: members.join('、') }) : '';
+        setNotice([tr('本次整批未创建：{reason} 请检查后重新核对。', { reason: tr(reason(e)) }), rejectedModels].filter(Boolean).join(' '));
+      }
+      else if (!lookup && !approved && !unknown) { replaceFrozen(null); setNotice(tr('清单核对未完成：{reason}。本次没有发送问题，请重新核对。', { reason: tr(reason(e)) })); }
       else if (!lookup && !unknown && e instanceof HubRequestError && e.details.operationResult === 'not_started' && !e.details.batchId) { replaceFrozen(null); setNotice(tr('本次整批未创建：{reason} 请检查后重新核对。', { reason: tr(reason(e)) })); }
       else { setUnknown(true); setNotice(tr('本批受理结果尚未确认：{reason}。请查询原批次{batchId}，不要另建一批；已发请求是否发生以查询结果为准。', { reason: tr(reason(e)), batchId: request.batchId })); }
     } finally { if (alive.current) { busyRef.current = false; setBusy(false); } }
@@ -160,12 +174,12 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       </div>; })}
       {conflicts.map(({row, model}) => <p key={`${row.key}:${model}`} className="hub-error">{tr('同一账号的模型 {model} 在不同分组重复选择，请指定使用哪个组：', { model })}{tasks.filter(t => t.row.targetId === row.targetId && t.model === model).map(t => <button key={t.row.key} type="button" className="btn-secondary hub-small" onClick={() => setChosen(old => old.map(other => other.targetId === row.targetId && other.key !== t.row.key ? { ...other, models: other.models.filter(m => m !== model) } : other))}>{tr('只使用 {group}', { group: catalogGroup(catalog, t.row.groupId)?.name || t.row.groupId })}</button>)}</p>)}
       {sectionPicker}
-      <details className="fold"><summary>{tr('选择单题（可选）')}</summary><p className="muted">{tr('默认全部已启用题目；选择部分题目时仅检测勾选分类内实际选中的题目，空选择不能提交。')}</p><label className="hub-checkbox"><input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />{tr('选择部分题目')}</label>{partial && HUB_KINDS.filter(k => sections.includes(k.value)).map(k => <div key={k.value}><button type="button" className="btn-secondary hub-small" disabled={questionBusy.current.has(k.value)} onClick={() => void loadQuestions(k.value)}>{tr('{section} · 读取题目', { section: tr(k.label) })}</button>{pages[k.value]?.items.filter(q => q.enabled).map(q => <label key={q.id} className="hub-checkbox"><input type="checkbox" checked={Boolean(selectedQuestions[q.id])} onChange={e => { const checked = e.target.checked; setSelectedQuestions(old => {const next = {...old}; if (checked) next[q.id] = q; else delete next[q.id]; return next;}); if (!checked) setInvalidQuestions(old => old.filter(id => id !== q.id)); }} />{q.title}</label>)}{pages[k.value]?.nextCursor && <button type="button" className="btn-secondary hub-small" onClick={() => void loadQuestions(k.value, pages[k.value].nextCursor)}>{tr('下一页题目')}</button>}</div>)}{partial && actualQuestions.length > 0 && <div className="hub-note"><strong>{tr('已勾选题目（包含其他页）')}</strong>{actualQuestions.map(q => <p key={q.id}>{q.title}{invalidActualIds.includes(q.id) && tr('（已禁用或删除，请移除）')} <button type="button" className="hub-text-button" onClick={() => {setSelectedQuestions(old => {const next = {...old}; delete next[q.id]; return next;}); setInvalidQuestions(old => old.filter(id=>id!==q.id));}}>{tr('移除此题')}</button></p>)}</div>}{invalidActualIds.length > 0 && <p role="alert" className="hub-error">{tr('所选题目已变化，请移除无效题目后核对清单；不会静默减少题目。')}</p>}{questionError && <p role="alert" className="hub-error">{questionError}</p>}</details>
+      <details className="fold"><summary>{tr('选择单题（可选）')}</summary><p className="muted">{tr('默认全部已启用题目；选择部分题目时仅检测勾选分类内实际选中的题目，空选择不能提交。')}</p><label className="hub-checkbox"><input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />{tr('选择部分题目')}</label>{partial && HUB_KINDS.filter(k => sections.includes(k.value)).map(k => <div key={k.value}><button type="button" className="btn-secondary hub-small" disabled={questionBusy.current.has(k.value)} onClick={() => void loadQuestions(k.value)}>{tr('{section} · 读取题目', { section: tr(k.label) })}</button>{pages[k.value]?.items.filter(q => q.enabled).map(q => <label key={q.id} className="hub-checkbox"><input type="checkbox" checked={Boolean(selectedQuestions[q.id])} onChange={e => { const checked = e.target.checked; setSelectedQuestions(old => {const next = {...old}; if (checked) next[q.id] = q; else delete next[q.id]; return next;}); if (!checked) setInvalidQuestions(old => old.filter(id => id !== q.id)); }} />{tr(hubItemTitle(q.kind,q.title))}</label>)}{pages[k.value]?.nextCursor && <button type="button" className="btn-secondary hub-small" onClick={() => void loadQuestions(k.value, pages[k.value].nextCursor)}>{tr('下一页题目')}</button>}</div>)}{partial && actualQuestions.length > 0 && <div className="hub-note"><strong>{tr('已勾选题目（包含其他页）')}</strong>{actualQuestions.map(q => <p key={q.id}>{tr(hubItemTitle(q.kind,q.title))}{invalidActualIds.includes(q.id) && tr('（已禁用或删除，请移除）')} <button type="button" className="hub-text-button" onClick={() => {setSelectedQuestions(old => {const next = {...old}; delete next[q.id]; return next;}); setInvalidQuestions(old => old.filter(id=>id!==q.id));}}>{tr('移除此题')}</button></p>)}</div>}{invalidActualIds.length > 0 && <p role="alert" className="hub-error">{tr('所选题目已变化，请移除无效题目后核对清单；不会静默减少题目。')}</p>}{questionError && <p role="alert" className="hub-error">{questionError}</p>}</details>
       <p className="hub-note">{tr('已选择 {count} 份报告（账号 × 模型），共同项目：{sections}。{questions}。', { count: tasks.length, sections: labels.join(tr('、')) || tr('未选择'), questions: partial ? tr('已选{count}题', { count: actualQuestionIds.length }) : tr('全部已启用题目') })}</p>
       {tasks.length > 32 && <p role="alert" className="hub-error">{tr('本批最多32份，请减少组合或分开提交；本次没有创建报告或发送检测请求。')}</p>}
       <button type="button" className="btn-primary" disabled={!canPrepare} onClick={prepare}>{tr('核对检测清单')}</button>
     </fieldset>
-    {frozen && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate sections={frozen.selectedSectionIds} models={frozen.tasks.map(t=>t.model)} conversation={frozen.conversation??true} iqCount={frozen.selectedQuestionIds.length ? Object.values(selectedQuestions).filter(q=>q.kind==='iq'&&frozen.selectedQuestionIds.includes(q.id)).length : defaultIQCount}/><p>{tr('本批将创建{count}份报告，检测{sections}。多轮检测和失败重试可能增加请求费用；确认后才开始，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozen.selectedSectionIds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p><p>{tr('创建时采用当前已保存题库。')}{frozen.selectedQuestionIds.length ? tr('已选择{count}题：{questions}。', { count: frozen.selectedQuestionIds.length, questions: frozen.selectedQuestionIds.map(id => selectedQuestions[id]?.title || id).join(tr('、')) }) : tr('全部已启用题目。')}</p><ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}</li>)}</ol>
+    {frozen && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate sections={frozen.selectedSectionIds} models={frozen.tasks.map(t=>t.model)} conversation={frozen.conversation??true} iqCount={frozen.selectedQuestionIds.length ? Object.values(selectedQuestions).filter(q=>q.kind==='iq'&&frozen.selectedQuestionIds.includes(q.id)).length : defaultIQCount}/><p>{tr('本批将创建{count}份报告，共同选题：{sections}。确认时按型号核对，只有适用项目才会检测。多轮检测和失败重试可能增加用量，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozen.selectedSectionIds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p><p>{tr('创建时采用当前已保存题库。')}{frozen.selectedQuestionIds.length ? tr('已选择{count}题：{questions}。', { count: frozen.selectedQuestionIds.length, questions: frozen.selectedQuestionIds.map(id => tr(hubItemTitle(selectedQuestions[id]?.kind || "", selectedQuestions[id]?.title || id))).join(tr('、')) }) : tr('全部已启用题目。')}</p><ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}</li>)}</ol>
       <p>{tr('批次编号：')}<b>{frozen.batchId}</b> <button type="button" className="hub-text-button" onClick={() => { void copyNumber(frozen.batchId).then(() => setNotice(tr('已复制批次编号。')), () => setNotice(tr('复制未完成，请手动选择编号复制。'))); }}>{tr('复制批次编号')}</button></p>
       {unknown ? <><p>{tr('原批次确实未创建时，重试会按这份清单开始并可能产生费用；已经受理时只返回原批，不重复检测或修改主站。')}</p><p>{tr('关闭窗口会丢弃本次未保存的清单，不自动重发；请保留原批次编号。')}</p><div className="actions hub-wrap"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void submit(true)}>{tr('查询本批受理结果')}</button><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('用原编号重试受理')}</button></div></> : <><p>{tr('确认以上清单后开始；收起或关闭窗口不会停止已受理的任务。')}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('开始本批检测')}</button><button type="button" className="btn-secondary" disabled={busy} onClick={() => replaceFrozen(null)}>{tr('返回修改清单')}</button></div></>}
     </section>}

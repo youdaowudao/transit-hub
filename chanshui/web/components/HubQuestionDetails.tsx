@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { useI18n } from '../lib/i18n';
 import { HubProbeEvidence } from './ProbeEvidence';
+import { hubItemTitle } from '../lib/hub-policy';
 import { HubRequestError } from '../lib/hub-bridge';
 import type { HubCall, HubItem } from '../lib/hub-types';
 import { canRetryHubItem, itemJudgment, itemLabel, itemPoints, object, isBlockedHubItem } from '../lib/hub-report-view';
@@ -74,7 +75,9 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
     {!blocked && item.expected && <><h4>检测端参考答案</h4><p className="muted">{item.definition.judge.type === 'model_identity' ? '本题按检测端规则计分，不调用模型自评。' : knowledge ? modelGroup ? '这道事件题用于核对型号表现，不计入总分。' : '这道知识事件题用于判断日期范围，不计入总分。' : '原版推理题先按本地规则判分，零分时可能调用被测模型自评；识图和自定义题按各自规则处理。'}</p><pre>{item.expected}</pre></>}
     {label === '待人工查看' && <p className="muted">此题只供人工查看，不参与自动得分。</p>}
     {(result.half || judgment.half) && <p className="muted">{verifiedScoring && item.definition.kind === 'iq' ? '本题实际获得的分数计入推理百分制。' : '本题半分只展示卷面，不进入推理通过分子。'}</p>}
-    {judgment.reason && <p className="muted">{judgment.reason}</p>}
+    {judgment.reason && <p className="muted">{item.definition.kind === 'token_inflation' &&
+      judgment.reason === '检查结果保存在本项明细中；暂时失败或证据不足时总分未确认，可补测此项。'
+      ? tr('本项用量对比仅供参考，不计总分。') : judgment.reason}</p>}
     {canJudge && <>
       <button type="button" className="btn-secondary" disabled={detectionActive || judgeDisabled || judging || currentVerdict === 'pass'} onClick={() => void judgeItem('pass')}>人工判为通过</button>
       <button type="button" className="btn-secondary" disabled={detectionActive || judgeDisabled || judging || currentVerdict === 'fail'} onClick={() => void judgeItem('fail')}>人工判为不通过</button>
@@ -97,7 +100,7 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
   </>;
   if(bodyOnly)return body;
   return <details className="question" data-item-id={item.itemId}>
-    <summary><span>{number === undefined ? '' : `Q${number} · `}{eventDate && eventDate + ' · '}{tr(item.definition.title)}</span><b className={label === '请求失败' ? 'bad' : full ? 'good' : 'warn'}>{pending ? displayedLabel : manual ? '人工判定' : points || displayedLabel}</b></summary>
+    <summary><span>{number === undefined ? '' : `Q${number} · `}{eventDate && eventDate + ' · '}{tr(hubItemTitle(item.definition.kind, item.definition.title))}</span><b className={label === '请求失败' ? 'bad' : full ? 'good' : 'warn'}>{pending ? displayedLabel : manual ? '人工判定' : points || displayedLabel}</b></summary>
     {body}
   </details>;
 }

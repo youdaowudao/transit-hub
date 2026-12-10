@@ -14,7 +14,7 @@ import (
 
 const (
 	MethodName = "deepseek_heuristic_v1"
-	FormulaDoc = "英文字符 ≈ 0.3 token，中文字符 ≈ 0.6 token（参考 DeepSeek 官方换算，不同分词器存在约 ±15% 正常误差）"
+	FormulaDoc = "英文字符 ≈ 0.3 token，中文字符 ≈ 0.6 token（参考 DeepSeek 官方换算，各模型实际分词方式可能不同）"
 
 	// Thresholds for status classification (applied to >=100-token tiers and
 	// aggregates so ~10-token chat-template framing on tier 1 never triggers
@@ -305,7 +305,7 @@ func RunWithRand(ctx context.Context, gw gateway.Client, model string, timeoutSe
 		Method:  MethodName,
 		Formula: FormulaDoc,
 		Rounds:  make([]Round, 0, len(defaultTiers)),
-		Note:    "采用连续 3 轮多轮对话随机覆盖 10–100、100–1000、1000–10000 区间；按 DeepSeek 字符换算规则估算并与上游 usage 对比，暂不计入总分。",
+		Note:    "采用连续 3 轮多轮对话随机覆盖 10–100、100–1000、1000–10000 区间；用可见文本估算并与上游报告对比。分词方式、额外上下文、缓存读写和隐藏思考都可能影响差异。本项不计总分。",
 	}
 
 	topic := topicPrompts[rng.Intn(len(topicPrompts))]
@@ -578,16 +578,15 @@ func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bo
 	switch {
 	case hasSignal && statusSignal >= InflatedPct:
 		res.Status = "inflated"
-		res.Reason = fmt.Sprintf("总输入 %s，总输出 %s；存在明显 token 膨胀（暂不计分）。", inStr, outStr)
 	case hasSignal && statusSignal >= ElevatedPct:
 		res.Status = "elevated"
-		res.Reason = fmt.Sprintf("总输入 %s，总输出 %s；部分区间高于估算参考（暂不计分）。", inStr, outStr)
 	default:
 		res.Status = "normal"
-		res.Reason = fmt.Sprintf("总输入 %s，总输出 %s；三档区间均在正常分词误差范围内（暂不计分）。", inStr, outStr)
 	}
 
+	res.Reason = fmt.Sprintf("上游报告与文本估算的差异为输入 %s、输出 %s。差值仅供核对用量。", inStr, outStr)
+
 	if hiddenReasoningSeen {
-		res.Note += " 部分轮次上游计入了未展示的隐藏思考 token，已在状态判定中剔除以免误报。"
+		res.Note += " 部分轮次的上游用量含未展示的隐藏思考 Token，已保存上游报告值。"
 	}
 }

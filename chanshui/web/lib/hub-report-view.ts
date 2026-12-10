@@ -1,6 +1,6 @@
 import type { DetectVerdict, Probe, TotalPart } from './api';
 import type { HubItem, HubReport } from './hub-types';
-import { isHubTerminal, reportStatus } from './hub-policy';
+import { hubItemTitle, isHubTerminal, reportStatus } from './hub-policy';
 import { hasUnconfirmedIQ, isVerifiedHubScoringVersion } from './report-view';
 
 export const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
@@ -33,8 +33,14 @@ const probeKeys = ['fingerprint','injection','hidden','tools','web','cache','thi
 export function itemJudgment(item: HubItem) {
   return typeof item.result?.judgment === 'string' ? { status: item.result.judgment } : item.result?.judgment ?? {};
 }
+const modelSpecialties = new Set(['thinking', 'claude_deep', 'cache_force', 'deepseek_official', 'kimi_kvv']);
+function isInapplicableModelItem(item: HubItem): boolean {
+  return itemJudgment(item).status === 'not_applicable' &&
+    (modelSpecialties.has(item.definition.kind) || item.definition.judge?.type === 'model_identity');
+}
 export function canRetryHubItem(item: HubItem): boolean {
-  return !isBlockedHubItem(item) && (item.status === 'error' || Boolean(item.result?.error) || itemJudgment(item).status === 'unknown' || ['queued', 'running'].includes(item.status));
+  return !isBlockedHubItem(item) && !isInapplicableModelItem(item) &&
+    (item.status === 'error' || Boolean(item.result?.error) || itemJudgment(item).status === 'unknown' || ['queued', 'running'].includes(item.status));
 }
 export function itemLabel(item: HubItem, parentStatus: string): string {
   const j = itemJudgment(item);
@@ -169,7 +175,7 @@ function legacyHubReportView(report: HubReport, items: HubItem[], complete: bool
   const probes: Probe[] = items.map(item => {
     const label = itemLabel(item, report.status), j = itemJudgment(item);
     const status = ['not_asked', 'not_applicable'].includes(j.status ?? '') ? 'queued' : label === '未完成' ? 'cancelled' : label === '请求失败' ? 'error' : item.status;
-    return { id: item.itemId, name: item.definition.title, status, ms: typeof item.result?.ms === 'number' ? item.result.ms : Math.max(0, (item.completedAtMs ?? 0) - (item.startedAtMs ?? 0)), error: item.result?.error };
+    return { id: item.itemId, name: hubItemTitle(item.definition.kind, item.definition.title), status, ms: typeof item.result?.ms === 'number' ? item.result.ms : Math.max(0, (item.completedAtMs ?? 0) - (item.startedAtMs ?? 0)), error: item.result?.error };
   });
   const statusTexts = Object.fromEntries(items.map(item => {
     const label = itemLabel(item, report.status);
@@ -213,7 +219,8 @@ export function hasOriginalItemDTO(item: HubItem): boolean {
 
 /** Native reports preserve the original probe DTOs and original summary.
  * Legacy reports are displayed as saved, never regraded into a fake new verdict. */
-export function hubReportView(report: HubReport, items: HubItem[], complete: boolean, readFailed = false) {
+export function hubReportView(report: HubReport, savedItems: HubItem[], complete: boolean, readFailed = false) {
+ const items = savedItems.filter(item => !isInapplicableModelItem(item));
  const verified = isVerifiedHubReport(report);
  const view=legacyHubReportView(report,items,complete,verified);
  const summary=object(report.summary), saved=object(summary.verdict);
@@ -222,7 +229,9 @@ export function hubReportView(report: HubReport, items: HubItem[], complete: boo
  if (!Object.keys(saved).length || verified && !Object.keys(saved).some(key => key !== 'scoring_version')) return {...view,native:false,cacheView};
  const v={...saved} as DetectVerdict;
  for (const key of probeKeys) {
-  if (blocked || object(v[key]).status === 'blocked') (v as any)[key] = null;
+  const status = object(v[key]).status;
+  if (blocked || status === 'blocked' ||
+      status === 'not_applicable' && (modelSpecialties.has(key) || key === 'force_cache')) (v as any)[key] = null;
  }
  if (blocked) v.blacklist = object(summary.blacklist || saved.blacklist);
  if (verified) {
@@ -288,7 +297,6 @@ export function hubReportView(report: HubReport, items: HubItem[], complete: boo
  const sectionNames:Record<string,string>={fingerprint:'模型指纹归因',injection:'注入大小',cache:'缓存读写验证',tools:'工具调用检测',web:'联网检测',knowledge:object(v.knowledge?.boundary_review).method === 'model_group' ? '知识检测按型号核对' : '知识截止日期',thinking:'思维链回传',vision:'识图能力'};
  for(const item of items) {
   const kind=item.definition.kind.startsWith('fingerprint_')?'fingerprint':item.definition.kind;
-  if(kind==='thinking' && !report.model.toLowerCase().replace(/^[^/]+\//,'').startsWith('claude-')) continue;
   if(item.definition.kind==='fingerprint_behavior' && (view.groups.fingerprint??[]).some(x=>x.definition.kind==='fingerprint_numeric')) continue;
   const individual=kind==='iq' || item.definition.kind==='fingerprint_behavior';
   if(!individual && grouped.has(kind)) continue;
@@ -301,7 +309,7 @@ export function hubReportView(report: HubReport, items: HubItem[], complete: boo
   else if (ended && pending) statusTexts[individual ? item.itemId : kind] = rows.every(row => row.status === 'queued') ? '本次未执行' : '未完成';
   else if (isUnconfirmedSelfReport(item)) statusTexts[item.itemId] = '尚未确认';
   const status=pending&&!ended?(observed||rows.some(x=>x.status==='running')?'running':'queued'):failed?'error':pending?'cancelled':'done';
-  nativeProbes.push({id:individual?item.itemId:kind,name:individual?item.definition.title:(sectionNames[kind]??item.definition.title),status,ms:rows.reduce((sum,x)=>sum+(Number(x.result?.ms)||0),0),error:failed?rows.find(x=>x.result?.error)?.result?.error:undefined});
+  nativeProbes.push({id:individual?item.itemId:kind,name:individual?item.definition.title:(sectionNames[kind]??hubItemTitle(kind,item.definition.title)),status,ms:rows.reduce((sum,x)=>sum+(Number(x.result?.ms)||0),0),error:failed?rows.find(x=>x.result?.error)?.result?.error:undefined});
  }
  const totalLabel=report.retry && !isHubTerminal(report.status) ? '补测中' : hasUnconfirmedIQ(v) || verified && v.total?.score === null ? isHubTerminal(report.status) ? '总分尚未确认' : '尚未完成' : '';
  return {...view,verdict:v,totalLabel,messages,native:true,cacheView,probes:nativeProbes,progress:{...view.progress,statusTexts}};

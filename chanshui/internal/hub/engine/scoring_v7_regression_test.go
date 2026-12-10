@@ -183,7 +183,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 		name, version string
 		iqScore       float64
 	}{
-		{"new", api.HubScoringVersionV12, 100},
+		{"new", api.HubScoringVersionV13, 100},
 		{"v11", api.HubScoringVersion, 100},
 		{"old", "2026-10-02-v6-total", 0},
 	} {
@@ -281,7 +281,7 @@ func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 			t.Errorf("%s: %v", stage, err)
 			return
 		}
-		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV12 {
+		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV13 {
 			t.Errorf("%s scoring version changed: %v", stage, version)
 		}
 	}

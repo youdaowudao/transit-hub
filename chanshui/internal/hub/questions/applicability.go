@@ -1,0 +1,21 @@
+package questions
+
+import "github.com/kiss-kedaya/chanshui/internal/gateway"
+
+// AppliesToModel covers checks that can be excluded before making a request.
+// Capability decisions that depend on the upstream response remain in the probe.
+func AppliesToModel(def Definition, model string) bool {
+	if def.Judge.Type == ModelIdentityJudge {
+		return ModelIdentityApplies(model)
+	}
+	switch def.Kind {
+	case "thinking", "claude_deep", "cache_force":
+		return gateway.IsClaude(model)
+	case "deepseek_official":
+		return gateway.IsDeepSeek(model)
+	case "kimi_kvv":
+		return gateway.IsKimi(model)
+	default:
+		return true
+	}
+}

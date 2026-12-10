@@ -70,6 +70,24 @@ func TestUpstream100OfficialBetaDocumentationAddresses(t *testing.T) {
 	}
 }
 
+func TestRedactSecretRecognizesNestedJSONEscapes(t *testing.T) {
+	const key = "fixture/route"
+	for _, tc := range []struct {
+		input, want string
+	}{
+		{`fixture/route`, "[密钥已隐藏]"},
+		{`fixture\/route`, "[密钥已隐藏]"},
+		{`\u0066ixture\u002Froute`, "[密钥已隐藏]"},
+		{`fixture\\/route`, "[密钥已隐藏]"},
+		{`fixture\\\\/route`, "[密钥已隐藏]"},
+		{`path \/v1\/messages not found`, `path \/v1\/messages not found`},
+	} {
+		if got := RedactSecret(tc.input, key); got != tc.want {
+			t.Error("diagnostic did not mask a synthetic credential or preserve unrelated escapes")
+		}
+	}
+}
+
 func TestUpstream100StrictErrorsDecodeAndRedactBeforeClipping(t *testing.T) {
 	key := `fixture-"route\token`
 	escaped, _ := json.Marshal(key)

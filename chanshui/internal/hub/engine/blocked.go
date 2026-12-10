@@ -38,7 +38,7 @@ func blockedRun(ctx context.Context, s *store.Store, o store.Owner, id, model st
 		}
 		cursor = page.NextCursor
 	}
-	summary := summarizeForVersion(snap.Questions, results, model, scoringVersion)
+	summary := summarizeForVersion(snap.Questions, results, model, scoringVersion, true)
 	summary["complete"], summary["totalScore"], summary["blacklist"], summary["upstreamVersion"] = true, 0, entry, snap.UpstreamVersion
 	total := asMap(summary["total"])
 	total["score"], total["complete"], total["reason"] = 0, true, "名单判零、未发检测请求。名单来自上游调查，并非本次模型实测。"

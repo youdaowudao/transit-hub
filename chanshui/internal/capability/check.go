@@ -6,11 +6,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 type Result struct {
@@ -70,13 +74,31 @@ func ToolsWithTemplate(ctx context.Context, c gateway.Client, model string, time
 		q.ToolReply = &gateway.ToolReply{Call: m.ToolCalls[0], Output: token}
 		follow, err := c.CallMessages(ctx, q)
 		r.Attempts += follow.Attempts
+		v13 := gateway.UsesLogicalRetryPolicy(ctx)
+		answer := strings.TrimSpace(follow.Answer)
+		if err == nil && follow.Err != "" {
+			err = fmt.Errorf("%s", follow.Err)
+		}
+		if v13 && err == nil && follow.Status == http.StatusOK {
+			switch {
+			case follow.StopReason == "refusal" || follow.RefusalCategory != "" || slices.Contains(follow.Blocks, "refusal"):
+				err = errors.New("模型拒绝生成确认符")
+			case follow.StopReason == "max_tokens" || follow.StopReason == "length":
+				err = errors.New("确认符回答达到输出上限")
+			case answer == "":
+				err = errors.New("上游没有返回确认符正文")
+			}
+		}
 		if err != nil {
+			if v13 {
+				r.Pass = nil
+				r.Status = "unknown"
+				err = fmt.Errorf("工具结果回传失败：%w", err)
+				r.Reason = fmt.Sprintf("%s。首轮工具调用已保留，请核查上游接口后补测此项。", err)
+			}
 			return r, err
 		}
-		if follow.Err != "" {
-			return r, fmt.Errorf("%s", follow.Err)
-		}
-		roundtrip := strings.TrimSpace(follow.Answer) == token && len(follow.ToolCalls) == 0
+		roundtrip := answer == token && len(follow.ToolCalls) == 0
 		r.Pass = &roundtrip
 		r.Evidence = map[string]any{"calls": m.ToolCalls, "roundtrip": roundtrip, "confirmation_received": follow.Answer}
 		if roundtrip {

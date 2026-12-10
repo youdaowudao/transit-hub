@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 )
 
@@ -377,6 +378,52 @@ func TestReportListsProjectLargeDetailsAndPaginateWithin64KiBWithoutLoss(t *test
 		t.Fatal("history records lost or missing byte pagination", len(seen), pages)
 	}
 }
+
+func TestV13HistoryProjectsScoreCompletenessSeparatelyFromRunCompleteness(t *testing.T) {
+	s := memoryStore(t)
+	ctx := t.Context()
+	for i, tc := range []struct {
+		version  string
+		complete bool
+	}{
+		{version: api.HubScoringVersionV13, complete: false},
+		{version: api.HubScoringVersionV13, complete: true},
+		{version: api.HubScoringVersionV12, complete: false},
+	} {
+		id := fmt.Sprintf("%032x", i+1)
+		if _, err := s.CreateReport(ctx, testOwner, createRequest(id)); err != nil {
+			t.Fatal(err)
+		}
+		summary := map[string]any{
+			"complete": false, "totalScore": 68,
+			"total":   map[string]any{"complete": tc.complete, "parts": []any{"large evidence"}},
+			"verdict": map[string]any{"scoring_version": tc.version},
+		}
+		if err := s.Finish(ctx, testOwner, id, "partial", summary, nil); err != nil {
+			t.Fatal(err)
+		}
+		page, err := s.ListReports(ctx, testOwner, Filters{Scope: "sidebar", Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var projected map[string]any
+		for _, row := range page.Items {
+			if row.ReportID == id {
+				if err := json.Unmarshal(row.Summary, &projected); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		total, hasTotal := projected["total"].(map[string]any)
+		if projected["complete"] != float64(0) || projected["totalScore"] != float64(68) ||
+			hasTotal != (tc.version == api.HubScoringVersionV13) ||
+			(hasTotal && (len(total) != 1 || total["complete"] != tc.complete)) {
+			t.Fatalf("%s history returned inconsistent fields: %v", tc.version, projected)
+		}
+	}
+}
+
 func TestLargeRequestComparedInsideHelperNeverReturnedInReportView(t *testing.T) {
 	s := memoryStore(t)
 	ctx := context.Background()

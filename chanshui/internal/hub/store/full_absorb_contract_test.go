@@ -368,7 +368,7 @@ func TestFullAbsorbOldReportWritesRejectedWithoutChangingRows(t *testing.T) {
 			if operation == "retry" {
 				_, err = s.RetryReport(t.Context(), testOwner, RetryRequest{ReportID: id, RetryID: strings.Repeat("d", 32), ItemIDs: []string{"Q10"}})
 			} else {
-				_, err = s.JudgeItem(t.Context(), testOwner, JudgeRequest{ReportID: id, ItemID: "Q10", Verdict: "pass"}, func([]questions.Generated, map[string]Item, string, string) (map[string]any, error) {
+				_, err = s.JudgeItem(t.Context(), testOwner, JudgeRequest{ReportID: id, ItemID: "Q10", Verdict: "pass"}, func([]questions.Generated, map[string]Item, string, string, string) (map[string]any, error) {
 					return map[string]any{"complete": true}, nil
 				})
 			}

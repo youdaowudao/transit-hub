@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"unicode/utf8"
 )
@@ -78,10 +79,26 @@ func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessag
 			}
 			Usage             json.RawMessage
 			ContextManagement json.RawMessage `json:"context_management"`
+			Code              json.RawMessage
 			Error             json.RawMessage
 		}
 		if err := json.Unmarshal([]byte(payload), &e); err != nil {
+			if m.logicalErrors {
+				if upstream := UpstreamResponseError(http.StatusOK, []byte(payload), key, ""); upstream != nil {
+					recordMessagesErrorUsage([]byte(payload), m)
+					return upstream
+				}
+			}
 			return fmt.Errorf("invalid SSE JSON")
+		}
+		if m.logicalErrors && (e.Type == "message_start" || hasAPIError(e.Type, e.Code, e.Error)) {
+			if projected, failed := projectRawAPIError([]byte(payload), "messages"); failed {
+				recordMessagesErrorUsage([]byte(payload), m)
+				if detail := projected.logicalDetail(200, key); detail != "" {
+					return fmt.Errorf("upstream SSE error: %s", detail)
+				}
+				return fmt.Errorf("upstream SSE error")
+			}
 		}
 		index := 0
 		if e.Index != nil {
@@ -226,4 +243,25 @@ func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessag
 		return fmt.Errorf("SSE stream ended without message_stop or [DONE]")
 	}
 	return nil
+}
+
+func recordMessagesErrorUsage(raw []byte, m *Metrics) {
+	var frame struct {
+		Type    json.RawMessage
+		Usage   json.RawMessage
+		Message json.RawMessage
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return
+	}
+	var message struct{ Usage map[string]json.RawMessage }
+	if json.Unmarshal(frame.Message, &message) == nil {
+		applyMessagesUsage(message.Usage, m, false, true)
+	}
+	var usage map[string]json.RawMessage
+	if json.Unmarshal(frame.Usage, &usage) == nil {
+		var eventType string
+		_ = json.Unmarshal(frame.Type, &eventType)
+		applyMessagesUsage(usage, m, eventType == "message_delta", true)
+	}
 }

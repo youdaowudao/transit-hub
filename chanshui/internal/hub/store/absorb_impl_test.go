@@ -62,7 +62,7 @@ func TestAbsorbInterruptedUsageAndScopedAuditStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = json.Unmarshal([]byte(raw), &saved)
-	if saved.Verdict.Version != api.HubScoringVersionV12 || saved.Verdict.Usage.Requests != 1 {
+	if saved.Verdict.Version != api.HubScoringVersionV13 || saved.Verdict.Usage.Requests != 1 {
 		t.Fatalf("lost attempted request was not corrected in storage: %s", raw)
 	}
 	stats, err := s.AuditStats(ctx, testOwner, time.Now())

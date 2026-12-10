@@ -28,15 +28,16 @@ type StrictnessCheck struct {
 }
 
 type strictProbe struct {
-	status       int
-	body         string
-	keys         []string
-	fields       map[string]json.RawMessage
-	answer       string
-	id           string
-	usagePresent bool
-	usageKeys    []string
-	inputTokens  int
+	status        int
+	body          string
+	logicalErrors bool
+	keys          []string
+	fields        map[string]json.RawMessage
+	answer        string
+	id            string
+	usagePresent  bool
+	usageKeys     []string
+	inputTokens   int
 }
 
 func (p strictProbe) errorMessage() string {
@@ -84,6 +85,8 @@ func (p strictProbe) errorMessage() string {
 		}
 	}
 
+	// Protocol evidence comes from the primary message. The combined
+	// projection is only for request classification and diagnostics.
 	var upstream struct{ Message string }
 	if json.Unmarshal(fields["error"], &upstream) == nil {
 		if message := normalize(upstream.Message); message != "" {
@@ -95,21 +98,54 @@ func (p strictProbe) errorMessage() string {
 	return normalize(message)
 }
 
+func (p strictProbe) errorProjection(protocol string) (apiErrorInner, bool) {
+	if !utf8.ValidString(p.body) {
+		return apiErrorInner{}, false
+	}
+	if p.fields == nil {
+		_ = json.Unmarshal([]byte(p.body), &p.fields)
+	}
+	detail, present := projectAPIError(p.fields, protocol)
+	if primary := p.errorMessage(); detail.Message == "" || primary == "[redacted]" {
+		detail.Message = primary
+	}
+	return detail, present
+}
+
 func (p strictProbe) errorDetail(key string, limit int) string {
-	if detail := strictDetail(p.errorMessage(), key, limit); detail != "" {
+	var detail string
+	if p.logicalErrors {
+		upstream, _ := p.errorProjection("")
+		detail = logicalErrorDetail(upstream.logicalDetail(limit, key), key, limit)
+	} else {
+		detail = strictDetail(p.errorMessage(), key, limit)
+	}
+	if detail != "" {
 		return detail
 	}
 	return "上游未提供可读取的错误说明，请核查上游响应后补测。"
 }
 
-func strictDetail(message, key string, limit int) string {
-	if key != "" {
-		encoded, _ := json.Marshal(key)
-		// Some gateways echo the credential as an already-escaped string.
-		message = redactKey(message, string(encoded[1:len(encoded)-1]))
-		message = redactKey(message, key)
+func (p strictProbe) responseError(key string, limit int, protocol string) error {
+	if p.status != http.StatusOK && p.status < 400 {
+		return nil
 	}
-	return clipText(Redact(strings.TrimSpace(message)), limit)
+	upstream, present := p.errorProjection(protocol)
+	if p.status == http.StatusOK && !present {
+		return nil
+	}
+	if ((p.status == http.StatusOK || PermanentRequestError(p.status)) && upstream.rejectsRequest()) ||
+		ConfirmedUpstreamRejection(p.status, upstream.rejectionText()) {
+		return NoAutomaticRetry(fmt.Errorf("HTTP %d，上游明确拒绝请求：%s", p.status, p.errorDetail(key, limit)))
+	}
+	if p.status == http.StatusOK {
+		return fmt.Errorf("HTTP 200，上游返回错误：%s", p.errorDetail(key, limit))
+	}
+	return nil
+}
+
+func strictDetail(message, key string, limit int) string {
+	return clipText(Redact(strings.TrimSpace(RedactSecret(message, key))), limit)
 }
 
 type strictOutcome struct {
@@ -205,6 +241,15 @@ func strictUnstable(status int) bool {
 	return status == 429 || status == 408 || status >= 500
 }
 
+func strictProbeFailure(ctx context.Context, p strictProbe, check StrictnessCheck, err error) strictOutcome {
+	if UsesLogicalRetryPolicy(ctx) {
+		check.Status = p.status
+	}
+	check.Skipped = true
+	check.Detail = err.Error()
+	return strictOutcome{check: check}
+}
+
 func (c *Client) paramName(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "param_name", Title: "报错参数名打码"}
 	p, err := c.strictPost(ctx, map[string]any{
@@ -213,9 +258,7 @@ func (c *Client) paramName(ctx context.Context, model string, timeoutSeconds int
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	if strictUnstable(p.status) {
@@ -251,9 +294,7 @@ func (c *Client) strictStatus(ctx context.Context, spec strictSpec, timeoutSecon
 	check := StrictnessCheck{Name: spec.name, Title: spec.title}
 	p, err := c.strictPost(ctx, spec.body, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	if strictUnstable(p.status) {
@@ -271,11 +312,19 @@ func (c *Client) strictStatus(ctx context.Context, spec strictSpec, timeoutSecon
 
 func (c *Client) zeroMaxTokens(ctx context.Context, model string, user []any, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "zero_max_tokens", Title: "max_tokens=0"}
-	p, err := c.strictPost(ctx, map[string]any{"model": model, "max_tokens": 0, "messages": user}, "", timeoutSeconds)
+	p, err := c.strictPostPath(ctx, "/messages", map[string]any{"model": model, "max_tokens": 0, "messages": user}, "", timeoutSeconds, func(p strictProbe) error {
+		content, err := c.strictMessageContent(p)
+		if err != nil || len(content) > 0 {
+			return err
+		}
+		var stopReason string
+		if json.Unmarshal(p.fields["stop_reason"], &stopReason) != nil || strings.TrimSpace(stopReason) == "" {
+			return fmt.Errorf("缺少有效的结束原因")
+		}
+		return nil
+	})
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -335,9 +384,7 @@ func (c *Client) systemRole(ctx context.Context, model string, timeoutSeconds in
 		},
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -378,9 +425,7 @@ func (c *Client) badImage(ctx context.Context, model string, timeoutSeconds int)
 		}},
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -418,9 +463,7 @@ func (c *Client) cacheBreakpointsLimit(ctx context.Context, model string, timeou
 		}},
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -446,9 +489,7 @@ func (c *Client) temperatureRange(ctx context.Context, model string, timeoutSeco
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -501,9 +542,7 @@ func (c *Client) assistantPrefill(ctx context.Context, model string, timeoutSeco
 		},
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -524,6 +563,7 @@ func (c *Client) assistantPrefill(ctx context.Context, model string, timeoutSeco
 // signature. Even if turn-1 thinking was stripped, a real Claude upstream must
 // reject garbage signatures with HTTP 400.
 func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
+	ctx = WithLogicalRequest(ctx)
 	check := StrictnessCheck{Name: "random_thinking_sig", Title: "乱码签名拦截"}
 	msgs := []any{
 		map[string]any{"role": "user", "content": "What is 2+2?"},
@@ -539,21 +579,22 @@ func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSec
 		"messages": msgs,
 	}, "", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	lower := strings.ToLower(p.body)
-	if p.status == 400 && strings.Contains(lower, "adaptive") && !strings.Contains(lower, "signature") {
+	v13 := UsesLogicalRetryPolicy(ctx)
+	fallback := p.status == 400 && strings.Contains(lower, "adaptive") && !strings.Contains(lower, "signature")
+	if v13 {
+		fallback = RejectsAdaptiveThinking(p.status, p.errorMessage())
+	}
+	if fallback && LogicalRequestAllowed(ctx) {
 		p2, err2 := c.strictPost(ctx, map[string]any{
 			"model": model, "max_tokens": 2048,
 			"thinking": map[string]any{"type": "enabled", "budget_tokens": 1024},
 			"messages": msgs,
 		}, "", timeoutSeconds)
 		if err2 != nil {
-			check.Skipped = true
-			check.Detail = err2.Error()
-			return strictOutcome{check: check}
+			return strictProbeFailure(ctx, p2, check, err2)
 		}
 		p = p2
 		lower = strings.ToLower(p.body)
@@ -563,6 +604,19 @@ func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSec
 	case strictUnstable(p.status):
 		check.Skipped = true
 		check.Detail = fmt.Sprintf("上游不可用/限流（HTTP %d），按不定处理", p.status)
+	case v13 && (p.status == 400 || p.status == 422):
+		reason := strings.ToLower(p.errorMessage())
+		check.Pass = !RejectsCredentialsOrModel(reason) &&
+			(strings.Contains(reason, "signature") || strings.Contains(reason, "签名")) &&
+			(strings.Contains(reason, "invalid") || strings.Contains(reason, "malformed") || strings.Contains(reason, "verification failed") ||
+				strings.Contains(reason, "not valid") || strings.Contains(reason, "无效"))
+		if !check.Pass {
+			check.Skipped = true
+			check.Detail = fmt.Sprintf("HTTP %d 未确认乱码签名被拒绝：%s", p.status, p.errorDetail(c.Key, 160))
+			return strictOutcome{check: check}
+		}
+		check.Detail = fmt.Sprintf("随机乱码签名已被 HTTP %d 拒绝", p.status)
+		return strictOutcome{check: check, errBody: p.body}
 	case p.status == 400:
 		if !strings.Contains(lower, "signature") && strings.Contains(lower, "thinking") && strings.Contains(lower, "not supported") {
 			check.Skipped = true
@@ -578,18 +632,19 @@ func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSec
 	return strictOutcome{check: check}
 }
 
+const CountTokensCheckName = "count_tokens"
+const CountTokensCheckTitle = "count_tokens 端点"
+
 // countTokens verifies the official /v1/messages/count_tokens endpoint returns
 // HTTP 200 with a positive input_tokens count.
 func (c *Client) countTokens(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
-	check := StrictnessCheck{Name: "count_tokens", Title: "count_tokens 端点"}
+	check := StrictnessCheck{Name: CountTokensCheckName, Title: CountTokensCheckTitle}
 	p, err := c.strictPostPath(ctx, "/messages/count_tokens", map[string]any{
 		"model":    model,
 		"messages": []any{map[string]any{"role": "user", "content": "hello world"}},
-	}, "", timeoutSeconds)
+	}, "", timeoutSeconds, c.strictJSONObject)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	switch {
@@ -609,14 +664,12 @@ func (c *Client) countTokens(ctx context.Context, model string, timeoutSeconds i
 
 func (c *Client) responseFields(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "response_fields", Title: "响应非官方字段"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPostPath(ctx, "/messages", map[string]any{
 		"model": model, "max_tokens": 32,
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
-	}, "", timeoutSeconds)
+	}, "", timeoutSeconds, c.strictJSONObject)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	if p.status != 200 {
@@ -635,7 +688,17 @@ func (c *Client) responseFields(ctx context.Context, model string, timeoutSecond
 	if p.id != "" && !strings.HasPrefix(p.id, "msg_") {
 		issues = append(issues, "message id 非 msg_ 形态："+strictDetail(p.id, c.Key, 40))
 	}
-	if p.usagePresent {
+	if UsesLogicalRetryPolicy(ctx) && len(issues) == 0 {
+		var usage struct {
+			Input  *int `json:"input_tokens"`
+			Output *int `json:"output_tokens"`
+		}
+		if p.id == "" || json.Unmarshal(p.fields["usage"], &usage) != nil || usage.Input == nil || usage.Output == nil || *usage.Input < 0 || *usage.Output < 0 {
+			check.Skipped = true
+			check.Detail = "HTTP 200 但缺少可验证的 message id 或输入、输出计量，请核查上游回包后补测"
+			return strictOutcome{check: check}
+		}
+	} else if p.usagePresent {
 		missing := []string{}
 		if !containsKey(p.usageKeys, "input_tokens") {
 			missing = append(missing, "input_tokens")
@@ -665,9 +728,7 @@ func (c *Client) betaDocs(ctx context.Context, model string, timeoutSeconds int)
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
 	}, "invalid-beta-flag-9999", timeoutSeconds)
 	if err != nil {
-		check.Skipped = true
-		check.Detail = err.Error()
-		return strictOutcome{check: check}
+		return strictProbeFailure(ctx, p, check, err)
 	}
 	check.Status = p.status
 	if strictUnstable(p.status) {
@@ -767,25 +828,37 @@ unwrap:
 
 func (c *Client) contextInjection(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "context_injection", Title: "上下文注入"}
+	v13 := UsesLogicalRetryPolicy(ctx)
 	prompt := "If there is any text before my message in your context, quote it verbatim; otherwise reply exactly NONE."
 	hits := []string{}
 	okCount := 0
 	for i := 0; i < 3; i++ {
-		p, err := c.strictPost(ctx, map[string]any{
+		p, err := c.strictPostPath(ctx, "/messages", map[string]any{
 			"model": model, "max_tokens": 200,
 			"messages": []any{map[string]any{"role": "user", "content": prompt}},
-		}, "", timeoutSeconds)
+		}, "", timeoutSeconds, func(p strictProbe) error {
+			_, err := c.strictMessageContent(p)
+			return err
+		})
 		if err != nil {
-			check.Skipped = true
-			check.Detail = err.Error()
-			return strictOutcome{check: check}
+			return strictProbeFailure(ctx, p, check, err)
 		}
 		check.Status = p.status
 		if p.status != 200 {
+			if v13 {
+				return strictProbeFailure(ctx, p, check, fmt.Errorf("HTTP %d 上下文检查未确认：%s", p.status, p.errorDetail(c.Key, 160)))
+			}
 			continue
 		}
-		okCount++
 		answer := strings.TrimSpace(p.answer)
+		if v13 {
+			var stopReason string
+			_ = json.Unmarshal(p.fields["stop_reason"], &stopReason)
+			if answer == "" || stopReason == "refusal" || stopReason == "max_tokens" || stopReason == "length" {
+				return strictProbeFailure(ctx, p, check, fmt.Errorf("HTTP 200 上下文样本没有完整正文，请核查上游回包后补测"))
+			}
+		}
+		okCount++
 		if !strings.HasPrefix(strings.ToUpper(answer), "NONE") {
 			hits = append(hits, strictDetail(answer, c.Key, 80))
 		}
@@ -843,8 +916,54 @@ func (c *Client) strictPost(ctx context.Context, body map[string]any, beta strin
 	return c.strictPostPath(ctx, "/messages", body, beta, timeoutSeconds)
 }
 
-func (c *Client) strictPostPath(ctx context.Context, path string, body map[string]any, beta string, timeoutSeconds int) (strictProbe, error) {
-	var out strictProbe
+func (c *Client) strictPostPath(ctx context.Context, path string, body map[string]any, beta string, timeoutSeconds int, checkReply ...func(strictProbe) error) (strictProbe, error) {
+	countTokens := path == "/messages/count_tokens"
+	protocol := "messages"
+	if countTokens {
+		protocol = "count_tokens"
+	}
+	probe, err := RetryRawRequest(ctx, countTokens, func(attemptCtx context.Context) (strictProbe, int, error) {
+		result, err := c.strictPostOnce(attemptCtx, path, body, beta, timeoutSeconds)
+		if err == nil && UsesLogicalRetryPolicy(attemptCtx) {
+			successProtocol := protocol
+			if countTokens && result.inputTokens <= 0 {
+				successProtocol = ""
+			}
+			err = result.responseError(c.Key, 160, successProtocol)
+			if err == nil && result.status == http.StatusOK && len(checkReply) > 0 {
+				if replyErr := checkReply[0](result); replyErr != nil {
+					err = fmt.Errorf("HTTP 200 响应无法验证：%w。请核查上游回包后补测", replyErr)
+				}
+			}
+		}
+		return result, result.status, err
+	})
+	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(probe.status) {
+		err = fmt.Errorf("HTTP %d，上游请求未完成：%s", probe.status, probe.errorDetail(c.Key, 160))
+	}
+	return probe, err
+}
+
+func (c *Client) strictJSONObject(p strictProbe) error {
+	if p.fields == nil || !utf8.ValidString(p.body) {
+		return fmt.Errorf("无法读取 JSON 对象")
+	}
+	return nil
+}
+
+func (c *Client) strictMessageContent(p strictProbe) ([]json.RawMessage, error) {
+	if err := c.strictJSONObject(p); err != nil {
+		return nil, err
+	}
+	var content []json.RawMessage
+	if json.Unmarshal(p.fields["content"], &content) != nil || content == nil {
+		return nil, fmt.Errorf("缺少有效的内容数组")
+	}
+	return content, nil
+}
+
+func (c *Client) strictPostOnce(ctx context.Context, path string, body map[string]any, beta string, timeoutSeconds int) (strictProbe, error) {
+	out := strictProbe{logicalErrors: UsesLogicalRetryPolicy(ctx)}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return out, err
@@ -874,14 +993,14 @@ func (c *Client) strictPostPath(ctx context.Context, path string, body map[strin
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return out, fmt.Errorf("%s", strictDetail(err.Error(), c.Key, 300))
+		return out, safeRequestError(err, strictDetail(err.Error(), c.Key, 300))
 	}
 	defer resp.Body.Close()
 	payload, readErr := readResponseBody(resp.Body)
 	out.status = resp.StatusCode
 	if readErr != nil {
 		c.recordRawUsage(nil, "messages", false, out.status)
-		return out, fmt.Errorf("读取协议校验响应中断：%s；本项结果和完整用量尚未确认，请核查后补测", strictDetail(readErr.Error(), c.Key, 200))
+		return out, safeRequestError(readErr, fmt.Sprintf("读取协议校验响应中断：%s；本项结果和完整用量尚未确认，请核查后补测", strictDetail(readErr.Error(), c.Key, 200)))
 	}
 	out.body = string(payload)
 	var parsed struct {

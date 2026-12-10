@@ -31,16 +31,21 @@ const (
 	DefaultScoringVersion     = "2026-10-02-v6-total"
 	HubScoringVersion         = "2026-12-05-v11-hub"
 	HubScoringVersionV12      = "2026-12-09-v12-hub"
+	HubScoringVersionV13      = "2026-12-09-v13-hub"
 	HubCachePendingReason     = "缓存尚未确认。可以展开本项查看缺少的回包字段或未完成的轮次，本次报告的总分也暂未确认。"
 	HubCacheUnconfirmedReason = "缓存读写尚未确认，总分暂不公布；详情见下方「缓存读写验证」，确认后总分会更新。"
 )
 
 func HubScoringVersions() []string {
-	return []string{HubScoringVersion, HubScoringVersionV12}
+	return []string{HubScoringVersion, HubScoringVersionV12, HubScoringVersionV13}
 }
 
 func SupportsHubScoringVersion(version string) bool {
 	return slices.Contains(HubScoringVersions(), version)
+}
+
+func UsesHubV12ProbeRules(version string) bool {
+	return version == HubScoringVersionV12 || version == HubScoringVersionV13
 }
 
 // ProbeRunner exposes the original probes without starting Server's HTTP API,

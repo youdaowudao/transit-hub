@@ -6,7 +6,7 @@ import HubApp, { HubItemCard } from '../../chanshui/web/components/HubApp'
 import { detailedRestorationItems, restorationItems, restorationReport, restorationSettings } from './fixtures/chanshui-report-restoration'
 import type { HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
 import { hubReportView, newItemRead, readReportItems, reportError } from '../../chanshui/web/lib/hub-report-view'
-import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12 } from '../../chanshui/web/lib/report-view'
+import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12, HUB_SCORING_VERSION_V13 } from '../../chanshui/web/lib/report-view'
 
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react'), { createRoot } = require('react-dom/client')
@@ -63,6 +63,170 @@ async function openReport(report: HubReport = restorationReport(), items: HubIte
 }
 
 describe('原版报告恢复的业务回归', () => {
+  it.each([
+    ['inflated', 488.6, 12.6, '高 488.6%', '高 12.6%'],
+    ['normal', -60, 0, '低 60.0%', '与估算相同'],
+    ['elevated', 23, null, '高 23.0%', '差异无法计算'],
+  ] as const)('历史 Token 结果展示有符号差异，状态 %s 保留在原始证据', async (status, input, output, inputText, outputText) => {
+    const [item] = restorationItems(1)
+    const evidence = {
+      status, reason: '存在明显 token 膨胀（暂不计分）。', formula: '不同分词器约有 ±15% 误差',
+      total_reported_input: 17846, total_estimated_input: 3032,
+      total_reported_output: 130, total_estimated_output: 100,
+      input_inflation_pct: input, output_inflation_pct: output, delta_input_inflation_pct: 139.5,
+      rounds: [{ index: 1, range: '10–100', estimated_input: 33, reported_input: 3048, input_reported: true,
+        cache_read: 480, cache_write: 2567, input_inflation_pct: input, estimated_output: 10, reported_output: 13,
+        output_reported: true, output_inflation_pct: output, thinking_tokens: 4, hidden_reasoning: true }],
+    }
+    item.itemId = 'token_inflation'
+    item.definition = { ...item.definition, kind: 'token_inflation', title: 'Token 膨胀检测' }
+    item.result = { evidence, judgment: { status: 'reference' } }
+    const report = restorationReport()
+    report.summary.verdict = { ...report.summary.verdict, token_inflation: evidence }
+    const original = JSON.stringify({report, item})
+    await openReport(report, [item])
+    const card = container.querySelector('.inflation-card')!
+    expect(card.querySelector('h3')?.textContent).toBe('Token 用量对比')
+    expect(card.querySelector('.inflation-kpis')?.textContent).toContain('+139.5%')
+    expect(card.querySelector('.inflation-kpis strong.bad, .inflation-pct.is-bad')).toBeNull()
+    expect(card.textContent).toContain(inputText)
+    expect(card.textContent).toContain(outputText)
+    expect(card.textContent).toContain('隐藏思考')
+    const visible = [...card.querySelectorAll('h3, p')].map(node => node.textContent).join(' ')
+    expect(visible).not.toMatch(/明显.*膨胀|正常分词误差|±15%/)
+    expect(container.querySelector('.score-hero')?.textContent).not.toContain('Token 计量明显膨胀')
+    expect(container.querySelector('details[data-item-id="token_inflation"] > summary')?.textContent).toContain('Token 用量对比')
+    expect(container.querySelector('.timeline')?.textContent).toContain('Token 用量对比')
+    expect(JSON.stringify({report, item})).toBe(original)
+  })
+
+  it('按已存的不适用状态隐藏错配专项，保留实际发过的识图结果', async () => {
+    const [channel, vision] = restorationItems(2)
+    channel.itemId = 'deepseek_official'
+    channel.definition = { ...channel.definition, kind: 'deepseek_official', title: 'DeepSeek 隔离错配项' }
+    channel.result = { evidence: { status: 'not_applicable' }, judgment: { status: 'not_applicable' } }
+    vision.itemId = 'vision'
+    vision.definition = { ...vision.definition, kind: 'vision', title: '真实识图不支持回包' }
+    vision.result = { error: '上游明确不支持该识图请求', judgment: { status: 'not_applicable' } }
+    const report = restorationReport()
+    const items = [channel, vision]
+    const view = hubReportView(report, items, true)
+    expect(view.groups.vision?.[0].result?.error).toBe('上游明确不支持该识图请求')
+    expect(view.probes.some(probe => probe.id === 'vision')).toBe(true)
+    expect(view.probes.some(probe => probe.id === 'deepseek_official')).toBe(false)
+    expect(view.groups.deepseek_official).toBeUndefined()
+    expect(view.verdict.deepseek_official).toBeFalsy()
+    expect(view.verdict.total?.score).toBe(66)
+    await openReport(report, items)
+    expect(container.textContent).not.toContain('DeepSeek 隔离错配项')
+    expect(container.textContent).not.toContain('DeepSeek 原厂鉴定')
+    expect(container.textContent).toContain('真实识图不支持回包')
+  })
+
+  it('带供应商前缀的报告依然展示已保存的思维和协议证据', async () => {
+    const [thinking] = restorationItems(1)
+    thinking.definition = { ...thinking.definition, kind: 'thinking', title: '已保存的思维检查' }
+    thinking.result = { judgment: { status: 'reference' }, evidence: { summary_score: 5, score: 5, max_score: 12,
+      strictness: [{ name: 'count_tokens', title: '词元计数隔离证据', pass: true, status: 200 }] } }
+    const report = restorationReport({ model: 'provider/anthropic/claude-opus-5-5',
+      summary: { verdict: { scoring_version: HUB_SCORING_VERSION, sections: ['thinking'] } } })
+    expect(hubReportView(report, [thinking], true).probes.some(probe => probe.id === 'thinking')).toBe(true)
+    await openReport(report, [thinking])
+    expect(container.querySelector('.hub-special-results')?.textContent).toContain('词元计数隔离证据')
+    const headings = [...container.querySelectorAll('h3')].map(heading => heading.textContent)
+    expect(headings).toContain('思维链回传')
+  })
+
+  it.each([
+    ['deepseek_official', 'deepseek-ai/gpt-6.2-sol', 'done', 'not_applicable', false, 'DeepSeek 原厂鉴定'],
+    ['deepseek_official', 'gpt-6.2-sol', 'queued', undefined, false, 'DeepSeek 原厂鉴定'],
+    ['deepseek_official', 'deepseek-ai/deepseek-v4', 'running', undefined, false, 'DeepSeek 原厂鉴定'],
+    ['deepseek_official', 'provider/deepseek-ai/deepseek-v4', 'done', 'reference', true, 'DeepSeek 原厂鉴定'],
+    ['kimi_kvv', 'gpt-6.2-sol', 'queued', undefined, false, 'Kimi KVV 校验'],
+    ['kimi_kvv', 'provider/moonshot/kimi-k3', 'done', 'reference', true, 'Kimi KVV 校验'],
+    ['thinking', 'gpt-6.2-sol', 'queued', undefined, false, '思维链回传'],
+  ] as const)('运行报告的专项卡依据已存结果 · %s %s %s', async (kind, model, status, judgment, hasEvidence, title) => {
+    const [channel] = restorationItems(1)
+    channel.itemId = kind
+    channel.definition = { ...channel.definition, kind, title: '隔离专项运行项' }
+    channel.status = status
+    channel.result = judgment ? { judgment: { status: judgment }, ...(hasEvidence && { evidence: { status: 'unknown', reason: '已保存的隔离线索' } }) } : undefined
+    const report = restorationReport({ model, status: 'running', executionPhase: 'running', processExited: false, finishConfirmed: false,
+      ...(hasEvidence && { summary: { verdict: { scoring_version: HUB_SCORING_VERSION, sections: [kind] } } }) })
+    await openReport(report, [channel])
+    const headings = [...container.querySelectorAll('h3')].map(heading => heading.textContent)
+    expect(headings.includes(title)).toBe(hasEvidence)
+    expect(container.textContent).not.toMatch(/原厂通道鉴定中…|Kimi KVV 校验中…|等待思维链…/)
+    if (hasEvidence) expect(container.querySelector('.hub-special-results')?.textContent).toContain('已保存的隔离线索')
+  })
+
+  it.each([
+    [HUB_SCORING_VERSION_V13, true],
+    [HUB_SCORING_VERSION_V13, false],
+    [HUB_SCORING_VERSION_V12, true],
+  ])('%s 报告首屏依据版本和结束状态 %s 显示部分得分', async (scoringVersion, finished) => {
+    const reason = 'HTTP 404 隔离回包'
+    const total = { score: 68, max: 100, complete: false, reason, parts: [
+      { key: 'thinking', label: '思维链回传', applicable: true, known: true, points: 5, max_points: 12, contribution: 19, coefficient: 47 },
+      { key: 'strictness', label: '协议校验', applicable: true, known: false, points: 16, max_points: 17, contribution: 49, coefficient: 53 },
+    ] }
+    const report = restorationReport({ status: 'partial', executionPhase: finished ? 'ended' : 'saving_end',
+      finishConfirmed: finished, processExited: true, model: 'claude-opus-5-5',
+      summary: { totalScore: 68, complete: 0, total, verdict: { scoring_version: scoringVersion, total } } })
+    await openReport(report, [])
+    const header = container.querySelector('h1.hero-title')!.closest('section')!
+    if (scoringVersion === HUB_SCORING_VERSION_V13 && finished) {
+      expect(header.textContent).toContain('68 分（含未验证项）')
+      expect(header.textContent).toContain(reason)
+      expect(container.querySelector('.score-hero .sh-number .sr-only')?.textContent).toBe('68')
+      expect([...container.querySelectorAll('.sh-part b')].map(node => node.textContent)).toEqual(['19/47', '49/53'])
+    } else {
+      expect(header.textContent).not.toContain('68 分（含未验证项）')
+      expect(container.querySelector('.score-hero')?.textContent).toContain('总分尚未确认')
+      if (scoringVersion === HUB_SCORING_VERSION_V13) {
+        expect(container.textContent).not.toMatch(/19\s*\/\s*47|49\s*\/\s*53/)
+      }
+    }
+  })
+
+  it('V13 历史列表区分计分完整性和运行状态', async () => {
+    const row = (number: string, status: HubReport['status'], totalComplete: boolean, finishConfirmed?: boolean, score: number | null = 68) => restorationReport({
+      reportId: number.repeat(32), accountName: '隔离报告 ' + number, status, finishConfirmed,
+      summary: { complete: false, totalScore: score, total: { complete: totalComplete },
+        verdict: { scoring_version: HUB_SCORING_VERSION_V13 } },
+    })
+    const completeScore = row('1', 'partial', true)
+    const incompleteScore = row('2', 'partial', false, true)
+    const restarting = row('3', 'queued', false, false)
+    const storedButUnconfirmed = row('4', 'partial', false, false)
+    const oldPayload = row('5', 'partial', false)
+    const unscored = row('6', 'done', true, true, null)
+    await openReport(completeScore, [], '', [completeScore, incompleteScore, restarting, storedButUnconfirmed, oldPayload, unscored])
+    const badge = (report: HubReport) => container.querySelector(`[data-report-id="${report.reportId}"] .hist-badge`)?.textContent
+    expect(badge(completeScore)).toBe('68 分')
+    expect(badge(incompleteScore)).toBe('68 分（含未验证项）')
+    expect(badge(restarting)).toBe('等待执行')
+    expect(badge(storedButUnconfirmed)).not.toContain('68')
+    expect(badge(oldPayload)).not.toContain('68')
+    expect(badge(unscored)).toBe('本次不计总分')
+
+    await click('查找更早记录')
+    await click('查找报告')
+    const archiveRow = (report: HubReport) => container.querySelector(`[data-archive-report-id="${report.reportId}"]`)?.textContent
+    expect(archiveRow(incompleteScore)).toContain('68 分（含未验证项）')
+    expect(archiveRow(storedButUnconfirmed)).not.toContain('68')
+    expect(archiveRow(oldPayload)).not.toContain('68')
+  })
+
+  it('V13 完成只展示项目时，报告详情不渲染 0 分', async () => {
+    const total = { score: null, max: 100, complete: true, parts: [{ key: 'iq', applicable: false, known: false }] }
+    const report = restorationReport({ status: 'done', finishConfirmed: true, executionPhase: 'ended', processExited: true,
+      summary: { totalScore: null, total, verdict: { scoring_version: HUB_SCORING_VERSION_V13, total } } })
+    await openReport(report, [])
+    expect(container.querySelector('.score-hero h2')?.textContent).toBe('本次不计总分')
+    expect(container.querySelector('.score-hero .sh-number')).toBeNull()
+  })
+
   it.each([57, 0, null])('V12 数字异常与保存分数 %s 独立展示', async score => {
     const reason = score === 57 ? '保留报告的实际得分依据。' : '总分按本报告适用项目的分数汇总。展开项目可查看依据。'
     const anomaly = '已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。'
@@ -258,6 +422,28 @@ describe('原版报告恢复的业务回归', () => {
     expect(calls.some(c => c.op === 'start')).toBe(false)
     expect(container.textContent).toContain('已保存回答1')
   })
+
+  it('取消后保留原思维题明细和单项补测入口', async () => {
+    const [thinking, other] = restorationItems(2)
+    thinking.itemId = 'thinking'
+    thinking.definition = { ...thinking.definition, id: 'thinking', kind: 'thinking', title: '思维原题' }
+    thinking.status = other.status = 'queued'
+    thinking.result = other.result = undefined
+    const report = restorationReport({ model: 'anthropic/claude-opus-5-5', status: 'cancelled',
+      executionPhase: 'ended', processExited: true, finishConfirmed: true })
+    const calls = await openReport(report, [thinking, other])
+    expect([...container.querySelectorAll('h3')].some(heading => heading.textContent === '思维链回传')).toBe(false)
+    const fold = container.querySelector('details[data-item-id="thinking"]')
+    expect(fold).toBeTruthy()
+    await act(() => fold!.querySelector('summary')!.click())
+    const retry = [...fold!.querySelectorAll('button')].find(button => button.textContent === '补测此项')
+    expect(retry?.disabled).toBe(false)
+    await act(() => retry!.click()); await settle()
+    const attempts = calls.filter(call => call.op === 'retry')
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0].params).toMatchObject({reportId:report.reportId,itemIds:['thinking']})
+    expect(calls.some(call => call.op === 'start')).toBe(false)
+  })
   it('补测返回丢失后运行中的同一轮仍能用原操作确认，不产生新操作ID', async () => {
     const report = restorationReport({ status: 'partial' }), items = restorationItems(2)
     items[1].status = 'error'; items[1].result = { error: '连接中断', judgment: { status: 'unknown' } }
@@ -403,13 +589,13 @@ describe('原版报告恢复的业务回归', () => {
     })
     await expect(readReportItems(read as any, 'fixture', newItemRead(), () => true, () => {})).rejects.toThrow('超过141项')
   })
-  it('GPT不新增原版没有的思维链卡片，不适用项目仍能在原进度区折叠查看', async () => {
+  it('GPT 不显示已存为不适用的思维专项，原始保存结果可继续读取', async () => {
     const items = restorationItems(1)
     items.push({ ...items[0], itemId: 'thinking', definition: { ...items[0].definition, id: 'thinking', title: '思维摘要检测', kind: 'thinking', maxScore: 0, judge: { type: 'manual' } }, result: { judgment: { status: 'not_applicable', reason: '本项仅适用于Claude' } } })
     await openReport(restorationReport(), items)
     expect(container.querySelector('.results')?.textContent).not.toContain('思维链回传')
-    const fold = container.querySelector<HTMLDetailsElement>('.timeline details.question')
-    expect(fold?.textContent).toContain('思维摘要检测'); expect(fold?.open).toBe(false)
+    expect(container.querySelector('.timeline')?.textContent).not.toContain('思维摘要检测')
+    expect(items[1].result?.judgment).toEqual({ status: 'not_applicable', reason: '本项仅适用于Claude' })
   })
   it.each(['iq', 'vision'])('人工%s请求失败仍显示失败原因，不能被待人工查看覆盖', async kind => {
     const item = restorationItems(1)[0]; item.definition.kind = kind as 'iq' | 'vision'; item.definition.judge.type = 'manual'; item.status = 'error'; item.result = { error: '上游没有返回答案，请核对账号后重试新任务。' }

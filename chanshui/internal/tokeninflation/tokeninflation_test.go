@@ -148,6 +148,9 @@ func TestRunDetectsFiftyPercentInflation(t *testing.T) {
 	if res.Status != "inflated" {
 		t.Fatalf("status = %q, want inflated (reason=%s)", res.Status, res.Reason)
 	}
+	if !strings.Contains(res.Reason, "差异为输入 +") || strings.Contains(res.Reason, "膨胀") || strings.Contains(res.Formula, "±15%") {
+		t.Fatalf("comparison text still states a classification or error guarantee: %s / %s", res.Reason, res.Formula)
+	}
 	if res.InputInflationPct == nil || *res.InputInflationPct < 45 || *res.InputInflationPct > 55 {
 		t.Fatalf("input inflation pct = %v, want ~50%%", res.InputInflationPct)
 	}

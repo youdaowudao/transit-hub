@@ -23,6 +23,8 @@ it.each(['native','summary','nested-only'])('真实Go名单报告%s分支保留0
  for(const item of blocked){expect(hasOriginalItemDTO(item)).toBe(false);expect(canRetryHubItem(item)).toBe(false);expect(itemLabel(item,'done')).toBe('未发送请求')}
  const call=vi.fn(),retry=vi.fn();await React.act(()=>root.render(React.createElement(HubReportContent,{report,items,complete:true,itemsReadVersion:reportVersion(report),retryHold:false,readHold:false,call,onRetry:retry,onRefresh:vi.fn()})))
  expect(container.textContent).toContain('名单判零、未发检测请求')
+ expect([...container.querySelectorAll('h3')].some(heading=>heading.textContent==='思维链回传')).toBe(false)
+ expect(container.querySelectorAll('details[data-item-id="thinking"]')).toHaveLength(1)
  for(const item of blocked){const fold=container.querySelector(`details[data-item-id="${item.itemId}"]`);expect(fold,item.itemId).toBeTruthy();expect(fold?.textContent).toContain(item.result.evidence.reason);expect(fold?.textContent).toContain(item.result.evidence.source);expect(fold?.textContent).toContain('未发送请求')}
  expect(container.textContent).toContain('本轮未提问的题目与原因');expect(container.textContent).toContain('保持原来的未提问状态');expect(container.textContent).not.toContain('串行二分');expect(container.textContent).not.toContain('每次最多提问');expect(container.textContent).not.toContain('最大残差');expect(container.textContent).not.toContain('探针原始证据命中');expect(container.textContent).not.toContain('模型自报检查尚未确认')
  expect([...container.querySelectorAll('button')].some(b=>/补测|人工判为/.test(b.textContent??''))).toBe(false)

@@ -52,7 +52,7 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 		var one [1]byte
 		n, e := b.ReadCloser.Read(one[:])
 		if n > 0 {
-			return 0, ErrResponseTooLarge
+			return 0, gateway.NoAutomaticRetry(ErrResponseTooLarge)
 		}
 		return 0, e
 	}
@@ -74,12 +74,12 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	select {
 	case t.sem <- struct{}{}:
 	case <-r.Context().Done():
-		return nil, r.Context().Err()
+		return nil, admissionError(r.Context(), r.Context().Err())
 	}
 	release := func() { <-t.sem }
 	if err := r.Context().Err(); err != nil {
 		release()
-		return nil, err
+		return nil, admissionError(r.Context(), err)
 	}
 	// Admission and the durable per-item count are one ordered step. HTTP runs
 	// outside this lock, so a slow response never blocks the next free slot.
@@ -87,20 +87,26 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err := r.Context().Err(); err != nil {
 		t.attemptMu.Unlock()
 		release()
-		return nil, err
+		return nil, admissionError(r.Context(), err)
 	}
 	if t.MaxAttempts > 0 && t.Attempts.Load() >= int64(t.MaxAttempts) {
 		t.attemptMu.Unlock()
 		release()
-		return nil, fmt.Errorf("已达到本次%d次上游尝试上限，未再发送请求", t.MaxAttempts)
+		return nil, admissionError(r.Context(), fmt.Errorf("已达到本次%d次上游尝试上限，未再发送请求", t.MaxAttempts))
+	}
+	if !gateway.LogicalRequestAllowed(r.Context()) {
+		t.attemptMu.Unlock()
+		release()
+		return nil, gateway.ErrLogicalAttempts
 	}
 	if t.BeforeAttempt != nil {
 		if e := t.BeforeAttempt(r.Context()); e != nil {
 			t.attemptMu.Unlock()
 			release()
-			return nil, e
+			return nil, gateway.NoAutomaticRetry(e)
 		}
 	}
+	gateway.RecordLogicalAttempt(r.Context())
 	t.Attempts.Add(1)
 	t.attemptMu.Unlock()
 	res, e := t.Base.RoundTrip(r)
@@ -111,6 +117,16 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	res.Body = &limitedBody{ReadCloser: res.Body, left: MaxResponseBytes, release: release}
 	return res, nil
 }
+func admissionError(ctx context.Context, err error) error {
+	if !gateway.UsesLogicalRetryPolicy(ctx) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("等待请求机会超时，未发起请求：%w", err)
+	}
+	return gateway.NoAutomaticRetry(err)
+}
+
 func publicIP(ip netip.Addr) bool {
 	return ip.IsValid() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified()
 }
@@ -136,7 +152,7 @@ func NewTransport(concurrency, maxAttempts int, allowPrivate bool, override http
 		}
 		for _, ip := range ips {
 			if !allowPrivate && !publicIP(ip) {
-				return nil, fmt.Errorf("不允许访问本地、内网或保留地址；如为隔离本地验收需显式配置可信测试开关")
+				return nil, gateway.NoAutomaticRetry(fmt.Errorf("不允许访问本地、内网或保留地址；如为隔离本地验收需显式配置可信测试开关"))
 			}
 		}
 		var last error
@@ -170,7 +186,7 @@ func validateCredential(c Credential) error {
 }
 func client(c Credential, t *Transport, retries int) gateway.Client {
 	return gateway.Client{BaseURL: c.BaseURL, Key: c.Key, Mode: c.Protocol, DefaultEffort: "medium", RetryLimit: &retries, AnthropicAuth: c.AnthropicAuth, DiscardSSEFrames: false, PreserveErrorReason: true, HTTP: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return fmt.Errorf("上游重定向已阻止，请核对账号API地址")
+		return gateway.NoAutomaticRetry(fmt.Errorf("上游重定向已阻止，请核对账号API地址"))
 	}}}
 }
 func Models(ctx context.Context, c Credential, deployment Deployment, override http.RoundTripper, options ...store.Settings) ([]string, error) {

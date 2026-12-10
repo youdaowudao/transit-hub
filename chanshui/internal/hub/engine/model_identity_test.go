@@ -219,17 +219,8 @@ func TestModelIdentityRunOneUsesOneRequestNoToolsNoSelfGradeAndRetriesSameReport
 func TestModelIdentityOtherModelsDoNotSendRequests(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-5", "gpt-5.6-sol", "gpt-60", "unknown"} {
 		t.Run(model, func(t *testing.T) {
-			s, err := store.Open(":memory:")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			o := store.Owner{UserID: "a", WorkspaceID: "a"}
-			id := strings.Repeat("c", 32)
-			if _, err = s.CreateReport(t.Context(), o, store.CreateRequest{Conversation: boolOption(false), ReportID: id, TargetID: "1", Model: model, SelectedQuestionIDs: []string{"Q10"}, Target: store.Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}}); err != nil {
-				t.Fatal(err)
-			}
-			if err = RunOne(t.Context(), s, o, id, Credential{BaseURL: "https://fixture.invalid", Key: "isolated-test", Protocol: "chat"}, Config{DisableBankSync: true, Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) {
+			s, o, id, c := queuedBeforeApplicabilityCheck(t, model, "gpt-6.2-sol", []string{"Q10"})
+			if err := RunOne(t.Context(), s, o, id, c, Config{DisableBankSync: true, Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				t.Fatal("inapplicable self report sent request")
 				return nil, nil
 			})}); err != nil {

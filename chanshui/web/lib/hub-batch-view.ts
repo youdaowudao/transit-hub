@@ -1,6 +1,7 @@
 import type { HubBatchCounts, HubBatchMember, HubBatchState, HubPhase } from './hub-types';
 import { object } from './hub-report-view';
 import { translate } from './i18n';
+import { hasSavedPartialHubScore, isHubPartialScorePart, isVerifiedHubScoringVersion } from './report-view';
 
 type Translator = (label: string, vars?: Record<string, string | number>) => string;
 const chinese: Translator = (label, vars) => translate('zh', label, vars);
@@ -49,14 +50,20 @@ export const batchResultParts = [
  {id:'strictness',label:'协议校验'},{id:'deep',label:'深度体检'},{id:'forcecache',label:'强制缓存'},{id:'deepseek_official',label:'DeepSeek 渠道'},{id:'kimi_kvv',label:'Kimi 渠道'},
   { id: 'iq', label: '推理' }, { id: 'vision', label: '识图' }, { id: 'tools', label: '工具' }, { id: 'cache', label: '缓存' }, { id: 'injection', label: '注入' }, { id: 'web', label: '联网' }, { id: 'thinking', label: '思维' }, { id: 'fingerprint', label: '数字/行为指纹' },
 ];
+const baseScoreParts = ['fingerprint', 'iq', 'vision', 'injection', 'tools', 'web', 'thinking', 'cache'];
+const optionalScoreParts = new Set(['strictness', 'deep', 'forcecache', 'deepseek_official', 'kimi_kvv']);
 export function resultCell(
   summary: unknown,
   key: string,
   tr: Translator = chinese,
+  finished = false,
 ): string {
   const value = object(summary), total = object(value.total), parts = Array.isArray(total.parts) ? total.parts : [];
+  const savedPartialScore = hasSavedPartialHubScore(object(value.verdict).scoring_version, value.totalScore, total.complete);
+  const partialScore = finished && savedPartialScore;
   if (key === 'total' && total.complete === true && value.totalScore === null && parts.length && !parts.some(part => object(part).applicable === true)) return tr('本次不计总分');
   if (key === 'total') {
+    if (partialScore) return tr('{n} 分（含未验证项）', { n: value.totalScore as number });
     if (total.complete === true && typeof value.totalScore === 'number') return tr('{n} 分', { n: value.totalScore });
     if (total.complete === true && typeof total.score === 'number' && value.totalScore !== null) return tr('{n} 分', { n: total.score });
     return typeof total.reason === 'string' ? tr('总分尚未确认（{reason}）', { reason: tr(total.reason) }) : tr('总分尚未确认');
@@ -75,9 +82,14 @@ export function resultCell(
     return `${label}${typeof knowledge.correct === 'number' && typeof knowledge.total === 'number' ? ` · ${knowledge.correct}/${knowledge.total}` : ''}`;
   }
   const part = parts.map(object).find(part => part.key === key);
-  if (!part) return tr('尚无板块汇总，请查看报告');
+  if (!part) {
+    if (finished && optionalScoreParts.has(key) && isVerifiedHubScoringVersion(object(value.verdict).scoring_version) &&
+        baseScoreParts.every(key => parts.some(part => object(part).key === key))) return tr('不适用／未选择');
+    return tr('尚无板块汇总，请查看报告');
+  }
   if (part.applicable !== true) return tr('不适用／未选择');
-  if (part.known !== true) return key === 'cache' && part.points === 0 ? tr('尚未确认，暂计0分') : tr('尚未确认');
+  if (savedPartialScore && !finished && isHubPartialScorePart(key)) return tr('尚未确认');
+  if (part.known !== true && !(partialScore && key === 'strictness')) return key === 'cache' && part.points === 0 ? tr('尚未确认，暂计0分') : tr('尚未确认');
   if (typeof part.points !== 'number' || typeof part.max_points !== 'number') return tr('尚无可靠分数，请查看报告');
   return `${part.points}/${part.max_points}${typeof part.contribution === 'number' ? `（计入总分 ${part.contribution}）` : ''}`;
 }

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 // RawResponse mirrors gateway.ChatRawResult so kimicheck stays decoupled from
@@ -115,6 +117,7 @@ func cloneMap(src map[string]any) map[string]any {
 // semaphore and automatically retries once with max_completion_tokens when a
 // vendor rejects max_tokens (matching KVV_TOKEN_PARAM in Kimi-Vendor-Verifier).
 func postChat(ctx context.Context, client Client, sem chan struct{}, body map[string]any, timeout int) (RawResponse, error) {
+	ctx = gateway.WithLogicalRequest(ctx)
 	select {
 	case sem <- struct{}{}:
 	case <-ctx.Done():
@@ -125,9 +128,13 @@ func postChat(ctx context.Context, client Client, sem chan struct{}, body map[st
 	if err != nil {
 		return res, err
 	}
-	if (res.Status == 400 || res.Status == 422) && body["max_tokens"] != nil {
+	if (res.Status == 400 || res.Status == 422) && body["max_tokens"] != nil && gateway.LogicalRequestAllowed(ctx) {
 		lower := strings.ToLower(res.Err + " " + string(res.Body))
-		if strings.Contains(lower, "max_completion_tokens") || (strings.Contains(lower, "max_tokens") && strings.Contains(lower, "unsupported")) {
+		fallback := strings.Contains(lower, "max_completion_tokens") || (strings.Contains(lower, "max_tokens") && strings.Contains(lower, "unsupported"))
+		if gateway.UsesLogicalRetryPolicy(ctx) {
+			fallback = gateway.RejectsRequestOption(lower, "max_tokens")
+		}
+		if fallback {
 			retryBody := cloneMap(body)
 			retryBody["max_completion_tokens"] = retryBody["max_tokens"]
 			delete(retryBody, "max_tokens")
@@ -973,11 +980,17 @@ func runPromptTokens(ctx context.Context, client Client, sem chan struct{}, mode
 				"stream":           true,
 				"stream_options":   map[string]bool{"include_usage": true},
 			}
-			resB, errB = postChat(ctx, client, sem, reqB, timeout)
-			if errB == nil && (resB.Status == 400 || resB.Status == 422) && strings.Contains(strings.ToLower(resB.Err+" "+string(resB.Body)), "reasoning_effort") {
+			requestCtx := gateway.WithLogicalRequest(ctx)
+			resB, errB = postChat(requestCtx, client, sem, reqB, timeout)
+			reason := strings.ToLower(resB.Err + " " + string(resB.Body))
+			fallback := strings.Contains(reason, "reasoning_effort")
+			if gateway.UsesLogicalRetryPolicy(ctx) {
+				fallback = gateway.RejectsRequestOption(reason, "reasoning_effort")
+			}
+			if gateway.LogicalRequestAllowed(requestCtx) && errB == nil && (resB.Status == 400 || resB.Status == 422) && fallback {
 				delete(reqB, "reasoning_effort")
 				reqB["thinking"] = map[string]any{"type": "disabled"}
-				resB, errB = postChat(ctx, client, sem, reqB, timeout)
+				resB, errB = postChat(requestCtx, client, sem, reqB, timeout)
 			}
 		}()
 		wg.Wait()

@@ -32,7 +32,7 @@ func TestStreamResultPreservesJSONAndImageWithBoundedReads(t *testing.T) {
 			body := &trackedStreamBody{reader: bytes.NewReader(item.payload)}
 			response := &QueryResponse{Status: 200, ContentType: item.contentType, Length: int64(len(item.payload)), Body: body}
 			w := httptest.NewRecorder()
-			writeStreamResult(w, response, "read-image")
+			writeStreamResult(w, response, "read-image", nil)
 			var result struct {
 				V           int      `json:"v"`
 				ContentType string   `json:"contentType"`
@@ -67,7 +67,7 @@ func (r *interruptedStream) Read(p []byte) (int, error) {
 func TestStreamPartialReadKeepsCauseAndReturnedByteCount(t *testing.T) {
 	body := &trackedStreamBody{reader: &interruptedStream{}}
 	w := httptest.NewRecorder()
-	writeStreamResult(w, &QueryResponse{Status: 200, ContentType: "application/json", Length: 10, Body: body}, "read-settings")
+	writeStreamResult(w, &QueryResponse{Status: 200, ContentType: "application/json", Length: 10, Body: body}, "read-settings", nil)
 	var result struct {
 		Complete bool     `json:"complete"`
 		Error    *Problem `json:"error"`

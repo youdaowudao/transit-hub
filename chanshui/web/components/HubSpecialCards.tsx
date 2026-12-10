@@ -7,12 +7,13 @@ import ErrorFold from "./ErrorFold";
 import Hint from "./Hint";
 import ScoreHero from "./ScoreHero";
 import {
+  HUB_SCORING_VERSION_V13,
   effectiveClaudeDeepChecks,
   effectiveInjection,
   fingerprintState,
   formatSigAgeParts,
-  HUB_SCORING_VERSION_V12,
-  modelFamily,
+  usesHubV12ProbeRules,
+  hasSavedPartialHubScore,
   presentedTotal,
   probabilityVisible,
   thinkingHasFreshSignature,
@@ -47,7 +48,7 @@ function trAntiCheatSummary(summary: string, tr: Translator): string {
 function deepSeekCheckState(check: DeepSeekOfficialCheck, scoringVersion?: string) {
   if (check.skipped) return { label: "跳过", cls: "skip" };
   // A valid V12 fingerprint format without a matching snapshot is reference evidence.
-  const fingerprintReference = scoringVersion === HUB_SCORING_VERSION_V12 && check.name === "system_fingerprint" && check.soft;
+  const fingerprintReference = usesHubV12ProbeRules(scoringVersion) && check.name === "system_fingerprint" && check.soft;
   if (check.pass && !fingerprintReference) return { label: "通过", cls: "ok" };
   if (check.soft) return { label: "参考", cls: "skip" };
   return { label: "未通过", cls: "no" };
@@ -235,46 +236,17 @@ function fmtSignedPct(value?: number | null): string {
   return (value >= 0 ? "+" : "") + value.toFixed(1) + "%";
 }
 
-function inflationTone(value?: number | null): "good" | "warn" | "bad" | "muted" {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "muted";
-  if (value >= 35) return "bad";
-  if (value >= 20) return "warn";
-  return "good";
-}
-
-function trInflationStatus(status: string | undefined, tr: Translator): { text: string; cls: string } {
-  switch (status) {
-    case "normal":
-      return { text: tr("正常"), cls: "good" };
-    case "elevated":
-      return { text: tr("偏高"), cls: "warn" };
-    case "inflated":
-      return { text: tr("明显膨胀"), cls: "bad" };
-    case "blocked":
-      return { text: tr("已拦截"), cls: "bad" };
-    default:
-      return { text: tr("无法判断"), cls: "muted" };
-  }
-}
-
-function trInflationReason(ti: TokenInflationVerdict, tr: Translator): string {
-  const reason = ti.reason || "";
-  if (!reason) return "";
-  if (reason.startsWith("目标域名命中已确认针对本站作假规则")) {
-    return trAntiCheatSummary(reason, tr);
-  }
-  const inPct = fmtSignedPct(ti.input_inflation_pct);
-  const outPct = fmtSignedPct(ti.output_inflation_pct);
-  if (ti.status === "inflated") {
-    return tr("总输入 {inPct}，总输出 {outPct}；存在明显 token 膨胀（暂不计分）。", { inPct, outPct });
-  }
-  if (ti.status === "elevated") {
-    return tr("总输入 {inPct}，总输出 {outPct}；部分区间高于估算参考（暂不计分）。", { inPct, outPct });
-  }
-  if (ti.status === "normal") {
-    return tr("总输入 {inPct}，总输出 {outPct}；三档区间均在正常分词误差范围内（暂不计分）。", { inPct, outPct });
-  }
-  return tr(reason);
+function tokenUsageReason(usage: TokenInflationVerdict, tr: Translator): string {
+  if (!['normal', 'elevated', 'inflated'].includes(usage.status)) return tr(usage.reason || "");
+  const difference = (value: number | null) => {
+    if (typeof value !== "number" || !Number.isFinite(value)) return tr("差异无法计算");
+    if (value === 0) return tr("与估算相同");
+    return tr(value > 0 ? "高 {n}%" : "低 {n}%", { n: Math.abs(value).toFixed(1) });
+  };
+  return tr("与文本估算相比，上游报告的输入{input}，输出{output}。", {
+    input: difference(usage.input_inflation_pct),
+    output: difference(usage.output_inflation_pct),
+  });
 }
 
 // One heading per kind of evidence, so a long report reads as chapters
@@ -290,11 +262,13 @@ function Group({ id, title, children }: { id: string; title: string; children: R
     </section>
   );
 }
-function ScoreShare({ verdict, part }: { verdict: DetectVerdict; part: string }) {
+function ScoreShare({ verdict, part, finished = false }: { verdict: DetectVerdict; part: string; finished?: boolean }) {
   const { t: tr, locale } = useI18n();
   const row = verdict.total?.parts?.find((item) => item.key === part && item.applicable);
   if (!row) return null;
- if(!row.known)return <b className="score-chip">{tr("尚未确认")}</b>;
+  const savedContribution = finished && part === "strictness" &&
+    hasSavedPartialHubScore(verdict.scoring_version, verdict.total?.score, verdict.total?.complete);
+  if (!row.known && !savedContribution) return <b className="score-chip">{tr("尚未确认")}</b>;
   return (
     <b className={"score-chip" + (row.contribution === 0 ? " is-zero" : "")} title={tr("计入总分 / 系数")}>
       {row.contribution}/{row.coefficient}
@@ -404,7 +378,7 @@ function knowledgeLabel(k: { label?: string; cutoff?: string; correct?: number; 
   if (k.cutoff) return tr("知识≈{cutoff}", { cutoff: k.cutoff });
   return tr("知识≈未知");
 }
-export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict:DetectVerdict;model?:string;loading?:boolean}){
+export default function HubSpecialCards({verdict:v,model,loading=false,finished=false}:{verdict:DetectVerdict;model?:string;loading?:boolean;finished?:boolean}){
  const probes:Probe[]=[];
   const { t: tr, locale } = useI18n();
   const a = v.injection,
@@ -417,9 +391,6 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
   const inflation = v.token_inflation;
   const vision = v.vision;
   const integrity = v.integrity;
-  const claude = (model || "").toLowerCase().startsWith("claude-");
-  const deepseek = (model || "").toLowerCase().includes("deepseek");
-  const kimi = modelFamily(model || "") === "kimi";
   const dso = v.deepseek_official;
   const kvv = v.kimi_kvv;
   const cache = v.cache;
@@ -475,34 +446,17 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
   const scored: DetectVerdict = v;
   const anticheat = v.anticheat;
   const sectionSet = v.sections && v.sections.length > 0 ? new Set(v.sections) : null;
-  const wantSection = (id: string) => !sectionSet || sectionSet.has(id);
   const showFingerprint = false;
   const showInjection = false;
   const showThinking = false;
-  const showStrictness = claude && strictChecks.length > 0;
-  const showClaudeDeep = claude && Boolean(v.claude_deep);
-  const showDeepSeekOfficial =
-    Boolean(dso) ||
-    (deepseek && (!sectionSet || sectionSet.has("deepseek_official")) && loading);
-  const showKimiKVV =
-    Boolean(kvv) ||
-    (kimi && (!sectionSet || sectionSet.has("kimi_kvv")) && loading);
+  const showStrictness = strictChecks.length > 0;
+  const showClaudeDeep = Boolean(v.claude_deep);
   const hasInflationProbe = Boolean(probes?.some((p) => p.id === "token_inflation"));
   const showTokenInflation =
     Boolean(inflation) ||
     (hasInflationProbe && loading) ||
     (Boolean(sectionSet?.has("token_inflation")) && loading);
   const showIntegrity = false;
-  const showIdentityGroup =
-    showFingerprint ||
-    showInjection ||
-    showIntegrity ||
-    showThinking ||
-    showStrictness ||
-    showClaudeDeep ||
-    showDeepSeekOfficial ||
-    showKimiKVV ||
-    showTokenInflation;
   const showIQ = false;
   const showVision = false;
   const showTools = false;
@@ -531,7 +485,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
           </ul>
         </section>
       )}
-      {claude && strictChecks.length > 0 && (
+      {showStrictness && (
         <section className="result-card">
           <div className="rc-head">
             <CardTitle
@@ -540,7 +494,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
               text="向所选上游发送 17 项 Messages 协议检查。要求输出 0 token 时，上游按要求返回空内容并标明达到输出上限，或者按旧接口返回 HTTP 400，均通过。其他异常请求仍检查是否被拒绝，也会核查计数、响应格式和报错语言。上游不可用、限流、超时或证据不足时暂不判分。检查不修改主站。"
             />
             <span className="rc-score">
-              <ScoreShare verdict={scored} part="strictness" />
+              <ScoreShare verdict={scored} part="strictness" finished={finished} />
             </span>
           </div>
           <div className="metric-line">
@@ -569,8 +523,14 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
           )}
         </section>
       )}
-      {claude && v.claude_deep && (() => {
+      {v.claude_deep && (() => {
         const deepChecks = effectiveClaudeDeepChecks(v);
+        const checkStatus = (check: typeof deepChecks[number]) => {
+          if (!check.skipped) return check.pass ? "通过" : "未通过";
+          if (v.scoring_version === HUB_SCORING_VERSION_V13 && !check.not_observable &&
+              !(check.name === "thinking_binding" && !check.status && check.detail?.startsWith("没有可用签名"))) return "尚未确认";
+          return "跳过";
+        };
         return (
         <section className="result-card">
           <div className="rc-head">
@@ -584,7 +544,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
               <span key={c.name} className="check-item" title={c.detail ? translateError(c.detail, tr) : ""}>
                 <i>{tr(c.title || c.name)}</i>
                 <b className={c.skipped ? "skip" : c.pass ? "ok" : "no"}>
-                  {c.skipped ? tr("跳过") : c.pass ? tr("通过") : tr("未通过")}
+                  {tr(checkStatus(c))}
                 </b>
               </span>
             ))}
@@ -595,7 +555,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
               label={tr("查看体检明细")}
               value={deepChecks
                 .filter((c) => Boolean(c.detail))
-                .map((c) => `${tr(c.title || c.name)} [${c.skipped ? tr("跳过") : c.pass ? tr("通过") : tr("未通过")}]: ${translateError(c.detail || "", tr)}`)
+                .map((c) => `${tr(c.title || c.name)} [${tr(checkStatus(c))}]: ${translateError(c.detail || "", tr)}`)
                 .join("\n")}
             />
           )}
@@ -603,7 +563,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
         </section>
         );
       })()}
-      {showDeepSeekOfficial && (
+      {dso && (
         <section className="result-card">
           <div className="rc-head">
             <CardTitle
@@ -619,9 +579,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
               <ScoreShare verdict={scored} part="deepseek_official" />
             </span>
           </div>
-          {!dso ? (
-            <ResultSkeleton label={loading ? tr("原厂通道鉴定中…") : tr("暂无结果")} />
-          ) : dso.error && !(dso.checks?.length) ? (
+          {dso.error && !(dso.checks?.length) ? (
             <ErrorFold text={dso.error} />
           ) : (
             (() => {
@@ -701,7 +659,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
           )}
         </section>
       )}
-      {showKimiKVV && (
+      {kvv && (
         <section className="result-card">
           <div className="rc-head">
             <CardTitle
@@ -717,9 +675,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
               <ScoreShare verdict={scored} part="kimi_kvv" />
             </span>
           </div>
-          {!kvv ? (
-            <ResultSkeleton label={loading ? tr("Kimi KVV 校验中…") : tr("暂无结果")} />
-          ) : kvv.error && !(kvv.checks?.length) ? (
+          {kvv.error && !(kvv.checks?.length) ? (
             <ErrorFold text={kvv.error} />
           ) : (
             (() => {
@@ -833,34 +789,33 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
         <section className="result-card inflation-card">
           <div className="rc-head">
             <CardTitle
-              title="Token 膨胀检测"
-              label="Token 膨胀估算说明"
-              text="按 DeepSeek 官方换算（英文字符 ≈ 0.3 token、中文字符 ≈ 0.6 token）估算连续 3 轮多轮对话（10–100 / 100–1000 / 1000–10000 区间）的输入输出 token，与上游实际返回的 usage 对比。不同分词器存在约 ±15% 正常误差，本板块暂不计分。"
+              title="Token 用量对比"
+              label="Token 用量对比说明"
+              text="用可见文本估算三轮对话的 Token 用量，与上游报告对比。分词方式、额外上下文、缓存读写和隐藏思考都可能影响差异。差值仅供核对用量，本项不计分。"
             />
             <span className="rc-score">
-              <span className="basis-chip">{tr("暂不计分")}</span>
+              <span className="basis-chip">{tr("仅供参考，不计分")}</span>
             </span>
           </div>
           {!inflation ? (
-            <ResultSkeleton label={loading ? tr("Token 膨胀检测中…") : tr("暂无结果")} />
+            <ResultSkeleton label={loading ? tr("正在比较 Token 用量…") : tr("暂无结果")} />
           ) : inflation.error && !(inflation.rounds?.length) ? (
             <ErrorFold text={inflation.error} />
           ) : (
             (() => {
-              const st = trInflationStatus(inflation.status, tr);
+              const explanation = tokenUsageReason(inflation, tr);
               const rounds = inflation.rounds ?? [];
               const hasHidden = rounds.some((row) => row.hidden_reasoning);
               return (
                 <>
                   <div className="metric-line">
-                    <strong className={st.cls}>{st.text}</strong>
                     <span>{tr("连续 3 轮多轮对话")}</span>
                   </div>
                   {rounds.length > 0 && (
                     <div className="inflation-kpis">
                       <div>
-                        <span>{tr("总输入膨胀")}</span>
-                        <strong className={inflationTone(inflation.input_inflation_pct)}>
+                        <span>{tr("总输入差异")}</span>
+                        <strong>
                           {fmtSignedPct(inflation.input_inflation_pct)}
                         </strong>
                         <small className="inflation-kpi-sub">
@@ -871,8 +826,8 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                         </small>
                       </div>
                       <div>
-                        <span>{tr("总输出膨胀")}</span>
-                        <strong className={inflationTone(inflation.output_inflation_pct)}>
+                        <span>{tr("总输出差异")}</span>
+                        <strong>
                           {fmtSignedPct(inflation.output_inflation_pct)}
                         </strong>
                         <small className="inflation-kpi-sub">
@@ -884,16 +839,16 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                       </div>
                       {inflation.delta_input_inflation_pct != null && (
                         <div>
-                          <span>{tr("增量输入膨胀")}</span>
-                          <strong className={inflationTone(inflation.delta_input_inflation_pct)}>
+                          <span>{tr("增量输入差异")}</span>
+                          <strong>
                             {fmtSignedPct(inflation.delta_input_inflation_pct)}
                           </strong>
-                          <small className="inflation-kpi-sub">{tr("剔除固定系统提示偏移")}</small>
+                          <small className="inflation-kpi-sub">{tr("比较首末轮增量")}</small>
                         </div>
                       )}
                     </div>
                   )}
-                  {inflation.reason ? <p className="muted">{trInflationReason(inflation, tr)}</p> : null}
+                  {explanation && <p className="muted">{explanation}</p>}
                   {inflation.error ? <ErrorFold text={inflation.error} compact /> : null}
                   {rounds.length > 0 && (
                     <>
@@ -905,10 +860,10 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                               <th title={tr("连续 3 轮多轮对话，每轮在对应 token 区间内随机采样")}>{tr("Token 区间")}</th>
                               <th title={tr("按 DeepSeek 换算规则估算的累计发送 token")}>{tr("输入估算")}</th>
                               <th title={tr("上游返回的输入 token（含缓存读写）")}>{tr("上游输入")}</th>
-                              <th title={tr("(上游输入 - 输入估算) ÷ 输入估算")}>{tr("输入膨胀")}</th>
+                              <th title={tr("(上游输入 - 输入估算) ÷ 输入估算")}>{tr("输入差异")}</th>
                               <th title={tr("按 DeepSeek 换算规则估算的回复文本 token")}>{tr("输出估算")}</th>
                               <th title={tr("上游返回的输出 token")}>{tr("上游输出")}</th>
-                              <th title={tr("(上游输出 - 输出估算) ÷ 输出估算")}>{tr("输出膨胀")}</th>
+                              <th title={tr("(上游输出 - 输出估算) ÷ 输出估算")}>{tr("输出差异")}</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -939,9 +894,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                                     </td>
                                     <td>
                                       <span
-                                        className={
-                                          "inflation-pct is-pill is-" + inflationTone(row.input_inflation_pct)
-                                        }
+                                        className="inflation-pct is-pill"
                                         title={
                                           row.delta_input_inflation_pct != null
                                             ? `Δ ${fmtSignedPct(row.delta_input_inflation_pct)}`
@@ -963,9 +916,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                                     </td>
                                     <td>
                                       <span
-                                        className={
-                                          "inflation-pct is-pill is-" + inflationTone(row.output_inflation_pct)
-                                        }
+                                        className="inflation-pct is-pill"
                                       >
                                         {fmtSignedPct(row.output_inflation_pct)}
                                       </span>
@@ -979,7 +930,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                       </div>
                       {hasHidden && (
                         <p className="muted">
-                          {tr("部分轮次上游计入了未展示的隐藏思考 token，已在状态判定中剔除以免误报。")}
+                          {tr("部分轮次的上游用量含未展示的隐藏思考 Token，表格保留上游报告值。")}
                         </p>
                       )}
                     </>
@@ -994,7 +945,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
                     >
                       {tr("DeepSeek 官方换算")}
                     </a>
-                    {tr("，不同分词器约有 ±15% 误差）。")}
+                    {tr("，各模型实际分词方式可能不同）。")}
                   </p>
                   <Details label={tr("查看轮次原始计量")} value={inflation} />
                 </>
@@ -1003,7 +954,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false}:{verdict
           )}
         </section>
       )}
-      {claude && v.force_cache && (
+      {v.force_cache && (
         <section className="result-card">
           <div className="rc-head">
             <h3>{tr("强制缓存检测")}</h3>

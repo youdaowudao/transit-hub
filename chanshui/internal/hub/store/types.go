@@ -66,6 +66,7 @@ type Error struct {
 	Status          int    `json:"-"`
 	Message         string `json:"message"`
 	Step            string `json:"step"`
+	Detail          string `json:"detail,omitempty"`
 	OperationResult string `json:"operationResult"`
 	Retryable       bool   `json:"retryable"`
 	CurrentRevision *int   `json:"currentRevision,omitempty"`

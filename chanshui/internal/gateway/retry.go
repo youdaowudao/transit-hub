@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -113,6 +115,10 @@ func Protocol(model string) string {
 	return "messages"
 }
 func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, error) {
+	ctx = WithLogicalRequest(ctx)
+	if !LogicalRequestAllowed(ctx) {
+		return Metrics{}, ErrLogicalAttempts
+	}
 	if c.BeforeCall != nil {
 		var err error
 		ctx, err = c.BeforeCall(ctx, q)
@@ -145,7 +151,11 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		v.EffortFallback = effortFallback
 		return v
 	}
+	limited := UsesLogicalRetryPolicy(ctx)
 	for attempt := 0; attempt <= c.retries(); attempt++ {
+		if !LogicalRequestAllowed(ctx) {
+			break
+		}
 		if ctx.Err() != nil {
 			return done(m), ctx.Err()
 		}
@@ -153,6 +163,8 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		if q.protocolOverride != "" {
 			protocol = q.protocolOverride
 		}
+		previous, previousErr := m, err
+		admittedBefore := LogicalRequestAttempts(ctx)
 		if protocol == "messages" {
 			m, err = c.callMessagesOnce(ctx, q)
 		} else {
@@ -160,10 +172,21 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			m, err = c.callCompatibleOnce(ctx, q)
 		}
 		m.Attempts = attempt + 1
+		if limited {
+			m.Attempts = LogicalRequestAttempts(ctx)
+			if attempt > 0 && m.Attempts == admittedBefore {
+				m, err = previous, previousErr
+				break
+			}
+		}
 		effortUsed = q.Effort
 		if err == nil && m.Err == "" && q.Validate != nil {
 			if validationErr := q.Validate(m); validationErr != nil {
 				m.Err = validationErr.Error()
+				if limited && errors.Is(validationErr, ErrPlainAnswerRequired) {
+					m.Ms = time.Since(start).Milliseconds()
+					return done(m), validationErr
+				}
 			}
 		}
 		if err == nil && m.Err == "" {
@@ -173,13 +196,16 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		if ctx.Err() != nil {
 			return done(m), ctx.Err()
 		}
+		if limited && (isFinalRequestError(err) || !LogicalRequestAllowed(ctx)) {
+			break
+		}
 		if q.StopOnInvalidSignature && m.Status == 400 && strings.Contains(strings.ToLower(m.Err), "signature") {
 			break
 		}
 		adapted := false
-		// Correct a stream-only endpoint on the same path before considering
-		// tool compatibility. This also applies to explicitly selected protocols.
-		if (m.Status == 400 || m.Status == 422) && !q.Stream && requiresStream(m.Err) {
+		if limited {
+			adapted, effortFallback = adaptLogicalRequest(c.Mode, protocol, &q, m, autoEffort, effortFallback)
+		} else if (m.Status == 400 || m.Status == 422) && !q.Stream && requiresStream(m.Err) {
 			q.Stream = true
 			adapted = true
 		} else if (c.Mode == "" || c.Mode == "auto") && q.protocolOverride == "" {
@@ -195,13 +221,13 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// 只回退一次，后续仍按普通参数错误处理。
 		// "none" is only sent to switch thinking off; an upstream that does not
 		// know it should get the same no-effort retry as the host default.
-		if !adapted && (autoEffort || q.Effort == "none" || q.Effort == "high") && q.Effort != "" && (m.Status == 400 || m.Status == 422) {
+		if !limited && !adapted && (autoEffort || q.Effort == "none" || q.Effort == "high") && q.Effort != "" && (m.Status == 400 || m.Status == 422) {
 			q.Effort = ""
 			effortFallback = true
 			adapted = true
 		}
 		// 老 Claude（如 opus-4-5）不接受 adaptive thinking；丢掉该字段再试一次。
-		if !adapted && q.Thinking != nil && (m.Status == 400 || m.Status == 422) && strings.Contains(strings.ToLower(m.Err), "thinking") {
+		if !limited && !adapted && q.Thinking != nil && (m.Status == 400 || m.Status == 422) && strings.Contains(strings.ToLower(m.Err), "thinking") {
 			q.Thinking = nil
 			adapted = true
 		}
@@ -209,7 +235,7 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// declared tool. One retry may proceed without the selector; this avoids
 		// spending all four attempts on identical deterministic parameter errors.
 		forceWasSet := q.ForceTool != ""
-		if (m.Status == 400 || m.Status == 422) && forceWasSet && !adapted {
+		if !limited && (m.Status == 400 || m.Status == 422) && forceWasSet && !adapted {
 			q.ForceTool = ""
 			adapted = true
 		}
@@ -217,6 +243,15 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// only adds latency. Transient statuses retain their independent budget.
 		if !adapted && PermanentRequestError(m.Status) {
 			break
+		}
+		if limited && !adapted {
+			cause := err
+			if cause == nil && m.Err != "" && m.RefusalCategory == "" && (m.StopReason != "refusal" && m.StopReason != "max_tokens" && m.StopReason != "length") {
+				cause = errors.New(m.Err)
+			}
+			if !ShouldRetryLogicalRequest(ctx, m.Status, cause) {
+				break
+			}
 		}
 		if !adapted && attempt < c.retries() {
 			select {
@@ -239,6 +274,149 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		m.Err = FriendlyError(m.Status, message, m.Attempts)
 	}
 	return m, nil
+}
+
+func adaptLogicalRequest(mode, protocol string, q *CallRequest, m Metrics, autoEffort, effortFallback bool) (bool, bool) {
+	reason := strings.ToLower(m.Err)
+	if RejectsCredentialsOrModel(reason) {
+		return false, effortFallback
+	}
+	autoChat := (mode == "" || mode == "auto") && q.protocolOverride == "" && (protocol == "responses" || protocol == "messages")
+	if autoChat && protocol == "responses" && (m.Status == 404 || m.Status == 405) {
+		if RejectsRequestOption(reason, "endpoint", "route", "path", "/v1/responses") ||
+			strings.Contains(reason, "missing endpoint") || strings.Contains(reason, "404 page not found") ||
+			strings.Contains(reason, "method not allowed") {
+			q.protocolOverride = "chat"
+			return true, effortFallback
+		}
+	}
+	if m.Status != 400 && m.Status != 422 {
+		return false, effortFallback
+	}
+	if !q.Stream && requiresStream(reason) {
+		q.Stream = true
+		return true, effortFallback
+	}
+	switch {
+	case q.ForceTool != "" && RejectsRequestOption(reason, "tool_choice", "tool choice", "forced tool"):
+		q.ForceTool = ""
+		if q.Thinking != nil && q.Thinking.Type == "adaptive" {
+			q.Thinking = nil
+		}
+	case q.Thinking != nil && (RejectsAdaptiveThinking(m.Status, reason) ||
+		!strings.Contains(reason, "signature") && !strings.Contains(reason, "签名") && RejectsRequestOption(reason, "thinking")):
+		q.Thinking = nil
+	case q.Effort != "" && RejectsRequestOption(reason, "effort"):
+		q.Effort = ""
+		return true, true
+	case autoChat && (len(q.Tools) > 0 || q.WebSearch) &&
+		RejectsRequestOption(reason, "tools", "web_search", "web search"):
+		q.protocolOverride = "chat"
+		return true, effortFallback
+	default:
+		return false, effortFallback
+	}
+	if autoEffort {
+		q.Effort = ""
+		effortFallback = true
+	}
+	return true, effortFallback
+}
+
+// RejectsCredentialsOrModel checks the explicit reason supplied by an upstream response.
+func RejectsCredentialsOrModel(reason string) bool {
+	return requestDenialMarker(reason) != ""
+}
+
+func requestDenialMarker(reason string) string {
+	if marker := confirmedDenialMarker(reason); marker != "" {
+		return marker
+	}
+	lower := strings.ToLower(reason)
+	for _, marker := range []string{"unauthorized", "permission_denied", "permission denied"} {
+		if strings.Contains(lower, marker) {
+			return marker
+		}
+	}
+	return ""
+}
+
+func confirmedDenialMarker(reason string) string {
+	lower := strings.ToLower(reason)
+	words := strings.ReplaceAll(lower, "_", " ")
+	for _, marker := range credentialFailureMarkers {
+		if strings.Contains(lower, marker) || strings.Contains(words, marker) {
+			return marker
+		}
+	}
+	for _, denial := range []string{"model not found", "model access denied", "authentication failed"} {
+		if strings.Contains(words, denial) {
+			return denial
+		}
+	}
+	return ""
+}
+
+// ConfirmedUpstreamRejection recognizes a specific credential or model refusal
+// even when the gateway reports a normally temporary HTTP status.
+func ConfirmedUpstreamRejection(status int, reason string) bool {
+	if status != http.StatusOK && status < 400 {
+		return false
+	}
+	return confirmedDenialMarker(reason) != ""
+}
+
+// RejectsRequestOption requires both an option and its rejection in the same clause.
+func RejectsRequestOption(reason string, options ...string) bool {
+	return MatchesRejectedRequestOption(reason, func(clause string) bool {
+		for _, option := range options {
+			if strings.Contains(clause, option) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+var requestErrorClauseBoundary = regexp.MustCompile(`[;,；，。\r\n]|[.!?](?:\s+|$)|\s+(?:but|however|whereas)\s+|\b(?:supported|valid|available|allowed) (?:fields|parameters|options)\s*:`)
+
+// MatchesRejectedRequestOption lets callers require a precise field path in the rejected clause.
+func MatchesRejectedRequestOption(reason string, matches func(string) bool) bool {
+	reason = strings.ToLower(reason)
+	if RejectsCredentialsOrModel(reason) {
+		return false
+	}
+	for _, clause := range requestErrorClauseBoundary.Split(reason, -1) {
+		if !matches(clause) {
+			continue
+		}
+		for _, rejection := range []string{"unsupported", "not supported", "does not support", "unknown", "unrecognized", "not allowed", "not permitted", "not found", "not available", "extra fields", "extra inputs", "was rejected", "不支持"} {
+			if strings.Contains(clause, rejection) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RejectsAdaptiveThinking identifies a request that can be retried with enabled thinking.
+func RejectsAdaptiveThinking(status int, reason string) bool {
+	lower := strings.ToLower(reason)
+	if (status != 400 && status != 422) || RejectsCredentialsOrModel(lower) ||
+		strings.Contains(lower, "signature") || strings.Contains(lower, "签名") {
+		return false
+	}
+	if RejectsRequestOption(lower, "adaptive") {
+		return true
+	}
+	for _, clause := range requestErrorClauseBoundary.Split(lower, -1) {
+		if strings.Contains(clause, "thinking.type") && strings.Contains(clause, "enabled") &&
+			(strings.Contains(clause, "only") || strings.Contains(clause, "must be") ||
+				strings.Contains(clause, "should be") || strings.Contains(clause, "expected")) {
+			return true
+		}
+	}
+	return false
 }
 
 // PermanentRequestError identifies HTTP errors that need a changed request
@@ -295,6 +473,8 @@ func (c *Client) retries() int {
 	return RetryCount
 }
 
+var credentialFailureMarkers = [...]string{"authentication_error", "invalid_api_key", "invalid_api_token", "invalid api key", "incorrect api key", "invalid bearer token", "invalid access token", "missing api key", "api key is invalid", "密钥无效", "密钥错误"}
+
 // A forbidden status alone cannot distinguish authentication from rejection
 // of the request shape or an upstream policy.
 func ConfirmedAuthenticationFailure(status int, reason string) bool {
@@ -305,7 +485,7 @@ func ConfirmedAuthenticationFailure(status int, reason string) bool {
 		return false
 	}
 	lower := strings.ToLower(reason)
-	for _, marker := range []string{"authentication_error", "invalid_api_key", "invalid_api_token", "invalid api key", "incorrect api key", "invalid bearer token", "invalid access token", "missing api key", "api key is invalid", "密钥无效", "密钥错误"} {
+	for _, marker := range credentialFailureMarkers {
 		if strings.Contains(lower, marker) {
 			return true
 		}

@@ -7,11 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/kiss-kedaya/chanshui/internal/api"
+	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 )
 
 type Filters struct {
@@ -117,7 +119,10 @@ func (s *Store) ListQuestions(ctx context.Context, o Owner, f Filters) (Page[Que
 
 const summaryCols = `report_id,target_id,account_id,account_name,group_id,group_name,base_url,protocol,model,created_at_ms,updated_at_ms,status,summary_json,error_json,coalesce(batch_id,'')`
 
-const historySummaryCols = `report_id,target_id,account_id,account_name,group_id,group_name,base_url,protocol,model,created_at_ms,updated_at_ms,status,json_object('iqScore',json_extract(summary_json,'$.iqScore'),'totalScore',json_extract(summary_json,'$.totalScore'),'complete',json_extract(summary_json,'$.complete'),'usage',json_extract(summary_json,'$.usage'),'singleAsk',json_extract(summary_json,'$.singleAsk'),'upstreamVersion',json_extract(summary_json,'$.upstreamVersion'),'blacklist',json_extract(summary_json,'$.blacklist'),'verdict',json_object('scoring_version',json_extract(summary_json,'$.verdict.scoring_version'),'usage',json_extract(summary_json,'$.verdict.usage'))),json_object('message',substr(json_extract(error_json,'$.message'),1,512),'step',json_extract(error_json,'$.step')),coalesce(batch_id,'')`
+const historySummaryCols = `report_id,target_id,account_id,account_name,group_id,group_name,base_url,protocol,model,created_at_ms,updated_at_ms,status,json_patch(json_object('iqScore',json_extract(summary_json,'$.iqScore'),'totalScore',json_extract(summary_json,'$.totalScore'),'complete',json_extract(summary_json,'$.complete'),'usage',json_extract(summary_json,'$.usage'),'singleAsk',json_extract(summary_json,'$.singleAsk'),'upstreamVersion',json_extract(summary_json,'$.upstreamVersion'),'blacklist',json_extract(summary_json,'$.blacklist'),'verdict',json_object('scoring_version',json_extract(summary_json,'$.verdict.scoring_version'),'usage',json_extract(summary_json,'$.verdict.usage'))),
+CASE WHEN json_extract(summary_json,'$.verdict.scoring_version')='` + api.HubScoringVersionV13 + `' AND json_type(summary_json,'$.total.complete') IN ('true','false')
+THEN json_object('total',json_object('complete',summary_json->'$.total.complete')) ELSE '{}' END),
+json_object('message',substr(json_extract(error_json,'$.message'),1,512),'step',json_extract(error_json,'$.step')),coalesce(batch_id,'')`
 
 func scanSummary(row interface{ Scan(...any) error }) (Summary, error) {
 	v := Summary{}

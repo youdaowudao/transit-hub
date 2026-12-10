@@ -82,7 +82,7 @@ func cacheJudgmentFixture(t *testing.T, model, scoringVersion string, defs []que
 			t.Fatal(err)
 		}
 	}
-	initial := finishedScores(snapshot.Questions, results, model, scoringVersion)
+	initial := finishedScores(snapshot.Questions, results, model, scoringVersion, true)
 	if err := s.Finish(t.Context(), owner, id, "partial", initial, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestCacheAndModelIdentityUnconfirmedKeepAllTotalsEmpty(t *testing.T) {
 		}
 	}
 	t.Run("finished", func(t *testing.T) {
-		check(t, finishedScores(defs, results, "gpt-6.2-sol", api.HubScoringVersion))
+		check(t, finishedScores(defs, results, "gpt-6.2-sol", api.HubScoringVersion, true))
 	})
 	t.Run("rescored", func(t *testing.T) {
 		items := map[string]store.Item{}
@@ -217,7 +217,7 @@ func TestCacheAndModelIdentityUnconfirmedKeepAllTotalsEmpty(t *testing.T) {
 			}
 			items[key] = store.Item{ItemID: key, Status: "done", Result: raw}
 		}
-		summary, err := RescoreSummary(defs, items, "gpt-6.2-sol", api.HubScoringVersion)
+		summary, err := RescoreSummary(defs, items, "gpt-6.2-sol", api.HubScoringVersion, "partial")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,7 +245,7 @@ func TestFailedCacheStillPublishesPartialTotal(t *testing.T) {
 func TestSavedAutomaticCacheGradeWithoutPassRemainsUnconfirmed(t *testing.T) {
 	cache, _ := questions.Preset("cache")
 	items := map[string]store.Item{"cache": {ItemID: "cache", Status: "done", Result: json.RawMessage(`{"judgment":{"status":"known","earned":1,"max":1},"evidence":{}}`)}}
-	summary, err := RescoreSummary([]questions.Generated{{Definition: cache}}, items, "fixture", api.HubScoringVersion)
+	summary, err := RescoreSummary([]questions.Generated{{Definition: cache}}, items, "fixture", api.HubScoringVersion, "partial")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,6 +417,7 @@ func TestReviewConversationSeparatesEmptyCompletionFromTruncation(t *testing.T) 
 	} {
 		t.Run(tc.stop, func(t *testing.T) {
 			s, owner, _, credential := setup(t, []string{"Q4"}, "chat")
+			setFixtureRetries(t, s, owner, 1)
 			id := strings.Repeat("b", 32)
 			_, err := s.CreateReport(t.Context(), owner, store.CreateRequest{
 				Conversation: boolOption(true), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{"Q4"},

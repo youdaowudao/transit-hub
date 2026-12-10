@@ -311,6 +311,7 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 		{"readable rejection", "max", "Upstream policy rejected max output.", 401, false},
 		{"escaped error type", "max", `{"type":"\u0065rror","content":[],"stop_reason":"max_tokens"}`, 200, false},
 		{"escaped error", `fixture-"route\token`, "", 401, false},
+		{"escaped V13 error envelope", `fixture-"protocol/<&>\token🐈`, "", 200, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -323,6 +324,9 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 			}
 			encoded, _ := json.Marshal(tc.key)
 			escapedKey := string(encoded[1 : len(encoded)-1])
+			quotedKey := fmt.Sprintf("%q", tc.key)
+			escapedWithoutHTML := quotedKey[1 : len(quotedKey)-1]
+			alternateEscaped := strings.NewReplacer("fixture", `\u0066ixture`, "/", `\/`, "🐈", `\ud83d\udc08`).Replace(escapedKey)
 			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				_, body := requestPrompt(t, r)
 				status, raw := 400, `{"error":{"message":"isolated rejection"}}`
@@ -336,6 +340,12 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 					status, raw = tc.status, tc.response
 					if tc.name == "escaped error" {
 						message, _ := json.Marshal(map[string]string{"message": "fixture rejection " + tc.key, "debug": tc.key})
+						raw = string(message)
+					}
+					if tc.name == "escaped V13 error envelope" {
+						message, _ := json.Marshal(map[string]any{
+							"type": "error", "error": map[string]string{"type": "authentication_error", "message": "fixture authentication failed " + tc.key + " " + escapedKey + " " + escapedWithoutHTML + " " + alternateEscaped},
+						})
 						raw = string(message)
 					}
 				case body["max_tokens"] == nil && tc.name == "escaped error":
@@ -370,7 +380,7 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 			if !protocolScored {
 				t.Error("summary omitted protocol scoring")
 			}
-			if tc.name == "escaped error" {
+			if tc.name == "escaped error" || tc.name == "escaped V13 error envelope" {
 				doubleEncoded, _ := json.Marshal(escapedKey)
 				doubleEscapedKey := string(doubleEncoded[1 : len(doubleEncoded)-1])
 				for _, raw := range []string{string(page.Items[0].Result), storedSummary} {
@@ -378,10 +388,15 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 						t.Error("persisted report exposed raw or reversibly escaped data")
 					}
 				}
-				for _, name := range []string{"zero_max_tokens", "beta_docs_link", "missing_max_tokens"} {
+				names := []string{"zero_max_tokens"}
+				if tc.name == "escaped error" {
+					names = append(names, "beta_docs_link", "missing_max_tokens")
+				}
+				for _, name := range names {
 					check := upstreamSavedCheck(asMap(asMapValue(page.Items[0].Result)["evidence"])["strictness"], name)
 					detail, _ := check["detail"].(string)
-					if detail == "" || strings.Contains(detail, tc.key) || strings.Contains(detail, escapedKey) || strings.Contains(detail, `"debug"`) {
+					if detail == "" || strings.Contains(detail, tc.key) || strings.Contains(detail, escapedKey) ||
+						strings.Contains(detail, escapedWithoutHTML) || strings.Contains(detail, alternateEscaped) || strings.Contains(detail, `"debug"`) {
 						t.Errorf("saved diagnostic for %s is missing or unsafe", name)
 					}
 				}
@@ -396,6 +411,10 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 			}
 			if tc.name == "escaped error type" && check["skipped"] != true {
 				t.Error("persisted zero-output check missed the escaped error envelope")
+			}
+			if tc.name == "escaped V13 error envelope" &&
+				(check["skipped"] != true || !strings.Contains(fmt.Sprint(check["detail"]), "fixture authentication failed")) {
+				t.Error("persisted error envelope lost its unresolved state or readable cause")
 			}
 		})
 	}

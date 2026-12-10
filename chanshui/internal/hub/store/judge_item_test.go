@@ -32,7 +32,11 @@ func TestJudgeItemRejectsIneligibleReportsAndRollsBackOnWriteFailure(t *testing.
 			}
 			defer s.Close()
 			ctx, id := t.Context(), strings.Repeat("a", 32)
-			if _, err := s.CreateReport(ctx, testOwner, CreateRequest{ReportID: id, TargetID: "fixture", Model: tc.model,
+			createdModel := tc.model
+			if tc.name == "other model" {
+				createdModel = "gpt-6.2-sol"
+			}
+			if _, err := s.CreateReport(ctx, testOwner, CreateRequest{ReportID: id, TargetID: "fixture", Model: createdModel,
 				SelectedQuestionIDs: []string{tc.item}, Target: Target{BaseURL: "https://fixture.invalid", Protocol: "chat"}}); err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +51,7 @@ func TestJudgeItemRejectsIneligibleReportsAndRollsBackOnWriteFailure(t *testing.
 				}
 			}
 			beforeSummary := fmt.Sprintf(`{"complete":false,"attempts":3,"marker":"原汇总","verdict":{"scoring_version":%q}}`, api.HubScoringVersion)
-			if _, err := s.db.Exec(`UPDATE hub_reports SET status=?,summary_json=? WHERE report_id=?`, tc.status, beforeSummary, id); err != nil {
+			if _, err := s.db.Exec(`UPDATE hub_reports SET status=?,summary_json=?,model=? WHERE report_id=?`, tc.status, beforeSummary, tc.model, id); err != nil {
 				t.Fatal(err)
 			}
 			if tc.want == 500 {
@@ -56,7 +60,7 @@ func TestJudgeItemRejectsIneligibleReportsAndRollsBackOnWriteFailure(t *testing.
 				}
 			}
 			rescored := false
-			_, err = s.JudgeItem(ctx, testOwner, JudgeRequest{ReportID: id, ItemID: tc.item, Verdict: "pass"}, func(_ []questions.Generated, items map[string]Item, _, _ string) (map[string]any, error) {
+			_, err = s.JudgeItem(ctx, testOwner, JudgeRequest{ReportID: id, ItemID: tc.item, Verdict: "pass"}, func(_ []questions.Generated, items map[string]Item, _, _, _ string) (map[string]any, error) {
 				rescored = true
 				var value struct{ Judgment questions.Judgment }
 				if err := json.Unmarshal(items[tc.item].Result, &value); err != nil || value.Judgment.Earned == nil || *value.Judgment.Earned != 5 {
@@ -111,7 +115,7 @@ func TestJudgeCacheItemEligibilityAndState(t *testing.T) {
 				t.Fatal(err)
 			}
 			rescored := false
-			report, err := s.JudgeItem(ctx, testOwner, JudgeRequest{ReportID: id, ItemID: "cache", Verdict: "pass"}, func(_ []questions.Generated, items map[string]Item, _, version string) (map[string]any, error) {
+			report, err := s.JudgeItem(ctx, testOwner, JudgeRequest{ReportID: id, ItemID: "cache", Verdict: "pass"}, func(_ []questions.Generated, items map[string]Item, _, version, _ string) (map[string]any, error) {
 				rescored = true
 				var value struct{ Judgment manualJudgment }
 				if err := json.Unmarshal(items["cache"].Result, &value); err != nil || version != tc.version || value.Judgment.Earned == nil || *value.Judgment.Earned != 1 || value.Judgment.Max != 1 || value.Judgment.Source != "manual" {

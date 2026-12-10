@@ -5,7 +5,7 @@ import Hint from "./Hint";
 import ResultSkeleton from "./ResultSkeleton";
 import { DetectVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
-import { channelChips, deepseekChannelChips, FingerprintState, HUB_SCORING_VERSION_V12, kimiChannelChips, reportVerdict } from "../lib/report-view";
+import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
 import { formatLocaleNumber, useI18n } from "../lib/i18n";
 import { formatTokenTotal } from "../lib/token-usage";
 
@@ -48,16 +48,18 @@ export default function ScoreHero({
   claude,
   loading,
   progress,
+  finished = false,
 }: {
   verdict: DetectVerdict;
   fp: FingerprintState;
   claude: boolean;
   loading: boolean;
   progress?: { done: number; total: number | null };
+  finished?: boolean;
 }) {
   const { t: tr, lang, locale } = useI18n();
   const blocked = Boolean(verdict.blacklist);
-  const hubV12 = !blocked && verdict.scoring_version === HUB_SCORING_VERSION_V12;
+  const hubV12 = !blocked && usesHubV12ProbeRules(verdict.scoring_version);
   const total = verdict.total;
   const usage = verdict.usage;
   const result = reportVerdict(verdict, fp);
@@ -124,7 +126,12 @@ export default function ScoreHero({
       </section>
     );
   }
-  if (total.score === null || total.complete === false || total.parts.some(p => p.applicable && !p.known)) {
+  const partialScore = finished && hasSavedPartialHubScore(verdict.scoring_version, total.score, total.complete);
+  if (verdict.scoring_version === HUB_SCORING_VERSION_V13 && finished && total.complete === true &&
+      total.score === null && total.parts.every(part => !part.applicable)) {
+    return <section className="result-card score-hero"><h2>{tr("本次不计总分")}</h2></section>;
+  }
+  if (total.score === null || (!partialScore && (total.complete === false || total.parts.some(p => p.applicable && !p.known)))) {
     return <section className="result-card score-hero is-pending">
       <h2>{tr("总分尚未确认")}</h2>
       <p>{tr("仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p>
@@ -164,7 +171,7 @@ export default function ScoreHero({
     ? "本报告按上游名单规则判0分，不代表已执行各项探测；名单来源和原因保存在逐题明细。"
     : hubV12
       ? total.reason || "总分按本报告适用项目的分数汇总。展开项目可查看依据。"
-      : "总分按各板块权重加权，没有适用的板块不占分，其余按比例补足到 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分。知识截止日期与 Token 膨胀检测只展示，不计分。";
+      : "总分按各板块权重加权，没有适用的板块不占分，其余按比例补足到 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分。知识截止日期与 Token 用量对比只展示，不计分。";
   const scoreMax = total.max || 100;
   const scoreRatio = Math.min(1, Math.max(0, total.score / scoreMax));
   const gaugeR = 58;
@@ -226,8 +233,8 @@ export default function ScoreHero({
           </div>
         </div>
         <div className="sh-summary">
-          <p className="sh-headline">{headlineText}</p>
-          <p className="sh-lede">{tr(lede)}</p><p className="muted">{tr(total.reason)}</p>
+          <p className="sh-headline">{partialScore ? tr("本次得分含未验证项") : headlineText}</p>
+          {!partialScore && <><p className="sh-lede">{tr(lede)}</p><p className="muted">{tr(total.reason)}</p></>}
           {shown.length > 0 && (
             <ul className="sh-findings">
               {shown.map((item, index) => (
@@ -246,7 +253,8 @@ export default function ScoreHero({
         <ul className="sh-parts">
           {parts.map((item, index) => {
             const ratio = item.coefficient > 0 ? Math.min(1, Math.max(0, item.contribution / item.coefficient)) : 0;
-            const state = !item.known ? "none" : ratio >= 1 ? "full" : ratio >= 0.5 ? "half" : "low";
+            const showContribution = item.known || (partialScore && item.key === "strictness");
+            const state = !showContribution ? "none" : ratio >= 1 ? "full" : ratio >= 0.5 ? "half" : "low";
             return (
               <li
                 className="sh-part"
@@ -255,7 +263,7 @@ export default function ScoreHero({
                 style={{ "--r": ratio, "--n": index } as CSSProperties}
               >
                 <span>{tr(item.label)}</span>
-                <b>{item.known ? item.contribution + "/" + item.coefficient : "—"}</b>
+                <b>{showContribution ? item.contribution + "/" + item.coefficient : "—"}</b>
                 <i className="is-pill" aria-hidden="true" />
               </li>
             );

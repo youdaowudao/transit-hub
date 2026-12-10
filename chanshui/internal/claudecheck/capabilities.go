@@ -49,11 +49,11 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 		},
 	}
 	msgs := []any{map[string]any{"role": "user", "content": "Compute 17 + 25 and respond strictly matching the JSON schema."}}
-	res, err := c.PostMessagesRaw(ctx, map[string]any{
+	res, err := postWithCompletionValidation(ctx, c, map[string]any{
 		"model": model, "max_tokens": 64,
 		"output_config": map[string]any{"format": schema},
 		"messages":      msgs,
-	}, structuredBeta, timeoutSeconds)
+	}, structuredBeta, timeoutSeconds, func(res Result) error { return res.completionError(64) })
 	if err != nil {
 		check.Skipped = true
 		check.Detail = err.Error()
@@ -70,11 +70,12 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 		fallback = strings.Contains(lower, "output_config") || strings.Contains(lower, "extra inputs") || strings.Contains(lower, "format")
 	}
 	if fallback && gateway.LogicalRequestAllowed(ctx) {
-		res2, err2 := c.PostMessagesRaw(ctx, map[string]any{
+		gateway.RecordLogicalFailure(ctx, res.httpFailure())
+		res2, err2 := postWithCompletionValidation(ctx, c, map[string]any{
 			"model": model, "max_tokens": 64,
 			"output_format": schema,
 			"messages":      msgs,
-		}, structuredBeta, timeoutSeconds)
+		}, structuredBeta, timeoutSeconds, func(res Result) error { return res.completionError(64) })
 		if err2 == nil {
 			res = res2
 		} else if v13 {
@@ -88,7 +89,11 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 	switch {
 	case v13 && res.Status != 200:
 		check.Skipped = unstable(ctx, res.Status)
-		check.Detail = fmt.Sprintf("结构化请求失败（已尝试 %d 次）：%s。请核查该接口的回包后补测。", gateway.LogicalRequestAttempts(ctx), res.httpFailure())
+		detail := res.httpFailure()
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			detail = gateway.LogicalFailureDetail(ctx, detail, "")
+		}
+		check.Detail = fmt.Sprintf("结构化请求失败（已尝试 %d 次）：%s。请核查该接口的回包后补测。", gateway.LogicalRequestAttempts(ctx), detail)
 		return check
 	case res.Status != 200:
 		check.rejectHTTP(ctx, res)

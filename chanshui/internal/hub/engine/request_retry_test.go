@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
@@ -85,6 +86,7 @@ func TestV13EmptyAnswerPlainFallbackSharesAttempts(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			answer := frozenIQAnswer(t, s, owner, id, "Q2")
 			var calls atomic.Int32
 			transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {

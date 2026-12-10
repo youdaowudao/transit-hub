@@ -5,13 +5,52 @@ import type { DetectVerdict } from "@/lib/api";
 export const HUB_SCORING_VERSION = '2026-12-05-v11-hub';
 export const HUB_SCORING_VERSION_V12 = '2026-12-09-v12-hub';
 export const HUB_SCORING_VERSION_V13 = '2026-12-09-v13-hub';
+export const HUB_SCORING_VERSION_V14 = '2026-12-10-v14-hub';
+
+export const isHubV14 = (version: unknown) => version === HUB_SCORING_VERSION_V14;
+
+export function visibleHubV14Score(version: unknown, score: unknown, finished: boolean): boolean {
+  return isHubV14(version) && finished && typeof score === 'number' && Number.isFinite(score);
+}
+
+type HubCheck = { name: string; pass: boolean; status?: number; skipped?: boolean; soft?: boolean; not_observable?: boolean; not_applicable?: boolean };
+export function hubV14CheckState(check: HubCheck, section: string): { label: string; cls: string } {
+  if (check.not_applicable) return { label: '不适用', cls: 'skip' };
+  if (check.soft || check.not_observable && check.status === 200) return { label: '仅供参考', cls: 'skip' };
+  const status = check.status ?? 0;
+  const local = section === 'deepseek_official' && check.name === 'system_fingerprint';
+  if (check.skipped || check.not_observable || status === 401 || status === 403 ||
+      !check.pass && (!local && status === 0 || [404, 408, 409, 425, 429].includes(status) || status >= 500)) return { label: '验证失败', cls: 'no' };
+  return check.pass ? { label: '通过', cls: 'ok' } : { label: '未通过', cls: 'no' };
+}
+
+// A channel-wide legacy verdict may have counted execution failures as
+// negative evidence. V14 keeps the valid per-check evidence separate.
+export function hubV14ChannelHasFailure(version: unknown, checks: HubCheck[] | undefined, section: string): boolean {
+  return isHubV14(version) && Boolean(checks?.some(check => hubV14CheckState(check, section).label === '验证失败'));
+}
+
+function channelCheckUnresolved(version: unknown, check: HubCheck, section: string): string {
+  if (!isHubV14(version)) return check.skipped ? '不定' : '';
+  const label = hubV14CheckState(check, section).label;
+  return ['通过', '未通过'].includes(label) ? '' : label;
+}
+
+type UsageTranslator = (source: string, vars?: Record<string, string | number>) => string;
+export function hubV14UsageText(usage: Partial<import('./api').UsageSummary> | undefined, tr: UsageTranslator): string {
+  if (typeof usage?.requests !== 'number') return tr('本次未记录用量');
+  const known = usage.known_requests ?? 0, missing = Math.max(0, usage.requests - known);
+  if (known === 0 && usage.requests > 0) return tr('未提供完整用量 · {requests} 次请求', { requests: usage.requests });
+  const figures = tr('已报告 {tokens} Token · {requests} 次请求', { tokens: usage.total_tokens ?? 0, requests: usage.requests });
+  return missing ? figures + ' · ' + tr('另有 {count} 次请求未提供完整用量', { count: missing }) : figures;
+}
 
 export function isVerifiedHubScoringVersion(version: unknown): boolean {
   return version === HUB_SCORING_VERSION || usesHubV12ProbeRules(version);
 }
 
 export function usesHubV12ProbeRules(version: unknown): boolean {
-  return version === HUB_SCORING_VERSION_V12 || version === HUB_SCORING_VERSION_V13;
+  return version === HUB_SCORING_VERSION_V12 || version === HUB_SCORING_VERSION_V13 || isHubV14(version);
 }
 
 export function hasSavedPartialHubScore(version: unknown, score: unknown, complete: unknown): boolean {
@@ -366,7 +405,7 @@ export function effectiveClaudeDeepChecks(v: DetectVerdict) {
   if (!stale && !forged) return raw;
   return raw.map((c) => {
     if (c.name !== "signature_fresh" || (!c.pass && !c.skipped)) return c;
-    if (v.scoring_version === HUB_SCORING_VERSION_V13 && c.skipped) return c;
+    if ((v.scoring_version === HUB_SCORING_VERSION_V13 || isHubV14(v.scoring_version)) && c.skipped) return c;
     if (forged) {
       return {
         ...c,
@@ -444,7 +483,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
       const odd = SIGNATURE_ODD.find((name) => (t.sig_class || "").startsWith(name));
       if (odd && !(odd === "伪造" && cheated)) add(odd === "伪造" ? "bad" : "warn", "签名结构异常：{cls}", { cls: odd });
     }
-    const checks = (t.strictness ?? []).filter((c) => !c.skipped);
+    const checks = (t.strictness ?? []).filter((c) => isHubV14(v.scoring_version) ? ["通过","未通过"].includes(hubV14CheckState(c,"strictness").label) : !c.skipped);
     const badImage = checks.find((c) => c.name === "bad_image");
     if (badImage && !badImage.pass && badImage.status === 200) {
       add("warn", "坏图校验被放行（HTTP 200），渠道未校验图片结构");
@@ -461,7 +500,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
   }
 
   for (const c of effectiveClaudeDeepChecks(v)) {
-    if (c.skipped || c.pass) continue;
+    if (isHubV14(v.scoring_version) ? hubV14CheckState(c,"deep").label !== "未通过" : c.skipped || c.pass) continue;
     add(SOFT_DEEP_CHECKS.includes(c.name) ? "note" : "warn", "{title}：{detail}", {
       title: c.title || c.name,
       detail: clip(c.detail || "", 60),
@@ -475,6 +514,8 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
   if (dso && !dso.error) {
     if (dso.softland_detected) {
       add("bad", "检测到非法参数 HTTP 200 软着陆伪装，确认为非官方 DeepSeek 渠道");
+    } else if (hubV14ChannelHasFailure(v.scoring_version,dso.checks,"deepseek_official")) {
+      add("note", "{title}：{detail}", {title: "DeepSeek 原厂鉴定", detail: "含验证失败"});
     } else if (dso.status === "unofficial") {
       add("bad", "DeepSeek 原厂鉴定未通过（核心 {a}/{b}），判定为非官方渠道", {
         a: dso.hard_passed,
@@ -491,6 +532,8 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
   if (kvv && !kvv.error) {
     if (kvv.softland_detected) {
       add("bad", "检测到非法参数 HTTP 200 软着陆放行，未通过 Kimi KVV 校验");
+    } else if (hubV14ChannelHasFailure(v.scoring_version,kvv.checks,"kimi_kvv")) {
+      add("note", "{title}：{detail}", {title: "Kimi KVV 校验", detail: "含验证失败"});
     } else if (kvv.status === "failed") {
       add("bad", "Kimi KVV 校验未通过（核心 {a}/{b}），接口或模型偏离官方规范", {
         a: kvv.hard_passed,
@@ -521,10 +564,10 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
     kimi_kvv: !!v.kimi_kvv?.error,
     iq: questions.length > 0 && questions.filter((q) => q.error).length * 2 > questions.length,
   };
-  if (iq && typeof iq.score === "number" && iq.score <= 60 && !errored.iq) {
+  if (iq && typeof iq.score === "number" && iq.score <= 60 && !errored.iq && (!isHubV14(v.scoring_version) || parts.find(p=>p.key==="iq")?.known===true)) {
     add("warn", "推理表现偏低：{n}/100", { n: iq.score });
   }
-  const failedParts = parts.filter((p) => errored[p.key]);
+  const failedParts = parts.filter((p) => errored[p.key] || isHubV14(v.scoring_version) && !p.known);
   const failedWeight = failedParts.reduce((n, p) => n + (p.coefficient || 0), 0);
   if (!hubV12 && failedParts.length > 0) add("note", "{n} 项请求失败，按 0 分计入", { n: failedParts.length });
 
@@ -574,7 +617,7 @@ export function channelChips(v: DetectVerdict): Chip[] {
 
   const fresh = checks.get("signature_fresh");
   const t = v.thinking;
-  if (v.scoring_version === HUB_SCORING_VERSION_V13 && fresh?.skipped) {
+  if ((v.scoring_version === HUB_SCORING_VERSION_V13 || isHubV14(v.scoring_version)) && fresh?.skipped) {
     push("fresh", "现签", "不定", "unsure");
   } else if (thinkingHasStaleSignature(t) || t?.sig_forged) {
     push("fresh", "现签", "复签", "no");
@@ -638,45 +681,47 @@ export function deepseekChannelChips(v: DetectVerdict): Chip[] {
   const out: Chip[] = [];
   const push = (key: string, label: string, value: string, state: ChipState) => out.push({ key, label, value, state });
 
-  if (dso.status === "official") push("origin", "原厂鉴定", "原厂官方", "ok");
+  const hasFailure=hubV14ChannelHasFailure(v.scoring_version,dso.checks,"deepseek_official") && !dso.softland_detected;
+  if (hasFailure) push("origin", "原厂鉴定", "含验证失败", "unsure");
+  else if (dso.status === "official") push("origin", "原厂鉴定", "原厂官方", "ok");
   else if (dso.status === "unofficial") push("origin", "原厂鉴定", "非官方", "no");
   else if (dso.status === "suspicious") push("origin", "原厂鉴定", "疑似改写", "warn");
   else push("origin", "原厂鉴定", "不定", "unsure");
 
   const lp = checks.get("logprobs");
   if (lp) {
-    if (lp.skipped) push("logprobs", "Logprobs", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,lp,"deepseek_official")) push("logprobs", "Logprobs", channelCheckUnresolved(v.scoring_version,lp,"deepseek_official"), "unsure");
     else push("logprobs", "Logprobs", lp.pass ? "透传" : "缺失", lp.pass ? "ok" : "no");
   }
 
   const uc = checks.get("usage_cache_fields");
   if (uc) {
-    if (uc.skipped) push("cache_fields", "缓存字段", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,uc,"deepseek_official")) push("cache_fields", "缓存字段", channelCheckUnresolved(v.scoring_version,uc,"deepseek_official"), "unsure");
     else push("cache_fields", "缓存字段", uc.pass ? "原生" : "缺失", uc.pass ? "ok" : "no");
   }
 
   const tid = checks.get("tool_call_id");
   if (tid) {
-    if (tid.skipped) push("tool_id", "工具 ID", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,tid,"deepseek_official")) push("tool_id", "工具 ID", channelCheckUnresolved(v.scoring_version,tid,"deepseek_official"), "unsure");
     else push("tool_id", "工具 ID", tid.pass ? "call_00" : "异构", tid.pass ? "ok" : "no");
   }
 
   const ps = checks.get("param_strictness");
   if (ps) {
-    if (ps.skipped) push("strict", "参数校验", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,ps,"deepseek_official")) push("strict", "参数校验", channelCheckUnresolved(v.scoring_version,ps,"deepseek_official"), "unsure");
     else if (dso.softland_detected) push("strict", "参数校验", "200 软着陆", "no");
     else push("strict", "参数校验", ps.pass ? "严格" : "异常", ps.pass ? "ok" : "no");
   }
 
   const sse = checks.get("sse_wire");
   if (sse) {
-    if (sse.skipped) push("sse", "SSE 帧", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,sse,"deepseek_official")) push("sse", "SSE 帧", channelCheckUnresolved(v.scoring_version,sse,"deepseek_official"), "unsure");
     else push("sse", "SSE 帧", sse.pass ? "原生" : "重打包", sse.pass ? "ok" : "no");
   }
 
   const ns = checks.get("native_search");
   if (ns) {
-    if (ns.skipped) push("search", "原生搜索", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,ns,"deepseek_official")) push("search", "原生搜索", channelCheckUnresolved(v.scoring_version,ns,"deepseek_official"), "unsure");
     else push("search", "原生搜索", ns.pass ? "支持" : "无", ns.pass ? "ok" : "info");
   }
   return out;
@@ -689,42 +734,44 @@ export function kimiChannelChips(v: DetectVerdict): Chip[] {
   const out: Chip[] = [];
   const push = (key: string, label: string, value: string, state: ChipState) => out.push({ key, label, value, state });
 
-  if (kvv.status === "verified") push("kvv", "KVV 校验", "通过", "ok");
+  const hasFailure=hubV14ChannelHasFailure(v.scoring_version,kvv.checks,"kimi_kvv") && !kvv.softland_detected;
+  if (hasFailure) push("kvv", "KVV 校验", "含验证失败", "unsure");
+  else if (kvv.status === "verified") push("kvv", "KVV 校验", "通过", "ok");
   else if (kvv.status === "failed") push("kvv", "KVV 校验", "未通过", "no");
   else if (kvv.status === "suspicious") push("kvv", "KVV 校验", "疑似异常", "warn");
   else push("kvv", "KVV 校验", "不定", "unsure");
 
-  if (kvv.vendor_mode === "official_1p") push("mode", "部署口径", "1P 官方", "ok");
-  else if (kvv.vendor_mode === "opensource_3p") push("mode", "部署口径", "开源 3P", "info");
+  if (!hasFailure && kvv.vendor_mode === "official_1p") push("mode", "部署口径", "1P 官方", "ok");
+  else if (!hasFailure && kvv.vendor_mode === "opensource_3p") push("mode", "部署口径", "开源 3P", "info");
 
   const pb = checks.get("param_bounds");
   if (pb) {
-    if (pb.skipped) push("bounds", "参数边界", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,pb,"kimi_kvv")) push("bounds", "参数边界", channelCheckUnresolved(v.scoring_version,pb,"kimi_kvv"), "unsure");
     else if (kvv.softland_detected) push("bounds", "参数边界", "200 软着陆", "no");
     else push("bounds", "参数边界", pb.pass ? "严格" : "异常", pb.pass ? "ok" : "no");
   }
 
   const t128 = checks.get("tool_name_128");
   if (t128) {
-    if (t128.skipped) push("tool128", "128 字符工具名", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,t128,"kimi_kvv")) push("tool128", "128 字符工具名", channelCheckUnresolved(v.scoring_version,t128,"kimi_kvv"), "unsure");
     else push("tool128", "128 字符工具名", t128.pass ? "通过" : "受限", t128.pass ? "ok" : t128.soft ? "info" : "no");
   }
 
   const pat = checks.get("tool_schema_pattern");
   if (pat) {
-    if (pat.skipped) push("pattern", "正则保真", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,pat,"kimi_kvv")) push("pattern", "正则保真", channelCheckUnresolved(v.scoring_version,pat,"kimi_kvv"), "unsure");
     else push("pattern", "正则保真", pat.pass ? "完整" : "截断", pat.pass ? "ok" : "no");
   }
 
   const pt = checks.get("prompt_tokens");
   if (pt) {
-    if (pt.skipped) push("tokens", "分词基准", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,pt,"kimi_kvv")) push("tokens", "分词基准", channelCheckUnresolved(v.scoring_version,pt,"kimi_kvv"), "unsure");
     else push("tokens", "分词基准", pt.pass ? "命中" : "偏离", pt.pass ? "ok" : "no");
   }
 
   const rf = checks.get("response_format");
   if (rf) {
-    if (rf.skipped) push("schema", "结构化输出", "不定", "unsure");
+    if (channelCheckUnresolved(v.scoring_version,rf,"kimi_kvv")) push("schema", "结构化输出", channelCheckUnresolved(v.scoring_version,rf,"kimi_kvv"), "unsure");
     else push("schema", "结构化输出", rf.pass ? "合规" : "异常", rf.pass ? "ok" : rf.soft ? "info" : "no");
   }
 

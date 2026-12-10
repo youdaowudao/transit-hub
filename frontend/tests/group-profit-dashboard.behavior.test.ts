@@ -163,6 +163,14 @@ describe('group profit table on the dashboard', () => {
     expect(titles.indexOf('资金安全')).toBeLessThan(titles.indexOf('今日分组利润明细'))
     expect(titles.indexOf('今日分组利润明细')).toBeLessThan(titles.indexOf('分组贡献'))
     expect(titles.indexOf('需要关注')).toBeGreaterThan(titles.indexOf('分组贡献'))
+    expect(titles.indexOf('登记提醒（0）')).toBeGreaterThan(titles.indexOf('需要关注'))
+    expect(titles.indexOf('利润率为什么变了')).toBeGreaterThan(titles.indexOf('登记提醒（0）'))
+    const right = wrapper.get('[data-testid="dashboard-right-column"]')
+    expect(Array.from(right.element.children).map(el => el.getAttribute('data-testid') ?? el.id)).toEqual([
+      'dashboard-group-chart', 'dashboard-attention', 'group-profit-issues',
+    ])
+    expect(wrapper.get('[data-testid="dashboard-profit-panel"]').find('[data-testid="group-profit-issues"]').exists()).toBe(false)
+
 
     const details = wrapper.get('[data-testid="dashboard-profit-panel"]')
     const panel = wrapper.get('[data-testid="dashboard-group-chart"]')
@@ -599,6 +607,7 @@ describe('group profit read failures', () => {
     expect(text).not.toContain('。。')
     expect(text.match(/可以点/g)).toHaveLength(1)
     expect(groupIds(wrapper)).toEqual([])
+    expect(wrapper.find('[data-testid="group-profit-issues"]').exists()).toBe(false)
     const panel = wrapper.get('[data-testid="dashboard-group-chart"]')
     expect(panel.text()).toContain('分组利润读取失败，请在利润明细里查看原因或重试。')
     expect(panel.findComponent({ name: 'DashboardEChart' }).exists()).toBe(false)
@@ -621,9 +630,15 @@ describe('group profit read failures', () => {
     expect(banner).not.toContain('。。')
     expect(groupIds(wrapper)).toEqual(['1', '2'])
     expect(wrapper.find('[data-testid="group-profit-retry"]').exists()).toBe(true)
+    const issues = wrapper.get('[data-testid="group-profit-issues"]')
+    expect(issues.text()).toContain('这次未能更新登记提醒：没有连上本站服务。以下是 2026/10/05 11:04 的结果')
+    expect(wrapper.findAll('[data-testid="group-profit-retry"]')).toHaveLength(1)
     const panel = wrapper.get('[data-testid="dashboard-group-chart"]')
     expect(panel.text()).toContain('本轮刷新失败，继续显示上一次成功数据。')
     expect(panel.findComponent({ name: 'DashboardEChart' }).props('accessibleLabel')).toBe(t('admin.dashboard.groups.chartAriaProfit'))
+    await clickRetry(wrapper)
+    expect(issues.text()).not.toContain('这次未能更新登记提醒')
+    expect(issues.text()).toContain('没有发现登记问题')
   })
 
   it.each([

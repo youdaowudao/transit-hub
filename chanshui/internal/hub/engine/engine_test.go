@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
@@ -347,6 +348,7 @@ func TestConfiguredCachePrefixAndTurnTemplatesActuallyUsedAcrossSixTurns(t *test
 	q.Parameters["prefixLineTemplate"] = "CUSTOM LINE {{index}} must stay identical."
 	q.Parameters["turnTemplate"] = "CUSTOM TURN {{turn}}"
 	s, o, id, c := configuredReport(t, []questions.Definition{q}, "fixture")
+	freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 	calls := 0
 	prefix := ""
 	fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
@@ -411,6 +413,7 @@ func TestConfiguredCachePrefixAndTurnTemplatesActuallyUsedAcrossSixTurns(t *test
 func TestDeepSeekUnknownKeepsOriginalNetworkApplicability(t *testing.T) {
 	q, _ := questions.Preset("web")
 	s, o, id, c := configuredReport(t, []questions.Definition{q}, "deepseek-test")
+	freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 	fake := fixtureTransport(func(*http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("isolated search network unavailable")
 	})

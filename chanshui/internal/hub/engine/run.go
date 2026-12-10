@@ -104,7 +104,10 @@ func clean(value any, secrets ...string) any {
 
 func cleanRunItem(result itemResult, key, scoringVersion string) any {
 	cleaned := clean(result, key)
-	restoreStrictnessIdentity(result.Evidence, cleaned, scoringVersion == api.HubScoringVersionV13)
+	restoreStrictnessIdentity(result.Evidence, cleaned, scoringVersion == api.HubScoringVersionV13 || scoringVersion == api.HubScoringVersionV14)
+	if scoringVersion == api.HubScoringVersionV14 {
+		restoreV14LocalCheckIdentity(result.Evidence, cleaned)
+	}
 	root, _ := cleaned.(map[string]any)
 	if api.SupportsHubScoringVersion(scoringVersion) {
 		switch result.Judgment.Status {
@@ -173,9 +176,15 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(snap.Settings.TotalTimeoutSeconds)*time.Second)
 	defer cancel()
 	retries := snap.Settings.Retries
-	if cfg.singleAsk == nil && scoringVersion == api.HubScoringVersionV13 {
-		retries = min(retries, 1)
-		ctx = gateway.WithLogicalRetryPolicy(ctx, retries)
+	if cfg.singleAsk == nil {
+		switch scoringVersion {
+		case api.HubScoringVersionV13:
+			retries = min(retries, 1)
+			ctx = gateway.WithLogicalRetryPolicy(ctx, retries)
+		case api.HubScoringVersionV14:
+			retries = min(retries, 1)
+			ctx = gateway.WithHubV14RetryPolicy(ctx, retries)
+		}
 	}
 	if e = s.BeginRun(ctx, o, id); e != nil {
 		return e
@@ -290,7 +299,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 				}
 				if item.Status != "done" {
 					result.Judgment.Status = "unknown"
-					result.scoringPending = true
+					result.scoringPending = scoringVersion != api.HubScoringVersionV14 || item.Status != "error"
 				}
 				if (crossYear || modelGroup) && item.Definition.Kind == "knowledge" && (item.Status == "queued" || item.Status == "running") {
 					result.Answer, result.Error, result.Evidence = "", "", nil
@@ -451,6 +460,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 				ev["error"] = result.Error
 				result.Evidence = ev
 				result.Judgment = questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore, Reason: "本项未完成，请人工查看已保存的错误"}
+				if scoringVersion == api.HubScoringVersionV14 {
+					result.Judgment.Reason = "本项验证失败，具体原因见已保存的错误。可选择补测。"
+				}
 			}
 			if result.Error == "" {
 				answer, thought, signature := result.Answer, result.ThinkingText, ""
@@ -520,6 +532,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			initial["singleAsk"] = true
 			initial["verdict"] = map[string]any{"timing": timing(false), "protocol": g.Mode}
 		}
+		store.ClearV14FinalScore(initial)
 		if err := s.SaveProgress(ctx, o, id, cleanSummary(initial)); err != nil {
 			return err
 		}
@@ -643,10 +656,11 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	status := "done"
 	detail := map[string]any{}
 	if ctx.Err() != nil {
-		if normalFinish && scoringVersion == api.HubScoringVersionV13 {
+		if normalFinish && (scoringVersion == api.HubScoringVersionV13 || scoringVersion == api.HubScoringVersionV14) {
 			summary = buildFinalSummary(false)
 		}
 		summary["complete"] = false
+		store.ClearV14FinalScore(summary)
 		status = "cancelled"
 		detail = map[string]any{"message": "检测已停止或达到本次总时长；已发出的请求可能已计费，未自动重试", "step": "run", "operationResult": "unknown"}
 		if crossYear {
@@ -792,13 +806,20 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 		}
 		if def.Kind == "knowledge" {
 			req.MaxTokens = 512
+			if gateway.UsesHubV14RetryPolicy(ctx) {
+				req.MaxTokens = gateway.HubV14AnswerBudget
+			}
 			req.Stream = false
 			req.SuppressDefaultEffort = false
 			if p, ok := questions.OriginalKnowledge(def); ok {
 				req.Prompt = p.Prompt()
 			}
 		}
-		if gateway.UsesLogicalRetryPolicy(ctx) && def.Kind != "fingerprint_behavior" {
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			req.Validate = func(m gateway.Metrics) error {
+				return gateway.RequiredAnswerError(m, req.MaxTokens)
+			}
+		} else if gateway.UsesLogicalRetryPolicy(ctx) && def.Kind != "fingerprint_behavior" {
 			req.Validate = func(m gateway.Metrics) error {
 				if strings.TrimSpace(m.Answer) == "" && m.StopReason != "refusal" && m.StopReason != "length" && m.StopReason != "max_tokens" {
 					return emptyItemAnswer(m)
@@ -919,7 +940,7 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 		}
 		out.Evidence = v
 		out.Judgment = boolJudgment(v.Pass, v.Reason)
-		if v.Pass == nil && (v.Status == "unsupported" || v.Protocol == "chat") {
+		if v.Pass == nil && (v.Status == "unsupported" || v.Protocol == "chat") && (scoringVersion != api.HubScoringVersionV14 || e == nil) {
 			out.Judgment.Status = "not_applicable"
 		}
 		return out, e
@@ -928,7 +949,7 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 			v, e := cfg.runner.ThinkingWithSeed(ctx, g, reqOriginal, cfg.dependencies.seed())
 			out.Evidence = v
 			out.Judgment.Status = "reference"
-			if api.HubSpecialUnknown("thinking", v, model) {
+			if api.HubSpecialUnknownForVersion("thinking", v, model, scoringVersion) {
 				out.Judgment.Status = "unknown"
 			}
 			return out, e
@@ -937,6 +958,9 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 		v, e := thinking.CheckWithPrompt(ctx, thinkAdapter{g: g, timeout: timeout}, model, def.Template)
 		out.Evidence = v
 		out.Judgment = questions.Judgment{Status: "known", Max: 5, Earned: &v.Score, Reason: v.Reason}
+		if e == nil && scoringVersion == api.HubScoringVersionV14 && api.HubSpecialUnknownForVersion("thinking", v, model, scoringVersion) {
+			out.Judgment.Status, out.Judgment.Earned = "unknown", nil
+		}
 		if e == nil && scoringVersion == api.HubScoringVersionV13 {
 			if _, _, reason := api.HubCountTokens404Score(asMap(v)); reason != "" {
 				out.Judgment.Status, out.Judgment.Earned = "unknown", nil
@@ -948,7 +972,10 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 		v, err := cfg.runner.Special(ctx, g, reqOriginal, def.Kind, deep, ds)
 		out.Evidence = v
 		out.Judgment = questions.Judgment{Status: "reference", Reason: "检查结果保存在本项明细中；暂时失败或证据不足时总分未确认，可补测此项。"}
-		if api.HubSpecialUnknown(def.Kind, v, model) {
+		if scoringVersion == api.HubScoringVersionV14 && def.Kind != "token_inflation" {
+			out.Judgment.Reason = "检查结果保存在本项明细中；验证失败的适用检查本次计0，可选择补测。"
+		}
+		if api.HubSpecialUnknownForVersion(def.Kind, v, model, scoringVersion) {
 			out.Judgment.Status = "unknown"
 		}
 		return out, err
@@ -1053,7 +1080,7 @@ func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []think
 	checks := a.g.ProbeStrictness(ctx, model, a.timeout)
 	out := make([]thinking.StrictnessCheck, 0, len(checks))
 	for _, check := range checks {
-		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, Detail: check.Detail})
+		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, NotApplicable: check.NotApplicable, Detail: check.Detail})
 	}
 	return out
 }

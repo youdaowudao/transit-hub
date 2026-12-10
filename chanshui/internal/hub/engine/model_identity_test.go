@@ -153,6 +153,7 @@ func TestModelIdentityRunOneUsesOneRequestNoToolsNoSelfGradeAndRetriesSameReport
 			if err != nil {
 				t.Fatal(err)
 			}
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			var calls, identityCalls atomic.Int32
 			currentAnswer := answer
 			transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
@@ -244,6 +245,7 @@ func TestModelIdentityIncompleteResponsesPersistWithoutFinalScores(t *testing.T)
 		t.Run(mode, func(t *testing.T) {
 			q, _ := questions.Preset("Q10")
 			s, o, id, credential := configuredReport(t, []questions.Definition{q}, "gpt-6.2-sol")
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {

@@ -1,7 +1,7 @@
 import type { HubBatchCounts, HubBatchMember, HubBatchState, HubPhase } from './hub-types';
 import { object } from './hub-report-view';
 import { translate } from './i18n';
-import { hasSavedPartialHubScore, isHubPartialScorePart, isVerifiedHubScoringVersion } from './report-view';
+import { hasSavedPartialHubScore, isHubPartialScorePart, isVerifiedHubScoringVersion, isHubV14, visibleHubV14Score, hubV14UsageText } from './report-view';
 
 type Translator = (label: string, vars?: Record<string, string | number>) => string;
 const chinese: Translator = (label, vars) => translate('zh', label, vars);
@@ -59,6 +59,14 @@ export function resultCell(
   finished = false,
 ): string {
   const value = object(summary), total = object(value.total), parts = Array.isArray(total.parts) ? total.parts : [];
+  const v14 = isHubV14(object(value.verdict).scoring_version);
+  if (v14 && key === 'total') {
+    if (!finished) return tr('本轮不公布最终分');
+    if (value.totalScore === null && total.complete === true) return tr('本次不计总分');
+    if (visibleHubV14Score(object(value.verdict).scoring_version, value.totalScore, finished)) return tr('{n} 分', {n:value.totalScore});
+    return tr('本次未生成最终分，请查看报告');
+  }
+  if (v14 && key === 'usage') return hubV14UsageText(value.usage ?? object(value.verdict).usage, tr);
   const savedPartialScore = hasSavedPartialHubScore(object(value.verdict).scoring_version, value.totalScore, total.complete);
   const partialScore = finished && savedPartialScore;
   if (key === 'total' && total.complete === true && value.totalScore === null && parts.length && !parts.some(part => object(part).applicable === true)) return tr('本次不计总分');
@@ -88,6 +96,8 @@ export function resultCell(
     return tr('尚无板块汇总，请查看报告');
   }
   if (part.applicable !== true) return tr('不适用／未选择');
+  if (v14 && part.known !== true && !finished) return tr('本轮尚未完成');
+  if (v14 && finished && typeof part.points === 'number' && typeof part.max_points === 'number') return `${part.points}/${part.max_points}（${tr(part.known !== true ? '含验证失败' : '已取得结果')}；${tr('计入总分')} ${part.contribution??0}）`;
   if (savedPartialScore && !finished && isHubPartialScorePart(key)) return tr('尚未确认');
   if (part.known !== true && !(partialScore && key === 'strictness')) return key === 'cache' && part.points === 0 ? tr('尚未确认，暂计0分') : tr('尚未确认');
   if (typeof part.points !== 'number' || typeof part.max_points !== 'number') return tr('尚无可靠分数，请查看报告');

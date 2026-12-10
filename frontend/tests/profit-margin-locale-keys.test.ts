@@ -9,6 +9,7 @@ const read = (path: string) => readFileSync(join(process.cwd(), path), 'utf8')
 // 分组利润和利润率对比用到的所有文案 key 都必须存在：缺 key 时页面会直接显示 key 字符串。
 const sources = [
   'src/modules/admin/components/dashboard/GroupProfitBreakdown.vue',
+  'src/modules/admin/components/dashboard/GroupProfitIssues.vue',
   'src/modules/admin/components/dashboard/MarginChange.vue',
   'src/modules/admin/utils/groupProfitBreakdown.ts',
   'src/modules/admin/views/DashboardView.vue',

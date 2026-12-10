@@ -61,6 +61,7 @@ func TestOriginalDefaultsMigrationFromV2IsTransactionalAndPreservesReports(t *te
 		t.Fatal(err)
 	}
 	old := settings
+	old.Concurrency = 32 // The fixture predates V14 default settings.
 	old.TimeoutSeconds = 120
 	old.MaxOutputTokens = 4096
 	old.Retries = 0

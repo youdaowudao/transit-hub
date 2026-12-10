@@ -82,7 +82,7 @@ func (s *Store) JudgeItem(ctx context.Context, o Owner, req JudgeRequest, rescor
 		if err != nil {
 			return err
 		}
-		if status != "cancelled" && !(scoringVersion == api.HubScoringVersionV13 && status == "interrupted") {
+		if status != "cancelled" && !((scoringVersion == api.HubScoringVersionV13 || scoringVersion == api.HubScoringVersionV14) && status == "interrupted") {
 			status = "partial"
 			if string(summary["complete"]) == "true" {
 				status = "done"
@@ -237,7 +237,7 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 		return nil, err
 	}
 	for _, key := range []string{"complete", "total", "totalScore", "parts", "iqMax", "iqScore"} {
-		if key == "complete" && (status == "cancelled" || (version == api.HubScoringVersionV13 && status == "interrupted")) {
+		if key == "complete" && version != api.HubScoringVersionV14 && (status == "cancelled" || (version == api.HubScoringVersionV13 && status == "interrupted")) {
 			continue
 		}
 		if value, ok := calculated[key]; ok {

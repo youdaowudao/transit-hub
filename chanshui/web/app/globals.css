@@ -3777,21 +3777,6 @@ tr:hover td {
   font-size: 11px;
   color: var(--muted);
 }
-.score-hero.is-pending .result-skeleton {
-  min-height: 0;
-}
-.score-hero.is-pending .progress-track {
-  margin: 14px 0 12px;
-}
-.sh-count {
-  margin-left: 12px;
-  font-family: var(--font-mono);
-  font-weight: 500;
-  font-size: 14px;
-  color: var(--muted);
-  letter-spacing: 0;
-}
-
 .result-group {
   margin-top: 28px;
 }

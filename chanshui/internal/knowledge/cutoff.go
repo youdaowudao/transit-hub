@@ -784,9 +784,12 @@ func check(ctx context.Context, c gateway.Client, model string, timeout int, s *
 		today = nowFn().UTC().Truncate(24 * time.Hour)
 	}
 	ask := func(p Probe) {
-		m, err := c.CallMessages(ctx, gateway.CallRequest{
-			Model: model, Prompt: p.prompt(), MaxTokens: 512, TimeoutSeconds: timeout,
-		})
+		req := gateway.CallRequest{Model: model, Prompt: p.prompt(), MaxTokens: 512, TimeoutSeconds: timeout}
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			req.MaxTokens = gateway.HubV14AnswerBudget
+			req.Validate = func(m gateway.Metrics) error { return gateway.RequiredAnswerError(m, req.MaxTokens) }
+		}
+		m, err := c.CallMessages(ctx, req)
 		attempts += m.Attempts
 		if m.Protocol != "" {
 			protocol = m.Protocol

@@ -70,8 +70,8 @@ func concurrentFixture(t *testing.T, count, concurrency int, configure ...func(*
 	return s, o, id, c
 }
 
-func TestConfiguredConcurrencyTwoThirtyTwoAndSixtyFourAndNotificationSafety(t *testing.T) {
-	for _, limit := range []int{2, 32, 64} {
+func TestConfiguredConcurrencyAndNotificationSafety(t *testing.T) {
+	for _, limit := range []int{2, 32, 50, 64, 100} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			count := limit + 5
 			s, o, id, c := concurrentFixture(t, count, limit)

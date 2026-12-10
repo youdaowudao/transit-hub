@@ -19,12 +19,13 @@ import (
 // StrictnessCheck is one Anthropic Messages API conformance probe. A real
 // upstream rejects malformed requests with 400 before any model call.
 type StrictnessCheck struct {
-	Name    string `json:"name"`
-	Title   string `json:"title,omitempty"`
-	Status  int    `json:"status"`
-	Pass    bool   `json:"pass"`
-	Skipped bool   `json:"skipped,omitempty"`
-	Detail  string `json:"detail,omitempty"`
+	Name          string `json:"name"`
+	Title         string `json:"title,omitempty"`
+	Status        int    `json:"status"`
+	Pass          bool   `json:"pass"`
+	Skipped       bool   `json:"skipped,omitempty"`
+	NotApplicable bool   `json:"not_applicable,omitempty"`
+	Detail        string `json:"detail,omitempty"`
 }
 
 type strictProbe struct {
@@ -531,6 +532,7 @@ func (c *Client) assistantPrefill(ctx context.Context, model string, timeoutSeco
 	check := StrictnessCheck{Name: "assistant_prefill", Title: "assistant 预填限制"}
 	if !forbidsAssistantPrefill(model) {
 		check.Skipped = true
+		check.NotApplicable = UsesHubV14RetryPolicy(ctx)
 		check.Detail = "该型号允许 assistant 预填，跳过"
 		return strictOutcome{check: check}
 	}
@@ -937,7 +939,7 @@ func (c *Client) strictPostPath(ctx context.Context, path string, body map[strin
 			}
 		}
 		return result, result.status, err
-	})
+	}, func(result strictProbe) string { return result.errorDetail(c.Key, 160) })
 	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(probe.status) {
 		err = fmt.Errorf("HTTP %d，上游请求未完成：%s", probe.status, probe.errorDetail(c.Key, 160))
 	}

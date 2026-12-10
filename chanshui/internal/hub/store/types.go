@@ -35,7 +35,7 @@ type Settings struct {
 const MaxTotalTimeoutSeconds = 9223371976
 
 func DefaultSettings() Settings {
-	return Settings{Protocol: "auto", TimeoutSeconds: 360, TotalTimeoutSeconds: 3600, Concurrency: 32, MaxOutputTokens: 8192, Retries: 3, MaxAttempts: 0, MemoryLimitMiB: 256, Revision: 1}
+	return Settings{Protocol: "auto", TimeoutSeconds: 360, TotalTimeoutSeconds: 3600, Concurrency: 50, MaxOutputTokens: 8192, Retries: 3, MaxAttempts: 0, MemoryLimitMiB: 256, Revision: 1}
 }
 func (s Settings) Validate() error {
 	if s.Protocol != "" && s.Protocol != "auto" && s.Protocol != "chat" && s.Protocol != "anthropic" && s.Protocol != "openai" {
@@ -47,8 +47,8 @@ func (s Settings) Validate() error {
 	if s.TotalTimeoutSeconds < 60 || s.TotalTimeoutSeconds > MaxTotalTimeoutSeconds || s.TimeoutSeconds > s.TotalTimeoutSeconds {
 		return fmt.Errorf("任务总时长必须为60～%d秒，且不少于单请求超时", MaxTotalTimeoutSeconds)
 	}
-	if s.Concurrency < 1 || s.Concurrency > 64 {
-		return fmt.Errorf("上游并发必须为1～64")
+	if s.Concurrency < 1 || s.Concurrency > 100 {
+		return fmt.Errorf("上游并发必须为1～100")
 	}
 	if s.MaxOutputTokens < 128 || s.MaxOutputTokens > 16384 {
 		return fmt.Errorf("普通推理输出预算必须为128～16384")

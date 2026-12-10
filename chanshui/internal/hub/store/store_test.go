@@ -388,6 +388,8 @@ func TestV13HistoryProjectsScoreCompletenessSeparatelyFromRunCompleteness(t *tes
 	}{
 		{version: api.HubScoringVersionV13, complete: false},
 		{version: api.HubScoringVersionV13, complete: true},
+		{version: api.HubScoringVersionV14, complete: false},
+		{version: api.HubScoringVersionV14, complete: true},
 		{version: api.HubScoringVersionV12, complete: false},
 	} {
 		id := fmt.Sprintf("%032x", i+1)
@@ -417,7 +419,7 @@ func TestV13HistoryProjectsScoreCompletenessSeparatelyFromRunCompleteness(t *tes
 		}
 		total, hasTotal := projected["total"].(map[string]any)
 		if projected["complete"] != float64(0) || projected["totalScore"] != float64(68) ||
-			hasTotal != (tc.version == api.HubScoringVersionV13) ||
+			hasTotal != (tc.version == api.HubScoringVersionV13 || tc.version == api.HubScoringVersionV14) ||
 			(hasTotal && (len(total) != 1 || total["complete"] != tc.complete)) {
 			t.Fatalf("%s history returned inconsistent fields: %v", tc.version, projected)
 		}

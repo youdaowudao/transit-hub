@@ -1,5 +1,5 @@
 "use client";
-import { ReactNode } from "react";
+import { ReactNode, useId, useState } from "react";
 import { Probe } from "@/lib/api";
 import Icon from "@/components/Icon";
 import ErrorFold from "@/components/ErrorFold";
@@ -13,16 +13,24 @@ export default function ProbeTimeline({
   progress,
   executionPhase,
   pendingLabel,
+  collapsible = false,
+  retryActive = false,
+  v14 = false,
 }: {
   probes: Probe[];
   status: string;
   executionPhase?: string;
   pendingLabel?: string;
+  collapsible?: boolean;
+  retryActive?: boolean;
+  v14?: boolean;
   children?: ReactNode;
   timing?: DetectionTiming;
   progress?: { total: number | null; finished: number; statusTexts: Record<string, string>; unfinished: number; hasRequestFailure?: boolean; unconfirmedSelfReport?: boolean };
 }) {
   const { t: tr } = useI18n();
+  const probeListId = useId();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const questionProbes = probes.filter((p) => /^Q\d+$/.test(p.id));
   const finished = progress?.finished ?? probes.filter(
     (p) => !["queued", "running"].includes(p.status),
@@ -30,8 +38,21 @@ export default function ProbeTimeline({
   const ringR=19,ringC=2*Math.PI*ringR;
   const active = executionPhase ? ["queued", "preparing", "running", "stopping"].includes(executionPhase) : ["queued", "running"].includes(status);
   const total = progress ? progress.total : probes.length;
+  // An already-confirmed report need not expand just while its saved items
+  // are being read. Any known failed/unfinished item still opens the list.
+  const normalFinished = status === "done" && (!executionPhase || executionPhase === "ended") &&
+    !retryActive && (total === null || finished >= total) &&
+    !progress?.unfinished && !progress?.hasRequestFailure && !progress?.unconfirmedSelfReport &&
+    !probes.some(p => {
+      const label = progress?.statusTexts[p.id];
+      return p.status === "error" || Boolean(p.error) ||
+        (!["本次未提问", "不适用", "未发送请求"].includes(label ?? "") &&
+          (["queued", "running", "cancelled"].includes(p.status) ||
+            ["本次未执行", "未完成", "尚未确认"].includes(label ?? "")));
+    });
+  const expanded = !collapsible || (userOpen ?? !normalFinished);
   const ratio = total ? Math.min(1, finished / total) : 0;
-  const partialTitle = progress?.hasRequestFailure || probes.some(probe => probe.status === "error")
+  const partialTitle = v14 ? tr("已结束，部分项目验证失败") : progress?.hasRequestFailure || probes.some(probe => probe.status === "error")
     ? tr("报告已生成，部分请求失败")
     : progress?.unconfirmedSelfReport
       ? tr("检测已结束，模型自报题尚未判分")
@@ -89,14 +110,20 @@ export default function ProbeTimeline({
           <div>
             <h2>{title}</h2>
             <p className="timeline-caption">
-              {progress && <>已处理数包括无需提问的项目；实际结果请看逐题状态。{progress.unfinished > 0 && `另有${progress.unfinished}项未完成。`}</>}
+              {progress && <>{expanded ? "已处理数包括无需提问的项目；实际结果请看逐题状态。" : tr("已处理数含未提问项。")}{progress.unfinished > 0 && `另有${progress.unfinished}项未完成。`}</>}
               {timing ? <ElapsedTime timing={timing} active={active} description={progress ? '本报告从实际开始执行到保存的耗时；等待时间不计入，也不累加并发题目耗时。' : undefined} /> : active ? progress ? status === 'queued' ? '等待执行，尚未开始计时。' : '正在读取本次任务的时间记录。' : tr("Job 已创建，可以分享。") : ""}
             </p>
           </div>
         </div>
-        <span className="progress-count">
-          {total === null ? <span>正在读取项目总数</span> : <><b>{finished}</b><span> / {total}{progress ? "项已处理" : ""}</span></>}
-        </span>
+        <div className="timeline-summary-actions">
+          <span className="progress-count">
+            {total === null ? <span>正在读取项目总数</span> : <><b>{finished}</b><span> / {total}{progress ? "项已处理" : ""}</span></>}
+          </span>
+          {collapsible && <button type="button" className="btn-secondary timeline-toggle"
+            aria-expanded={expanded} aria-controls={probeListId} onClick={() => setUserOpen(!expanded)}>
+            {tr(expanded ? "收起逐项进度" : "展开逐项进度")}
+          </button>}
+        </div>
       </div>
       <div
         className="progress-track is-pill"
@@ -108,7 +135,7 @@ export default function ProbeTimeline({
       >
         <div style={{ transform: "scaleX(" + ratio + ")" }} />
       </div>
-      <div className="probe-grid">
+      <div className="probe-grid" id={probeListId} hidden={!expanded}>
         {probes.map((p, i) => {
           const savedLabel = progress?.statusTexts[p.id];
           const pending = pendingLabel && (['queued', 'running', 'cancelled'].includes(p.status) || savedLabel === '未完成' || savedLabel === '本次未执行') && !['本次未提问', '不适用', '未发送请求'].includes(savedLabel ?? '');

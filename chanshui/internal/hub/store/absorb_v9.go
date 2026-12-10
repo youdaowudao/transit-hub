@@ -91,6 +91,38 @@ func writableReportVersion(snapshotRaw, summaryRaw string) bool {
 	return api.SupportsHubScoringVersion(v.Verdict.Version)
 }
 
+// ClearV14FinalScore hides the final number before a new execution finishes
+// normally. It intentionally retains the actually saved section points and
+// leaves every earlier scoring version on its original persistence path.
+func ClearV14FinalScore(summary map[string]any) {
+	clearTotal := func(value any) map[string]any {
+		total, _ := value.(map[string]any)
+		if total == nil {
+			total = map[string]any{"max": 100, "parts": []any{}}
+		}
+		total["score"], total["complete"] = nil, false
+		total["reason"] = "本轮未正常结束，已保存的子项结果保留。"
+		return total
+	}
+	switch verdict := summary["verdict"].(type) {
+	case api.Verdict:
+		if verdict.ScoringVersion != api.HubScoringVersionV14 {
+			return
+		}
+		verdict.Total = clearTotal(verdict.Total)
+		summary["verdict"] = verdict
+	case map[string]any:
+		if verdict["scoring_version"] != api.HubScoringVersionV14 {
+			return
+		}
+		verdict["total"] = clearTotal(verdict["total"])
+	default:
+		return
+	}
+	summary["total"] = clearTotal(summary["total"])
+	summary["totalScore"], summary["complete"] = nil, false
+}
+
 func clearRetryScoreParts(summary map[string]any, kinds map[string]bool) {
 	verdict, _ := summary["verdict"].(map[string]any)
 	for _, parent := range []map[string]any{summary, verdict} {

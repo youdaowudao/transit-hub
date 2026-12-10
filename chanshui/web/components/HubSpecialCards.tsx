@@ -8,6 +8,7 @@ import Hint from "./Hint";
 import ScoreHero from "./ScoreHero";
 import {
   HUB_SCORING_VERSION_V13,
+  isHubV14, hubV14CheckState, hubV14ChannelHasFailure, visibleHubV14Score,
   effectiveClaudeDeepChecks,
   effectiveInjection,
   fingerprintState,
@@ -46,6 +47,7 @@ function trAntiCheatSummary(summary: string, tr: Translator): string {
 }
 
 function deepSeekCheckState(check: DeepSeekOfficialCheck, scoringVersion?: string) {
+  if (isHubV14(scoringVersion)) return hubV14CheckState(check, "deepseek_official");
   if (check.skipped) return { label: "跳过", cls: "skip" };
   // A valid V12 fingerprint format without a matching snapshot is reference evidence.
   const fingerprintReference = usesHubV12ProbeRules(scoringVersion) && check.name === "system_fingerprint" && check.soft;
@@ -266,9 +268,9 @@ function ScoreShare({ verdict, part, finished = false }: { verdict: DetectVerdic
   const { t: tr, locale } = useI18n();
   const row = verdict.total?.parts?.find((item) => item.key === part && item.applicable);
   if (!row) return null;
-  const savedContribution = finished && part === "strictness" &&
+  const savedContribution = visibleHubV14Score(verdict.scoring_version, verdict.total?.score, finished) || finished && part === "strictness" &&
     hasSavedPartialHubScore(verdict.scoring_version, verdict.total?.score, verdict.total?.complete);
-  if (!row.known && !savedContribution) return <b className="score-chip">{tr("尚未确认")}</b>;
+  if (!row.known && !savedContribution) return <b className="score-chip">{tr(isHubV14(verdict.scoring_version) ? "未完成验证" : "尚未确认")}</b>;
   return (
     <b className={"score-chip" + (row.contribution === 0 ? " is-zero" : "")} title={tr("计入总分 / 系数")}>
       {row.contribution}/{row.coefficient}
@@ -320,8 +322,15 @@ const STRICT_POSITIVE_CHECKS = new Set([
 
 function strictStatusLabel(
   c: { name: string; status: number; pass: boolean; skipped?: boolean },
-  tr: Translator,
+  tr: Translator, scoringVersion?: string,
 ): string {
+  if (isHubV14(scoringVersion)) {
+    const state = hubV14CheckState(c, "strictness");
+    const positive = STRICT_POSITIVE_CHECKS.has(c.name) || c.name === "zero_max_tokens" && c.status === 200;
+    const label = tr(state.label);
+    const detail = !positive && c.status === 400 && state.label === "通过" ? tr("上游按预期拒绝该请求") : !positive && c.status === 200 && state.label === "未通过" ? tr("上游接受了本应拒绝的请求") : "";
+    return label + (detail ? "：" + detail : "") + (c.status ? ` (HTTP ${c.status})` : "");
+  }
   if (c.skipped) return tr("跳过");
   if (STRICT_POSITIVE_CHECKS.has(c.name) || (c.name === "zero_max_tokens" && c.status === 200)) {
     return c.pass ? tr("通过") : tr("未通过") + (c.status ? " " + c.status : "");
@@ -441,8 +450,12 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
   const diluted = fpState === "fake";
   const suspicious = fpState === "suspicious";
   const strictChecks = t?.strictness ?? [];
-  const strictAnswered = strictChecks.filter((c) => !c.skipped).length;
-  const strictPassed = strictChecks.filter((c) => c.pass && !c.skipped).length;
+  const v14 = isHubV14(v.scoring_version);
+  const savedDS = v.total?.parts?.find(p=>p.key==="deepseek_official" && p.applicable);
+  const savedKVV = v.total?.parts?.find(p=>p.key==="kimi_kvv" && p.applicable);
+  const savedStrict = v.total?.parts?.find(p=>p.key==="strictness" && p.applicable);
+  const strictAnswered = v14 ? savedStrict?.max_points ?? strictChecks.filter(c=>!["不适用","仅供参考"].includes(hubV14CheckState(c,"strictness").label)).length : strictChecks.filter((c) => !c.skipped).length;
+  const strictPassed = v14 ? savedStrict?.points ?? strictChecks.filter(c=>hubV14CheckState(c,"strictness").label==="通过").length : strictChecks.filter((c) => c.pass && !c.skipped).length;
   const scored: DetectVerdict = v;
   const anticheat = v.anticheat;
   const sectionSet = v.sections && v.sections.length > 0 ? new Set(v.sections) : null;
@@ -491,7 +504,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
             <CardTitle
               title="协议校验"
               label="协议校验说明"
-              text="向所选上游发送 17 项 Messages 协议检查。要求输出 0 token 时，上游按要求返回空内容并标明达到输出上限，或者按旧接口返回 HTTP 400，均通过。其他异常请求仍检查是否被拒绝，也会核查计数、响应格式和报错语言。上游不可用、限流、超时或证据不足时暂不判分。检查不修改主站。"
+              text={v14 ? "协议检查根据实际响应判定。验证失败的适用项本次计0，不代表能力不支持；不适用与参考项不计分。检查不修改主站。" : "向所选上游发送 17 项 Messages 协议检查。要求输出 0 token 时，上游按要求返回空内容并标明达到输出上限，或者按旧接口返回 HTTP 400，均通过。其他异常请求仍检查是否被拒绝，也会核查计数、响应格式和报错语言。上游不可用、限流、超时或证据不足时暂不判分。检查不修改主站。"}
             />
             <span className="rc-score">
               <ScoreShare verdict={scored} part="strictness" finished={finished} />
@@ -506,8 +519,8 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
             {strictChecks.map((c) => (
               <span key={c.name} className="check-row" title={c.detail ? translateError(c.detail, tr) : ""}>
                 <i>{tr(c.title || c.name)}</i>
-                <b className={c.skipped ? "skip" : c.pass ? "ok" : "no"}>
-                  {strictStatusLabel(c, tr)}
+                <b className={v14 ? hubV14CheckState(c, "strictness").cls : c.skipped ? "skip" : c.pass ? "ok" : "no"}>
+                  {strictStatusLabel(c, tr, v.scoring_version)}
                 </b>
               </span>
             ))}
@@ -517,7 +530,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
               label={tr("查看逐项依据")}
               value={strictChecks
                 .filter((c) => Boolean(c.detail))
-                .map((c) => `${tr(c.title || c.name)} [${strictStatusLabel(c, tr)}]: ${translateError(c.detail || "", tr)}`)
+                .map((c) => `${tr(c.title || c.name)} [${strictStatusLabel(c, tr, v.scoring_version)}]: ${translateError(c.detail || "", tr)}`)
                 .join("\n")}
             />
           )}
@@ -526,6 +539,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
       {v.claude_deep && (() => {
         const deepChecks = effectiveClaudeDeepChecks(v);
         const checkStatus = (check: typeof deepChecks[number]) => {
+          if (v14) return hubV14CheckState(check, "deep").label;
           if (!check.skipped) return check.pass ? "通过" : "未通过";
           if (v.scoring_version === HUB_SCORING_VERSION_V13 && !check.not_observable &&
               !(check.name === "thinking_binding" && !check.status && check.detail?.startsWith("没有可用签名"))) return "尚未确认";
@@ -536,14 +550,14 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
           <div className="rc-head">
             <h3>{tr("Claude 深度体检")}</h3>
             <span className="rc-score">
-              <ScoreShare verdict={scored} part="deep" />
+              <ScoreShare verdict={scored} part="deep" finished={finished} />
             </span>
           </div>
           <div className="check-list">
             {deepChecks.map((c) => (
               <span key={c.name} className="check-item" title={c.detail ? translateError(c.detail, tr) : ""}>
                 <i>{tr(c.title || c.name)}</i>
-                <b className={c.skipped ? "skip" : c.pass ? "ok" : "no"}>
+                <b className={v14 ? hubV14CheckState(c, "deep").cls : c.skipped ? "skip" : c.pass ? "ok" : "no"}>
                   {tr(checkStatus(c))}
                 </b>
               </span>
@@ -576,7 +590,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
               }
             />
             <span className="rc-score">
-              <ScoreShare verdict={scored} part="deepseek_official" />
+              <ScoreShare verdict={scored} part="deepseek_official" finished={finished} />
             </span>
           </div>
           {dso.error && !(dso.checks?.length) ? (
@@ -584,7 +598,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
           ) : (
             (() => {
               const statusMeta =
-                dso.status === "official"
+                (hubV14ChannelHasFailure(v.scoring_version,dso.checks,"deepseek_official") || v14 && savedDS?.known === false) && !dso.softland_detected ? {label:"含验证失败",cls:"muted"} : dso.status === "official"
                   ? { label: "原厂官方 API", cls: "good" }
                   : dso.status === "unofficial"
                     ? { label: "非官方渠道", cls: "bad" }
@@ -605,11 +619,11 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
                 <>
                   <div className="metric-line">
                     <strong className={statusMeta.cls}>{tr(statusMeta.label)}</strong>
-                    {dso.hard_total > 0 && (
+                    {(v14 && savedDS ? savedDS.max_points : dso.hard_total) > 0 && (
                       <>
                         <span>{tr("核心校验")}</span>
                         <b className={"score-chip" + (dso.hard_passed === 0 || dso.softland_detected ? " is-zero" : "")}>
-                          {dso.hard_passed} / {dso.hard_total}
+                          {v14 && savedDS ? savedDS.points : dso.hard_passed} / {v14 && savedDS ? savedDS.max_points : dso.hard_total}
                         </b>
                       </>
                     )}
@@ -639,7 +653,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
                       );
                     })}
                   </div>
-                  {dso.reason ? <p className="muted">{tr(dso.reason)}</p> : null}
+                  {hubV14ChannelHasFailure(v.scoring_version,dso.checks,"deepseek_official") && !dso.softland_detected ? <p className="muted">{tr("含验证失败")}；{tr("请查看本项已保存的结果。")}</p> : dso.reason ? <p className="muted">{tr(dso.reason)}</p> : null}
                   {(dso.checks ?? []).some((c) => Boolean(c.detail)) && (
                     <Details
                       label={tr("查看原厂鉴定明细")}
@@ -672,7 +686,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
               }
             />
             <span className="rc-score">
-              <ScoreShare verdict={scored} part="kimi_kvv" />
+              <ScoreShare verdict={scored} part="kimi_kvv" finished={finished} />
             </span>
           </div>
           {kvv.error && !(kvv.checks?.length) ? (
@@ -680,7 +694,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
           ) : (
             (() => {
               const statusMeta =
-                kvv.status === "verified"
+                (hubV14ChannelHasFailure(v.scoring_version,kvv.checks,"kimi_kvv") || v14 && savedKVV?.known === false) && !kvv.softland_detected ? {label:"含验证失败",cls:"muted"} : kvv.status === "verified"
                   ? { label: "通过 KVV", cls: "good" }
                   : kvv.status === "failed"
                     ? { label: "未通过 KVV", cls: "bad" }
@@ -698,7 +712,7 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
                         ? "K2"
                         : "";
               const modeLabel =
-                kvv.vendor_mode === "official_1p"
+                hubV14ChannelHasFailure(v.scoring_version,kvv.checks,"kimi_kvv") && !kvv.softland_detected ? "" : kvv.vendor_mode === "official_1p"
                   ? tr("1P 官方")
                   : kvv.vendor_mode === "opensource_3p"
                     ? tr("开源 3P")
@@ -713,11 +727,11 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
                 <>
                   <div className="metric-line">
                     <strong className={statusMeta.cls}>{tr(statusMeta.label)}</strong>
-                    {kvv.hard_total > 0 && (
+                    {(v14 && savedKVV ? savedKVV.max_points : kvv.hard_total) > 0 && (
                       <>
                         <span>{tr("核心校验")}</span>
                         <b className={"score-chip" + (kvv.hard_passed === 0 || kvv.softland_detected ? " is-zero" : "")}>
-                          {kvv.hard_passed} / {kvv.hard_total}
+                          {v14 && savedKVV ? savedKVV.points : kvv.hard_passed} / {v14 && savedKVV ? savedKVV.max_points : kvv.hard_total}
                         </b>
                       </>
                     )}
@@ -743,14 +757,14 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
                   )}
                   <div className="check-list">
                     {(kvv.checks ?? []).map((c) => {
-                      const stateCls = c.skipped
+                      const stateCls = v14 ? hubV14CheckState(c, "kimi_kvv").cls : c.skipped
                         ? "skip"
                         : c.pass
                           ? "ok"
                           : c.soft
                             ? "skip"
                             : "no";
-                      const stateLabel = c.skipped
+                      const stateLabel = v14 ? tr(hubV14CheckState(c, "kimi_kvv").label) : c.skipped
                         ? tr("跳过")
                         : c.pass
                           ? tr("通过")
@@ -765,14 +779,14 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
                       );
                     })}
                   </div>
-                  {kvv.reason ? <p className="muted">{translateError(kvv.reason, tr)}</p> : null}
+                  {hubV14ChannelHasFailure(v.scoring_version,kvv.checks,"kimi_kvv") && !kvv.softland_detected ? <p className="muted">{tr("含验证失败")}；{tr("请查看本项已保存的结果。")}</p> : kvv.reason ? <p className="muted">{translateError(kvv.reason, tr)}</p> : null}
                   {(kvv.checks ?? []).some((c) => Boolean(c.detail)) && (
                     <Details
                       label={tr("查看 KVV 校验明细")}
                       value={(kvv.checks ?? [])
                         .filter((c) => Boolean(c.detail))
                         .map((c) => {
-                          const tag = c.skipped ? tr("跳过") : c.pass ? tr("通过") : c.soft ? tr("参考") : tr("未通过");
+                          const tag = v14 ? tr(hubV14CheckState(c, "kimi_kvv").label) : c.skipped ? tr("跳过") : c.pass ? tr("通过") : c.soft ? tr("参考") : tr("未通过");
                           return `${tr(c.title || c.name)} [${tag}]: ${translateError(c.detail || "", tr)}`;
                         })
                         .join("\n")}
@@ -959,25 +973,25 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
           <div className="rc-head">
             <h3>{tr("强制缓存检测")}</h3>
             <span className="rc-score">
-              <ScoreShare verdict={scored} part="forcecache" />
+              <ScoreShare verdict={scored} part="forcecache" finished={finished} />
             </span>
           </div>
-          {typeof v.force_cache.forced === "boolean" && (
+          {(v14 || typeof v.force_cache.forced === "boolean") && (
             <div className="check-list">
               <span className="check-item">
                 <i>{tr("无参数写缓存")}</i>
-                <b className={v.force_cache.forced ? "no" : "ok"}>{v.force_cache.forced ? tr("会（强制）") : tr("不会")}</b>
+                <b className={v14 && typeof v.force_cache.forced !== "boolean" || v.force_cache.forced ? "no" : "ok"}>{v14 && typeof v.force_cache.forced !== "boolean" ? tr("验证失败") : v.force_cache.forced ? tr("会（强制）") : tr("不会")}</b>
               </span>
-              {typeof v.force_cache.tier_5m === "boolean" && (
+              {(v14 || typeof v.force_cache.tier_5m === "boolean") && (
                 <span className="check-item">
                   <i>{tr("5 分钟档")}</i>
-                  <b className={v.force_cache.tier_5m ? "ok" : "no"}>{v.force_cache.tier_5m ? tr("生效") : tr("未生效")}</b>
+                  <b className={v.force_cache.tier_5m ? "ok" : "no"}>{v14 && typeof v.force_cache.tier_5m !== "boolean" ? tr("验证失败") : v.force_cache.tier_5m ? tr("生效") : tr("未生效")}</b>
                 </span>
               )}
-              {typeof v.force_cache.tier_1h === "boolean" && (
+              {(v14 || typeof v.force_cache.tier_1h === "boolean") && (
                 <span className="check-item">
                   <i>{tr("1 小时档")}</i>
-                  <b className={v.force_cache.tier_1h ? "ok" : "no"}>{v.force_cache.tier_1h ? tr("生效") : tr("未生效")}</b>
+                  <b className={v.force_cache.tier_1h ? "ok" : "no"}>{v14 && typeof v.force_cache.tier_1h !== "boolean" ? tr("验证失败") : v.force_cache.tier_1h ? tr("生效") : tr("未生效")}</b>
                 </span>
               )}
             </div>

@@ -94,6 +94,7 @@ async function boot(catalog: HubCatalog = { workspaceId: 'workspace-v7-fixture',
     }
     let value: unknown = {}
     if (request.op === 'runtime') value = { enabled: true, available: true, active: null }
+    if (request.op === 'settings') value = { protocol: 'auto', timeoutSeconds: 360, totalTimeoutSeconds: 3600, concurrency: 16, maxOutputTokens: 8192, retries: 1, maxAttempts: 0, memoryLimitMiB: 256, revision: 1 }
     if (request.op === 'reports') value = { items: [] }
     if (request.op === 'reference-info') value = { supported_models: bank, fingerprint_count: 1 }
     if (request.op === 'targets') value = { items: [{ targetId: 'remote', accountName: '远端账号', groups: [{ id: 'remote', name: '远端组' }] }] }
@@ -321,6 +322,14 @@ it('读取模型期间模型框、刷新、开始检测和发送问题都不可�
   expect(input.value).toBe('remote-model')
   expect(button('开始检测').disabled).toBe(false)
   expect(button('发送问题').disabled).toBe(false)
+  // An unsaved report-concurrency edit must not change the independent single-ask rules.
+  const concurrency = node.querySelector<HTMLInputElement>('#hub-start-concurrency')!
+  const setConcurrency = (value: string) => act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(concurrency, value); concurrency.dispatchEvent(new Event('input', { bubbles: true })) })
+  await setConcurrency('101')
+  expect(button('开始检测').disabled).toBe(true)
+  expect(button('发送问题').disabled).toBe(false)
+  await setConcurrency('16')
+  expect(button('开始检测').disabled).toBe(false)
   // 已有模型和问题时刷新：先清空旧模型，等待回包时禁止编辑、刷新和提交。
   let release!: () => void
   upstream = { models: ['remote-model'], gate: new Promise<void>(resolve => { release = resolve }) }

@@ -1,5 +1,7 @@
 'use client';
 import type { HubBatchDetail, HubBatchFilter, HubBatchRow } from '../lib/hub-types';
+import { isV14HubReport } from "../lib/hub-report-view";
+import { reportStatus } from "../lib/hub-policy";
 import { batchResultParts, batchStateLabel, duration, memberTimes, phaseLabel, resultCell, validBatchCounts } from '../lib/hub-batch-view';
 import { displayTime } from '../lib/hub-crosscheck';
 import { hubItemTitle } from '../lib/hub-policy';
@@ -45,11 +47,11 @@ export default function HubBatchView({ batch, filter, loading, message, stopInte
         <dl className="hub-batch-counts">
           {([
             ['总任务数', c.total], ['执行中', c.active], ['等待', c.waiting], ['待确认', c.unconfirmed],
-            ['完整结束', c.complete], ['部分未确认', c.partial], ['异常', c.abnormal], ['取消', c.cancelled],
+            ['完整结束', c.complete], ['部分结束', c.partial], ['异常', c.abnormal], ['取消', c.cancelled],
           ] as const).map(([label, count]) => <div key={label}><dt>{tr(label)}</dt><dd>{count}</dd></div>)}
         </dl>
       </> : <p className="hub-error">{tr('最新批次计数不一致，请核查状态，不能确认已经结束。')}</p>}
-      <p className="muted">{tr('已结束包含部分未确认、异常和取消，不代表检测全部通过。当前一次只执行一份任务。')}</p>
+      <p className="muted">{tr('已结束包含部分结束、异常和取消，不代表检测全部通过。当前一次只执行一份任务。')}</p>
       {batch.firstFinishedAtMs ? <p>
         {c.retrying > 0 ? tr('首轮已结束，首次历时 {elapsed}，当前补测{count}份。', {
           elapsed: time(batch.firstFinishedAtMs - batch.createdAtMs), count: c.retrying,
@@ -76,7 +78,7 @@ export default function HubBatchView({ batch, filter, loading, message, stopInte
         const control = stopAction(row, now, stopIntent), retrying = Boolean(row.retryId) && row.phase !== 'ended';
         const rowError = reportError(row.error) || row.recoveryReason || row.diagnostic;
         const finished = row.phase === 'ended' && row.finishConfirmed === true && (row.status === 'done' || row.status === 'partial');
-        return <tr key={row.reportId} data-batch-report-id={row.reportId}><td>{row.accountName}{row.accountId ? ` #${row.accountId}` : ''}<br/><span className="muted">{row.groupName}</span></td><td>{row.model}</td><td>{tr(phaseLabel(row.phase))}{retrying && ' · ' + tr('补测')}{rowError && <p className="hub-error">{rowError}</p>}</td>{filter.view === 'progress' ? <><td>{times.wait}</td><td>{times.elapsed}{times.budget && <p className="muted">{times.budget}</p>}</td></> : retrying ? <td colSpan={columns.length}>{tr('补测中，结果待更新')}</td> : columns.map(col => <td key={col.id}>{resultCell(row.summary, col.id, tr, finished)}</td>)}<td><div className="actions hub-wrap"><button type="button" className="btn-secondary hub-small" onClick={() => onReport(row.reportId)}>{tr('查看报告')}</button>{control && <button type="button" className="btn-secondary hub-small" disabled={control.disabled} onClick={() => onStop(row)}>{tr(control.label)}</button>}</div>{control?.label === '再次停止' && <p className="muted">{tr('只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。')}</p>}</td></tr>;
+        return <tr key={row.reportId} data-batch-report-id={row.reportId}><td>{row.accountName}{row.accountId ? ` #${row.accountId}` : ''}<br/><span className="muted">{row.groupName}</span></td><td>{row.model}</td><td>{tr(row.phase==="ended" && isV14HubReport(row) ? reportStatus(row.status,true) : phaseLabel(row.phase))}{retrying && ' · ' + tr('补测')}{rowError && <p className="hub-error">{rowError}</p>}</td>{filter.view === 'progress' ? <><td>{times.wait}</td><td>{times.elapsed}{times.budget && <p className="muted">{times.budget}</p>}</td></> : retrying ? <td colSpan={columns.length}>{tr('补测中，结果待更新')}</td> : columns.map(col => <td key={col.id}>{resultCell(row.summary, col.id, tr, finished)}</td>)}<td><div className="actions hub-wrap"><button type="button" className="btn-secondary hub-small" onClick={() => onReport(row.reportId)}>{tr('查看报告')}</button>{control && <button type="button" className="btn-secondary hub-small" disabled={control.disabled} onClick={() => onStop(row)}>{tr(control.label)}</button>}</div>{control?.label === '再次停止' && <p className="muted">{tr('只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。')}</p>}</td></tr>;
       })}</tbody></table></div>
       {!batch.items.length && <p className="muted">{tr('没有符合当前筛选的任务，可清除筛选；全批统计仍如上。')}</p>}
       <p className="muted">{tr('只查看已保存的任务和结果，不会重新检测或修改主站。')}</p>

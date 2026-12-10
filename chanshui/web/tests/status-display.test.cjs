@@ -101,3 +101,25 @@ test("mismatched fingerprint keeps stored scores and stamps the card", () => {
   const head = html.slice(html.indexOf("注入大小") - 80, html.indexOf("注入大小") + 220);
   assert.match(head, /rc-title[\s\S]*注入大小[\s\S]*注入估计说明/);
 });
+
+test("V14 accepts the saved partial score in ScoreHero only for confirmed normal finish",()=>{
+ const report=loadModule("../lib/report-view.ts");
+ const ScoreHero = loadModule("../components/ScoreHero.tsx", {
+  "../lib/report-view":report,
+  "./AnimatedNumber":{default:({value})=>value},
+  "./Hint":{default:()=>null},
+  "../lib/error-i18n":{translateError:(s)=>s},
+  "../lib/i18n":{useI18n:()=>({t:(s,v={})=>s.replace(/\{(\w+)\}/g,(_,k)=>v[k]),locale:'zh-CN',lang:'zh'}),formatLocaleNumber:(v)=>String(v)},
+  "../lib/token-usage":{formatTokenTotal:(v)=>String(v)},
+ }).default;
+ const verdict={scoring_version:report.HUB_SCORING_VERSION_V14,total:{score:38,max:100,complete:false,reason:"本次得分按实际结果计算。",parts:[
+  {key:"thinking",label:"思维链",applicable:true,known:true,points:3,max_points:12,coefficient:40,contribution:10},
+  {key:"strictness",label:"协议校验",applicable:true,known:false,points:7,max_points:15,coefficient:60,contribution:28}
+ ]}};
+ const render=finished=>renderToStaticMarkup(React.createElement(ScoreHero,{verdict,fp:'match',claude:false,loading:false,finished}));
+ assert.match(render(true),/检测已结束，本次得分 38\/100/);
+ assert.match(render(true),/28\/60/);
+ assert.doesNotMatch(render(true),/总分尚未确认/);
+ assert.match(render(false),/本轮不公布最终分/);
+ assert.doesNotMatch(render(false),/检测已结束，本次得分 38\/100/);
+});

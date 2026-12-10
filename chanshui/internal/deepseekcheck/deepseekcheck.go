@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 // RawResponse mirrors gateway.ChatRawResult so deepseekcheck stays decoupled
@@ -200,11 +202,27 @@ func Run(ctx context.Context, client Client, model string, opts Options, timeout
 
 	lpCheck := evalLogprobs(lpRes, lpErr)
 	usageCheck := evalUsageCacheFields(lpRes, lpErr, sseRes, sseErr)
+	if gateway.UsesHubV14RetryPolicy(ctx) {
+		if lpCheck.Skipped && lpErr != nil {
+			lpCheck.Detail = "本次请求验证失败：" + lpErr.Error()
+		}
+		if usageCheck.Skipped {
+			if lpErr != nil {
+				usageCheck.Detail += "；非流式请求：" + lpErr.Error()
+			}
+			if sseErr != nil {
+				usageCheck.Detail += "；流式请求：" + sseErr.Error()
+			}
+		}
+	}
 	toolID := strings.TrimSpace(opts.ToolCallID)
 	if toolID == "" && toolErr == nil && toolRes.Status == 200 {
 		toolID = extractToolCallID(toolRes.Body)
 	}
 	toolCheck := evalToolCallID(toolID, needTool, toolRes, toolErr)
+	if gateway.UsesHubV14RetryPolicy(ctx) && toolCheck.Skipped && toolErr != nil {
+		toolCheck.Detail = "工具验证请求失败：" + toolErr.Error()
+	}
 	sseCheck := evalSSEWire(sseRes, sseErr)
 
 	observedFP := ""
@@ -239,6 +257,9 @@ func Run(ctx context.Context, client Client, model string, opts Options, timeout
 		}
 	} else {
 		searchCheck = evalNativeSearch(searchRes, searchErr)
+		if gateway.UsesHubV14RetryPolicy(ctx) && searchCheck.Skipped && searchErr != nil {
+			searchCheck.Detail = "原生搜索请求失败：" + searchErr.Error()
+		}
 	}
 
 	checks := []Check{
@@ -524,7 +545,11 @@ func runParamStrictness(ctx context.Context, client Client, model string, timeou
 	softland := false
 	notes := make([]string, 0, len(outs))
 	for _, o := range outs {
-		notes = append(notes, o.note)
+		note := o.note
+		if gateway.UsesHubV14RetryPolicy(ctx) && o.err != nil {
+			note += "：" + o.err.Error()
+		}
+		notes = append(notes, note)
 		if o.err != nil || o.status == 0 || o.status == 408 || o.status == 429 || o.status == 502 || o.status == 503 || o.status == 504 {
 			continue
 		}
@@ -548,6 +573,9 @@ func runParamStrictness(ctx context.Context, client Client, model string, timeou
 	if answered == 0 {
 		c.Skipped = true
 		c.Detail = "非法参数探针全部超时或波动，标不定"
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			c.Detail = "本组验证失败：" + strings.Join(notes, "；")
+		}
 		return c, false
 	}
 	if softland || bad200Count > 0 {

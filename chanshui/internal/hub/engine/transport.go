@@ -133,7 +133,7 @@ func publicIP(ip netip.Addr) bool {
 func NewTransport(concurrency, maxAttempts int, allowPrivate bool, override http.RoundTripper) (*Transport, *http.Transport) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
-	concurrency = max(1, min(concurrency, 64))
+	concurrency = max(1, min(concurrency, 100))
 	tr.MaxIdleConns = concurrency
 	tr.MaxIdleConnsPerHost = concurrency
 	tr.MaxConnsPerHost = concurrency

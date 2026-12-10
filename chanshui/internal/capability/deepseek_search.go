@@ -47,7 +47,10 @@ func DeepSeekSearchWithQuery(ctx context.Context, c gateway.Client, timeout int,
 	ctx = gateway.WithLogicalRequest(ctx)
 	result, requestErr := gateway.RetryRawRequest(ctx, true, func(ctx context.Context) (Result, int, error) {
 		return deepSeekSearchOnce(ctx, c, endpoint, body, limit)
-	})
+	}, func(result Result) string { return result.Reason })
+	if gateway.UsesHubV14RetryPolicy(ctx) && requestErr != nil && result.Protocol != "" {
+		result.Reason = requestErr.Error()
+	}
 	if result.Protocol == "" {
 		if !errors.Is(requestErr, gateway.ErrLogicalAttempts) {
 			return result, requestErr

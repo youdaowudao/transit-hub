@@ -29,7 +29,7 @@ func verifyBlacklistReport(t *testing.T, version string) {
 		t.Fatal(err)
 	}
 	id = req.ReportID
-	if version != api.HubScoringVersionV13 {
+	if version != api.HubScoringVersionV14 {
 		if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=json_set(summary_json,'$.verdict.scoring_version',?) WHERE report_id=?`, version, id); err != nil {
 			t.Fatal(err)
 		}

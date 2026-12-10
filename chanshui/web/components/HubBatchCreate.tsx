@@ -15,9 +15,9 @@ const reason = (e: unknown) => e instanceof Error ? e.message : '原因尚未确
 const newRow = (targetId: string, groupId: string): Chosen => ({ key: batchAccountKey(targetId, groupId), targetId, groupId, models: [], manual: '' });
 const copyNumber = (id: string) => navigator.clipboard ? navigator.clipboard.writeText(id) : Promise.reject(new Error('浏览器未开放剪贴板'));
 
-export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId, active, sections, conversation=true,defaultIQCount,settings, available, sectionPicker, modelsCache, approvalToken, canApprove, onAccepted }: {
+export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId, active, sections, conversation=true,defaultIQCount,settings, settingsReady=true, onSubmissionLock, available, sectionPicker, modelsCache, approvalToken, canApprove, onAccepted }: {
   call: HubCall; catalog: HubCatalog | null; catalogNow: () => HubCatalog | null; workspaceId: string; active: boolean; sections: string[]; conversation?:boolean;defaultIQCount?:number;
-  settings: HubSettings | null; available: boolean; sectionPicker: ReactNode; modelsCache: MutableRefObject<Map<string, BatchModelRead>>;
+  settings: HubSettings | null; settingsReady?: boolean; onSubmissionLock?: (value: boolean) => void; available: boolean; sectionPicker: ReactNode; modelsCache: MutableRefObject<Map<string, BatchModelRead>>;
   approvalToken: () => number; canApprove: (token: number) => boolean; onAccepted: (id: string, known?: HubBatchDetail) => void;
 }) {
   const { t: tr } = useI18n();
@@ -35,6 +35,14 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
   const rerender = () => { if (alive.current) setEpoch(n => n + 1); };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const replaceFrozen = (value: HubBatchRequest | null) => { frozenRef.current = value; setFrozen(value); };
+  // A changed revision invalidates a preview, never an already submitted
+  // batch whose receipt is uncertain.
+  useEffect(()=>{
+    if (frozen && !unknown && !busyRef.current && settings && frozen.settingsRevision !== settings.revision) {
+      replaceFrozen(null);setNotice(tr('运行设置已更新，请重新核对检测清单。'));
+    }
+  },[settings?.revision,frozen,unknown,busy,tr]);
+  useEffect(()=>{onSubmissionLock?.(busy || unknown);return ()=>onSubmissionLock?.(false);},[busy,unknown,onSubmissionLock]);
   const cached = (row: Chosen) => {
     const read = modelsCache.current.get(row.key), account = catalogAccount(catalog, row.groupId, row.targetId);
     return read && read.catalog === catalog && account && read.protocol === account.protocol ? read : undefined;
@@ -96,7 +104,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
     finally { questionBusy.current.delete(kind); rerender(); }
   };
   const prepare = () => {
-    if (busyRef.current || frozenRef.current || !active || !available || !settings || !Number.isSafeInteger(settings.revision) || !sections.length || !tasks.length || tasks.length > 32 || conflicts.length || partial && (!actualQuestionIds.length || invalidActualIds.length > 0)) return;
+    if (busyRef.current || frozenRef.current || !active || !available || !settingsReady || !settings || !Number.isSafeInteger(settings.revision) || !sections.length || !tasks.length || tasks.length > 32 || conflicts.length || partial && (!actualQuestionIds.length || invalidActualIds.length > 0)) return;
     const requestTasks: HubBatchRequest['tasks'] = [];
     for (const { row, model } of tasks) {
       const data = cached(row);
@@ -108,7 +116,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
   };
   const submit = async (lookup = false) => {
     const request = frozenRef.current, token = approvalToken();
-    if (!request || busyRef.current || !active) return;
+    if (!request || busyRef.current || !active || !lookup && !unknown && (!settingsReady || request.settingsRevision !== settings?.revision)) return;
     busyRef.current = true; setBusy(true); setNotice('');
     let approved = false;
     const live = () => alive.current && frozenRef.current === request;
@@ -156,7 +164,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
   };
   const group = catalogGroup(catalog, groupId);
   const validTasks = tasks.every(({ row }) => {const read = cached(row);return read?.context?.protocol === catalogAccount(catalog, row.groupId, row.targetId)?.protocol && Boolean(read?.context) && read?.status !== 'loading';});
-  const canPrepare = available && Boolean(settings) && sections.length > 0 && tasks.length > 0 && tasks.length <= 32 && !conflicts.length && validTasks && (!partial || actualQuestionIds.length > 0 && !invalidActualIds.length);
+  const canPrepare = available && settingsReady && Boolean(settings) && sections.length > 0 && tasks.length > 0 && tasks.length <= 32 && !conflicts.length && validTasks && (!partial || actualQuestionIds.length > 0 && !invalidActualIds.length);
   return <section className="hero-card hub-card" aria-label={tr('批量检测清单')}>
     <h2>{tr('批量检测')}</h2><p className="muted">{tr('选择多个账号和模型，共用下面勾选的检测项目。每个账号与模型组合生成一份报告，按顺序执行，不会修改主站。')}</p>
     <fieldset disabled={Boolean(frozen) || busy} className="hub-batch-fieldset">
@@ -181,7 +189,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
     </fieldset>
     {frozen && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate sections={frozen.selectedSectionIds} models={frozen.tasks.map(t=>t.model)} conversation={frozen.conversation??true} iqCount={frozen.selectedQuestionIds.length ? Object.values(selectedQuestions).filter(q=>q.kind==='iq'&&frozen.selectedQuestionIds.includes(q.id)).length : defaultIQCount}/><p>{tr('本批将创建{count}份报告，共同选题：{sections}。确认时按型号核对，只有适用项目才会检测。多轮检测和失败重试可能增加用量，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozen.selectedSectionIds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p><p>{tr('创建时采用当前已保存题库。')}{frozen.selectedQuestionIds.length ? tr('已选择{count}题：{questions}。', { count: frozen.selectedQuestionIds.length, questions: frozen.selectedQuestionIds.map(id => tr(hubItemTitle(selectedQuestions[id]?.kind || "", selectedQuestions[id]?.title || id))).join(tr('、')) }) : tr('全部已启用题目。')}</p><ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}</li>)}</ol>
       <p>{tr('批次编号：')}<b>{frozen.batchId}</b> <button type="button" className="hub-text-button" onClick={() => { void copyNumber(frozen.batchId).then(() => setNotice(tr('已复制批次编号。')), () => setNotice(tr('复制未完成，请手动选择编号复制。'))); }}>{tr('复制批次编号')}</button></p>
-      {unknown ? <><p>{tr('原批次确实未创建时，重试会按这份清单开始并可能产生费用；已经受理时只返回原批，不重复检测或修改主站。')}</p><p>{tr('关闭窗口会丢弃本次未保存的清单，不自动重发；请保留原批次编号。')}</p><div className="actions hub-wrap"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void submit(true)}>{tr('查询本批受理结果')}</button><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('用原编号重试受理')}</button></div></> : <><p>{tr('确认以上清单后开始；收起或关闭窗口不会停止已受理的任务。')}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('开始本批检测')}</button><button type="button" className="btn-secondary" disabled={busy} onClick={() => replaceFrozen(null)}>{tr('返回修改清单')}</button></div></>}
+      {unknown ? <><p>{tr('原批次确实未创建时，重试会按这份清单开始并可能产生费用；已经受理时只返回原批，不重复检测或修改主站。')}</p><p>{tr('关闭窗口会丢弃本次未保存的清单，不自动重发；请保留原批次编号。')}</p><div className="actions hub-wrap"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void submit(true)}>{tr('查询本批受理结果')}</button><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('用原编号重试受理')}</button></div></> : <><p>{tr('确认以上清单后开始；收起或关闭窗口不会停止已受理的任务。')}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy || !settingsReady || frozen.settingsRevision!==settings?.revision} onClick={() => void submit()}>{tr('开始本批检测')}</button><button type="button" className="btn-secondary" disabled={busy} onClick={() => replaceFrozen(null)}>{tr('返回修改清单')}</button></div></>}
     </section>}
     {notice && <p role="status" className={unknown ? 'hub-error' : 'hub-note'}>{notice}</p>}
   </section>;

@@ -29,13 +29,14 @@ type Client interface {
 }
 
 type Check struct {
-	Name    string `json:"name"`
-	Title   string `json:"title"`
-	Status  int    `json:"status,omitempty"`
-	Pass    bool   `json:"pass"`
-	Skipped bool   `json:"skipped,omitempty"`
-	Soft    bool   `json:"soft,omitempty"`
-	Detail  string `json:"detail,omitempty"`
+	Name          string `json:"name"`
+	Title         string `json:"title"`
+	Status        int    `json:"status,omitempty"`
+	Pass          bool   `json:"pass"`
+	Skipped       bool   `json:"skipped,omitempty"`
+	NotApplicable bool   `json:"not_applicable,omitempty"`
+	Soft          bool   `json:"soft,omitempty"`
+	Detail        string `json:"detail,omitempty"`
 }
 
 type Verdict struct {
@@ -135,12 +136,16 @@ func postChat(ctx context.Context, client Client, sem chan struct{}, body map[st
 			fallback = gateway.RejectsRequestOption(lower, "max_tokens")
 		}
 		if fallback {
+			gateway.RecordLogicalFailure(ctx, fmt.Sprintf("HTTP %d：%s", res.Status, gateway.UpstreamErrorDetail(res.Err, "")))
 			retryBody := cloneMap(body)
 			retryBody["max_completion_tokens"] = retryBody["max_tokens"]
 			delete(retryBody, "max_tokens")
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				if gateway.UsesHubV14RetryPolicy(ctx) {
+					return res, gateway.NoAutomaticRetry(fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, ctx.Err().Error(), "")))
+				}
 				return RawResponse{}, ctx.Err()
 			}
 			res2, err2 := client.PostChatRaw(ctx, "/chat/completions", retryBody, timeout)
@@ -250,10 +255,11 @@ func Run(ctx context.Context, client Client, model string, timeoutSeconds int) V
 		}()
 	} else {
 		dynToolsCheck = Check{
-			Name:    "k3_dynamic_tools",
-			Title:   "K3 动态工具",
-			Skipped: true,
-			Detail:  "仅适用于 Kimi K3 系列模型，当前型号跳过",
+			Name:          "k3_dynamic_tools",
+			Title:         "K3 动态工具",
+			Skipped:       true,
+			NotApplicable: gateway.UsesHubV14RetryPolicy(ctx),
+			Detail:        "仅适用于 Kimi K3 系列模型，当前型号跳过",
 		}
 	}
 	wg.Wait()
@@ -407,7 +413,11 @@ func runParamBounds(ctx context.Context, client Client, sem chan struct{}, model
 	softland := false
 	notes := make([]string, 0, len(results))
 	for _, o := range results {
-		notes = append(notes, o.note)
+		note := o.note
+		if gateway.UsesHubV14RetryPolicy(ctx) && o.err != nil {
+			note += "：" + o.err.Error()
+		}
+		notes = append(notes, note)
 		if isTransient(o.status, o.err) {
 			continue
 		}
@@ -428,6 +438,9 @@ func runParamBounds(ctx context.Context, client Client, sem chan struct{}, model
 	if answered == 0 {
 		c.Skipped = true
 		c.Detail = "非法参数边界探针全部超时或限流，标不定"
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			c.Detail = "本组验证失败：" + strings.Join(notes, "；")
+		}
 		return c, false
 	}
 	if bad200 > 0 {
@@ -470,7 +483,11 @@ func runImmutableParams(ctx context.Context, client Client, sem chan struct{}, m
 	for _, p := range probes {
 		r, e := postChat(ctx, client, sem, p.body, timeout)
 		if isTransient(r.Status, e) {
-			notes = append(notes, fmt.Sprintf("%s:不定(%d)", p.name, r.Status))
+			note := fmt.Sprintf("%s:不定(%d)", p.name, r.Status)
+			if gateway.UsesHubV14RetryPolicy(ctx) && e != nil {
+				note += "：" + e.Error()
+			}
+			notes = append(notes, note)
 			continue
 		}
 		answered++
@@ -487,6 +504,9 @@ func runImmutableParams(ctx context.Context, client Client, sem chan struct{}, m
 	if answered == 0 {
 		c.Skipped = true
 		c.Detail = "不可变参数探针超时或限流，标不定"
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			c.Detail = "本组验证失败：" + strings.Join(notes, "；")
+		}
 		return c, ""
 	}
 	if rejected > 0 && accepted == 0 {
@@ -525,7 +545,7 @@ func runToolName128(ctx context.Context, client Client, sem chan struct{}, model
 	c.Status = res.Status
 	if isTransient(res.Status, err) {
 		c.Skipped = true
-		c.Detail = transientDetail(res.Status, err)
+		c.Detail = transientDetail(ctx, res.Status, err)
 		return c, ""
 	}
 	if res.Status != 200 {
@@ -604,7 +624,7 @@ func runToolSchemaPattern(ctx context.Context, client Client, sem chan struct{},
 	c.Status = res.Status
 	if isTransient(res.Status, err) {
 		c.Skipped = true
-		c.Detail = transientDetail(res.Status, err)
+		c.Detail = transientDetail(ctx, res.Status, err)
 		return c
 	}
 	if res.Status != 200 {
@@ -751,7 +771,11 @@ func runToolCallReject(ctx context.Context, client Client, sem chan struct{}, mo
 	answered, strictOK, bad200, err500 := 0, 0, 0, 0
 	notes := make([]string, 0, len(items))
 	for _, it := range items {
-		notes = append(notes, it.note)
+		note := it.note
+		if gateway.UsesHubV14RetryPolicy(ctx) && it.err != nil {
+			note += "：" + it.err.Error()
+		}
+		notes = append(notes, note)
 		if isTransient(it.status, it.err) {
 			continue
 		}
@@ -769,6 +793,9 @@ func runToolCallReject(ctx context.Context, client Client, sem chan struct{}, mo
 	if answered == 0 {
 		c.Skipped = true
 		c.Detail = "异常工具请求探针全部超时或限流，标不定"
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			c.Detail = "本组验证失败：" + strings.Join(notes, "；")
+		}
 		return c
 	}
 	if bad200 == 0 && err500 == 0 && strictOK >= answered-1 && strictOK >= 2 {
@@ -804,7 +831,7 @@ func runToolChoiceNone(ctx context.Context, client Client, sem chan struct{}, mo
 	c.Status = res.Status
 	if isTransient(res.Status, err) {
 		c.Skipped = true
-		c.Detail = transientDetail(res.Status, err)
+		c.Detail = transientDetail(ctx, res.Status, err)
 		return c
 	}
 	if res.Status != 200 {
@@ -880,7 +907,7 @@ func runResponseFormat(ctx context.Context, client Client, sem chan struct{}, mo
 	c.Status = posRes.Status
 	if isTransient(posRes.Status, posErr) {
 		c.Skipped = true
-		c.Detail = transientDetail(posRes.Status, posErr)
+		c.Detail = transientDetail(ctx, posRes.Status, posErr)
 		return c
 	}
 	// Legacy moonshot-v1 only supported json_object; avoid false failures there.
@@ -998,7 +1025,7 @@ func runPromptTokens(ctx context.Context, client Client, sem chan struct{}, mode
 		checkCase := func(label string, res RawResponse, err error, exp int) (obs int, ok bool, answered bool, mode string, note string) {
 			serverError := res.Status >= 500 && res.Status < 600
 			if serverError || isTransient(res.Status, err) {
-				detail := transientDetail(res.Status, err)
+				detail := transientDetail(ctx, res.Status, err)
 				if serverError && err != nil {
 					detail = fmt.Sprintf("HTTP %d，%s", res.Status, detail)
 				}
@@ -1078,7 +1105,7 @@ func runPromptTokens(ctx context.Context, client Client, sem chan struct{}, mode
 	c.Status = res.Status
 	if isTransient(res.Status, err) {
 		c.Skipped = true
-		c.Detail = transientDetail(res.Status, err)
+		c.Detail = transientDetail(ctx, res.Status, err)
 		return c, 0, 0, ""
 	}
 	if res.Status != 200 {
@@ -1126,7 +1153,7 @@ func runThinkingStop(ctx context.Context, client Client, sem chan struct{}, mode
 	c.Status = res.Status
 	if isTransient(res.Status, err) {
 		c.Skipped = true
-		c.Detail = transientDetail(res.Status, err)
+		c.Detail = transientDetail(ctx, res.Status, err)
 		return c
 	}
 	if res.Status != 200 {
@@ -1195,7 +1222,7 @@ func runK3DynamicTools(ctx context.Context, client Client, sem chan struct{}, mo
 	c.Status = res.Status
 	if isTransient(res.Status, err) {
 		c.Skipped = true
-		c.Detail = transientDetail(res.Status, err)
+		c.Detail = transientDetail(ctx, res.Status, err)
 		return c
 	}
 	if res.Status != 200 {
@@ -1419,8 +1446,11 @@ func readIntField(m map[string]json.RawMessage, key string) (int, bool) {
 	return n, true
 }
 
-func transientDetail(status int, err error) string {
+func transientDetail(ctx context.Context, status int, err error) string {
 	if err != nil {
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			return "本次请求验证失败：" + err.Error()
+		}
 		return fmt.Sprintf("请求超时或网络波动（%s），标不定", clip(err.Error(), 80))
 	}
 	return fmt.Sprintf("HTTP %d，上游限流或暂不可用，标不定", status)

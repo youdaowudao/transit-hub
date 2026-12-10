@@ -252,15 +252,15 @@ describe('检测设置实际读写和预设删除', () => {
     expect(call.mock.calls.map(([op]) => op)).not.toContain('save-settings')
   })
 
-  it('可保存64并发及7200秒，超出并发范围时保留草稿且不发送保存', async () => {
+  it('可保存100并发及7200秒，超出并发范围时保留草稿且不发送保存', async () => {
     const call = vi.fn(async (op: string, params: Record<string, unknown> = {}) => op === 'settings' ? settings : op === 'save-settings' ? { ...params, revision: 2 } : { items: [] })
     await run(() => root.render(React.createElement(HubSettings, { call, onDirtyChange: () => undefined }))); await tick()
-    await fill('上游并发', '64'); await fill('任务总时长', '7200')
+    await fill('上游并发', '100'); await fill('任务总时长', '7200')
     await click('保存运行设置')
-    expect(call.mock.calls.find(([op]) => op === 'save-settings')?.[1]).toMatchObject({ concurrency: 64, totalTimeoutSeconds: 7200 })
+    expect(call.mock.calls.find(([op]) => op === 'save-settings')?.[1]).toMatchObject({ concurrency: 100, totalTimeoutSeconds: 7200 })
     expect(container.textContent).toContain('运行设置已保存，仅供新任务使用')
-    await fill('上游并发', '65'); await click('保存运行设置')
-    expect(container.textContent).toContain('上游并发必须为1～64的整数')
+    await fill('上游并发', '101'); await click('保存运行设置')
+    expect(container.textContent).toContain('上游并发必须为1～100的整数')
     expect(call.mock.calls.filter(([op]) => op === 'save-settings')).toHaveLength(1)
   })
   it('所有分类可展开、预设可删除，新增题保存后出现在回答配置列表', async () => {
@@ -331,6 +331,7 @@ describe('检测设置实际读写和预设删除', () => {
 describe('账号预填、模型下拉和实际回答列表', () => {
   it('开页向上游读取所选账号的模型，GPT和Claude采用实际默认ID，显式开始才发检测，0分历史不隐藏', async () => {
     const calls: { op: string; params: Record<string, any> }[] = []
+    let persisted = {...settings}; let dropSaveReply = true;
     const now = Date.now(), reportId = 'a'.repeat(32)
     const saved = { reportId, targetId: 'b', accountName: '账号B', groupName: '克劳德', model: 'claude-opus-5-5', status: 'done', processExited: true, createdAtMs: now, summary: { score: 0 } }
     const respond = (data: unknown) => window.dispatchEvent(new MessageEvent('message', { data, source: window, origin: location.origin }))
@@ -345,7 +346,17 @@ describe('账号预填、模型下拉和实际回答列表', () => {
       if (!approveFixtureStart(m)) return
       const p = m.params ?? {}; calls.push({ op: m.op, params: p }); let value: unknown = {}
       if (m.op === 'runtime') value = { enabled: true, available: true }
-      if (m.op === 'settings') value = settings
+      if (m.op === 'settings') value = persisted
+      if (m.op === 'save-settings') {
+        expect(p.revision).toBe(persisted.revision)
+        persisted = {...p,revision:p.revision+1} as typeof settings
+        if (dropSaveReply) {
+          dropSaveReply=false
+          respond({kind:'chanshui.response',v:1,generation:m.generation,id:m.id,ok:false,error:{message:'夹具模拟写入之后的连接中断'}})
+          return
+        }
+        value=persisted
+      }
       if (m.op === 'reports') value = { items: [{ ...saved, accountName: '零分历史账号' }, { ...saved, reportId: 'b'.repeat(32), createdAtMs: now - 3 * 86400000, accountName: '三天前账号' }] }
       if (m.op === 'context') {
         const context = { workspaceId: 'w', targetId: p.targetId, groupId: p.groupId, baseURL: 'https://safe.invalid', protocol: p.targetId === 'a' ? 'chat' : 'anthropic' }
@@ -367,6 +378,25 @@ describe('账号预填、模型下拉和实际回答列表', () => {
     await run(() => respond({ kind: 'chanshui.OPEN_TARGET', v: 1, generation: 1, target: { targetId: 'b', groupId: 'claude' } })); for (let i = 0; i < 4; i++) await tick()
     expect(modelSelect()?.value).toBe('claude-opus-5-5')
     expect(calls.filter(c => ['targets', 'context', 'models', 'start'].includes(c.op)).map(c => `${c.op}:${c.params.targetId}`)).toEqual(['context:a', 'models:a', 'context:b', 'models:b'])
+    const startButton = () => Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='开始检测')!
+    const concurrency = () => container.querySelector<HTMLInputElement>('#hub-start-concurrency')!
+    expect(concurrency().value).toBe(String(settings.concurrency))
+    expect(startButton().disabled).toBe(false)
+    await fill('上游并发', '101')
+    expect(startButton().disabled).toBe(true)
+    expect(Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='保存并发')?.disabled).toBe(true)
+    await fill('上游并发','100')
+    expect(startButton().disabled).toBe(true)
+    await click('保存并发')
+    expect(calls.filter(c=>c.op==='save-settings')).toHaveLength(1)
+    expect(calls.find(c=>c.op==='save-settings')?.params).toEqual({...settings,concurrency:100})
+    expect(container.textContent).toContain('已核对工作区当前并发与本次填写一致')
+    expect(startButton().disabled).toBe(false)
+    expect(calls.some(c=>c.op==='start')).toBe(false)
+    await fill('上游并发','50'); await click('保存并发')
+    expect(calls.filter(c=>c.op==='save-settings')).toHaveLength(2)
+    expect(calls.filter(c=>c.op==='save-settings')[1].params).toEqual({...settings,concurrency:50,revision:2})
+    expect(startButton().disabled).toBe(false)
     await click('开始检测'); for (let i = 0; i < 5; i++) await tick()
     expect(calls.filter(c => c.op === 'start')).toHaveLength(1)
     expect(calls.find(c => c.op === 'start')?.params).toMatchObject({ targetId: 'b', model: 'claude-opus-5-5' })

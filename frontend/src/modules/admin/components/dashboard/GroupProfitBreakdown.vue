@@ -11,6 +11,7 @@ import { formatAmount, formatDateTime } from '../../utils/dashboard'
 import { buildGroupProfitView, type GroupProfitBar } from '../../utils/groupProfitBreakdown'
 
 const props = defineProps<{
+  workspaceId: string
   /** 最近一次成功读到的结果；本次读取失败时仍显示上一次的结果。 */
   response: GroupProfitTodayResponse | null
   /** 本次读取的失败原因（取消不算失败）；有值时表格上方显示“重试”。 */
@@ -23,12 +24,22 @@ const { theme: chartTheme } = useDashboardChartTheme()
 const isNarrowScreen = useMediaQuery('(max-width: 639px)')
 
 const view = computed(() => (props.response ? buildGroupProfitView(props.response) : null))
-const expanded = ref<Set<string>>(new Set())
+const expandAllByDefault = ref(false)
+const expansionOverrides = ref(new Set<string>())
+const expansionPreferenceKey = (workspaceId: string) => `transithub.dashboard.group-profit.expand-all.v1:${workspaceId}`
+watch(() => props.workspaceId, (workspaceId) => {
+  expansionOverrides.value.clear()
+  expandAllByDefault.value = false
+  if (!workspaceId) return
+  try {
+    expandAllByDefault.value = window.localStorage.getItem(expansionPreferenceKey(workspaceId)) === 'true'
+  } catch { /* 仍可在当前页面展开。 */ }
+}, { immediate: true })
+
+const isExpanded = (groupId: string) => expandAllByDefault.value !== expansionOverrides.value.has(groupId)
 const toggle = (groupId: string) => {
-  const next = new Set(expanded.value)
-  if (next.has(groupId)) next.delete(groupId)
-  else next.add(groupId)
-  expanded.value = next
+  if (expansionOverrides.value.has(groupId)) expansionOverrides.value.delete(groupId)
+  else expansionOverrides.value.add(groupId)
 }
 
 const expandedSmallIssues = ref(new Set<GroupProfitIssueKind>())
@@ -88,6 +99,17 @@ const tableSections = computed(() => {
   }
   return sections
 })
+const tableRows = computed(() => tableSections.value.flatMap(section => section.rows))
+const allExpanded = computed(() => tableRows.value.length > 0 && tableRows.value.every(row => isExpanded(row.groupId)))
+const hasExpandedRows = computed(() => tableRows.value.some(row => isExpanded(row.groupId)))
+const toggleAll = () => {
+  expandAllByDefault.value = !allExpanded.value
+  expansionOverrides.value.clear()
+  if (!props.workspaceId) return
+  try {
+    window.localStorage.setItem(expansionPreferenceKey(props.workspaceId), String(expandAllByDefault.value))
+  } catch { /* 仍可在当前页面展开。 */ }
+}
 
 const timeLabel = (iso: string | null | undefined): string => {
   const parsed = iso ? Date.parse(iso) : NaN
@@ -229,7 +251,7 @@ const chartOption = computed<EChartsCoreOption>(() => {
 </script>
 
 <template>
-  <div class="mt-3 space-y-4" data-testid="group-profit-breakdown">
+  <div class="mt-2 space-y-3" data-testid="group-profit-breakdown">
     <div
       v-if="failureText"
       role="alert"
@@ -258,15 +280,21 @@ const chartOption = computed<EChartsCoreOption>(() => {
     </div>
 
     <template v-if="view">
-      <p v-if="response?.collectedAt" class="text-xs text-muted-foreground">{{ timeLabel(response.collectedAt) }}</p>
-
-      <div v-if="view.bars.length === 0" class="flex h-[200px] items-center justify-center text-sm text-muted-foreground" data-testid="group-profit-no-rows">
-        {{ t('admin.dashboard.groups.profit.empty') }}
+      <div v-if="response?.collectedAt || tableRows.length" class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <button
+          v-if="tableRows.length"
+          type="button"
+          class="inline-flex min-h-9 items-center rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          aria-describedby="group-profit-expand-help"
+          data-testid="group-profit-toggle-all"
+          @click="toggleAll"
+        >
+          {{ t(allExpanded ? 'admin.dashboard.groups.profit.collapseAll' : 'admin.dashboard.groups.profit.expandAll') }}
+        </button>
+        <p v-if="response?.collectedAt" class="text-xs text-muted-foreground">{{ timeLabel(response.collectedAt) }}</p>
+        <p v-if="tableRows.length" id="group-profit-expand-help" class="w-full text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.expandHelp') }}</p>
       </div>
-      <div v-else class="h-[280px]">
-        <DashboardEChart :option="chartOption" :accessible-label="t('admin.dashboard.groups.chartAriaProfit')" />
-      </div>
-      <p class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.chartNote') }}</p>
+      <p v-if="tableRows.length" class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.accountMarginHelp') }}</p>
 
       <section
         v-for="section in tableSections"
@@ -274,8 +302,8 @@ const chartOption = computed<EChartsCoreOption>(() => {
         :aria-label="section.label"
         :data-testid="section.ungrouped ? 'group-profit-ungrouped' : undefined"
       >
-        <h3 class="text-sm font-semibold text-foreground">{{ section.title }}</h3>
-        <div class="mt-2 overflow-x-auto">
+        <h3 v-if="section.ungrouped" class="mb-2 text-sm font-semibold text-foreground">{{ section.title }}</h3>
+        <div class="overflow-x-auto" tabindex="0" :aria-label="section.title" role="region">
           <table class="w-full min-w-[520px] text-sm" :data-testid="section.ungrouped ? undefined : 'group-profit-table'">
             <thead>
               <tr class="border-b border-border/60 text-left text-xs text-muted-foreground">
@@ -288,18 +316,22 @@ const chartOption = computed<EChartsCoreOption>(() => {
             </thead>
             <tbody>
               <template v-for="row in section.rows" :key="row.groupId">
-                <tr class="border-b border-border/40" :data-group-id="row.groupId">
+                <tr class="border-b border-border/40" :class="{ 'bg-destructive/10': row.flaggedAccountCount }" :data-group-id="row.groupId">
                   <td class="py-2 pr-2">
                     <button
                       type="button"
-                      class="flex items-center gap-1 text-left font-medium text-foreground hover:text-primary"
-                      :aria-expanded="expanded.has(row.groupId)"
-                      :aria-label="`${row.groupName} ${expanded.has(row.groupId) ? t('admin.dashboard.groups.profit.collapse') : t('admin.dashboard.groups.profit.expand')}`"
+                      class="flex items-start gap-1 text-left font-medium hover:underline"
+                      :class="row.flaggedAccountCount ? 'text-destructive' : 'text-foreground'"
+                      :aria-expanded="isExpanded(row.groupId)"
+                      :aria-label="[row.groupName, row.flaggedAccountCount ? t('admin.dashboard.groups.profit.flaggedCount', { count: row.flaggedAccountCount }) : '', t(isExpanded(row.groupId) ? 'admin.dashboard.groups.profit.collapse' : 'admin.dashboard.groups.profit.expand')].filter(Boolean).join(' ')"
                       @click="toggle(row.groupId)"
                     >
-                      <ChevronDown v-if="expanded.has(row.groupId)" class="h-4 w-4 shrink-0" />
-                      <ChevronRight v-else class="h-4 w-4 shrink-0" />
-                      <span class="break-all">{{ row.groupName }}</span>
+                      <ChevronDown v-if="isExpanded(row.groupId)" class="mt-0.5 h-4 w-4 shrink-0" />
+                      <ChevronRight v-else class="mt-0.5 h-4 w-4 shrink-0" />
+                      <span class="break-all">
+                        {{ row.groupName }}
+                        <span v-if="row.flaggedAccountCount" class="block text-xs">{{ t('admin.dashboard.groups.profit.flaggedCount', { count: row.flaggedAccountCount }) }}</span>
+                      </span>
                     </button>
                   </td>
                   <td class="px-2 py-2 text-right tabular-nums">{{ formatAmount(row.revenue) }}</td>
@@ -307,13 +339,13 @@ const chartOption = computed<EChartsCoreOption>(() => {
                   <td class="px-2 py-2 text-right font-semibold tabular-nums" :class="signedClass(row.profit)">{{ formatAmount(row.profit) }}</td>
                   <td class="py-2 pl-2 text-right tabular-nums">{{ percentLabel(row.margin) }}</td>
                 </tr>
-                <template v-if="expanded.has(row.groupId)">
-                  <tr v-for="account in row.accounts" :key="`${row.groupId}-${account.accountId}`" class="border-b border-border/30 bg-muted/20 text-xs" data-testid="group-profit-account">
-                    <td class="py-1.5 pl-6 pr-2 text-muted-foreground">{{ account.accountName }}</td>
+                <template v-if="isExpanded(row.groupId)">
+                  <tr v-for="account in row.accounts" :key="`${row.groupId}-${account.accountId}`" class="border-b border-border/30 text-xs" :class="account.flagged ? 'bg-destructive/5 text-destructive' : 'bg-muted/20'" data-testid="group-profit-account">
+                    <td class="break-all py-1.5 pl-6 pr-2" :class="{ 'text-muted-foreground': !account.flagged }">{{ account.accountName }}</td>
                     <td class="px-2 py-1.5 text-right tabular-nums">{{ formatAmount(account.revenue) }}</td>
                     <td class="px-2 py-1.5 text-right tabular-nums">{{ formatAmount(account.cost) }}</td>
-                    <td class="px-2 py-1.5" />
-                    <td class="py-1.5 pl-2" />
+                    <td class="px-2 py-1.5 text-right tabular-nums">{{ formatAmount(account.profit) }}</td>
+                    <td class="py-1.5 pl-2 text-right tabular-nums">{{ percentLabel(account.margin) }}</td>
                   </tr>
                   <tr class="border-b border-border/30 bg-muted/20 text-xs" data-testid="group-profit-other-accounts">
                     <td class="py-1.5 pl-6 pr-2 text-muted-foreground" :title="t('admin.dashboard.groups.profit.otherAccountsHelp')">{{ t('admin.dashboard.groups.profit.otherAccounts') }}</td>
@@ -322,16 +354,23 @@ const chartOption = computed<EChartsCoreOption>(() => {
                     <td class="px-2 py-1.5" />
                     <td class="py-1.5 pl-2" />
                   </tr>
-                  <tr class="border-b border-border/30 bg-muted/20 text-xs">
-                    <td colspan="5" class="py-1.5 pl-6 pr-2 text-muted-foreground">{{ t('admin.dashboard.groups.profit.otherAccountsHelp') }}</td>
-                  </tr>
                 </template>
               </template>
             </tbody>
           </table>
         </div>
-        <p v-if="!section.ungrouped" class="mt-2 text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.tableNote') }}</p>
       </section>
+      <p v-if="hasExpandedRows" class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.otherAccountsHelp') }}</p>
+
+      <div v-if="view.bars.length === 0" class="flex min-h-12 items-center justify-center text-sm text-muted-foreground" data-testid="group-profit-no-rows">
+        {{ t('admin.dashboard.groups.profit.empty') }}
+      </div>
+      <div v-else class="h-[280px]">
+        <DashboardEChart :option="chartOption" :accessible-label="t('admin.dashboard.groups.chartAriaProfit')" />
+      </div>
+      <p class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.chartNote') }}</p>
+      <p class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.subtitleProfit') }}</p>
+      <p v-if="view.rows.length" class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.tableNote') }}</p>
 
       <section v-if="reconciliationItems.length > 0" class="space-y-1 text-sm" data-testid="group-profit-reconciliation">
         <div class="flex items-center justify-between gap-3">

@@ -14,6 +14,8 @@ const harness = vi.hoisted(() => ({
   getDashboardMetrics: vi.fn(),
   getDashboardTrends: vi.fn(),
   getGroupProfitToday: vi.fn(),
+  getUpstreamBalanceBreakdown: vi.fn(),
+  getConnectionHealthStoredSummary: vi.fn(),
   account: undefined as undefined | { value: { id: string; displayName: string } | null },
   snapshot: vi.fn(),
   saveSnapshot: vi.fn(),
@@ -79,7 +81,7 @@ vi.mock('@/modules/admin/api/dashboardAdmin', () => ({
   getDashboardTrends: harness.getDashboardTrends,
   getGroupProfitToday: harness.getGroupProfitToday,
   getGroupUsageToday: vi.fn(async () => ({ groups: [] })),
-  getUpstreamBalanceBreakdown: vi.fn(async () => ({ sites: [] })),
+  getUpstreamBalanceBreakdown: harness.getUpstreamBalanceBreakdown,
   refreshAccountStats: vi.fn(),
   createAccountBatch: vi.fn(), createAccountEvent: vi.fn(), createAdditionalCost: vi.fn(), getAdditionalCost: vi.fn(), updateAdditionalCost: vi.fn(), getAccountAsset: vi.fn(),
   getRechargeFeeRate: vi.fn(async () => ({ id: 'rate', effectiveDate: '2026-08-22', rate: 0, createdAt: '2026-08-22T00:00:00Z' })),
@@ -88,7 +90,7 @@ vi.mock('@/modules/admin/api/dashboardAdmin', () => ({
   listAccountAssets: vi.fn(async () => ({ items: [] })), listAccountCostLedger: vi.fn(async () => ({ items: [] })), replaceAccountLink: vi.fn(), saveRechargeFeeRate: vi.fn(),
 }))
 vi.mock('@/modules/admin/api/mySites', () => ({ listRealConnections: vi.fn(async () => ({ items: [] })) }))
-vi.mock('@/modules/admin/api/connectionHealth', () => ({ getConnectionHealthStoredSummary: vi.fn(async () => null) }))
+vi.mock('@/modules/admin/api/connectionHealth', () => ({ getConnectionHealthStoredSummary: harness.getConnectionHealthStoredSummary }))
 
 const liveMetrics = {
   date: '2026-08-22', timezone: 'Asia/Singapore', todayProfit: 120, siteBalance: 500, todayPurchase: 40, netProfit: 80, upstreamBalance: 200, groupCount: 2,
@@ -129,12 +131,15 @@ const oneGroup = (id: string, revenue: number) => profitResponse({
 
 beforeEach(() => {
   vi.clearAllMocks()
+  window.localStorage.clear()
   harness.account!.value = { id: 'workspace-a', displayName: '工作区 A' }
   harness.snapshot.mockReturnValue(null)
   harness.checkStatus.mockReset().mockResolvedValue(undefined)
   harness.getDashboardMetrics.mockReset().mockResolvedValue(liveMetrics)
   harness.getDashboardTrends.mockReset().mockResolvedValue({ points: [] })
   harness.getGroupProfitToday.mockReset().mockResolvedValue(profitResponse())
+  harness.getUpstreamBalanceBreakdown.mockReset().mockResolvedValue({ sites: [] })
+  harness.getConnectionHealthStoredSummary.mockReset().mockResolvedValue(null)
 })
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) wrapper.unmount()
@@ -166,9 +171,157 @@ describe('group profit table on the dashboard', () => {
     expect(other.text()).toContain('其他账号')
     expect(other.text()).toContain('-12.50')
     expect(other.get('td:nth-child(2)').classes()).toContain('text-destructive')
+    expect(other.findAll('td').slice(2).map(cell => cell.text())).toEqual(['', '', ''])
     expect(wrapper.text()).toContain('可能是负数')
     await wrapper.get('[data-group-id="1"] button').trigger('click')
     expect(wrapper.find('[data-testid="group-profit-account"]').exists()).toBe(false)
+  })
+
+  it('shows account profit and margin, highlighting a margin at least ten points below its group and negative amounts', async () => {
+    const accounts = [
+      { accountId: '1', accountName: '偏低', revenue: 100, cost: 80 },
+      { accountId: '2', accountName: '正好达线', revenue: 100, cost: 46 },
+      { accountId: '3', accountName: '略高于线', revenue: 100, cost: 45.99 },
+      { accountId: '4', accountName: '负营收', revenue: -5, cost: 4 },
+      { accountId: '5', accountName: '零营收', revenue: 0, cost: 5 },
+    ]
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      groups: [{ groupId: '1', groupName: '分组一', revenue: 502.75, cost: 180.99, profit: 321.76, otherRevenue: 207.75, accounts }],
+    }))
+    const wrapper = await mountDashboard()
+    await wrapper.get('[data-group-id="1"] button').trigger('click')
+    const rows = wrapper.findAll('[data-testid="group-profit-account"]')
+    expect(rows.map(row => row.findAll('td').map(cell => cell.text()))).toEqual([
+      ['偏低', '100.00', '80.00', '20.00', '20.0%'],
+      ['正好达线', '100.00', '46.00', '54.00', '54.0%'],
+      ['略高于线', '100.00', '45.99', '54.01', '54.0%'],
+      ['负营收', '-5.00', '4.00', '-9.00', '—'],
+      ['零营收', '0.00', '5.00', '-5.00', '—'],
+    ])
+    expect(rows.map(row => row.classes().includes('text-destructive'))).toEqual([true, true, false, true, true])
+    const group = wrapper.get('[data-group-id="1"]')
+    expect(group.get('button').classes()).toContain('text-destructive')
+    expect(group.get('button').text()).toContain('4 个账号需关注')
+    expect(group.get('td:nth-child(4)').classes()).not.toContain('text-destructive')
+    expect(wrapper.text()).toContain('低至少 10 个百分点')
+  })
+
+  it.each([
+    { revenue: 50, costA: 164, costB: 154, boundaryLabel: '-228.0%', aboveLabel: '-208.0%' },
+    { revenue: 10, costA: 41, costB: 39, boundaryLabel: '-310.0%', aboveLabel: '-290.0%' },
+  ])('includes the ten-point boundary at $boundaryLabel for a group with negative margin', async ({ revenue, costA, costB, boundaryLabel, aboveLabel }) => {
+    const accounts = [
+      { accountId: '1', accountName: '刚好达线', revenue, cost: costA },
+      { accountId: '2', accountName: '高于线', revenue, cost: costB },
+    ]
+    const groupRevenue = revenue * 2
+    const groupCost = costA + costB
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      groups: [{ groupId: '1', groupName: '亏损分组', revenue: groupRevenue, cost: groupCost, profit: groupRevenue - groupCost, otherRevenue: 0, accounts }],
+    }))
+    const wrapper = await mountDashboard()
+    await wrapper.get('[data-group-id="1"] button').trigger('click')
+    const [atThreshold, aboveThreshold] = wrapper.findAll('[data-testid="group-profit-account"]')
+    expect(atThreshold.get('td:last-child').text()).toBe(boundaryLabel)
+    expect(atThreshold.classes()).toContain('text-destructive')
+    expect(aboveThreshold.get('td:last-child').text()).toBe(aboveLabel)
+    expect(aboveThreshold.classes()).toContain('text-destructive') // 虽然高于低毛利线，但亏损金额仍触发整行提醒。
+  })
+
+  it('uses the amounts as displayed for the alert minimum and suppresses small negative amounts', async () => {
+    const accounts = [
+      { accountId: '1', accountName: '小额亏损', revenue: 0.1, cost: 0.41 },
+      { accountId: '2', accountName: '显示一块', revenue: -0.4, cost: 1.004 },
+      { accountId: '3', accountName: '显示一块零一分', revenue: 0.2, cost: 1.005 },
+      { accountId: '4', accountName: '负营收超过一块', revenue: -1.01, cost: 0.3 },
+    ]
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      groups: [{ groupId: '1', groupName: '分组一', revenue: 100, cost: 36, profit: 64, otherRevenue: 101.11, accounts }],
+    }))
+    const wrapper = await mountDashboard()
+    await wrapper.get('[data-group-id="1"] button').trigger('click')
+    const rows = wrapper.findAll('[data-testid="group-profit-account"]')
+    expect(rows.map(row => row.classes().includes('text-destructive'))).toEqual([false, false, true, true])
+    expect(rows[0].text()).toContain('-310.0%')
+    expect(rows[1].get('td:nth-child(3)').text()).toBe('1.00')
+    expect(rows[1].find('.text-destructive').exists()).toBe(false)
+    expect(rows[2].get('td:nth-child(3)').text()).toBe('1.01')
+    expect(wrapper.get('[data-group-id="1"] button').text()).toContain('2 个账号需关注')
+  })
+
+  it('remembers the bulk choice per workspace, keeping individual overrides during a same-page refresh', async () => {
+    const account = { accountId: '10', accountName: '账号十', revenue: 20, cost: 5 }
+    const group = (groupId: string) => ({ groupId, groupName: `分组${groupId}`, revenue: 20, cost: 5, profit: 15, otherRevenue: 0, accounts: [account] })
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ groups: [group('1'), group('0')] }))
+    const wrapper = await mountDashboard()
+    const toggleAll = '[data-testid="group-profit-toggle-all"]'
+    const accountRows = '[data-testid="group-profit-account"]'
+    expect(wrapper.findAll(accountRows)).toHaveLength(0)
+    await wrapper.get(toggleAll).trigger('click')
+    expect(wrapper.findAll(accountRows)).toHaveLength(2)
+    expect(wrapper.get(toggleAll).text()).toBe('全部收起')
+    await wrapper.get('[data-group-id="1"] button').trigger('click')
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ groups: [group('1'), group('2'), group('0')] }))
+    await refreshProfit(wrapper)
+    expect(wrapper.get('[data-group-id="1"] button').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('[data-group-id="2"] button').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.findAll(accountRows)).toHaveLength(2)
+    wrapper.unmount()
+    const reopened = await mountDashboard()
+    expect(reopened.findAll(accountRows)).toHaveLength(3)
+
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ workspaceAdminAccountId: 'workspace-b', groups: [group('1')] }))
+    harness.account!.value = { id: 'workspace-b', displayName: '工作区 B' }
+    await flushPromises()
+    expect(reopened.findAll(accountRows)).toHaveLength(0)
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({ groups: [group('1'), group('0')] }))
+    harness.account!.value = { id: 'workspace-a', displayName: '工作区 A' }
+    await flushPromises()
+    expect(reopened.findAll(accountRows)).toHaveLength(2)
+    await reopened.get(toggleAll).trigger('click')
+    const collapsed = await mountDashboard()
+    expect(collapsed.findAll(accountRows)).toHaveLength(0)
+  })
+
+  it('can expand and collapse when browser storage is unavailable', async () => {
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('storage unavailable') })
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage unavailable') })
+    try {
+      const wrapper = await mountDashboard()
+      const toggleAll = wrapper.get('[data-testid="group-profit-toggle-all"]')
+      expect(toggleAll.text()).toBe('全部展开')
+      await toggleAll.trigger('click')
+      expect(toggleAll.text()).toBe('全部收起')
+      expect(wrapper.get('[data-group-id="1"] button').attributes('aria-expanded')).toBe('true')
+      await toggleAll.trigger('click')
+      expect(wrapper.get('[data-group-id="1"] button').attributes('aria-expanded')).toBe('false')
+    } finally {
+      read.mockRestore()
+      write.mockRestore()
+    }
+  })
+
+  it('keeps site failure details and separates dashboard refresh from operational refresh', async () => {
+    harness.getDashboardMetrics.mockResolvedValue({ ...liveMetrics, costQuality: { ...liveMetrics.costQuality, failures: [
+      { siteName: '费用测试站', reason: 'fetch_error', errorDetail: '逐 Key 费用读取超时，请刷新仪表盘重试。' },
+    ] } })
+    harness.getConnectionHealthStoredSummary.mockResolvedValue({ attentionTargets: 2, suspendedTargets: 0, recentFailureEvents: 0 })
+    harness.getUpstreamBalanceBreakdown.mockRejectedValue(new Error('unavailable'))
+    const wrapper = await mountDashboard()
+    expect(wrapper.get('a[href="#dashboard-attention"]').text()).toContain('有 1 个站点的费用未能读全')
+    const attention = wrapper.get('#dashboard-attention')
+    expect(attention.text()).toContain('目标健康状态异常')
+    expect(attention.text()).toContain('部分运行数据加载失败')
+    expect(attention.text()).not.toContain('当前没有明确异常')
+    expect(wrapper.text()).not.toContain('费用按新加坡日期统计')
+    const siteFailures = attention.get('[data-testid="dashboard-cost-failures"]')
+    expect(siteFailures.text()).toContain('费用测试站：逐 Key 费用读取超时')
+    const initialMetricReads = harness.getDashboardMetrics.mock.calls.length
+    await refreshProfit(wrapper)
+    expect(harness.getDashboardMetrics).toHaveBeenCalledTimes(initialMetricReads)
+    await siteFailures.get('button').trigger('click')
+    await flushPromises()
+    expect(harness.getDashboardMetrics).toHaveBeenCalledTimes(initialMetricReads + 1)
   })
 
   it('shows a group that has an id but no name as "分组 编号", not as "未设置分组"', async () => {
@@ -183,19 +336,21 @@ describe('group profit table on the dashboard', () => {
   })
 
   it('shows ungrouped usage and its account expansion even without a checkable total', async () => {
-    const account = { accountId: '41', accountName: '无分组账号', revenue: 20, cost: 5 }
+    const account = { accountId: '41', accountName: '无分组账号', revenue: 20, cost: 16 }
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({
       reconciliation: { checkable: false, reason: '首页未读全' },
-      groups: [{ groupId: '0', groupName: '', revenue: 20, cost: 5, profit: 15, accounts: [account], otherRevenue: 0 }],
+      groups: [{ groupId: '0', groupName: '', revenue: 100, cost: 70, profit: 30, accounts: [account], otherRevenue: 80 }],
     }))
     const wrapper = await mountDashboard()
     expect(wrapper.find('[data-testid="group-profit-table"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('2 个分组')
     const ungrouped = wrapper.get('[data-testid="group-profit-ungrouped"]')
     expect(ungrouped.text()).toContain('未设置分组')
-    expect(ungrouped.text()).toContain('15.00')
+    expect(ungrouped.text()).toContain('30.00')
     await ungrouped.get('button[aria-expanded="false"]').trigger('click')
-    expect(ungrouped.get('[data-testid="group-profit-account"]').text()).toContain('无分组账号')
+    const cells = ungrouped.get('[data-testid="group-profit-account"]').findAll('td')
+    expect(cells.map(cell => cell.text())).toEqual(['无分组账号', '20.00', '16.00', '4.00', '20.0%'])
+    expect(ungrouped.get('[data-testid="group-profit-account"]').classes()).toContain('text-destructive')
   })
 
   it('shows the known fee as part of other costs and keeps the server total', async () => {

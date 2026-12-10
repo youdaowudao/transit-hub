@@ -664,23 +664,10 @@ const homepageCostLines = computed(() => [
 	{ label: '调整', value: liveData.value?.additionalCosts?.adjustment ?? null },
 ])
 
-type GroupMetricMode = 'profit' | 'revenue'
 type GroupContributionItem = GroupUsageTodayResponse['groups'][number]
 
-const groupMetricMode = ref<GroupMetricMode>('profit')
-const groupMetricModes: GroupMetricMode[] = ['profit', 'revenue']
 const groupRevenueTotal = computed(() => groupUsage.value?.totalRevenue ?? groupUsage.value?.total ?? 0)
 const groupMetricLabel = computed(() => t('admin.dashboard.groups.revenueAmount'))
-const groupSubtitle = computed(() => t(
-  groupMetricMode.value === 'profit'
-    ? 'admin.dashboard.groups.subtitleProfit'
-    : 'admin.dashboard.groups.subtitleRevenue',
-))
-const groupTopThreeLabel = computed(() => t(
-  groupMetricMode.value === 'profit'
-    ? 'admin.dashboard.groups.topThreeProfitShare'
-    : 'admin.dashboard.groups.topThreeRevenueShare',
-))
 const groupMetricValue = (item: GroupContributionItem): number | null => item.todayRevenue ?? item.todayAmount
 const groupDisplayName = (item: GroupContributionItem) => item.groupName
 
@@ -840,8 +827,8 @@ const sortedGroups = computed(() => {
 })
 const topGroups = computed(() => sortedGroups.value.slice(0, 6))
 const groupConcentration = computed(() => {
-  const total = groupMetricMode.value === 'profit' ? null : groupRevenueTotal.value
-  if (total == null || total <= 0) return null
+  const total = groupRevenueTotal.value
+  if (total <= 0) return null
   return sortedGroups.value.slice(0, 3).reduce((sum, item) => sum + (groupMetricValue(item) ?? 0), 0) / total
 })
 
@@ -934,6 +921,7 @@ const upstreamIssueCount = computed(() => (balanceBreakdown.value?.sites ?? []).
 ).length)
 const healthRiskCount = computed(() => (healthSummary.value?.attentionTargets ?? 0) + (healthSummary.value?.suspendedTargets ?? 0))
 const attentionDataUnavailable = computed(() => healthLoadError.value || balanceLoadError.value)
+const costFailures = computed(() => liveData.value?.costQuality?.failures ?? [])
 
 const attentionItems = computed(() => {
   const items: Array<{
@@ -992,12 +980,10 @@ const lastProbeLabel = computed(() => {
 </script>
 
 <template>
-  <div class="space-y-6">
- <p class="text-xs text-muted-foreground">费用按新加坡日期统计，使用最近一次同步结果；暂缺的费用不会计作零。</p>
- <p v-for="failure in liveData?.costQuality?.failures ?? []" :key="failure.siteName" class="text-xs text-warning">{{ failure.siteName }}：{{ failure.errorDetail || costFailureText(failure.reason) }}</p>
+  <div class="space-y-3 sm:space-y-4">
     <div
       v-if="adminStatus.authenticated"
-      class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-card px-4 py-2.5 shadow-sm"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-card px-3 py-2 shadow-sm"
     >
       <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm">
         <span class="inline-flex h-2 w-2 shrink-0 rounded-full bg-signal" />
@@ -1077,7 +1063,7 @@ const lastProbeLabel = computed(() => {
         <div
           v-for="item in 4"
           :key="item"
-          class="min-h-[132px] animate-pulse rounded-lg border border-border/60 bg-card p-4 sm:min-h-[142px] sm:p-5"
+          class="min-h-[106px] animate-pulse rounded-lg border border-border/60 bg-card p-3 sm:min-h-[112px] sm:p-4"
         >
           <div class="flex items-start justify-between gap-4">
             <div class="flex-1 space-y-3">
@@ -1140,260 +1126,257 @@ const lastProbeLabel = computed(() => {
           />
         </section>
 
-		<section class="flex flex-col gap-3 border-y border-border/60 py-3 sm:flex-row sm:items-center sm:justify-between">
-				<div class="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1 text-base">
-				<span class="font-medium text-foreground">成本构成</span>
-				<span v-for="line in homepageCostLines" :key="line.label" class="text-muted-foreground">{{ line.label }} {{ formatAmount(line.value) }}</span>
-			</div>
-				<div class="flex shrink-0 flex-col gap-1">
-					<div class="flex flex-wrap gap-2">
-						<button type="button" class="h-11 rounded-md border border-border px-3 text-base font-medium hover:bg-surface-elevated" @click="openAccountCostWorkspace('today', true)">记一笔成本</button>
-						<button type="button" class="h-11 rounded-md bg-primary px-3 text-base font-medium text-primary-foreground hover:bg-primary/90" @click="openAccountCostWorkspace('assets')">录入买号</button>
-						<button type="button" class="h-11 rounded-md border border-border px-3 text-base font-medium hover:bg-surface-elevated" @click="openAccountCostWorkspace('rules', true)">记客户赠送</button>
-					</div>
-					<p class="text-sm text-muted-foreground">记录客户实付和赠送，只影响本站统计，不会修改主站。</p>
-			</div>
-		</section>
-
-        <section class="grid gap-4 xl:grid-cols-12">
-          <article class="min-w-0 rounded-lg border border-border/60 bg-card p-4 shadow-sm sm:p-5 xl:col-span-8">
-            <div class="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.performance.title') }}</h2>
-                <p class="mt-1 text-sm text-muted-foreground">{{ t('admin.dashboard.performance.subtitle') }}</p>
-              </div>
-              <div
-                class="inline-flex items-center rounded-lg border border-border/60 bg-surface/50 p-1"
-                role="group"
-                :aria-label="t('admin.dashboard.period.label')"
-              >
-                <button
-                  v-for="item in periods"
-                  :key="item"
-                  type="button"
-                  :aria-pressed="period === item"
-                  class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors sm:text-sm"
-                  :class="period === item ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
-                  @click="period = item"
-                >
-                  {{ t(`admin.dashboard.period.${item}`) }}
-                </button>
-              </div>
+        <section class="space-y-1.5 border-y border-border/60 py-2">
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+              <span class="font-medium text-foreground">成本构成</span>
+              <span v-for="line in homepageCostLines" :key="line.label" class="text-muted-foreground">{{ line.label }} {{ formatAmount(line.value) }}</span>
             </div>
-
-            <dl class="mt-5 grid grid-cols-3 divide-x divide-border/60 border-y border-border/60 py-3">
-              <div class="min-w-0 px-2 first:pl-0 sm:px-4">
-                <dt class="truncate text-xs text-muted-foreground">{{ t('admin.dashboard.performance.periodRevenue') }}</dt>
-                <dd class="mt-1 truncate text-sm font-semibold tabular-nums text-foreground sm:text-base">{{ formatAmount(periodTotals.revenue) }}</dd>
+            <div class="flex shrink-0 flex-col gap-1">
+              <div class="flex flex-wrap gap-2">
+                <button type="button" class="min-h-11 rounded-md border border-border px-3 text-sm font-medium hover:bg-surface-elevated sm:min-h-9" @click="openAccountCostWorkspace('today', true)">记一笔成本</button>
+                <button type="button" class="min-h-11 rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground hover:bg-primary/90 sm:min-h-9" @click="openAccountCostWorkspace('assets')">录入买号</button>
+                <button type="button" class="min-h-11 rounded-md border border-border px-3 text-sm font-medium hover:bg-surface-elevated sm:min-h-9" @click="openAccountCostWorkspace('rules', true)">记客户赠送</button>
               </div>
-              <div class="min-w-0 px-2 sm:px-4">
-                <dt class="truncate text-xs text-muted-foreground">{{ periodCostLabel }}</dt>
-                <dd class="mt-1 truncate text-sm font-semibold tabular-nums text-foreground sm:text-base">{{ formatAmount(periodTotals.cost) }}</dd>
-              </div>
-              <div class="min-w-0 px-2 pr-0 sm:px-4 sm:pr-0">
-                <dt class="truncate text-xs text-muted-foreground">{{ periodProfitLabel }}</dt>
-                <dd class="mt-1 truncate text-sm font-semibold tabular-nums text-signal sm:text-base">{{ formatAmount(periodTotals.profit) }}</dd>
-              </div>
-            </dl>
-
-            <div class="mt-4 h-[270px] sm:h-[310px]">
-              <DashboardEChart
-                :option="performanceChartOption"
-                :accessible-label="t('admin.dashboard.performance.chartAria')"
-              />
+              <p class="text-xs text-muted-foreground">记录客户实付和赠送，只影响本站统计，不会修改主站。</p>
             </div>
-          </article>
-
-          <aside class="min-w-0 rounded-lg border border-border/60 bg-card p-4 shadow-sm sm:p-5 xl:col-span-4">
-            <div class="flex items-center justify-between gap-3">
-              <div>
-                <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.capital.title') }}</h2>
-                <p class="mt-1 text-sm text-muted-foreground">{{ t('admin.dashboard.capital.subtitle') }}</p>
-              </div>
-              <Landmark class="h-5 w-5 shrink-0 text-primary" />
-            </div>
-
-            <div class="mt-6 divide-y divide-border/60 border-y border-border/60">
-              <button type="button" class="flex w-full items-center justify-between gap-4 py-4 text-left" @click="openBalanceFilter">
-                <dt class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.siteBalance') }}</dt>
-                <dd class="font-semibold tabular-nums text-foreground">{{ formatAmount(siteBalance) }}</dd>
-              </button>
-              <button type="button" class="flex w-full items-center justify-between gap-4 py-4 text-left" @click="openUpstreamBalanceBreakdown">
-                <dt class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.upstreamBalance') }}</dt>
-                <dd class="font-semibold tabular-nums text-foreground">{{ formatAmount(upstreamBalance) }}</dd>
-              </button>
-            </div>
-
-            <div class="mt-6">
-              <div class="flex items-end justify-between gap-3">
-                <span class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.coverage') }}</span>
-                <span class="text-xl font-semibold tabular-nums text-foreground">
-                  {{ coverageRatio == null ? t('admin.dashboard.common.unavailable') : percentFormatter.format(coverageRatio / 100) }}
-                </span>
-              </div>
-              <div class="mt-2 h-2 overflow-hidden rounded-full bg-muted">
-                <div class="h-full rounded-full transition-[width]" :class="coverageTone" :style="{ width: coverageWidth }" />
-              </div>
-              <p class="mt-2 text-xs leading-5 text-muted-foreground">{{ t('admin.dashboard.capital.coverageHint') }}</p>
-            </div>
-
-            <div class="mt-6 flex items-center justify-between border-t border-border/60 pt-5">
-              <div>
-                <p class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.runway') }}</p>
-                <p class="mt-1 text-xs text-muted-foreground">{{ t('admin.dashboard.capital.runwayHint') }}</p>
-              </div>
-              <div class="flex items-center gap-2 text-foreground">
-                <Clock3 class="h-4 w-4 text-muted-foreground" />
-                <span class="text-xl font-semibold tabular-nums">
-                  {{ runwayDays == null ? t('admin.dashboard.common.unavailable') : t('admin.dashboard.capital.runwayValue', { value: numberFormatter.format(runwayDays) }) }}
-                </span>
-              </div>
-            </div>
-          </aside>
+          </div>
+          <a v-if="costFailures.length" href="#dashboard-attention" class="inline-block text-xs font-medium text-warning underline underline-offset-2">
+            {{ t('admin.dashboard.attention.costFailuresLink', { count: costFailures.length }) }}
+          </a>
         </section>
 
-        <section class="grid gap-4 xl:grid-cols-12">
-          <article class="min-w-0 rounded-lg border border-border/60 bg-card p-4 shadow-sm sm:p-5 xl:col-span-7">
-            <div class="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.groups.title') }}</h2>
-                <p class="mt-1 text-sm text-muted-foreground">{{ groupSubtitle }}</p>
-              </div>
-              <div class="flex flex-wrap items-center justify-end gap-2">
-                <div
-                  class="inline-flex items-center rounded-lg border border-border/60 bg-surface/50 p-1"
-                  role="group"
-                  :aria-label="t('admin.dashboard.groups.modeLabel')"
-                >
+        <section class="dashboard-columns">
+          <div class="dashboard-columns__grid">
+            <article class="dashboard-profit min-w-0 self-start rounded-lg border border-border/60 bg-card p-3 shadow-sm sm:p-3.5" data-testid="dashboard-profit-panel">
+              <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.groups.profit.tableTitle') }}</h2>
+              <GroupProfitBreakdown
+                :workspace-id="workspaceID"
+                :response="groupProfit"
+                :failure-reason="groupProfitFailure"
+                :loading="groupProfitLoading"
+                @retry="loadGroupProfit"
+              />
+            </article>
+
+            <div class="dashboard-overview min-w-0 space-y-3 sm:space-y-4">
+              <article class="min-w-0 rounded-lg border border-border/60 bg-card p-4 shadow-sm" data-testid="dashboard-revenue-panel">
+                <header class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.groups.revenueTitle') }}</h2>
+                    <p class="mt-1 text-xs text-muted-foreground">{{ t('admin.dashboard.groups.subtitleRevenue') }}</p>
+                  </div>
                   <button
-                    v-for="mode in groupMetricModes"
-                    :key="mode"
                     type="button"
-                    :aria-pressed="groupMetricMode === mode"
-                    class="rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors sm:text-sm"
-                    :class="groupMetricMode === mode ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
-                    @click="groupMetricMode = mode"
+                    class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-primary transition-colors hover:bg-primary/10"
+                    @click="openGroupList"
                   >
-                    {{ t(`admin.dashboard.groups.mode${mode === 'profit' ? 'Profit' : 'Revenue'}`) }}
+                    <Layers3 class="h-4 w-4" />
+                    {{ t('admin.dashboard.groups.total', { count: groupCount ?? 0 }) }}
+                  </button>
+                </header>
+                <p v-if="groupFallbackText" class="mt-3 text-xs text-warning">{{ groupFallbackText }}</p>
+                <div v-if="activeGroupLoading && !activeGroupData" class="flex h-[280px] items-center justify-center text-muted-foreground">
+                  <Loader2 class="h-5 w-5 animate-spin" />
+                </div>
+                <div v-else-if="activeGroupLoadError && !activeGroupData" class="flex h-[280px] flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                  <AlertTriangle class="h-5 w-5 text-warning" />
+                  <span>{{ t('admin.dashboard.groups.loadError') }}</span>
+                  <button type="button" class="text-sm font-medium text-primary hover:underline" @click="loadOperationalData">
+                    {{ t('admin.dashboard.retry') }}
                   </button>
                 </div>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-primary transition-colors hover:bg-primary/10"
-                  @click="openGroupList"
-                >
-                  <Layers3 class="h-4 w-4" />
-                  {{ t('admin.dashboard.groups.total', { count: groupCount ?? 0 }) }}
-                </button>
-              </div>
-            </div>
 
-            <GroupProfitBreakdown
-              v-if="groupMetricMode === 'profit'"
-              :response="groupProfit"
-              :failure-reason="groupProfitFailure"
-              :loading="groupProfitLoading"
-              @retry="loadGroupProfit"
-            />
-            <template v-else>
-              <p v-if="groupFallbackText" class="mt-3 text-xs text-warning">{{ groupFallbackText }}</p>
-              <div v-if="activeGroupLoading && !activeGroupData" class="flex h-[280px] items-center justify-center text-muted-foreground">
-                <Loader2 class="h-5 w-5 animate-spin" />
-              </div>
-              <div v-else-if="activeGroupLoadError && !activeGroupData" class="flex h-[280px] flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-                <AlertTriangle class="h-5 w-5 text-warning" />
-                <span>{{ t('admin.dashboard.groups.loadError') }}</span>
-                <button type="button" class="text-sm font-medium text-primary hover:underline" @click="loadOperationalData">
-                  {{ t('admin.dashboard.retry') }}
-                </button>
-              </div>
+                <div v-else>
+                  <div v-if="topGroups.length > 0" class="mt-4 h-[280px]">
+                    <DashboardEChart
+                      :option="groupChartOption"
+                      :accessible-label="t('admin.dashboard.groups.chartAriaRevenue')"
+                    />
+                  </div>
+                  <div v-else class="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
+                    {{ t('admin.dashboard.groups.empty') }}
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3 text-sm">
+                  <span class="text-muted-foreground">{{ t('admin.dashboard.groups.topThreeRevenueShare') }}</span>
+                  <span class="font-semibold tabular-nums text-foreground">
+                    {{ groupConcentration == null ? t('admin.dashboard.common.unavailable') : percentFormatter.format(groupConcentration) }}
+                  </span>
+                </div>
+              </article>
 
-              <div v-else>
-                <div v-if="topGroups.length > 0" class="mt-4 h-[280px]">
+              <aside id="dashboard-attention" tabindex="-1" class="min-w-0 rounded-lg border border-border/60 bg-card p-3 shadow-sm sm:p-4">
+                <div class="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.attention.title') }}</h2>
+                    <p class="mt-1 text-sm text-muted-foreground">{{ t('admin.dashboard.attention.subtitle') }}</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                    :disabled="operationalLoading"
+                    :title="t('admin.dashboard.attention.refresh')"
+                    :aria-label="t('admin.dashboard.attention.refresh')"
+                    @click="loadOperationalData"
+                  >
+                    <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': operationalLoading }" />
+                  </button>
+                </div>
+
+                <div v-if="operationalLoading && !healthSummary && !balanceBreakdown" class="flex min-h-12 items-center justify-center text-muted-foreground">
+                  <Loader2 class="h-5 w-5 animate-spin" />
+                </div>
+                <div v-else-if="attentionItems.length > 0" class="mt-2 divide-y divide-border/60 border-y border-border/60">
+                  <button
+                    v-for="item in attentionItems"
+                    :key="item.key"
+                    type="button"
+                    class="flex w-full items-center gap-3 py-2.5 text-left transition-colors hover:bg-muted/40"
+                    @click="router.push({ name: item.routeName })"
+                  >
+                    <span :class="['flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', item.tone]">
+                      <component :is="item.icon" class="h-4 w-4" />
+                    </span>
+                    <span class="min-w-0 flex-1">
+                      <span class="flex items-center gap-2">
+                        <span class="truncate text-sm font-medium text-foreground">{{ item.title }}</span>
+                        <span class="rounded-full bg-muted px-2 py-0.5 text-xs font-semibold tabular-nums text-foreground">{{ item.count }}</span>
+                      </span>
+                      <span class="mt-1 block text-xs leading-5 text-muted-foreground">{{ item.description }}</span>
+                    </span>
+                    <ArrowRight class="h-4 w-4 shrink-0 text-muted-foreground" />
+                  </button>
+                </div>
+                <div v-else-if="attentionDataUnavailable" class="mt-2 flex items-start gap-2">
+                  <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                  <div>
+                    <h3 class="text-sm font-semibold">{{ t('admin.dashboard.attention.unavailableTitle') }}</h3>
+                    <p class="mt-1 text-xs text-muted-foreground">{{ t('admin.dashboard.attention.unavailableDescription') }}</p>
+                    <button type="button" class="mt-1 text-sm font-medium text-primary underline" @click="loadOperationalData">
+                      {{ t('admin.dashboard.retry') }}
+                    </button>
+                  </div>
+                </div>
+                <p v-else-if="!costFailures.length && !operationalLoadError" class="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
+                  <CircleCheckBig class="h-4 w-4 text-signal" />
+                  {{ t('admin.dashboard.attention.allClearTitle') }}
+                </p>
+
+                <div v-if="costFailures.length" class="mt-3 border-t border-border/60 pt-2" data-testid="dashboard-cost-failures">
+                  <ul class="space-y-1 text-xs text-warning">
+                    <li v-for="(failure, index) in costFailures" :key="index" class="break-words">
+                      {{ failure.siteName }}：{{ failure.errorDetail || costFailureText(failure.reason) }}
+                    </li>
+                  </ul>
+                  <button type="button" class="mt-1 text-xs font-medium text-primary underline" :disabled="isRefreshingData" @click="loadAllData()">
+                    {{ t('admin.dashboard.dataStatus.refresh') }}
+                  </button>
+                </div>
+
+                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+                  <span>{{ t('admin.dashboard.attention.lastProbe', { time: lastProbeLabel }) }}</span>
+                  <span v-if="operationalLoadError" class="text-destructive">{{ t('admin.dashboard.attention.partialLoadError') }}</span>
+                </div>
+              </aside>
+
+              <article class="min-w-0 rounded-lg border border-border/60 bg-card p-4 shadow-sm sm:p-5">
+                <div class="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.performance.title') }}</h2>
+                    <p class="mt-1 text-sm text-muted-foreground">{{ t('admin.dashboard.performance.subtitle') }}</p>
+                  </div>
+                  <div
+                    class="inline-flex items-center rounded-lg border border-border/60 bg-surface/50 p-1"
+                    role="group"
+                    :aria-label="t('admin.dashboard.period.label')"
+                  >
+                    <button
+                      v-for="item in periods"
+                      :key="item"
+                      type="button"
+                      :aria-pressed="period === item"
+                      class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors sm:text-sm"
+                      :class="period === item ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                      @click="period = item"
+                    >
+                      {{ t(`admin.dashboard.period.${item}`) }}
+                    </button>
+                  </div>
+                </div>
+
+                <dl class="mt-3 grid grid-cols-3 divide-x divide-border/60 border-y border-border/60 py-3">
+                  <div class="min-w-0 px-2 first:pl-0 sm:px-4">
+                    <dt class="truncate text-xs text-muted-foreground">{{ t('admin.dashboard.performance.periodRevenue') }}</dt>
+                    <dd class="mt-1 truncate text-sm font-semibold tabular-nums text-foreground sm:text-base">{{ formatAmount(periodTotals.revenue) }}</dd>
+                  </div>
+                  <div class="min-w-0 px-2 sm:px-4">
+                    <dt class="truncate text-xs text-muted-foreground">{{ periodCostLabel }}</dt>
+                    <dd class="mt-1 truncate text-sm font-semibold tabular-nums text-foreground sm:text-base">{{ formatAmount(periodTotals.cost) }}</dd>
+                  </div>
+                  <div class="min-w-0 px-2 pr-0 sm:px-4 sm:pr-0">
+                    <dt class="truncate text-xs text-muted-foreground">{{ periodProfitLabel }}</dt>
+                    <dd class="mt-1 truncate text-sm font-semibold tabular-nums text-signal sm:text-base">{{ formatAmount(periodTotals.profit) }}</dd>
+                  </div>
+                </dl>
+
+                <div class="mt-3 h-[270px] sm:h-[310px]">
                   <DashboardEChart
-                    :option="groupChartOption"
-                    :accessible-label="t('admin.dashboard.groups.chartAriaRevenue')"
+                    :option="performanceChartOption"
+                    :accessible-label="t('admin.dashboard.performance.chartAria')"
                   />
                 </div>
-                <div v-else class="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
-                  {{ t('admin.dashboard.groups.empty') }}
+              </article>
+
+
+              <aside class="min-w-0 rounded-lg border border-border/60 bg-card p-4 shadow-sm sm:p-5">
+                <div class="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.capital.title') }}</h2>
+                    <p class="mt-1 text-sm text-muted-foreground">{{ t('admin.dashboard.capital.subtitle') }}</p>
+                  </div>
+                  <Landmark class="h-5 w-5 shrink-0 text-primary" />
                 </div>
-              </div>
-            </template>
 
-            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-4 text-sm">
-              <span class="text-muted-foreground">{{ groupTopThreeLabel }}</span>
-              <span class="font-semibold tabular-nums text-foreground">
-                {{ groupConcentration == null ? t('admin.dashboard.common.unavailable') : percentFormatter.format(groupConcentration) }}
-              </span>
-            </div>
-          </article>
+                <div class="mt-4 divide-y divide-border/60 border-y border-border/60">
+                  <button type="button" class="flex w-full items-center justify-between gap-4 py-3 text-left" @click="openBalanceFilter">
+                    <span class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.siteBalance') }}</span>
+                    <span class="font-semibold tabular-nums text-foreground">{{ formatAmount(siteBalance) }}</span>
+                  </button>
+                  <button type="button" class="flex w-full items-center justify-between gap-4 py-3 text-left" @click="openUpstreamBalanceBreakdown">
+                    <span class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.upstreamBalance') }}</span>
+                    <span class="font-semibold tabular-nums text-foreground">{{ formatAmount(upstreamBalance) }}</span>
+                  </button>
+                </div>
 
-          <aside class="min-w-0 self-start rounded-lg border border-border/60 bg-card p-4 shadow-sm sm:p-5 xl:col-span-5">
-            <div class="flex items-start justify-between gap-3">
-              <div>
-                <h2 class="text-base font-semibold text-foreground">{{ t('admin.dashboard.attention.title') }}</h2>
-                <p class="mt-1 text-sm text-muted-foreground">{{ t('admin.dashboard.attention.subtitle') }}</p>
-              </div>
-              <button
-                type="button"
-                class="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-                :disabled="operationalLoading"
-                :title="t('admin.dashboard.attention.refresh')"
-                :aria-label="t('admin.dashboard.attention.refresh')"
-                @click="loadOperationalData"
-              >
-                <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': operationalLoading }" />
-              </button>
-            </div>
+                <div class="mt-4">
+                  <div class="flex items-end justify-between gap-3">
+                    <span class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.coverage') }}</span>
+                    <span class="text-xl font-semibold tabular-nums text-foreground">
+                      {{ coverageRatio == null ? t('admin.dashboard.common.unavailable') : percentFormatter.format(coverageRatio / 100) }}
+                    </span>
+                  </div>
+                  <div class="mt-2 h-2 overflow-hidden rounded-full bg-muted">
+                    <div class="h-full rounded-full transition-[width]" :class="coverageTone" :style="{ width: coverageWidth }" />
+                  </div>
+                  <p class="mt-2 text-xs leading-5 text-muted-foreground">{{ t('admin.dashboard.capital.coverageHint') }}</p>
+                </div>
 
-            <div v-if="operationalLoading && !healthSummary && !balanceBreakdown" class="flex h-[260px] items-center justify-center text-muted-foreground">
-              <Loader2 class="h-5 w-5 animate-spin" />
+                <div class="mt-4 flex items-center justify-between border-t border-border/60 pt-3">
+                  <div>
+                    <p class="text-sm text-muted-foreground">{{ t('admin.dashboard.capital.runway') }}</p>
+                    <p class="mt-1 text-xs text-muted-foreground">{{ t('admin.dashboard.capital.runwayHint') }}</p>
+                  </div>
+                  <div class="flex items-center gap-2 text-foreground">
+                    <Clock3 class="h-4 w-4 text-muted-foreground" />
+                    <span class="text-xl font-semibold tabular-nums">
+                      {{ runwayDays == null ? t('admin.dashboard.common.unavailable') : t('admin.dashboard.capital.runwayValue', { value: numberFormatter.format(runwayDays) }) }}
+                    </span>
+                  </div>
+                </div>
+              </aside>
             </div>
-            <div v-else-if="attentionItems.length > 0" class="mt-5 divide-y divide-border/60 border-y border-border/60">
-              <button
-                v-for="item in attentionItems"
-                :key="item.key"
-                type="button"
-                class="flex w-full items-center gap-3 py-4 text-left transition-colors hover:bg-muted/40"
-                @click="router.push({ name: item.routeName })"
-              >
-                <span :class="['flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', item.tone]">
-                  <component :is="item.icon" class="h-4 w-4" />
-                </span>
-                <span class="min-w-0 flex-1">
-                  <span class="flex items-center gap-2">
-                    <span class="truncate text-sm font-medium text-foreground">{{ item.title }}</span>
-                    <span class="rounded-full bg-muted px-2 py-0.5 text-xs font-semibold tabular-nums text-foreground">{{ item.count }}</span>
-                  </span>
-                  <span class="mt-1 block text-xs leading-5 text-muted-foreground">{{ item.description }}</span>
-                </span>
-                <ArrowRight class="h-4 w-4 shrink-0 text-muted-foreground" />
-              </button>
-            </div>
-            <div v-else-if="attentionDataUnavailable" class="flex min-h-[260px] flex-col items-center justify-center text-center">
-              <span class="flex h-12 w-12 items-center justify-center rounded-full bg-warning/10 text-warning">
-                <AlertTriangle class="h-6 w-6" />
-              </span>
-              <h3 class="mt-4 text-sm font-semibold text-foreground">{{ t('admin.dashboard.attention.unavailableTitle') }}</h3>
-              <p class="mt-1 max-w-xs text-sm leading-6 text-muted-foreground">{{ t('admin.dashboard.attention.unavailableDescription') }}</p>
-              <button type="button" class="mt-3 text-sm font-medium text-primary hover:underline" @click="loadOperationalData">
-                {{ t('admin.dashboard.retry') }}
-              </button>
-            </div>
-            <div v-else class="flex min-h-[260px] flex-col items-center justify-center text-center">
-              <span class="flex h-12 w-12 items-center justify-center rounded-full bg-signal/10 text-signal">
-                <CircleCheckBig class="h-6 w-6" />
-              </span>
-              <h3 class="mt-4 text-sm font-semibold text-foreground">{{ t('admin.dashboard.attention.allClearTitle') }}</h3>
-              <p class="mt-1 max-w-xs text-sm leading-6 text-muted-foreground">{{ t('admin.dashboard.attention.allClearDescription') }}</p>
-            </div>
-
-            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-4 text-xs text-muted-foreground">
-              <span>{{ t('admin.dashboard.attention.lastProbe', { time: lastProbeLabel }) }}</span>
-              <span v-if="operationalLoadError" class="text-destructive">{{ t('admin.dashboard.attention.partialLoadError') }}</span>
-            </div>
-          </aside>
+          </div>
         </section>
       </template>
     </template>
@@ -1474,3 +1457,31 @@ const lastProbeLabel = computed(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.dashboard-columns {
+  container-type: inline-size;
+}
+
+.dashboard-columns__grid {
+  display: grid;
+  gap: 0.75rem;
+}
+
+@container (min-width: 1020px) {
+  .dashboard-columns__grid {
+    grid-template-columns: minmax(0, 1fr) minmax(550px, 1.08fr);
+    grid-template-areas: "overview profit";
+    gap: 1rem;
+    align-items: start;
+  }
+
+  .dashboard-overview {
+    grid-area: overview;
+  }
+
+  .dashboard-profit {
+    grid-area: profit;
+  }
+}
+</style>

@@ -1,4 +1,5 @@
 import { t } from '@/locales'
+import { formatAmount } from './dashboard'
 import type {
   GroupProfitAccount,
   GroupProfitIssue,
@@ -10,6 +11,12 @@ import type {
 /** 图里单独列出的分组数；其余合并成一根“其余分组”。 */
 export const GROUP_PROFIT_CHART_TOP = 5
 
+interface GroupProfitAccountRow extends GroupProfitAccount {
+  profit: number
+  margin: number | null
+  flagged: boolean
+}
+
 export interface GroupProfitRow {
   groupId: string
   groupName: string
@@ -18,7 +25,8 @@ export interface GroupProfitRow {
   profit: number
   /** 毛利率 = 利润 ÷ 营收；营收不大于 0 时没有意义，为 null。 */
   margin: number | null
-  accounts: GroupProfitAccount[]
+  accounts: GroupProfitAccountRow[]
+  flaggedAccountCount: number
   otherRevenue: number
 }
 
@@ -68,6 +76,10 @@ export const sortGroupProfitIssues = (issues: readonly GroupProfitIssue[]): Grou
 
 const finite = (value: number | null | undefined): value is number => value != null && Number.isFinite(value)
 
+const profitMargin = (profit: number, revenue: number): number | null => revenue > 0 ? profit / revenue : null
+const LOW_ACCOUNT_MARGIN_GAP = 0.10
+const accountAlertMinimum = 1
+
 /** 没有分组的用量在主站里是 0 号分组，页面显示为“未设置分组”；有编号但没有名称的分组显示为“分组 编号”，不能混进“未设置分组”。 */
 export const groupProfitDisplayName = (groupId: string, groupName: string): string => {
   if (groupId === '0') return t('admin.dashboard.groups.ungroupedName')
@@ -82,14 +94,28 @@ export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupP
       const revenue = finite(group.revenue) ? group.revenue : 0
       const cost = finite(group.cost) ? group.cost : 0
       const profit = finite(group.profit) ? group.profit : revenue - cost
+      const margin = profitMargin(profit, revenue)
+      const accounts = (group.accounts ?? []).map(account => {
+        const accountProfit = account.revenue - account.cost
+        const accountMargin = profitMargin(accountProfit, account.revenue)
+        // 用毛利率原始差值比较，去掉浮点尾差。
+        const lowMargin = margin !== null && accountMargin !== null
+          && Number((margin - accountMargin).toFixed(10)) >= LOW_ACCOUNT_MARGIN_GAP
+        const largerAmount = Math.max(Math.abs(account.revenue), Math.abs(account.cost))
+        const flagged = (lowMargin || account.revenue < 0 || accountProfit < 0)
+          && largerAmount > accountAlertMinimum
+          && formatAmount(largerAmount) !== formatAmount(accountAlertMinimum)
+        return { ...account, profit: accountProfit, margin: accountMargin, flagged }
+      })
       return {
         groupId: group.groupId,
         groupName: groupProfitDisplayName(group.groupId, group.groupName ?? ''),
         revenue,
         cost,
         profit,
-        margin: revenue > 0 ? profit / revenue : null,
-        accounts: group.accounts ?? [],
+        margin,
+        accounts,
+        flaggedAccountCount: accounts.filter(account => account.flagged).length,
         otherRevenue: finite(group.otherRevenue) ? group.otherRevenue : 0,
       }
     })

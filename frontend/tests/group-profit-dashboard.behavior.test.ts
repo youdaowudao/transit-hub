@@ -366,7 +366,7 @@ describe('group profit table on the dashboard', () => {
   it.each([
     ['no_requests', '登记的主站账号 “账号乙” 今天没有用量记录。请核对这些账号的用量，以及调度站检测或其他直接使用 Key 的记录。'],
     ['has_requests', '登记的主站账号 “账号乙” 中有账号今天有请求，但标准价合计为 0。请在主站核对请求的模型和计费记录。'],
-    [undefined, '登记的主站账号 “账号乙” 标准价合计为 0，当前无法确认请求笔数。请在主站核对账号用量。'],
+    [undefined, '登记的主站账号 “账号乙” 标准价合计为 0，当前无法确认请求笔数。请在主站核实这些账号的用量。'],
   ] as const)('says only what is known about request volume (%s)', async (requestEvidence, explanation) => {
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({ issues: [
       profitIssue({ kind: 'cost_without_usage', keys: ['站点甲 / Key甲', '站点乙 / Key乙'], accounts: ['账号乙'], amount: 9, requestEvidence }),

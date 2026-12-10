@@ -566,7 +566,7 @@ export default {
             unlinked_key_cost: '按现有用量比例，{site}的 Key「{key}」对应 {amount} 上游成本。这把 Key 目前没有在用登记，费用已计入上游总成本，暂未分到分组。先核对实际使用的主站账号，再到分组倍率查看已有对接。有旧登记时可在维护列表中核对。',
             duplicate_connection: '主站账号「{account}」在{site}的 Key「{key}」有 {count} 条登记，涉及 {groups}。这把 Key 只计一次费用。要清理时先核对每条登记是否还用于调价，分组倍率行无法指定解除哪一条。',
             duplicate_connection_same_group: '主站账号「{account}」在{site}的 Key「{key}」在上游分组「{group}」有 {count} 条登记。这把 Key 只计一次费用。要清理时先核对每条登记是否还用于调价，分组倍率行无法指定解除哪一条。',
-            cost_without_usage: '按现有用量比例，{keys}对应 {amount} 上游成本。这笔钱已计入总成本，暂未分到主站分组。登记的主站账号 {accounts} 标准价合计为 0，当前无法确认请求笔数。请在主站核对账号用量。',
+            cost_without_usage: '按现有用量比例，{keys}对应 {amount} 上游成本。这笔钱已计入总成本，暂未分到主站分组。登记的主站账号 {accounts} 标准价合计为 0，当前无法确认请求笔数。请在主站核实这些账号的用量。',
             cost_without_usage_no_requests: '按现有用量比例，{keys}对应 {amount} 上游成本。这笔钱已计入总成本，暂未分到主站分组。登记的主站账号 {accounts} 今天没有用量记录。请核对这些账号的用量，以及调度站检测或其他直接使用 Key 的记录。',
             cost_without_usage_has_requests: '按现有用量比例，{keys}对应 {amount} 上游成本。这笔钱已计入总成本，暂未分到主站分组。登记的主站账号 {accounts} 中有账号今天有请求，但标准价合计为 0。请在主站核对请求的模型和计费记录。',
             share_estimated: '站点“{site}”今天没有读到最新的逐 Key 成本，按 {time} 的各 Key 比例分摊。站点下次同步成功后会自动改用最新比例，不需要操作。',

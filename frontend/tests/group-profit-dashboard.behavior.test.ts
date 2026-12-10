@@ -3,7 +3,6 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import GroupProfitBreakdown from '@/modules/admin/components/dashboard/GroupProfitBreakdown.vue'
 import DashboardView from '@/modules/admin/views/DashboardView.vue'
 import { ReadFailure } from '@/modules/admin/api/timedRead'
 import { authUnauthorizedErrorKey } from '@/modules/auth/api/auth'
@@ -14,6 +13,7 @@ const harness = vi.hoisted(() => ({
   getDashboardMetrics: vi.fn(),
   getDashboardTrends: vi.fn(),
   getGroupProfitToday: vi.fn(),
+  getGroupUsageToday: vi.fn(),
   getUpstreamBalanceBreakdown: vi.fn(),
   getConnectionHealthStoredSummary: vi.fn(),
   account: undefined as undefined | { value: { id: string; displayName: string } | null },
@@ -80,7 +80,7 @@ vi.mock('@/modules/admin/api/dashboardAdmin', () => ({
   getDashboardMetrics: harness.getDashboardMetrics,
   getDashboardTrends: harness.getDashboardTrends,
   getGroupProfitToday: harness.getGroupProfitToday,
-  getGroupUsageToday: vi.fn(async () => ({ groups: [] })),
+  getGroupUsageToday: harness.getGroupUsageToday,
   getUpstreamBalanceBreakdown: harness.getUpstreamBalanceBreakdown,
   refreshAccountStats: vi.fn(),
   createAccountBatch: vi.fn(), createAccountEvent: vi.fn(), createAdditionalCost: vi.fn(), getAdditionalCost: vi.fn(), updateAdditionalCost: vi.fn(), getAccountAsset: vi.fn(),
@@ -138,6 +138,7 @@ beforeEach(() => {
   harness.getDashboardMetrics.mockReset().mockResolvedValue(liveMetrics)
   harness.getDashboardTrends.mockReset().mockResolvedValue({ points: [] })
   harness.getGroupProfitToday.mockReset().mockResolvedValue(profitResponse())
+  harness.getGroupUsageToday.mockReset().mockResolvedValue({ groups: [] })
   harness.getUpstreamBalanceBreakdown.mockReset().mockResolvedValue({ sites: [] })
   harness.getConnectionHealthStoredSummary.mockReset().mockResolvedValue(null)
 })
@@ -147,6 +148,55 @@ afterEach(() => {
 })
 
 describe('group profit table on the dashboard', () => {
+  it('puts performance and capital first, and switches the one group chart without hiding the profit detail or refetching', async () => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      groups: [{ groupId: '1', groupName: '利润分组', revenue: 100, cost: 60, profit: 40, otherRevenue: 25, accounts: [{ accountId: '10', accountName: '账号十', revenue: 75, cost: 60 }] }],
+    }))
+    harness.getGroupUsageToday.mockResolvedValue({
+      groups: [{ groupName: '营收分组', todayRevenue: 200 }],
+      totalRevenue: 200,
+    })
+    const wrapper = await mountDashboard()
+    const titles = wrapper.findAll('h2').map(heading => heading.text())
+    expect(titles.indexOf('经营表现')).toBeGreaterThanOrEqual(0)
+    expect(titles.indexOf('经营表现')).toBeLessThan(titles.indexOf('资金安全'))
+    expect(titles.indexOf('资金安全')).toBeLessThan(titles.indexOf('今日分组利润明细'))
+    expect(titles.indexOf('今日分组利润明细')).toBeLessThan(titles.indexOf('分组贡献'))
+    expect(titles.indexOf('需要关注')).toBeGreaterThan(titles.indexOf('分组贡献'))
+
+    const details = wrapper.get('[data-testid="dashboard-profit-panel"]')
+    const panel = wrapper.get('[data-testid="dashboard-group-chart"]')
+    const chart = () => panel.findAllComponents({ name: 'DashboardEChart' })
+    const profit = panel.get('button[data-mode="profit"]')
+    const revenue = panel.get('button[data-mode="revenue"]')
+    expect(profit.attributes('aria-pressed')).toBe('true')
+    expect(revenue.attributes('aria-pressed')).toBe('false')
+    expect(chart()).toHaveLength(1)
+    expect(chart()[0].props('accessibleLabel')).toBe(t('admin.dashboard.groups.chartAriaProfit'))
+    expect(chart()[0].props('option').yAxis.data).toEqual(['利润分组'])
+    expect(chart()[0].props('option').xAxis.axisLabel.formatter(-0.02)).toBe('-0.02')
+    expect(chart()[0].props('option').xAxis.axisLabel.formatter(0.03)).toBe('0.03')
+    expect(panel.text()).not.toContain('前三分组营收占比')
+    await details.get('[data-group-id="1"] button').trigger('click')
+
+    await revenue.trigger('click')
+    expect(profit.attributes('aria-pressed')).toBe('false')
+    expect(revenue.attributes('aria-pressed')).toBe('true')
+    expect(chart()).toHaveLength(1)
+    expect(chart()[0].props('accessibleLabel')).toBe(t('admin.dashboard.groups.chartAriaRevenue'))
+    expect(chart()[0].props('option').yAxis.data).toEqual(['营收分组'])
+    expect(chart()[0].props('option').xAxis.axisLabel.formatter(1.23)).toBe('1.2')
+    expect(panel.text()).toContain('前三分组营收占比')
+    expect(details.get('[data-testid="group-profit-account"]').text()).toContain('账号十')
+
+    await profit.trigger('click')
+    expect(profit.attributes('aria-pressed')).toBe('true')
+    expect(chart()).toHaveLength(1)
+    expect(chart()[0].props('option').yAxis.data).toEqual(['利润分组'])
+    expect(harness.getGroupProfitToday).toHaveBeenCalledTimes(1)
+    expect(harness.getGroupUsageToday).toHaveBeenCalledTimes(1)
+  })
+
   it('lists every group with revenue, allocated cost, profit and margin, and passes an abort signal', async () => {
     const wrapper = await mountDashboard()
     expect(harness.getGroupProfitToday).toHaveBeenCalledWith(expect.any(AbortSignal))
@@ -380,7 +430,7 @@ describe('group profit table on the dashboard', () => {
       reconciliation: { checkable: true, liveObservedAt: '2026-10-05T03:00:00Z', costMode: 'exact', discount: 0, otherCost: -50, ungroupedRevenue: 0, unassignedCost: -50, total: -100, netProfit: -100, matched: true },
     }))
     const wrapper = await mountDashboard()
-    const chart = wrapper.findComponent(GroupProfitBreakdown).findComponent({ name: 'DashboardEChart' })
+    const chart = wrapper.get('[data-testid="dashboard-group-chart"]').findComponent({ name: 'DashboardEChart' })
     expect(chart.exists()).toBe(false)
     expect(wrapper.find('[data-testid="group-profit-table"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="group-profit-no-rows"]').text()).toBe(t('admin.dashboard.groups.profit.empty'))
@@ -549,6 +599,11 @@ describe('group profit read failures', () => {
     expect(text).not.toContain('。。')
     expect(text.match(/可以点/g)).toHaveLength(1)
     expect(groupIds(wrapper)).toEqual([])
+    const panel = wrapper.get('[data-testid="dashboard-group-chart"]')
+    expect(panel.text()).toContain('分组利润读取失败，请在利润明细里查看原因或重试。')
+    expect(panel.findComponent({ name: 'DashboardEChart' }).exists()).toBe(false)
+    await panel.get('button[data-mode="revenue"]').trigger('click')
+    expect(panel.text()).not.toContain('分组利润读取失败')
     expect(wrapper.findAll('button').some(button => button.text() === '2 个分组')).toBe(true)
     expect(wrapper.text()).not.toContain('今日 2 个分组')
     await clickRetry(wrapper)
@@ -566,6 +621,9 @@ describe('group profit read failures', () => {
     expect(banner).not.toContain('。。')
     expect(groupIds(wrapper)).toEqual(['1', '2'])
     expect(wrapper.find('[data-testid="group-profit-retry"]').exists()).toBe(true)
+    const panel = wrapper.get('[data-testid="dashboard-group-chart"]')
+    expect(panel.text()).toContain('本轮刷新失败，继续显示上一次成功数据。')
+    expect(panel.findComponent({ name: 'DashboardEChart' }).props('accessibleLabel')).toBe(t('admin.dashboard.groups.chartAriaProfit'))
   })
 
   it.each([

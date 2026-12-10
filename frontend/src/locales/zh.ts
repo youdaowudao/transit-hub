@@ -493,7 +493,12 @@ export default {
         runwayValue: '{value} 天'
       },
       groups: {
-        revenueTitle: '分组营收',
+        title: '分组贡献',
+        chartSwitchHelp: '切换查看今日各分组的利润或营收。',
+        modeLabel: '分组贡献显示方式',
+        modeRevenue: '营收',
+        modeProfit: '利润',
+        profitChartUnavailable: '分组利润读取失败，请在利润明细里查看原因或重试。',
         subtitleRevenue: '今日营收最高的分组',
         subtitleProfit: '按主站实际分组拆开的今日利润。营收是各分组今天的全部实收；上游 Key 的成本按它在各分组用掉的标准价比例分到分组。只读取本站数据和主站用量，不会修改主站或上游。',
         total: '{count} 个分组',
@@ -525,7 +530,7 @@ export default {
           otherAccountsHelp: '没有分到成本的账号的营收，可能包含没登记的账号；全站和单个账号的数据读取时间不同，所以这一行可能是负数。',
           tableNote: '同一把 Key 供多个主站账号或分组使用时，按主站各账号、分组的标准价用量分配。标准价合计为零时，费用留待核对。',
           empty: '今天还没有分组营收或成本。',
-          chartNote: '图表只显示各分组的利润。全站折扣、手续费和未分摊的上游成本在下方单独列出。',
+          chartNote: '图表只显示各分组的利润。全站折扣、手续费和未分摊的上游成本在利润明细中单独列出。',
           groupProfitSum: '真实分组利润合计',
           ungroupedTitle: '未设置分组的用量',
           ungroupedSummary: '未设置分组的用量，营收 {revenue}，上游成本 {cost}，利润 {profit}。',

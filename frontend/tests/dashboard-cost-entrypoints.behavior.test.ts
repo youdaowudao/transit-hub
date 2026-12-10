@@ -229,7 +229,7 @@ describe('Dashboard cost entrypoint behavior', () => {
   it('D2 group profit shows this read\'s collection time and each group\'s revenue, cost, profit and margin', async () => {
     harness.getGroupProfitToday.mockResolvedValue(profitResponse())
     const wrapper = await mountDashboard()
-    expect(wrapper.get('[data-testid="dashboard-revenue-panel"]').text()).toContain('分组营收')
+    expect(wrapper.get('[data-testid="dashboard-group-chart"] [data-mode="profit"]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.text()).toContain('11:04')
     const row = wrapper.get('[data-group-id="1"]').text()
     expect(row).toContain('分组一')

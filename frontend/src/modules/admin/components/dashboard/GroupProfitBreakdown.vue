@@ -1,29 +1,22 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useMediaQuery } from '@vueuse/core'
-import type { EChartsCoreOption } from 'echarts/core'
 import { AlertTriangle, ChevronDown, ChevronRight, CircleCheckBig, Loader2, RefreshCw } from 'lucide-vue-next'
 import { t, locale } from '@/locales'
-import DashboardEChart from './DashboardEChart.vue'
-import { useDashboardChartTheme } from '../../composables/useDashboardChartTheme'
 import type { GroupProfitIssue, GroupProfitIssueKind, GroupProfitTodayResponse } from '../../api/dashboardAdmin'
 import { formatAmount, formatDateTime } from '../../utils/dashboard'
-import { buildGroupProfitView, type GroupProfitBar } from '../../utils/groupProfitBreakdown'
+import type { GroupProfitView } from '../../utils/groupProfitBreakdown'
 
 const props = defineProps<{
   workspaceId: string
   /** 最近一次成功读到的结果；本次读取失败时仍显示上一次的结果。 */
   response: GroupProfitTodayResponse | null
+  view: GroupProfitView | null
   /** 本次读取的失败原因（取消不算失败）；有值时表格上方显示“重试”。 */
   failureReason: string | null
   loading: boolean
 }>()
 const emit = defineEmits<{ retry: [] }>()
 
-const { theme: chartTheme } = useDashboardChartTheme()
-const isNarrowScreen = useMediaQuery('(max-width: 639px)')
-
-const view = computed(() => (props.response ? buildGroupProfitView(props.response) : null))
 const expandAllByDefault = ref(false)
 const expansionOverrides = ref(new Set<string>())
 const expansionPreferenceKey = (workspaceId: string) => `transithub.dashboard.group-profit.expand-all.v1:${workspaceId}`
@@ -55,7 +48,7 @@ const toggleSmallIssues = (kind: GroupProfitIssueKind) => {
 const issueEntries = computed(() => {
   const smallByKind = new Map<GroupProfitIssueKind, GroupProfitIssue[]>()
   const entries: { issue: GroupProfitIssue; index: number; small?: GroupProfitIssue[] }[] = []
-  for (const [index, issue] of (view.value?.issues ?? []).entries()) {
+  for (const [index, issue] of (props.view?.issues ?? []).entries()) {
     if (issue.amount == null || issue.amount <= 0 || issue.amount >= 0.01) {
       entries.push({ issue, index })
       continue
@@ -84,8 +77,8 @@ const issueAmount = (amount: number | undefined): string => {
 }
 
 const tableSections = computed(() => {
-  if (!view.value) return []
-  const { rows, ungrouped } = view.value
+  if (!props.view) return []
+  const { rows, ungrouped } = props.view
   const sections = rows.length > 0
     ? [{ rows, ungrouped: false, title: t('admin.dashboard.groups.profit.tableTitle'), label: undefined as string | undefined }]
     : []
@@ -127,7 +120,7 @@ const failureText = computed(() => {
 })
 
 const reconciliationText = computed(() => {
-  const value = view.value?.reconciliation
+  const value = props.view?.reconciliation
   if (!value) return ''
   if (!value.checkable) {
     return t('admin.dashboard.groups.profit.notCheckable', { reason: value.reason || t('admin.dashboard.common.unavailable') })
@@ -141,13 +134,13 @@ const reconciliationText = computed(() => {
   return t(value.matched ? 'admin.dashboard.groups.profit.matched' : 'admin.dashboard.groups.profit.mismatched', params)
 })
 const includesFallback = computed(() => {
-  const value = view.value?.reconciliation
+  const value = props.view?.reconciliation
   // “这里与首页一致”只在确实一致时才说；不一致时只显示“相差”，不能同时写一致。
   return value?.checkable === true && value.matched === true && (value.costMode === 'retained' || value.costMode === 'fallback')
 })
 
 const reconciliationItems = computed(() => {
-  const value = view.value?.reconciliation
+  const value = props.view?.reconciliation
   if (!value?.checkable) return []
   return [
     { key: 'discount', label: t('admin.dashboard.groups.profit.discountLabel'), help: t('admin.dashboard.groups.profit.discountHelp'), amount: value.discount ?? 0 },
@@ -156,7 +149,7 @@ const reconciliationItems = computed(() => {
     { key: 'unassignedCost', label: t('admin.dashboard.groups.profit.unassignedCostLabel'), help: t('admin.dashboard.groups.profit.unassignedCostHelp'), amount: value.unassignedCost ?? 0 },
   ]
 })
-const groupProfitSum = computed(() => (view.value?.rows ?? []).reduce((sum, row) => sum + row.profit, 0))
+const groupProfitSum = computed(() => (props.view?.rows ?? []).reduce((sum, row) => sum + row.profit, 0))
 
 const joinQuoted = (values: string[] | undefined) => (values ?? []).map((value) => `“${value}”`).join('、')
 const issueText = (issue: GroupProfitIssue): string => {
@@ -185,69 +178,6 @@ const issueText = (issue: GroupProfitIssue): string => {
   const key = issue.kind === 'site_unsplittable' && issue.reason ? 'site_unsplittable_history_failed' : issue.kind
   return t(`admin.dashboard.groups.profit.issue.${key}`, params)
 }
-
-const barColor = (bar: GroupProfitBar): string => {
-  const theme = chartTheme.value
-  if (bar.kind === 'others') return theme.muted
-  return bar.value < 0 ? theme.destructive : theme.primary
-}
-const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c))
-const compact = (value: number) => {
-  const absolute = Math.abs(value)
-  if (absolute >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
-  if (absolute >= 1_000) return `${(value / 1_000).toFixed(1)}K`
-  return `${Math.round(value * 100) / 100}`
-}
-const tooltipLine = (label: string, amount: string, muted: string, foreground: string) =>
-  `<div style="display:flex;min-width:160px;justify-content:space-between;gap:20px;color:${muted}"><span>${escapeHtml(label)}</span><strong style="color:${foreground}">${escapeHtml(amount)}</strong></div>`
-
-const chartOption = computed<EChartsCoreOption>(() => {
-  const theme = chartTheme.value
-  const bars = view.value?.bars ?? []
-  return {
-    animationDuration: 350,
-    textStyle: { color: theme.muted, fontFamily: 'Segoe UI Variable, Segoe UI, sans-serif' },
-    tooltip: {
-      trigger: 'item',
-      confine: true,
-      backgroundColor: theme.card,
-      borderColor: theme.border,
-      textStyle: { color: theme.foreground },
-      formatter: (params: unknown) => {
-        const bar = bars[(params as { dataIndex?: number }).dataIndex ?? -1]
-        if (!bar) return ''
-        let html = `<div style="margin-bottom:6px;color:${theme.foreground};font-weight:600">${escapeHtml(bar.name)}</div>`
-        if (bar.revenue != null && bar.cost != null) {
-          html += tooltipLine(t('admin.dashboard.groups.profit.colRevenue'), formatAmount(bar.revenue), theme.muted, theme.foreground)
-          html += tooltipLine(t('admin.dashboard.groups.profit.colCost'), formatAmount(bar.cost), theme.muted, theme.foreground)
-        }
-        html += tooltipLine(t('admin.dashboard.groups.profit.colProfit'), formatAmount(bar.value), theme.muted, theme.foreground)
-        return html
-      },
-    },
-    grid: { top: 4, right: 14, bottom: 4, left: 8, containLabel: true },
-    xAxis: {
-      type: 'value',
-      splitNumber: isNarrowScreen.value ? 3 : 5,
-      axisLabel: { color: theme.muted, hideOverlap: true, formatter: (value: number) => compact(value) },
-      splitLine: { lineStyle: { color: theme.border, type: 'dashed' } },
-    },
-    yAxis: {
-      type: 'category',
-      inverse: true,
-      data: bars.map((bar) => bar.name),
-      axisLine: { show: false },
-      axisTick: { show: false },
-      axisLabel: { color: theme.muted, width: 112, overflow: 'truncate' },
-    },
-    series: [{
-      name: t('admin.dashboard.groups.profitAmount'),
-      type: 'bar',
-      data: bars.map((bar) => ({ value: bar.value, itemStyle: { color: barColor(bar), borderRadius: bar.value < 0 ? [4, 0, 0, 4] : [0, 4, 4, 0] } })),
-      barMaxWidth: 20,
-    }],
-  }
-})
 </script>
 
 <template>
@@ -362,13 +292,6 @@ const chartOption = computed<EChartsCoreOption>(() => {
       </section>
       <p v-if="hasExpandedRows" class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.otherAccountsHelp') }}</p>
 
-      <div v-if="view.bars.length === 0" class="flex min-h-12 items-center justify-center text-sm text-muted-foreground" data-testid="group-profit-no-rows">
-        {{ t('admin.dashboard.groups.profit.empty') }}
-      </div>
-      <div v-else class="h-[280px]">
-        <DashboardEChart :option="chartOption" :accessible-label="t('admin.dashboard.groups.chartAriaProfit')" />
-      </div>
-      <p class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.chartNote') }}</p>
       <p class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.subtitleProfit') }}</p>
       <p v-if="view.rows.length" class="text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.tableNote') }}</p>
 

@@ -11,13 +11,6 @@ const breakdownSource = readFileSync(
 )
 
 describe('dashboard group contribution display', () => {
-  it('keeps revenue and profit in separate dashboard panels', () => {
-    expect(dashboardSource).toContain('data-testid="dashboard-revenue-panel"')
-    expect(dashboardSource).toContain('data-testid="dashboard-profit-panel"')
-    expect(dashboardSource).toContain("t('admin.dashboard.groups.revenueAmount')")
-    expect(breakdownSource).toContain("t('admin.dashboard.groups.profitAmount')")
-  })
-
   // 原断言：营收来自主站分组营收，利润只显示可归属部分，差额单独保留（“未纳入分组利润核算”）。
   // 新规则：营收和成本都来自后端按分组算好的金额，没分进分组的部分在表下用 4 项明确列出，页面不再有“未纳入分组利润核算”这一项。
   it('keeps authoritative group revenue and lists every part that is not in a group as an explicit reconciliation item', () => {

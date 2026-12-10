@@ -552,6 +552,8 @@ export default {
           failedWithOld: '这次没有读到分组利润（{reason}），下面是 {time} 的结果。可以点“重试”再读一次。',
           failedFirst: '分组利润这次没有读出来：{reason}。读取不会修改主站，可以点“重试”再读一次。',
           issuesTitle: '登记提醒（{count}）',
+          issuesScrollHelp: '列表较长时可滚动查看全部提醒；不会修改主站。',
+          issuesFailedWithOld: '这次未能更新登记提醒：{reason}。以下是 {time} 的结果，请在今日分组利润明细中点击“重试”。',
           smallIssues: '有 {count} 条{kind}的小额提醒。每条少于 0.01，仍计入上游总成本。',
           expandSmallIssues: '查看小额提醒',
           collapseSmallIssues: '收起小额提醒',

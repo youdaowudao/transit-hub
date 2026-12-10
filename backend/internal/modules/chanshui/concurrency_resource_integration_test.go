@@ -84,7 +84,7 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			query("delete-question", map[string]any{"id": q.ID, "revision": q.Revision})
 		}
 	}
-	ids := make([]string, 64)
+	ids := make([]string, 100)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("custom:%032x", i+1)
 		kind, generator := "iq", "static"
@@ -102,12 +102,14 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 		{32, 4096, false, false, false}, {32, 900 * 1024, true, false, false},
 		{64, 4096, false, false, false}, {64, 900 * 1024, true, false, false},
 		{64, 4096, true, true, false}, {64, 4096, true, false, true},
+		{50, 900 * 1024, true, false, false}, {100, 4096, false, false, false}, {100, 900 * 1024, true, false, false},
 		{1, 7 * 1024 * 1024, false, false, false},
 	}
 	for caseIndex, scenario := range cases {
 		t.Run(fmt.Sprintf("c%d_bytes%d_sse%v_retry%v_cancel%v", scenario.Limit, scenario.Bytes, scenario.SSE, scenario.Retry, scenario.Cancel), func(t *testing.T) {
 			var active, peak, calls atomic.Int32
 			var preflights atomic.Int32
+			var requestBytes, responseBytes atomic.Uint64
 			var retryMu sync.Mutex
 			retried := map[string]bool{}
 			saturated, release := make(chan struct{}), make(chan struct{})
@@ -116,7 +118,9 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			answer := strings.Repeat("a", scenario.Bytes)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				w = &resourcePayloadWriter{ResponseWriter: w, bytes: &responseBytes}
 				body, _ := io.ReadAll(io.LimitReader(r.Body, 128*1024))
+				requestBytes.Add(uint64(len(body)))
 				var request struct {
 					Messages  []struct{ Content string } `json:"messages"`
 					MaxTokens int                        `json:"max_tokens"`
@@ -173,6 +177,11 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			}
 			settings["concurrency"], settings["totalTimeoutSeconds"], settings["timeoutSeconds"], settings["maxAttempts"] = scenario.Limit, 60, 10, 256
 			settings["protocol"] = "chat"
+			memoryMiB := 256
+			if scenario.Limit == 100 && scenario.Bytes == 900*1024 {
+				memoryMiB = 384
+			}
+			settings["memoryLimitMiB"] = memoryMiB
 			settings["retries"] = 0
 			if scenario.Retry {
 				settings["retries"] = 1
@@ -180,7 +189,8 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			query("save-settings", settings)
 			id := fmt.Sprintf("%032x", 1000+caseIndex)
 			query("create-report", map[string]any{"conversation": false, "reportId": id, "targetId": "isolated", "model": "fixture", "selectedQuestionIds": ids[:scenario.Limit], "target": map[string]any{"accountId": "isolated", "accountName": "并发内存隔离验收", "baseURL": up.URL, "protocol": "chat"}})
-			job, err := runner.Start(ctx, Envelope{V: 1, Operation: "run", Owner: owner, Args: map[string]any{"reportId": id}}, Credential{BaseURL: up.URL, Protocol: "chat", Key: "isolated-resource-placeholder"}, 256, 60)
+			started := time.Now()
+			job, err := runner.Start(ctx, Envelope{V: 1, Operation: "run", Owner: owner, Args: map[string]any{"reportId": id}}, Credential{BaseURL: up.URL, Protocol: "chat", Key: "isolated-resource-placeholder"}, memoryMiB, 60)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,7 +214,7 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			case <-time.After(8 * time.Second):
 				t.Fatalf("did not reach %d requests; peak=%d", scenario.Limit, peak.Load())
 			}
-			var rssPeak, slicePeak, cpuTicks uint64
+			var rssPeak, slicePeak, cpuTicks, pidsPeak uint64
 			pid, group := resourceProcessLocation(t, manager, job.ID)
 			sample := func() {
 				rss, cpu := resourceProcessUsage(pid)
@@ -216,6 +226,10 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 				}
 				if group != "" {
 					n, _ := resourceReadUint(filepath.Join(filepath.Dir(group), "memory.peak"))
+					pids, _ := resourceReadUint(filepath.Join(filepath.Dir(group), "pids.current"))
+					if pids > pidsPeak {
+						pidsPeak = pids
+					}
 					if n > slicePeak {
 						slicePeak = n
 					}
@@ -243,14 +257,14 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			}
 			sample()
 			info := job.Info()
-			if !info.Exited || info.OOM || info.MemoryPeak > info.TaskMemoryMaxBytes || slicePeak > MemoryCeiling {
+			if !info.Exited || info.OOM || info.MemoryPeak > info.TaskMemoryMaxBytes || slicePeak > MemoryCeiling || pidsPeak > 64 {
 				t.Fatalf("resource boundary exceeded: exit=%+v slicePeak=%d", info, slicePeak)
 			}
 			if peak.Load() != int32(scenario.Limit) {
 				t.Fatalf("actual concurrency=%d configured=%d", peak.Load(), scenario.Limit)
 			}
 			wantPreflights := int32(0)
-			if scenario.Limit == 64 {
+			if scenario.Limit > 32 {
 				wantPreflights = 1
 			}
 			if preflights.Load() != wantPreflights {
@@ -259,7 +273,7 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); !os.IsNotExist(err) {
 				t.Errorf("resource worker pid %d remains: %v", pid, err)
 			}
-			t.Logf("RESOURCE concurrency=%d actualPeak=%d responseBytes=%d sse=%v retry=%v cancel=%v calls=%d preflights=%d rssPeakBytes=%d taskMemoryPeakBytes=%d sliceMemoryPeakBytes=%d taskLimitBytes=%d sliceLimitBytes=%d swapLimitBytes=%d cpuTicks=%d exited=%v oom=%v", scenario.Limit, peak.Load(), scenario.Bytes, scenario.SSE, scenario.Retry, scenario.Cancel, calls.Load(), preflights.Load(), rssPeak, info.MemoryPeak, slicePeak, info.TaskMemoryMaxBytes, info.SliceMemoryMaxBytes, info.SwapMaxBytes, cpuTicks, info.Exited, info.OOM)
+			t.Logf("RESOURCE concurrency=%d actualPeak=%d responseBytes=%d sse=%v retry=%v cancel=%v calls=%d preflights=%d rssPeakBytes=%d taskMemoryPeakBytes=%d sliceMemoryPeakBytes=%d taskLimitBytes=%d sliceLimitBytes=%d swapLimitBytes=%d cpuTicks=%d pidsPeak=%d payloadRequestBytes=%d payloadResponseBytes=%d elapsedMs=%d exited=%v oom=%v", scenario.Limit, peak.Load(), scenario.Bytes, scenario.SSE, scenario.Retry, scenario.Cancel, calls.Load(), preflights.Load(), rssPeak, info.MemoryPeak, slicePeak, info.TaskMemoryMaxBytes, info.SliceMemoryMaxBytes, info.SwapMaxBytes, cpuTicks, pidsPeak, requestBytes.Load(), responseBytes.Load(), time.Since(started).Milliseconds(), info.Exited, info.OOM)
 			var report struct {
 				Status  string `json:"status"`
 				Summary struct {
@@ -288,6 +302,17 @@ func TestChanshuiActualConcurrencyMemory(t *testing.T) {
 			break
 		} // Recover this round before deciding a lower setting.
 	}
+}
+
+type resourcePayloadWriter struct {
+	http.ResponseWriter
+	bytes *atomic.Uint64
+}
+
+func (w *resourcePayloadWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes.Add(uint64(n))
+	return n, err
 }
 
 func resourceReadUint(path string) (uint64, error) {

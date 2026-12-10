@@ -81,7 +81,11 @@ func hiUsage(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 	totalIn := res.InputTokens + res.CacheRead + cacheWrite
 	if v13 {
 		reason := res.interruption()
-		if reason == "" && strings.TrimSpace(res.Answer) == "" {
+		if gateway.UsesHubV14RetryPolicy(ctx) && (res.StopReason == "max_tokens" || res.StopReason == "length") {
+			// Only input usage, not the deliberately short completion, is measured.
+			reason = ""
+		}
+		if !gateway.UsesHubV14RetryPolicy(ctx) && reason == "" && strings.TrimSpace(res.Answer) == "" {
 			reason = "上游没有返回 hi 的回答正文"
 		}
 		if reason != "" {
@@ -91,7 +95,7 @@ func hiUsage(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 		}
 		var valid bool
 		totalIn, valid = res.totalInput()
-		if !valid {
+		if !valid || gateway.UsesHubV14RetryPolicy(ctx) && !(res.InputCacheUsageValid || res.CacheUsageValid) {
 			check.Skipped = true
 			check.Detail = "本次 hi 输入用量无法核实。请查看上游用量后补测。"
 			return check
@@ -109,7 +113,7 @@ func hiUsage(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 		}
 		check.Skipped = true
 		if v13 {
-			if !res.CacheUsageValid || totalIn <= 0 {
+			if !(res.CacheUsageValid || gateway.UsesHubV14RetryPolicy(ctx) && res.InputCacheUsageValid) || totalIn <= 0 {
 				check.Detail = "本次 hi 缺少可核实的完整输入用量。请核查上游回包后补测。"
 				return check
 			}
@@ -324,7 +328,11 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, err)
 			}
 			if res.Status != 200 {
-				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, res.httpFailure())
+				detail := res.httpFailure()
+				if gateway.UsesHubV14RetryPolicy(ctx) {
+					detail = gateway.LogicalFailureDetail(ctx, detail, "")
+				}
+				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, detail)
 			}
 			res.Signature = strings.TrimSpace(res.Signature)
 		}

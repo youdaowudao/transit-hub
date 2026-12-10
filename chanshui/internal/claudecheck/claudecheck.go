@@ -12,18 +12,21 @@ import (
 
 // Result mirrors the fields the deep checks read from a Messages response.
 type Result struct {
-	CacheUsageValid bool
-	Status          int
-	Err             string
-	Answer          string
-	StopReason      string
-	Transforms      []string
+	CacheUsageValid      bool
+	InputCacheUsageValid bool
+	Status               int
+	Err                  string
+	Answer               string
+	StopReason           string
+	Transforms           []string
 	// HasInputTransformations reports whether the upstream sent the field at
 	// all; official Anthropic does not, so absence cannot mean "dropped".
 	HasInputTransformations bool
 	InputTokens             int
 	OutputTokens            int
 	ThinkingTokens          int
+	OutputReported          bool
+	ThinkingReported        bool
 	ThinkingLen             int
 	CacheRead               int
 	CacheCreation5m         int
@@ -198,7 +201,12 @@ func compact(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 			}},
 		},
 	}
-	res, err := c.PostMessagesRaw(ctx, body, compactBeta, timeoutSeconds)
+	res, err := postWithCompletionValidation(ctx, c, body, compactBeta, timeoutSeconds, func(res Result) error {
+		if strings.EqualFold(res.StopReason, "compaction") || res.HasCompaction {
+			return nil
+		}
+		return res.completionError(2048)
+	})
 	if err != nil {
 		check.Skipped = true
 		check.Detail = err.Error()
@@ -253,6 +261,51 @@ func (res Result) httpFailure() string {
 		reason = "上游未说明原因"
 	}
 	return fmt.Sprintf("HTTP %d %s", res.Status, reason)
+}
+
+// completionError is limited to checks that require a completed benign
+// response. A valid measurement or event may not require a complete answer.
+func (res Result) completionError(budget int) error {
+	m := gateway.Metrics{StopReason: res.StopReason, Answer: res.Answer, OutputTokens: res.OutputTokens, OutputReported: res.OutputReported}
+	if res.ThinkingReported {
+		m.CacheUsage = &gateway.CacheUsage{Thinking: gateway.CacheCount{State: gateway.CacheCountValid, Value: res.ThinkingTokens}}
+	}
+	return gateway.IncompleteAnswerError(m, budget)
+}
+
+// postWithCompletionValidation shares the original logical attempt scope and
+// retries only delivery failures already identified by the named benign check.
+// It does not change the request body or seek a different verdict.
+func postWithCompletionValidation(ctx context.Context, c Caller, body map[string]any, beta string, timeoutSeconds int, validate func(Result) error) (Result, error) {
+	ctx = gateway.WithLogicalRequest(ctx)
+	res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	if !gateway.UsesHubV14RetryPolicy(ctx) || err != nil || res.Status != 200 {
+		return res, err
+	}
+	completionErr := validate(res)
+	if completionErr == nil {
+		return res, nil
+	}
+	gateway.RecordLogicalFailure(ctx, completionErr.Error())
+	if gateway.ShouldRetryLogicalRequest(ctx, res.Status, completionErr) {
+		again, secondErr := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+		if secondErr != nil {
+			// The shared raw path already includes both actual failures.
+			return again, secondErr
+		}
+		// A failed attempt to send does not create a second observation.
+		if gateway.LogicalRequestAttempts(ctx) != 2 {
+			return res, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, completionErr.Error(), "后续请求未获准发送"))
+		}
+		if again.Status != 200 {
+			return again, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, again.httpFailure(), ""))
+		}
+		res, completionErr = again, validate(again)
+		if completionErr == nil {
+			return res, nil
+		}
+	}
+	return res, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, completionErr.Error(), ""))
 }
 
 func (res Result) interruption() string {

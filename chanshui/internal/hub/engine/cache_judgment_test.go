@@ -228,6 +228,7 @@ func TestCacheAndModelIdentityUnconfirmedKeepAllTotalsEmpty(t *testing.T) {
 func TestFailedCacheStillPublishesPartialTotal(t *testing.T) {
 	s, owner, created, cred := scoringReport(t, "cache")
 	id := created.Summary.ReportID
+	freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 	transport := fixtureTransport(func(*http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("隔离缓存请求失败")
 	})
@@ -426,6 +427,7 @@ func TestReviewConversationSeparatesEmptyCompletionFromTruncation(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			_, snapshot, err := s.LoadRun(t.Context(), owner, id)
 			if err != nil || len(snapshot.Questions) != 1 {
 				t.Fatalf("expected one frozen question: %v", err)

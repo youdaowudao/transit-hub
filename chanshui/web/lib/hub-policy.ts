@@ -1,4 +1,5 @@
 export type HubKind = 'iq' | 'vision' | 'knowledge' | 'tools' | 'cache' | 'injection' | 'web' | 'thinking' | 'fingerprint_numeric' | 'fingerprint_behavior' | 'claude_deep' | 'cache_force' | 'deepseek_official' | 'kimi_kvv' | 'token_inflation';
+export const validHubConcurrency = (value: number) => Number.isInteger(value) && value >= 1 && value <= 100;
 export const HUB_MAX_TOTAL_SECONDS = 9223371976;
 export const TOKEN_USAGE_LABEL = 'Token 用量对比';
 export function hubItemTitle(kind: string, title: string) {
@@ -29,7 +30,8 @@ export function sidebarDayLabel(createdAtMs: number, now = Date.now()): string |
   if (day === singaporeDay(now - 86400000)) return '昨天';
   return null;
 }
-export function reportStatus(status: string): string {
+export function reportStatus(status: string, v14 = false): string {
+  if (v14 && status === 'partial') return '已结束，部分项目验证失败';
   return ({ queued: '等待执行', running: '检测中', done: '完成', partial: '已结束，部分项目未确认', cancelled: '已停止', interrupted: '异常中断', error: '失败' } as Record<string, string>)[status] ?? status;
 }
 export function isHubTerminal(status: string): boolean { return ['done', 'partial', 'cancelled', 'interrupted'].includes(status); }

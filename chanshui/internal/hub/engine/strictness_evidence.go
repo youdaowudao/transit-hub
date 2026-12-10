@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
@@ -19,6 +20,27 @@ func restoreStrictnessIdentity(evidence, cleaned any, restoreCountTokens bool) {
 		zeroOutput := check.Name == "zero_max_tokens" && check.Title == "max_tokens=0"
 		countTokens := restoreCountTokens && check.Name == gateway.CountTokensCheckName && check.Title == gateway.CountTokensCheckTitle
 		if !(zeroOutput || countTokens) || index >= len(checks) {
+			continue
+		}
+		if saved, ok := checks[index].(map[string]any); ok {
+			saved["name"], saved["title"] = check.Name, check.Title
+		}
+	}
+}
+
+// Local aggregate check identity is service-generated, and unlike a network
+// request it legitimately has status zero. Keep this fixed discriminator
+// through redaction so later re-scoring uses the same rule as the first run.
+func restoreV14LocalCheckIdentity(evidence, cleaned any) {
+	original, ok := evidence.(deepseekcheck.Verdict)
+	if !ok {
+		return
+	}
+	item, _ := cleaned.(map[string]any)
+	reportEvidence, _ := item["evidence"].(map[string]any)
+	checks := slice(reportEvidence["checks"])
+	for index, check := range original.Checks {
+		if check.Name != "system_fingerprint" || check.Title != "系统指纹基线" || index >= len(checks) {
 			continue
 		}
 		if saved, ok := checks[index].(map[string]any); ok {

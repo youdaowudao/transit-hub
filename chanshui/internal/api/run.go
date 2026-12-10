@@ -129,9 +129,12 @@ func (a deepAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, b
 		Transforms:              raw.Transforms,
 		HasInputTransformations: raw.HasInputTransformations,
 		CacheUsageValid:         raw.CacheUsageValid,
+		InputCacheUsageValid:    raw.InputCacheUsageValid,
 		InputTokens:             raw.InputTokens,
 		OutputTokens:            raw.OutputTokens,
 		ThinkingTokens:          raw.ThinkingTokens,
+		OutputReported:          raw.OutputReported,
+		ThinkingReported:        raw.ThinkingReported,
 		ThinkingLen:             raw.ThinkingLen,
 		CacheRead:               raw.CacheRead,
 		CacheCreation5m:         raw.CacheCreation5m,
@@ -147,7 +150,7 @@ func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []think
 	raw := a.g.ProbeStrictness(ctx, model, a.timeout)
 	out := make([]thinking.StrictnessCheck, 0, len(raw))
 	for _, check := range raw {
-		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, Detail: check.Detail})
+		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, NotApplicable: check.NotApplicable, Detail: check.Detail})
 	}
 	return out
 }
@@ -1474,11 +1477,19 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 	requestCtx := gateway.WithLogicalRequest(ctx)
 	ask := func(plain bool) (gateway.Metrics, error) {
 		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: IQSystemPrompt}}, Thinking: iqThinking(q.Model), MaxTokens: outputTokens, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
+			if gateway.UsesHubV14RetryPolicy(ctx) {
+				if err := gateway.IncompleteAnswerError(m, outputTokens); err != nil {
+					return err
+				}
+			}
 			empty := strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "" || truncated(m))
 			if empty && gateway.UsesLogicalRetryPolicy(ctx) && !plain && m.StopReason != "refusal" && m.RefusalCategory == "" {
 				return gateway.ErrPlainAnswerRequired
 			}
 			if empty && !truncated(m) {
+				if gateway.UsesHubV14RetryPolicy(ctx) {
+					return gateway.RequiredAnswerError(m, outputTokens)
+				}
 				return fmt.Errorf("empty response")
 			}
 			return nil
@@ -1511,7 +1522,8 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		plainFallback = errors.Is(e, gateway.ErrPlainAnswerRequired)
 	}
 	if strings.TrimSpace(text) == "" && plainFallback && gateway.LogicalRequestAllowed(requestCtx) {
-		if m2, e2 := ask(true); e2 == nil && m2.Status == 200 || gateway.UsesLogicalRetryPolicy(ctx) && m2.Attempts > m.Attempts {
+		m2, e2 := ask(true)
+		if e2 == nil && m2.Status == 200 || gateway.UsesLogicalRetryPolicy(ctx) && m2.Attempts > m.Attempts {
 			m, e = m2, e2
 			if m.Err != "" {
 				e = fmt.Errorf("%s", m.Err)
@@ -1520,7 +1532,14 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			if strings.TrimSpace(text) == "" && !truncated(m) {
 				text = m.ThinkingText
 			}
+		} else if gateway.UsesHubV14RetryPolicy(ctx) && m2.Err != "" {
+			m.Err = m2.Err
+			e = fmt.Errorf("%s", m2.Err)
 		}
+	}
+	if gateway.UsesHubV14RetryPolicy(ctx) && errors.Is(e, gateway.ErrPlainAnswerRequired) {
+		m.Err = gateway.LogicalFailureDetail(requestCtx, "上游返回空正文", "")
+		e = fmt.Errorf("%s", m.Err)
 	}
 	if errors.Is(e, gateway.ErrPlainAnswerRequired) {
 		reason := "上游返回空正文"

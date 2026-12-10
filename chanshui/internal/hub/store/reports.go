@@ -301,7 +301,7 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 			return err
 		}
 	} else {
-		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV13}
+		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV14}
 		initial := map[string]any{}
 		if group, ok := knowledge.GroupForModel(r.Model); ok && questions.MatchesModelKnowledge(snap.Questions) {
 			initialKnowledge := knowledge.ModelGroupVerdict(group, nil, "", 0)
@@ -331,6 +331,7 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 			}
 		}
 		initial["verdict"] = verdict
+		ClearV14FinalScore(initial)
 		summary, err := json.Marshal(initial)
 		if err != nil {
 			return err
@@ -439,6 +440,7 @@ func (s *Store) FinishInterrupted(ctx context.Context, o Owner, id string, detai
 		summary = map[string]any{}
 	}
 	summary["complete"] = false
+	ClearV14FinalScore(summary)
 	raw, _ := json.Marshal(summary)
 	d, _ := json.Marshal(detail)
 	return retryWrite(ctx, func() error {
@@ -485,6 +487,7 @@ func (s *Store) CancelQueued(ctx context.Context, o Owner, id string, mayFinaliz
 		summary = map[string]any{}
 	}
 	summary["complete"] = false
+	ClearV14FinalScore(summary)
 	summaryJSON, _ := json.Marshal(summary)
 	cancel := func(q interface {
 		reportReader

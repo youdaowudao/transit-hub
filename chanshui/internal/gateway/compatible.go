@@ -109,6 +109,7 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	defer resp.Body.Close()
 	m := Metrics{Status: resp.StatusCode, Protocol: protocol, Via: "direct", FirstByteMs: time.Since(start).Milliseconds()}
 	m.logicalErrors = UsesLogicalRetryPolicy(ctx)
+	m.hubV14Completion = UsesHubV14RetryPolicy(ctx)
 	defer func() {
 		c.recordMetrics(finishUsage(m))
 	}()
@@ -264,15 +265,16 @@ func parseCompatibleJSON(raw []byte, protocol string, m *Metrics) error {
 }
 
 type compatibleReply struct {
-	ID          string
-	Type        string
-	Code        json.RawMessage
-	Error       json.RawMessage
-	Status      string
-	Fingerprint string `json:"system_fingerprint"`
-	Results     json.RawMessage
-	Usage       map[string]json.RawMessage
-	Output      []struct {
+	ID                string
+	Type              string
+	Code              json.RawMessage
+	Error             json.RawMessage
+	Status            string
+	IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
+	Fingerprint       string                  `json:"system_fingerprint"`
+	Results           json.RawMessage
+	Usage             map[string]json.RawMessage
+	Output            []struct {
 		Type    string
 		Content []struct{ Type, Text string }
 	}
@@ -320,7 +322,7 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 	}
 	extractToolEvidence(raw, protocol, m)
 	if protocol == "responses" {
-		if d.Output == nil {
+		if d.Output == nil && !(m.hubV14Completion && d.Status == "incomplete") {
 			return fmt.Errorf("missing response output")
 		}
 		for _, o := range d.Output {
@@ -333,6 +335,16 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 		m.StopReason = "end_turn"
 		if d.Status == "incomplete" {
 			m.StopReason = "max_tokens"
+			if m.hubV14Completion {
+				m.StopReason = "incomplete"
+				m.incompleteReason = logicalErrorDetail(d.IncompleteDetails.Reason, key, 120)
+				switch strings.TrimSpace(d.IncompleteDetails.Reason) {
+				case "max_output_tokens", "max_tokens", "length":
+					m.StopReason = "max_tokens"
+				case "content_filter":
+					m.StopReason = "content_filter"
+				}
+			}
 		}
 	} else {
 		if rawPath != "" {
@@ -513,7 +525,15 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 				appendText(d.Delta)
 			case "response.completed", "response.incomplete":
 				m.Answer = ""
-				if err := parseCompatibleReply(d.Response, protocol, m, key, ""); err != nil {
+				reply := d.Response
+				if m.hubV14Completion && d.Type == "response.incomplete" {
+					var fields map[string]json.RawMessage
+					if json.Unmarshal(reply, &fields) == nil && fields != nil {
+						fields["status"] = json.RawMessage(`"incomplete"`)
+						reply, _ = json.Marshal(fields)
+					}
+				}
+				if err := parseCompatibleReply(reply, protocol, m, key, ""); err != nil {
 					if m.logicalErrors {
 						visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
 					}

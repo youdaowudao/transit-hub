@@ -167,7 +167,7 @@ func TestOriginalQuestionBudgetSystemEffortAndEmptyAnswerFallback(t *testing.T) 
 
 func TestOriginalDefaultsPreserveAuthorizedConcurrencyAndDuration(t *testing.T) {
 	s := store.DefaultSettings()
-	if s.TimeoutSeconds != 360 || s.Retries != 3 || s.MaxOutputTokens != 8192 || s.MaxAttempts != 0 || s.Concurrency != 32 || s.TotalTimeoutSeconds != 3600 {
+	if s.TimeoutSeconds != 360 || s.Retries != 3 || s.MaxOutputTokens != 8192 || s.MaxAttempts != 0 || s.Concurrency != 50 || s.TotalTimeoutSeconds != 3600 {
 		t.Fatalf("changed original defaults or authorized limits: %+v", s)
 	}
 }

@@ -446,3 +446,53 @@ func TestReviewK3ServerErrorIsMissingBaselineEvidence(t *testing.T) {
 		}
 	}
 }
+
+// This fixture records admission just as the existing gateway transport does.
+type admittedKimiFixture func(context.Context, map[string]any) (RawResponse, error)
+
+func (f admittedKimiFixture) PostChatRaw(ctx context.Context, _ string, body map[string]any, _ int) (RawResponse, error) {
+	return f(ctx, body)
+}
+
+func TestV14PostChatCompatibilityPreservesActualExecutionRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		status      int
+		v14         bool
+		wantFailure bool
+	}{
+		{401, true, true}, {403, true, true}, {400, true, false}, {200, true, false}, {403, false, false},
+	} {
+		t.Run(fmt.Sprintf("%d_v14_%t", tc.status, tc.v14), func(t *testing.T) {
+			ctx := gateway.WithLogicalRetryPolicy(t.Context(), 1)
+			if tc.v14 {
+				ctx = gateway.WithHubV14RetryPolicy(t.Context(), 1)
+			}
+			ctx = gateway.WithLogicalRequest(ctx)
+			calls := 0
+			client := admittedKimiFixture(func(ctx context.Context, body map[string]any) (RawResponse, error) {
+				return gateway.RetryRawRequest(ctx, false, func(attemptCtx context.Context) (RawResponse, int, error) {
+					gateway.RecordLogicalAttempt(attemptCtx)
+					calls++
+					if calls == 1 {
+						res := RawResponse{Status: 400, Err: "Unsupported parameter: max_tokens. Use max_completion_tokens instead."}
+						return res, res.Status, nil
+					}
+					res := RawResponse{Status: tc.status, Err: "second response fixture"}
+					return res, res.Status, nil
+				}, func(res RawResponse) string { return res.Err })
+			})
+			res, err := postChat(ctx, client, make(chan struct{}, 1), map[string]any{"max_tokens": 16}, 10)
+			if calls != 2 || res.Status != tc.status || (err != nil) != tc.wantFailure || gateway.LogicalRequestAttempts(ctx) != 2 {
+				t.Fatalf("calls=%d status=%d err=%v", calls, res.Status, err)
+			}
+			if tc.wantFailure {
+				detail := transientDetail(ctx, res.Status, err)
+				for _, want := range []string{"第1次", "Unsupported parameter: max_tokens", "第2次", "second response fixture"} {
+					if !strings.Contains(detail, want) {
+						t.Fatalf("missing %q: %s", want, detail)
+					}
+				}
+			}
+		})
+	}
+}

@@ -93,19 +93,80 @@ func scoreChecks(key, label string, value any, listKey string, hard, scoreCountT
 	}
 	return p, countTokens404
 }
+
+// V14 counts actual applicable results, including failed validation, rather
+// than discarding a section's verified subchecks. The Known flag remains the
+// evidence-completeness flag; the engine composes the finished report's
+// actual points independently of it.
+func v14CheckedPart(key, label string, value any, listKey string) integrity.Part {
+	p := integrity.Part{Key: key, Label: label, Applicable: true, MaxPoints: 1}
+	m, _ := value.(map[string]any)
+	list, _ := m[listKey].([]any)
+	if len(list) == 0 {
+		return p
+	}
+	p.Known = true
+	p.Points, p.MaxPoints = 0, 0
+	for _, raw := range list {
+		check, _ := raw.(map[string]any)
+		if check == nil {
+			p.MaxPoints++
+			p.Known = false
+			continue
+		}
+		status, _ := asInt(check["status"])
+		if check["not_applicable"] == true || check["soft"] == true ||
+			(status == 200 && check["not_observable"] == true) {
+			continue
+		}
+		p.MaxPoints++
+		pass, _ := check["pass"].(bool)
+		// The DeepSeek fingerprint comparison is evaluated from already
+		// collected evidence, not from a separate HTTP request.
+		local := key == "deepseek_official" && check["name"] == "system_fingerprint"
+		networkFailure := !local && (status == 401 || status == 403 || (!pass &&
+			(status == 0 || status == 404 || status == 408 || status == 409 ||
+				status == 425 || status == 429 || status >= 500)))
+		if check["skipped"] == true || networkFailure {
+			p.Known = false
+			continue
+		}
+		if pass {
+			p.Points++
+		}
+	}
+	if p.MaxPoints == 0 {
+		p.Applicable = false
+	}
+	if m["softland_detected"] == true {
+		p.Points = 0
+	}
+	return p
+}
+
+func checkedPartForVersion(version, key, label string, value any, listKey string, hard bool) integrity.Part {
+	if version == HubScoringVersionV14 {
+		return v14CheckedPart(key, label, value, listKey)
+	}
+	return checkedPart(key, label, value, listKey, hard)
+}
+
 func claudeChannelParts(v Verdict, model string, thinkingSelected bool) []integrity.Part {
 	if !gateway.IsClaude(model) {
 		return nil
 	}
 	var parts []integrity.Part
 	if thinkingSelected {
-		parts = append(parts, checkedPart("strictness", "协议校验", v.Thinking, "strictness", false))
+		parts = append(parts, checkedPartForVersion(v.ScoringVersion, "strictness", "协议校验", v.Thinking, "strictness", false))
 	}
 	if v.ClaudeDeep != nil {
-		parts = append(parts, checkedPart("deep", "深度体检", v.ClaudeDeep, "checks", false))
+		parts = append(parts, checkedPartForVersion(v.ScoringVersion, "deep", "深度体检", v.ClaudeDeep, "checks", false))
 	}
 	if v.ForceCache != nil {
 		points, max, ok := forceCachePoints(v.ForceCache)
+		if v.ScoringVersion == HubScoringVersionV14 {
+			points, max, ok = forceCachePointsV14(v.ForceCache)
+		}
 		parts = append(parts, integrity.Part{Key: "forcecache", Label: "强制缓存", Applicable: true, Known: ok, Points: points, MaxPoints: max})
 	}
 	return parts
@@ -114,32 +175,42 @@ func deepseekChannelParts(v Verdict, model string, selected map[string]bool) []i
 	if !gateway.IsDeepSeek(model) || selected != nil && !selected["deepseek_official"] {
 		return nil
 	}
-	return []integrity.Part{checkedPart("deepseek_official", "DeepSeek 渠道校验", v.DeepSeekOfficial, "checks", true)}
+	return []integrity.Part{checkedPartForVersion(v.ScoringVersion, "deepseek_official", "DeepSeek 渠道校验", v.DeepSeekOfficial, "checks", true)}
 }
 func kimiChannelParts(v Verdict, model string, selected map[string]bool) []integrity.Part {
 	if !gateway.IsKimi(model) || selected != nil && !selected["kimi_kvv"] {
 		return nil
 	}
-	return []integrity.Part{checkedPart("kimi_kvv", "Kimi KVV 校验", v.KimiKVV, "checks", true)}
+	return []integrity.Part{checkedPartForVersion(v.ScoringVersion, "kimi_kvv", "Kimi KVV 校验", v.KimiKVV, "checks", true)}
 }
 func HubSpecialUnknown(kind string, evidence any, model string) bool {
+	return HubSpecialUnknownForVersion(kind, evidence, model, "")
+}
+
+func HubSpecialUnknownForVersion(kind string, evidence any, model, version string) bool {
 	m, ok := evidence.(map[string]any)
 	if !ok {
 		raw, _ := json.Marshal(evidence)
 		_ = json.Unmarshal(raw, &m)
 	}
+	var p integrity.Part
 	switch kind {
 	case "cache_force":
 		_, _, known := forceCachePoints(m)
+		if version == HubScoringVersionV14 {
+			_, _, known = forceCachePointsV14(m)
+		}
 		return !known
 	case "claude_deep":
-		return !checkedPart("deep", "", m, "checks", false).Known
+		p = checkedPartForVersion(version, "deep", "", m, "checks", false)
 	case "deepseek_official", "kimi_kvv":
-		return !checkedPart(kind, "", m, "checks", true).Known
+		p = checkedPartForVersion(version, kind, "", m, "checks", true)
 	case "thinking":
-		return !checkedPart("strictness", "", m, "strictness", false).Known
+		p = checkedPartForVersion(version, "strictness", "", m, "strictness", false)
+	default:
+		return false
 	}
-	return false
+	return p.Applicable && !p.Known
 }
 
 // countHardChecks counts passes among non-skipped, non-soft checks.
@@ -210,4 +281,25 @@ func forceCachePoints(v any) (points, max int, ok bool) {
 		}
 	}
 	return points, 3, true
+}
+
+// The three independent pieces of forced-cache evidence retain any points
+// already obtained. A proved forced upstream still scores zero for the group.
+func forceCachePointsV14(v any) (points, max int, ok bool) {
+	m, _ := v.(map[string]any)
+	forced, known := m["forced"].(bool)
+	if forced {
+		return 0, 3, true
+	}
+	if known {
+		points = 1
+	}
+	for _, key := range []string{"tier_5m", "tier_1h"} {
+		hit, exists := m[key].(bool)
+		known = known && exists
+		if hit {
+			points++
+		}
+	}
+	return points, 3, known
 }

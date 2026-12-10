@@ -13,12 +13,13 @@ import (
 
 // RawResult is the subset of a Messages response the deep Claude checks need.
 type RawResult struct {
-	CacheUsageValid bool
-	Status          int
-	Err             string
-	Answer          string
-	StopReason      string
-	Transforms      []string
+	CacheUsageValid      bool
+	InputCacheUsageValid bool
+	Status               int
+	Err                  string
+	Answer               string
+	StopReason           string
+	Transforms           []string
 	// HasInputTransformations reports whether the upstream sent the field at
 	// all; official Anthropic does not, so absence must not read as "dropped".
 	HasInputTransformations bool
@@ -26,6 +27,8 @@ type RawResult struct {
 	InputTokens             int
 	OutputTokens            int
 	ThinkingTokens          int
+	OutputReported          bool
+	ThinkingReported        bool
 	ThinkingLen             int
 	Signature               string
 	CacheCreation5m         int
@@ -49,7 +52,7 @@ func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta 
 		result, err := c.postMessagesRawOnce(attemptCtx, body, beta, timeoutSeconds, requireCache...)
 		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
 		return result, result.Status, err
-	})
+	}, func(result RawResult) string { return result.Err })
 }
 
 func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, beta string, timeoutSeconds int, requireCache ...bool) (RawResult, error) {
@@ -144,7 +147,10 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 	out = evidence.RawResult
 	out.Status = usage.Status
 	out.CacheUsageValid = usage.UsageKnown && usage.CacheUsage != nil && usage.CacheUsage.Read.State == CacheCountValid && usage.CacheUsage.Write.State == CacheCountValid
+	out.InputCacheUsageValid = usage.CacheUsage != nil && usage.CacheUsage.Input.State == CacheCountValid && usage.CacheUsage.Read.State == CacheCountValid && usage.CacheUsage.Write.State == CacheCountValid
 	out.InputTokens, out.OutputTokens, out.ThinkingTokens = usage.InputTokens, usage.OutputTokens, usage.ThinkingTokens
+	out.OutputReported = usage.OutputReported
+	out.ThinkingReported = usage.CacheUsage != nil && usage.CacheUsage.Thinking.State == CacheCountValid
 	out.CacheRead, out.CacheCreation5m, out.CacheCreation1h = usage.CacheRead, usage.CacheCreation5m, usage.CacheCreation1h
 	return out, nil
 }
@@ -261,7 +267,7 @@ func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]a
 		result, err := c.postChatRawOnce(attemptCtx, path, body, timeoutSeconds)
 		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
 		return result, result.Status, err
-	})
+	}, func(result ChatRawResult) string { return result.Err })
 	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(result.Status) {
 		err = fmt.Errorf("HTTP %d，上游请求未完成：%s", result.Status, UpstreamResponseDetail(result.Body, c.Key))
 	}

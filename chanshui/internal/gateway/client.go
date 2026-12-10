@@ -122,6 +122,8 @@ type Metrics struct {
 	cacheWriteFive, cacheWriteHour CacheCount
 	reportedThinkingOrTotal        bool
 	logicalErrors                  bool
+	hubV14Completion               bool
+	incompleteReason               string
 	UsageInvalid                   bool `json:"-"`
 	ReceivedAtMs                   int64
 	UsageKnown                     bool

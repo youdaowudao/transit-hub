@@ -6,14 +6,14 @@ import AnimatedNumber from "@/components/AnimatedNumber";
 import ResultSkeleton from "@/components/ResultSkeleton";
 import ErrorFold from "@/components/ErrorFold";
 import Hint from "@/components/Hint";
-import { canonModel, fingerprintState, presentedTotal, probabilityVisible, hasUnconfirmedIQ, usesHubV12ProbeRules, isVerifiedHubScoringVersion } from "@/lib/report-view";
+import { canonModel, fingerprintState, presentedTotal, probabilityVisible, hasUnconfirmedIQ, usesHubV12ProbeRules, isVerifiedHubScoringVersion, isHubV14 } from "@/lib/report-view";
 import { DetectVerdict } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 function ScoreShare({ verdict, part, preserve = false }: { verdict: DetectVerdict; part: string; preserve?: boolean }) {
   const { t: tr } = useI18n();
   const row = verdict.total?.parts?.find((item) => item.key === part && item.applicable);
   if (!row) return null;
-  if (preserve && !row.known) return <b className="score-chip">{tr("尚未确认")}</b>;
+  if (preserve && !row.known && !(isHubV14(verdict.scoring_version) && typeof verdict.total?.score==="number")) return <b className="score-chip">{tr(isHubV14(verdict.scoring_version) ? "未完成验证" : "尚未确认")}</b>;
   return (
     <b className={"score-chip" + (row.contribution === 0 ? " is-zero" : "")} title={tr("计入总分 / 系数")}>
       {row.contribution}/{row.coefficient}
@@ -120,6 +120,7 @@ export default function ResultCards({
   const integrity = v.integrity;
   const claude = (model || "").toLowerCase().startsWith("claude-");
   const cache = v.cache;
+  const v14 = isHubV14(v.scoring_version);
   const verifiedHub = isVerifiedHubScoringVersion(v.scoring_version);
   const unconfirmedIQ = hasUnconfirmedIQ(v);
   const cacheSamples = cache?.samples ?? [];
@@ -480,7 +481,7 @@ export default function ResultCards({
             <p className="muted">{tr(knowledge.reason || "")}</p>
             {knowledge.guessed?.map(row => <p key={row.id} className="muted">{row.happened_at} {row.event} 答对了，但 30 天内没有另一类事件也答对，可能是蒙对的，没有用来估计范围。</p>)}
             {knowledge.error && <ErrorFold text={knowledge.error} />}
-            {preliminaryRange && <p className="knowledge-note">{review.to} 之后 30 天内缺少第二道明确回答「不知道」的题，日期范围尚未确认。</p>}
+            {preliminaryRange && <p className="knowledge-note">{review.to} 之后 30 天内缺少第二道明确回答「不知道」的题，{v14 ? "本次未能推定日期范围。" : "日期范围尚未确认。"}</p>}
             {review && (!preliminaryRange || review.reason === "limit") && review.status !== "not_needed" && review.reason !== "retry_pending" && reviewedRows.length === 0 && <p className="knowledge-note">{boundaryReviewText(review.reason, review.method, knowledgeAskLimit)}</p>}
             {reviewedRows.length > 0 && <div>
               <p className="knowledge-note">
@@ -541,7 +542,7 @@ export default function ResultCards({
               </strong>
               <span>/ 100</span>
               <b className="score-chip">
-                {q.complete ? tr("本次测评") : tr("尚未完成")}
+                {q.complete || v14 && typeof v.total?.score==="number" ? tr("本次测评") : tr("尚未完成")}
               </b>
             </div>}
             {verifiedHub && q.note && <p className="muted">{tr(q.note)}</p>}
@@ -566,7 +567,7 @@ export default function ResultCards({
                       {x.skipped
                         ? tr("不适用")
                         : x.error
-                          ? tr("请求失败")
+                          ? tr(v14 ? "验证失败" : "请求失败")
                           : x.earned + " / " + x.max + (x.half ? tr("（半分）") : "")}
                     </b>
                   </summary>

@@ -212,7 +212,7 @@ func TestFullAbsorbPrimaryAllFamiliesPersistNewKindsAndConserveAttempts(t *testi
 				t.Fatal(err)
 			}
 			verdict, _ := summary["verdict"].(map[string]any)
-			if verdict["scoring_version"] != api.HubScoringVersionV13 {
+			if verdict["scoring_version"] != api.HubScoringVersionV14 {
 				t.Errorf("新报告未使用本轮评分版本：%v", verdict["scoring_version"])
 			}
 			if tc.blocked && summary["totalScore"] != float64(0) {
@@ -255,8 +255,8 @@ func TestFullAbsorbPrimaryAllFamiliesPersistNewKindsAndConserveAttempts(t *testi
 			if known > float64(calls.Load()) {
 				t.Error("完整已知请求数超过实际请求数")
 			}
-			if unknown && summary["totalScore"] != nil {
-				t.Errorf("尚有未确认项目时不得显示完整总分：%v", summary["totalScore"])
+			if _, numeric := summary["totalScore"].(float64); unknown && !numeric {
+				t.Errorf("正常结束且有适用计分项目应保留本次实际分数：%v", summary["totalScore"])
 			}
 			fixtures.Reports = append(fixtures.Reports, report)
 			fixtures.Items[id] = items
@@ -507,7 +507,8 @@ func TestFullAbsorbPrimaryRateLimitedSpecialsNeverDisappearBehindPerfectIQ(t *te
 				t.Fatalf("推理正向对照没有满分，不能证明专项分母保护：%v", summary["iqScore"])
 			}
 			total, _ := summary["total"].(map[string]any)
-			if report.Status != "partial" || summary["totalScore"] != nil || total["score"] != nil {
+			score, numeric := summary["totalScore"].(float64)
+			if report.Status != "partial" || !numeric || score >= 100 || total["score"] != score || total["complete"] != false {
 				t.Errorf("限流专项消失后留下假满分或假完整结果：%s/%v/%v", report.Status, summary["totalScore"], total["score"])
 			}
 			parts, _ := total["parts"].([]any)
@@ -517,8 +518,12 @@ func TestFullAbsorbPrimaryRateLimitedSpecialsNeverDisappearBehindPerfectIQ(t *te
 					part, _ := raw.(map[string]any)
 					if part["key"] == key {
 						found = true
-						if part["applicable"] != true || part["known"] != false {
-							t.Errorf("已选且适用的限流专项必须保留为未确认：%s/%v", key, part)
+						// The valid Q2 response is reused as the thought seed;
+						// its absence of thought/signature is measured zero.
+						// Only the independent protocol requests failed.
+						wantKnown := key == "thinking"
+						if part["applicable"] != true || part["known"] != wantKnown || part["points"] != float64(0) {
+							t.Errorf("限流专项保留原权重及真实独立证据状态：%s/%v", key, part)
 						}
 					}
 				}

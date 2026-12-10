@@ -32,7 +32,7 @@ func RescoreSummary(defs []questions.Generated, items map[string]store.Item, mod
 		}
 		if item.Status != "done" {
 			r.Judgment.Status = "unknown"
-			r.scoringPending = true
+			r.scoringPending = scoringVersion != api.HubScoringVersionV14 || item.Status != "error"
 		}
 		results[id] = compactResult(q.Definition.Kind, r)
 	}
@@ -141,6 +141,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	v := api.Verdict{ScoringVersion: scoringVersion}
 	verifiedCache := api.SupportsHubScoringVersion(scoringVersion)
 	currentScoring := scoringVersion == api.HubScoringVersionV13
+	v14 := scoringVersion == api.HubScoringVersionV14
 	selected := map[string]bool{}
 	paper := []iq.Question{}
 	answers := map[string]api.QuestionResult{}
@@ -157,6 +158,16 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	for _, q := range defs {
 		kind := q.Definition.Kind
 		r := results[q.Definition.ID]
+		if v14 {
+			// Static applicability is determined from the frozen definition,
+			// not from a missing response or a previous retry's evidence.
+			if !questions.AppliesToModel(q.Definition, model) {
+				continue
+			}
+			if r.scoringPending {
+				r = itemResult{Judgment: questions.Judgment{Status: "unknown"}, Error: "本轮尚未取得结果"}
+			}
+		}
 		scoringStatus := r.Judgment.Status
 		var points, max int
 		var failure string
@@ -173,13 +184,13 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 				scoringStatus = "known"
 			}
 		}
-		if (r.Error != "" || scoringStatus == "unknown") && !((kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual") && scoringStatus != "not_applicable" {
+		if !v14 && (r.Error != "" || scoringStatus == "unknown") && !((kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual") && scoringStatus != "not_applicable" {
 			for _, part := range api.HubItemParts(kind) {
 				unknownParts[part] = true
 			}
 		}
 
-		if r.Error == "" && scoringStatus != "unknown" {
+		if r.Error == "" && (scoringStatus != "unknown" || (v14 && kind == "thinking")) {
 			observations[q.Definition.ID] = r.AntiCheat
 			if r.Judgment.Earned != nil {
 				earned[q.Definition.ID] = *r.Judgment.Earned
@@ -203,7 +214,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		if (kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual" {
 			continue
 		}
-		if r.Judgment.Status == "not_applicable" && kind != "vision" {
+		if r.Judgment.Status == "not_applicable" && kind != "vision" && (!v14 || r.Error == "") {
 			continue
 		}
 		key := kind
@@ -211,6 +222,18 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			key = "fingerprint"
 		}
 		selected[key] = true
+		if v14 {
+			failed := r.Error != "" || scoringStatus == "" || scoringStatus == "unknown" || scoringStatus == "unreviewed"
+			for _, part := range api.HubItemParts(kind) {
+				// Repeated non-IQ definitions use the last applicable
+				// result; IQ is the sum of all applicable paper items.
+				if kind == "iq" {
+					unknownParts[part] = unknownParts[part] || failed
+				} else {
+					unknownParts[part] = failed
+				}
+			}
+		}
 		ev := asMap(r.Evidence)
 		if ev == nil {
 			ev = map[string]any{}
@@ -235,6 +258,19 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 					if q.Definition.Judge.Type == questions.ModelIdentityJudge && r.Judgment.Reason != "" {
 						answer.Error = r.Judgment.Reason
 					}
+				}
+			}
+			if v14 {
+				answer.Max = item.MaxScore
+				if r.Error != "" || answer.Error != "" || scoringStatus != "known" || (q.Definition.Judge.Type == questions.ModelIdentityJudge && r.Judgment.Earned == nil) {
+					answer.Earned, answer.Half, answer.Skipped = 0, false, false
+					if answer.Error == "" {
+						answer.Error = r.Error
+						if answer.Error == "" {
+							answer.Error = "本项未取得可计分结果"
+						}
+					}
+					unknownParts["iq"] = true
 				}
 			}
 			answers[item.ID] = answer
@@ -266,7 +302,12 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			}
 			_, hasPass := ev["pass"].(bool)
 			evidenceError, _ := ev["error"].(string)
-			cachePending = cachePending || (verifiedCache && (r.Judgment.Status != "known" || !hasPass || evidenceError != ""))
+			pending := verifiedCache && (r.Judgment.Status != "known" || !hasPass || evidenceError != "")
+			if v14 {
+				cachePending = pending
+			} else {
+				cachePending = cachePending || pending
+			}
 			v.Cache = ev
 		case "claude_deep":
 			v.ClaudeDeep = ev
@@ -306,6 +347,9 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		return api.AssembleVerdict(value, paper, answers, model, selected)
 	}
 	v = assemble()
+	if v14 {
+		return summarizeV14(v, selected, unknownParts, identityPending, normalFinish)
+	}
 	composed := v.Total.(integrity.Total)
 	canScoreStrictness := normalFinish && thinkingItems == 1 && strictnessFailure != "" && !identityPending && !cachePending
 	if canScoreStrictness {
@@ -408,4 +452,101 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 		totalScore = nil
 	}
 	return map[string]any{"verdict": verdict, "total": total, "totalScore": totalScore, "parts": total["parts"], "iqMax": iqMap["paper_max"], "iqScore": iqMap["score"]}
+}
+
+// The common assembler preserves the existing weights, anti-cheat rules and
+// IQ algorithm. V14 independently retains partial measured points and the
+// actual evidence-completeness flags instead of erasing failed sections.
+func summarizeV14(v api.Verdict, selected, failed map[string]bool, identityPending, normalFinish bool) map[string]any {
+	parts := v.Total.(integrity.Total).Parts
+	known := make([]bool, len(parts))
+	complete, hasApplicable := true, false
+	for i := range parts {
+		p := &parts[i]
+		if p.Key == "web" && selected["web"] {
+			// A selected applicable item remains owed its share even if the
+			// probe has no result. Explicit not_applicable was excluded above.
+			p.Applicable = true
+		}
+		if !p.Applicable {
+			continue
+		}
+		switch p.Key {
+		case "thinking":
+			evidence := asMap(v.Thinking)
+			score, hasScore := evidence["score"].(float64)
+			maxScore, _ := evidence["max_score"].(float64)
+			evidenceError, _ := evidence["error"].(string)
+			if !hasScore || maxScore <= 0 || score < 0 || score > maxScore || evidenceError != "" {
+				p.Points, p.Known = 0, false
+			}
+			// An existing measurement failure can coexist with an already
+			// computed seed score. Preserve the number but do not say every
+			// part of the measurement was obtained.
+			if status, ok := evidence["tamper_status"].(float64); ok &&
+				(status == 0 || status == 401 || status == 403 || status == 404 || status == 408 ||
+					status == 409 || status == 425 || status == 429 || status >= 500) {
+				p.Known = false
+			}
+		case "strictness", "deep", "forcecache", "deepseek_official", "kimi_kvv":
+			// Already assembled from the independent applicable subchecks.
+			// A failed sibling check must not erase earned subpoints.
+		case "iq":
+			if failed[p.Key] || identityPending {
+				p.Known = false // Other successfully answered questions still count.
+			}
+		default:
+			if failed[p.Key] {
+				p.Points, p.Known = 0, false
+			}
+			if p.Key == "tools" || p.Key == "web" {
+				ev := asMap(v.Tools)
+				if p.Key == "web" {
+					ev = asMap(v.Web)
+				}
+				if _, ok := ev["pass"].(bool); !ok {
+					p.Known = false
+				}
+			}
+		}
+		complete = complete && p.Known
+		hasApplicable = true
+		known[i] = p.Known
+		// Compose ordinarily excludes unknown points; this calculation
+		// copy uses the actual measured points even in a partially verified
+		// section, then restores Known for the saved evidence presentation.
+		p.Known = true
+	}
+	total := integrity.Compose(parts)
+	for i := range total.Parts {
+		if total.Parts[i].Applicable {
+			total.Parts[i].Known = known[i]
+		}
+	}
+	total.Reason = "本次得分按实际取得的结果计算；验证失败的适用项本次计0，不代表已证明模型不具备该能力。"
+	v.Total = total
+	if m, ok := v.IQ.(map[string]any); ok {
+		delete(m, "per_question")
+		if identityPending {
+			m["complete"] = false
+			m["note"] = "按已取得的逐题分数计算；未取得判定的模型自报题本次计0，可选择人工判定或补测。"
+		}
+	}
+	verdict := asMap(v)
+	for _, key := range []string{"fingerprint", "vision", "injection", "tools", "web", "cache", "thinking", "claude_deep", "force_cache", "deepseek_official", "kimi_kvv", "token_inflation"} {
+		verdict[key] = nil
+	}
+	iqMap := asMap(v.IQ)
+	totalMap := asMap(total)
+	totalMap["complete"] = complete
+	if !hasApplicable {
+		totalMap["score"] = nil
+		totalMap["reason"] = "本次不计总分（没有选择适用的计分项）。"
+	}
+	verdict["total"] = totalMap
+	summary := map[string]any{"verdict": verdict, "total": totalMap, "totalScore": totalMap["score"], "parts": totalMap["parts"], "iqMax": iqMap["paper_max"], "iqScore": iqMap["score"]}
+	if !normalFinish {
+		store.ClearV14FinalScore(summary)
+	}
+	return summary
 }

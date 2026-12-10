@@ -368,6 +368,7 @@ func TestReviewUnreliableInjectionRetainsApplicableWeightAndRetry(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			_, snap, err := s.LoadRun(t.Context(), o, id)
 			if err != nil {
 				t.Fatal(err)

@@ -4,7 +4,7 @@ import AnimatedNumber from "./AnimatedNumber";
 import Hint from "./Hint";
 import { DetectVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
-import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
+import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, isHubV14, visibleHubV14Score, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
 import { formatLocaleNumber, useI18n } from "../lib/i18n";
 import { formatTokenTotal } from "../lib/token-usage";
 
@@ -70,18 +70,20 @@ export default function ScoreHero({
       </section>
     );
   }
+  const v14 = isHubV14(verdict.scoring_version);
+  const finalV14 = visibleHubV14Score(verdict.scoring_version, total.score, finished);
   const partialScore = finished && hasSavedPartialHubScore(verdict.scoring_version, total.score, total.complete);
-  if (verdict.scoring_version === HUB_SCORING_VERSION_V13 && finished && total.complete === true &&
+  if ((verdict.scoring_version === HUB_SCORING_VERSION_V13 || v14) && total.complete === true && finished &&
       total.score === null && total.parts.every(part => !part.applicable)) {
-    return <section className="result-card score-hero"><h2>{tr("本次不计总分")}</h2></section>;
+    return <section className="result-card score-hero"><h2>{tr("本次不计总分")}</h2>{v14 && <p>{tr("没有选择适用的计分项。")}</p>}</section>;
   }
-  if (total.score === null || (!partialScore && (total.complete === false || total.parts.some(p => p.applicable && !p.known)))) {
+  if (v14 && !finalV14 || total.score === null || (!finalV14 && !partialScore && (total.complete === false || total.parts.some(p => p.applicable && !p.known)))) {
     return <section className="result-card score-hero is-pending">
-      <h2>{tr("总分尚未确认")}</h2>
-      <p>{tr("仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p>
+      <h2>{tr(v14 ? "本轮不公布最终分" : "总分尚未确认")}</h2>
+      <p>{tr(v14 ? "已保存的逐项结果仍可查看。" : "仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p>
       <p className="muted">{hubV12 ? tr(total.reason) : total.reason}</p>
       <ul className="sh-parts">{total.parts.filter(p => p.applicable).map(p => (
-        <li key={p.key} className="sh-part"><span>{tr(p.label)}</span><b>{p.known ? p.contribution + " / " + p.coefficient : tr("尚未确认")}</b></li>
+        <li key={p.key} className="sh-part"><span>{tr(p.label)}</span><b>{p.known ? p.contribution + " / " + p.coefficient : tr(v14 ? "未完成验证" : "尚未确认")}</b></li>
       ))}</ul>
     </section>;
   }
@@ -177,8 +179,8 @@ export default function ScoreHero({
           </div>
         </div>
         <div className="sh-summary">
-          <p className="sh-headline">{partialScore ? tr("本次得分含未验证项") : headlineText}</p>
-          {!partialScore && <><p className="sh-lede">{tr(lede)}</p><p className="muted">{tr(total.reason)}</p></>}
+          <p className="sh-headline">{finalV14 ? tr("检测已结束，本次得分 {n}/{max}", {n:total.score,max:scoreMax}) : partialScore ? tr("本次得分含未验证项") : headlineText}</p>
+          {finalV14 && total.complete === false && <p className="sh-lede">{tr("本次已结束，以下项目未通过或验证失败；验证失败项本次计0，不代表已经证实能力不支持。")}</p>}{!partialScore && <>{!(finalV14 && total.complete === false) && <p className="sh-lede">{tr(lede)}</p>}<p className="muted">{tr(total.reason)}</p></>}
           {shown.length > 0 && (
             <ul className="sh-findings">
               {shown.map((item, index) => (
@@ -197,7 +199,7 @@ export default function ScoreHero({
         <ul className="sh-parts">
           {parts.map((item, index) => {
             const ratio = item.coefficient > 0 ? Math.min(1, Math.max(0, item.contribution / item.coefficient)) : 0;
-            const showContribution = item.known || (partialScore && item.key === "strictness");
+            const showContribution = finalV14 || item.known || (partialScore && item.key === "strictness");
             const state = !showContribution ? "none" : ratio >= 1 ? "full" : ratio >= 0.5 ? "half" : "low";
             return (
               <li
@@ -214,7 +216,7 @@ export default function ScoreHero({
           })}
         </ul>
       )}
-      {usage && usage.total_tokens > 0 && (
+      {!v14 && usage && usage.total_tokens > 0 && (
         <div className="sh-usage" aria-label={tr("实测 token 消耗")}>
           <span className="sh-usage-label">
             {tr("实测消耗")}

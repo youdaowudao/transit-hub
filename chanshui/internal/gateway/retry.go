@@ -117,6 +117,14 @@ func Protocol(model string) string {
 func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, error) {
 	ctx = WithLogicalRequest(ctx)
 	if !LogicalRequestAllowed(ctx) {
+		if UsesHubV14RetryPolicy(ctx) {
+			stop := "本次请求已用完尝试次数，未再次发送"
+			if ctx.Err() != nil {
+				stop = logicalStopReason(ctx.Err())
+			}
+			detail := LogicalFailureDetail(ctx, stop, stop)
+			return Metrics{Attempts: LogicalRequestAttempts(ctx), Err: detail}, fmt.Errorf("%s: %w", detail, ErrLogicalAttempts)
+		}
 		return Metrics{}, ErrLogicalAttempts
 	}
 	if c.BeforeCall != nil {
@@ -152,11 +160,17 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		return v
 	}
 	limited := UsesLogicalRetryPolicy(ctx)
+	v14 := UsesHubV14RetryPolicy(ctx)
+	stop := ""
 	for attempt := 0; attempt <= c.retries(); attempt++ {
 		if !LogicalRequestAllowed(ctx) {
 			break
 		}
 		if ctx.Err() != nil {
+			if v14 {
+				stop = logicalStopReason(ctx.Err())
+				break
+			}
 			return done(m), ctx.Err()
 		}
 		protocol := c.ProtocolFor(q.Model)
@@ -174,7 +188,20 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		m.Attempts = attempt + 1
 		if limited {
 			m.Attempts = LogicalRequestAttempts(ctx)
+			if v14 && attempt == 0 && admittedBefore > 0 && m.Attempts == admittedBefore {
+				stop = m.Err
+				if err != nil {
+					stop = err.Error()
+				}
+				break
+			}
 			if attempt > 0 && m.Attempts == admittedBefore {
+				if v14 {
+					stop = m.Err
+					if err != nil {
+						stop = err.Error()
+					}
+				}
 				m, err = previous, previousErr
 				break
 			}
@@ -183,7 +210,19 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		if err == nil && m.Err == "" && q.Validate != nil {
 			if validationErr := q.Validate(m); validationErr != nil {
 				m.Err = validationErr.Error()
+				if v14 {
+					err = validationErr
+				}
 				if limited && errors.Is(validationErr, ErrPlainAnswerRequired) {
+					if v14 {
+						emptyErr := answerDeliveryDetail(m, q.MaxTokens, "上游返回空正文")
+						RecordLogicalFailure(ctx, logicalErrorDetail(emptyErr.Error(), c.Key, 650))
+						if !LogicalRequestAllowed(ctx) {
+							err = emptyErr
+							m.Err = err.Error()
+							break
+						}
+					}
 					m.Ms = time.Since(start).Milliseconds()
 					return done(m), validationErr
 				}
@@ -193,7 +232,18 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			m.Ms = time.Since(start).Milliseconds()
 			return done(m), nil
 		}
+		if v14 {
+			message := m.Err
+			if err != nil {
+				message = err.Error()
+			}
+			RecordLogicalFailure(ctx, logicalErrorDetail(message, c.Key, 650))
+		}
 		if ctx.Err() != nil {
+			if v14 {
+				stop = logicalStopReason(ctx.Err())
+				break
+			}
 			return done(m), ctx.Err()
 		}
 		if limited && (isFinalRequestError(err) || !LogicalRequestAllowed(ctx)) {
@@ -254,10 +304,12 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			}
 		}
 		if !adapted && attempt < c.retries() {
-			select {
-			case <-ctx.Done():
-				return m, ctx.Err()
-			case <-time.After(c.backoff(attempt, m.Status)):
+			if waitErr := waitLogicalRetry(ctx, m.Status, c.backoff(attempt, m.Status)); waitErr != nil {
+				if v14 {
+					stop = logicalStopReason(waitErr)
+					break
+				}
+				return m, waitErr
 			}
 		}
 	}
@@ -268,7 +320,20 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 	if err != nil {
 		message = err.Error()
 	}
-	if c.PreserveErrorReason {
+	if v14 {
+		m.Attempts = LogicalRequestAttempts(ctx)
+		if message == "" {
+			message = stop
+			if ctx.Err() != nil {
+				message = logicalStopReason(ctx.Err())
+			}
+			if message == "" {
+				message = "本次未获准继续发送请求"
+			}
+		}
+		message = LogicalFailureDetail(ctx, logicalErrorDetail(message, c.Key, 650), logicalErrorDetail(stop, c.Key, 650))
+		m.Err = fmt.Sprintf("上游请求未完成（HTTP %d，已尝试%d次）：%s；可查看响应记录后选择补测", m.Status, m.Attempts, message)
+	} else if c.PreserveErrorReason {
 		m.Err = fmt.Sprintf("上游请求未完成（HTTP %d，已尝试%d次）：%s；请核对上游具体提示，未自动新建检测", m.Status, m.Attempts, message)
 	} else {
 		m.Err = FriendlyError(m.Status, message, m.Attempts)

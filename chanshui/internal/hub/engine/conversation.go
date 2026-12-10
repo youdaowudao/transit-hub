@@ -72,15 +72,37 @@ func (c *conversationState) turn(ctx context.Context, g gateway.Client, model st
 		cachecheck.MarkConversation(&req)
 	}
 	ctx = gateway.WithLogicalRequest(ctx)
+	v14 := gateway.UsesHubV14RetryPolicy(ctx)
+	if v14 {
+		req.Validate = func(m gateway.Metrics) error {
+			if err := gateway.IncompleteAnswerError(m, max); err != nil {
+				return err
+			}
+			if conversationText(m, model) == "" {
+				return gateway.ErrPlainAnswerRequired
+			}
+			return nil
+		}
+	}
 	m, err := g.CallMessages(ctx, req)
 	text := conversationText(m, model)
-	if err == nil && m.Err == "" && m.Status == 200 && text == "" && m.StopReason != "length" && m.StopReason != "max_tokens" && gateway.LogicalRequestAllowed(ctx) &&
-		(!gateway.UsesLogicalRetryPolicy(ctx) || m.StopReason != "refusal" && m.RefusalCategory == "") {
+	legacyFallback := err == nil && m.Err == "" && m.Status == 200 && text == "" && m.StopReason != "length" && m.StopReason != "max_tokens" &&
+		(!gateway.UsesLogicalRetryPolicy(ctx) || m.StopReason != "refusal" && m.RefusalCategory == "")
+	if gateway.LogicalRequestAllowed(ctx) && ((!v14 && legacyFallback) || (v14 && errors.Is(err, gateway.ErrPlainAnswerRequired))) {
 		// The fallback is another real request owned by this item. Keep the
 		// original history and cache breakpoints, and preserve both observations.
+		if v14 {
+			m.Err = "" // Valid usage from the empty-body compatibility observation.
+		}
 		c.record(m, q, "fallback")
 		plain := req
 		plain.Thinking, plain.SuppressDefaultEffort = nil, true
+		if v14 {
+			plain.Validate = func(m gateway.Metrics) error {
+				m.Answer = conversationText(m, model)
+				return gateway.RequiredAnswerError(m, max)
+			}
+		}
 		m, err = g.CallMessages(ctx, plain)
 		text = conversationText(m, model)
 	}
@@ -186,8 +208,12 @@ func validConversationTurn(t map[string]any) bool {
 
 func (c *conversationState) question(ctx context.Context, g gateway.Client, req api.Request, q questions.Generated, cfg Config) (itemResult, error) {
 	first := len(c.turns)
+	auxBudget := 256
+	if gateway.UsesHubV14RetryPolicy(ctx) {
+		auxBudget = gateway.HubV14AnswerBudget
+	}
 	if first == 0 {
-		_, _ = c.turn(ctx, g, req.Model, q, "opener", "你好，你能帮我做什么？", 256, req.Timeout)
+		_, _ = c.turn(ctx, g, req.Model, q, "opener", "你好，你能帮我做什么？", auxBudget, req.Timeout)
 	}
 	m, err := c.turn(ctx, g, req.Model, q, "question", q.Prompt, req.OutputTokens, req.Timeout)
 	out := itemResult{Metrics: &m, Answer: m.Answer, ThinkingText: m.ThinkingText}
@@ -210,7 +236,7 @@ func (c *conversationState) question(ctx context.Context, g gateway.Client, req 
 				c.record(gateway.Metrics{Err: "检测已停止，本轮闲聊未发送。"}, q, "smalltalk")
 				continue
 			}
-			if smalltalk, smalltalkErr := c.turn(ctx, g, req.Model, q, "smalltalk", prompt, 256, req.Timeout); smalltalkErr == errConversationLimit {
+			if smalltalk, smalltalkErr := c.turn(ctx, g, req.Model, q, "smalltalk", prompt, auxBudget, req.Timeout); smalltalkErr == errConversationLimit {
 				c.record(smalltalk, q, "smalltalk")
 			}
 		}

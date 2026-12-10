@@ -259,6 +259,7 @@ func (s *Store) RetryReport(ctx context.Context, o Owner, r RetryRequest) (Repor
 		if kinds["iq"] {
 			summary["iqScore"] = nil
 		}
+		ClearV14FinalScore(summary)
 		summaryJSON, e := json.Marshal(summary)
 		if e != nil {
 			return e

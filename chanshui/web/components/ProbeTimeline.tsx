@@ -15,6 +15,7 @@ export default function ProbeTimeline({
   pendingLabel,
   collapsible = false,
   retryActive = false,
+  v14 = false,
 }: {
   probes: Probe[];
   status: string;
@@ -22,6 +23,7 @@ export default function ProbeTimeline({
   pendingLabel?: string;
   collapsible?: boolean;
   retryActive?: boolean;
+  v14?: boolean;
   children?: ReactNode;
   timing?: DetectionTiming;
   progress?: { total: number | null; finished: number; statusTexts: Record<string, string>; unfinished: number; hasRequestFailure?: boolean; unconfirmedSelfReport?: boolean };
@@ -50,7 +52,7 @@ export default function ProbeTimeline({
     });
   const expanded = !collapsible || (userOpen ?? !normalFinished);
   const ratio = total ? Math.min(1, finished / total) : 0;
-  const partialTitle = progress?.hasRequestFailure || probes.some(probe => probe.status === "error")
+  const partialTitle = v14 ? tr("已结束，部分项目验证失败") : progress?.hasRequestFailure || probes.some(probe => probe.status === "error")
     ? tr("报告已生成，部分请求失败")
     : progress?.unconfirmedSelfReport
       ? tr("检测已结束，模型自报题尚未判分")

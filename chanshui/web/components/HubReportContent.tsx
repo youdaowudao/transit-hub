@@ -14,7 +14,7 @@ import ProbeTimeline from './ProbeTimeline';
 import { retryRound } from './HubBatchView';
 import HubQuestionDetails from './HubQuestionDetails';
 import { HubProbeEvidence } from './ProbeEvidence';
-import { hubReportView, itemJudgment, canRetryHubItem, hasOriginalItemDTO, isVerifiedHubReport, isCurrentHubReport, isWritableHubReport, isBlockedHubItem, reportVersion } from '../lib/hub-report-view';
+import { hubReportView, hubV14Losses, isV14HubReport, itemJudgment, canRetryHubItem, hasOriginalItemDTO, isVerifiedHubReport, isCurrentHubReport, isWritableHubReport, isBlockedHubItem, reportVersion } from '../lib/hub-report-view';
 import { useI18n } from '../lib/i18n';
 import { isHubTerminal, reportFinishConfirmed } from '../lib/hub-policy';
 import { CROSS_UNKNOWN_ERROR, INJECTION_NOTE, usablePoints, type CrossView } from '../lib/hub-crosscheck';
@@ -47,6 +47,8 @@ export default function HubReportContent({
   const collecting = !confirmed && !report.processExited && (displayPhase ? displayPhase === 'running' : report.status === 'running');
   const retryRunning = collecting || displayPhase === 'queued' || displayPhase === 'preparing' || !displayPhase && report.status === 'queued';
   const verified = isVerifiedHubReport(report);
+  const v14 = isV14HubReport(report);
+  const [openLoss, setOpenLoss] = useState("");
   const currentReport = isCurrentHubReport(report);
   const blocked = Boolean(view.verdict.blacklist);
   const readOnly = !isWritableHubReport(report);
@@ -81,6 +83,7 @@ export default function HubReportContent({
   live.current = { version: currentVersion, crossReady, readyToJudge };
   const questionState = {
     reportStatus: presentationStatus,
+    v14,
     pendingLabel,
     judgeDisabled: !readyToJudge,
     mayJudge: () => alive.current && live.current.version === currentVersion && live.current.readyToJudge && (mayJudge?.(currentVersion) ?? true),
@@ -177,6 +180,7 @@ export default function HubReportContent({
   const originalVerdict={...view.verdict};
   const showThinkingResult = Boolean(originalVerdict.thinking);
   const savedTotal = originalVerdict.total;
+  if (!finishedScore && savedTotal && v14) originalVerdict.total = {...savedTotal,score:null};
   if (!finishedScore && savedTotal && hasSavedPartialHubScore(originalVerdict.scoring_version, savedTotal.score, savedTotal.complete)) {
     originalVerdict.total = {
       ...savedTotal,
@@ -316,9 +320,12 @@ export default function HubReportContent({
           ? '检测还在进行，缓存和总分尚未确认；检测结束后这里会显示缓存结果和可用的处理办法。'
           : '缓存和总分尚未确认，请查看本次检测状态。';
     }
+    if (v14) cacheUnconfirmed = finishedScore
+      ? '缓存验证失败，本项计0分；可查看缺失字段或未完成轮次，按需补测。'
+      : '等待本轮缓存检测结果；已保存样本可查看。';
     sectionContent.cache = <>
       <div className="metric-line"><strong className={part?.known && part.points === 1 ? 'good' : undefined}>
-        {!part ? '等待结果' : !part.known ? '尚未确认' : part.points === 1 ? '通过' : '未通过'}
+        {!part ? '等待结果' : !part.known ? v14 ? finishedScore ? '验证失败' : '未完成验证' : '尚未确认' : part.points === 1 ? '通过' : '未通过'}
       </strong></div>
       {!part ? <p className="muted">本项尚未记录分类结果，请查看本次检测状态。</p> : !part.known &&
         <p className="muted">{cacheUnconfirmed}</p>}
@@ -342,16 +349,28 @@ export default function HubReportContent({
     {!blocked && !currentReport && !view.native && ended && <p className="muted">这是旧版接入保存的报告；已有回答保留，但当时未保存的原版诊断不能补回。如需新版检测，请新建一份。</p>}
     {!currentReport && <p className="hub-note">{tr('这是升级前的报告，保留原题和原分数；如需新版检测，请新建一份。')}</p>}
     {blocked && <p className="error-box">名单判零、未发检测请求。此地址命中上游项目列出的作假名单；来源与原因可在逐题明细查看。</p>}
-    <ProbeTimeline key={retryRound(report)} probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel}
+    <ProbeTimeline v14={v14} key={retryRound(report)} probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel}
       timing={view.native ? view.verdict.timing || timing : timing} progress={progress} collapsible retryActive={retryActive}/>
-    <HubUsage usage={object(singleAsk?object(report.summary).usage:object(object(report.summary).verdict).usage)} />
+    <HubUsage v14={v14} usage={object(object(report.summary).usage ?? object(object(report.summary).verdict).usage)} />
     {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={collecting} finished={finishedScore}/>}
+    {v14 && finishedScore && !blocked && <section className="hub-note" aria-label={tr('未通过或验证失败项目')}>
+      {!itemsReady ? <p>{tr(itemReadFailed ? '逐项结果读取失败，请继续读取回答。' : '正在读取已保存的逐项结果')}</p> : (() => {
+        const losses = hubV14Losses(items);
+        return losses.length === 0 ? <p>{tr('已读取的项目没有未通过或验证失败记录。')}</p> : <>
+          <strong>{tr('未通过或验证失败项目')}</strong>
+          <p>{tr('可以按需补测或人工判定；不影响已生成的本次报告。补测可能产生费用、不修改主站。')}</p>
+          {losses.map(({item,label,reason})=><details key={item.itemId} className="question" onToggle={event=>{if(event.currentTarget.open)setOpenLoss(item.itemId);}}>
+            <summary><span>{tr(item.definition.title)}：{tr(label)} — {reason}{/HTTP\s*429|限流|请求限制/.test(reason) && report.settings?.concurrency!=null ? ' · '+tr('本次并发：{n}',{n:report.settings.concurrency}) : ''}</span><b>{typeof item.attempts==='number' ? tr('{n} 次请求',{n:item.attempts}) : ''}</b></summary>
+            {openLoss===item.itemId && <HubQuestionDetails item={item} call={call} reportId={report.reportId} {...questionState} bodyOnly verifiedScoring={verified} readOnly={readOnly} onJudged={refreshReport} onRetry={onRetry} retryDisabled={retryDisabled} />}
+          </details>)}</>;
+      })()}
+    </section>}
     {verified && originalVerdict.conversation && <ConversationPanel data={originalVerdict.conversation}/>}
     {verified && <HubSpecialCards verdict={originalVerdict} model={report.model} loading={collecting} finished={finishedScore}/>}
     {(verified || blocked) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','token_inflation'].flatMap(kind=>(view.groups[kind]??[]).map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} verifiedScoring readOnly={readOnly}/>))}
     {!blocked && <HubCrossCheckCard cross={crossView} items={items} onRetry={retryCross} onRefresh={() => void refreshCross()} refreshing={manualRefresh} />}
-    <ResultCards hideTotal={verified} verdict={view.native ? originalVerdict : view.verdict} model={report.model} loading={collecting} showCache={view.cacheView?.visible ?? Boolean(view.groups.cache)} showThinking={showThinkingResult} savedScore={!currentReport || !view.native} preserveTotalScore={!currentReport || preserveTotalScore} totalLabel={view.totalLabel === '补测中' && !retryRunning ? '总分尚未确认' : view.totalLabel} questions={questions} sectionContent={sectionContent} questionExtra={view.native ? extras : undefined} onQuestionOpen={view.native ? id=>void openQuestion(id) : undefined} collapseVision={view.native} questionTail={customIQ} knowledgeExtra={knowledgeDetail} knowledgeAskLimit={knowledgeAskLimit}
-      injectionNote={injection ? ['cache_threshold','visible_injection'].includes(object(injection.result?.evidence).mode) ? '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本保持未确认，不套用旧的两个样本说明。' : INJECTION_NOTE : undefined} injectionDetail={injection ? <HubInjectionDetail item={injection} cross={crossView} model={report.model} call={call} /> : undefined} />
+    <ResultCards hideTotal={verified} verdict={view.native ? originalVerdict : view.verdict} model={report.model} loading={collecting} showCache={view.cacheView?.visible ?? Boolean(view.groups.cache)} showThinking={showThinkingResult} savedScore={!currentReport || !view.native} preserveTotalScore={!currentReport || preserveTotalScore} totalLabel={view.totalLabel === '补测中' && !retryRunning ? v14 ? '本轮不公布最终分' : '总分尚未确认' : view.totalLabel} questions={questions} sectionContent={sectionContent} questionExtra={view.native ? extras : undefined} onQuestionOpen={view.native ? id=>void openQuestion(id) : undefined} collapseVision={view.native} questionTail={customIQ} knowledgeExtra={knowledgeDetail} knowledgeAskLimit={knowledgeAskLimit}
+      injectionNote={injection ? ['cache_threshold','visible_injection'].includes(object(injection.result?.evidence).mode) ? (v14 ? '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本为验证失败，不套用旧的两个样本说明。' : '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本保持未确认，不套用旧的两个样本说明。') : INJECTION_NOTE : undefined} injectionDetail={injection ? <HubInjectionDetail item={injection} cross={crossView} model={report.model} call={call} /> : undefined} />
     {!showThinkingResult && (ended || blocked) && questions.thinking && <section className="result-card">
       <h3>{tr("思维题明细")}</h3>{questions.thinking}
     </section>}

@@ -6,7 +6,7 @@ import HubApp, { HubItemCard } from '../../chanshui/web/components/HubApp'
 import { detailedRestorationItems, restorationItems, restorationReport, restorationSettings } from './fixtures/chanshui-report-restoration'
 import type { HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
 import { hubReportView, newItemRead, readReportItems, reportError } from '../../chanshui/web/lib/hub-report-view'
-import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12, HUB_SCORING_VERSION_V13 } from '../../chanshui/web/lib/report-view'
+import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12, HUB_SCORING_VERSION_V13, HUB_SCORING_VERSION_V14 } from '../../chanshui/web/lib/report-view'
 
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react'), { createRoot } = require('react-dom/client')
@@ -188,6 +188,63 @@ describe('原版报告恢复的业务回归', () => {
       }
     }
   })
+
+  it('V14 正常结束显示实际总分和读取完的失败明细，不要求确认或重新发送请求',async()=>{
+    const total={score:38,max:100,complete:false,reason:'本次得分按实际取得的结果计算；验证失败的适用项本次计0，不代表已证明模型不具备该能力。',parts:[
+      {key:'iq',label:'推理表现',applicable:true,known:true,points:20,max_points:100,contribution:10,coefficient:50},
+      {key:'strictness',label:'协议校验',applicable:true,known:false,points:7,max_points:15,contribution:28,coefficient:50},
+    ]};
+    const report=restorationReport({status:'partial',executionPhase:'ended',finishConfirmed:true,processExited:true,settings:{...restorationSettings,concurrency:50},summary:{totalScore:38,total,complete:false,usage:{total_tokens:399131,requests:85,known_requests:81},verdict:{scoring_version:HUB_SCORING_VERSION_V14,total}}});
+    const items=restorationItems(6);
+    items[0]={...items[0],status:'error',attempts:2,result:{error:'第1次：HTTP 429 上游限流；第2次：HTTP 503 上游暂不可用',judgment:{status:'unknown'}}};
+    const calls=await openReport(report,items,'5');
+    const list=()=>container.querySelector('[aria-label="未通过或验证失败项目"]');
+    expect(container.querySelector('.score-hero')?.textContent).toContain('检测已结束，本次得分 38/100');
+    expect(container.querySelector('.score-hero')?.textContent).not.toContain('总分尚未确认');
+    expect(list()?.textContent).toContain('逐项结果读取失败');
+    expect(list()?.textContent).not.toContain('已读取的项目没有未通过或验证失败记录');
+    expect(container.textContent).toContain('另有 4 次请求未提供完整用量');
+    expect(container.textContent).not.toContain('消耗未确认');
+    await click('继续读取回答');
+    expect(list()?.textContent).toContain('第1次：HTTP 429 上游限流；第2次：HTTP 503 上游暂不可用');
+    expect(list()?.textContent).toContain('2 次请求');
+    expect(list()?.textContent).toContain('本次并发：50');
+    expect(list()?.textContent).not.toContain('紧凑题目2');
+    expect(calls.some(c=>['start','retry','judge-item'].includes(c.op))).toBe(false);
+  })
+
+  it('V14 精简历史投影没有计分项时侧栏和归档一致', async () => {
+    const row=restorationReport({status:'done',executionPhase:'ended',finishConfirmed:true,processExited:true,summary:{totalScore:null,total:{complete:true},verdict:{scoring_version:HUB_SCORING_VERSION_V14}}});
+    await openReport(row, [], '', [row]);
+    expect(container.querySelector(`[data-report-id="${row.reportId}"] .hist-badge`)?.textContent).toBe('本次不计总分');
+    await click('查找更早记录'); await click('查找报告');
+    expect(container.querySelector(`[data-archive-report-id="${row.reportId}"]`)?.textContent).toContain('本次不计总分');
+  });
+
+  it('V14 强制缓存未生效档位进入失分清单',async()=>{
+    const total={score:66,max:100,complete:true,parts:[{key:'forcecache',label:'强制缓存',applicable:true,known:true,points:2,max_points:3,contribution:66,coefficient:100}]};
+    const row=restorationReport({status:'done',executionPhase:'ended',finishConfirmed:true,processExited:true,summary:{totalScore:66,total,verdict:{scoring_version:HUB_SCORING_VERSION_V14,total}}});
+    const item=restorationItems(1)[0];
+    const cacheItem={...item,itemId:'cache_force',sectionId:'cache_force',definition:{...item.definition,id:'cache_force',kind:'cache_force' as const,title:'强制缓存'},status:'done' as const,result:{judgment:{status:'reference'},evidence:{forced:false,tier_5m:true,tier_1h:false}}};
+    await openReport(row,[cacheItem]);
+    const list=container.querySelector('[aria-label="未通过或验证失败项目"]')?.textContent;
+    expect(list).toContain('1小时档：未通过');
+    expect(list).not.toContain('没有未通过或验证失败记录');
+  });
+
+  it('V14 渠道验证失败不展示旧聚合的错误身份结论',async()=>{
+    const total={score:0,max:100,complete:false,parts:[{key:'deepseek_official',label:'DeepSeek 渠道校验',applicable:true,known:false,points:0,max_points:2,contribution:0,coefficient:100}]};
+    const row=restorationReport({model:'deepseek-v4',status:'partial',executionPhase:'ended',finishConfirmed:true,processExited:true,summary:{totalScore:0,total,verdict:{scoring_version:HUB_SCORING_VERSION_V14,total}}});
+    const item=restorationItems(1)[0];
+    await openReport(row,[{...item,itemId:'deepseek_official',sectionId:'deepseek_official',definition:{...item.definition,id:'deepseek_official',kind:'deepseek_official' as const,title:'DeepSeek 渠道校验'},status:'done',result:{judgment:{status:'unknown'},evidence:{status:'unofficial',hard_passed:0,hard_total:2,reason:'隔离旧聚合不该展示',checks:[{name:'logprobs',title:'Logprobs',status:403,pass:false,detail:'隔离实际拒绝'},{name:'usage_cache_fields',title:'缓存字段',status:200,pass:false,detail:'隔离有效未通过'}]}}}]);
+    // Raw evidence remains preserved under its explicit disclosure, but is not a displayed conclusion.
+    expect([...container.querySelectorAll('details pre')].some(x=>x.textContent?.includes('隔离旧聚合不该展示'))).toBe(true);
+    const visible=container.cloneNode(true) as HTMLElement;visible.querySelectorAll('details pre').forEach(x=>x.remove());
+    expect(visible.textContent).not.toContain('隔离旧聚合不该展示');
+    expect(visible.textContent).not.toContain('判定为非官方渠道');
+    expect(container.textContent).toContain('验证失败');
+    expect(container.textContent).toContain('未通过');
+  });
 
   it('V13 历史列表区分计分完整性和运行状态', async () => {
     const row = (number: string, status: HubReport['status'], totalComplete: boolean, finishConfirmed?: boolean, score: number | null = 68) => restorationReport({

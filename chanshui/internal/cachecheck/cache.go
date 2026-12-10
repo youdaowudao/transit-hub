@@ -438,6 +438,14 @@ func collect(ctx context.Context, c gateway.Client, model string, timeout int, t
 			System:            []gateway.SystemBlock{{Text: systemText}},
 			History:           hist,
 		}
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			q.Validate = func(m gateway.Metrics) error {
+				if err := gateway.RequiredAnswerError(m, q.MaxTokens); err != nil {
+					return err
+				}
+				return validateSample(m)
+			}
+		}
 		if protocol == "messages" {
 			MarkConversation(&q)
 		}

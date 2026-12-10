@@ -32,12 +32,13 @@ const (
 	HubScoringVersion         = "2026-12-05-v11-hub"
 	HubScoringVersionV12      = "2026-12-09-v12-hub"
 	HubScoringVersionV13      = "2026-12-09-v13-hub"
+	HubScoringVersionV14      = "2026-12-10-v14-hub"
 	HubCachePendingReason     = "缓存尚未确认。可以展开本项查看缺少的回包字段或未完成的轮次，本次报告的总分也暂未确认。"
 	HubCacheUnconfirmedReason = "缓存读写尚未确认，总分暂不公布；详情见下方「缓存读写验证」，确认后总分会更新。"
 )
 
 func HubScoringVersions() []string {
-	return []string{HubScoringVersion, HubScoringVersionV12, HubScoringVersionV13}
+	return []string{HubScoringVersion, HubScoringVersionV12, HubScoringVersionV13, HubScoringVersionV14}
 }
 
 func SupportsHubScoringVersion(version string) bool {
@@ -45,7 +46,7 @@ func SupportsHubScoringVersion(version string) bool {
 }
 
 func UsesHubV12ProbeRules(version string) bool {
-	return version == HubScoringVersionV12 || version == HubScoringVersionV13
+	return version == HubScoringVersionV12 || version == HubScoringVersionV13 || version == HubScoringVersionV14
 }
 
 // ProbeRunner exposes the original probes without starting Server's HTTP API,
@@ -101,6 +102,12 @@ func AssembleVerdict(v Verdict, paper []iq.Question, answers map[string]Question
 	}
 	var lines []QuestionResult
 	v.IQ, lines = aggregateIQ(paper, answers, SupportsHubScoringVersion(v.ScoringVersion))
+	if v.ScoringVersion == HubScoringVersionV14 {
+		// A failed applicable question still occupies its original share of the paper.
+		if m, ok := v.IQ.(map[string]any); ok && m["score"] == nil {
+			m["score"] = 0
+		}
+	}
 	v.Integrity = buildIntegrity(v, lines, model, selected)
 	v.Total = buildTotalFor(v, model, selected)
 	return v

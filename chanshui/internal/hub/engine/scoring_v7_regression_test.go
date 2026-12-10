@@ -40,6 +40,15 @@ func scoringReport(t *testing.T, ids ...string) (*store.Store, store.Owner, stor
 	return s, owner, report, cred
 }
 
+// Explicitly identify historical cases whose original score-withholding rules
+// must not be replaced by the current creation version.
+func freezeScoringVersion(t *testing.T, s *store.Store, id, version string) {
+	t.Helper()
+	if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=json_set(summary_json,'$.verdict.scoring_version',?) WHERE report_id=?`, version, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func readScoringReport(t *testing.T, s *store.Store, owner store.Owner, id string) (store.Report, map[string]any) {
 	t.Helper()
 	report, err := s.Report(t.Context(), owner, id)
@@ -70,6 +79,7 @@ func TestReportV7ConfirmedCacheZeroAndMissingEvidence(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})
 			id := report.Summary.ReportID
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			if err := RunOne(t.Context(), s, owner, id, cred, Config{DisableBankSync: true, Transport: transport}); err != nil {
 				t.Fatal(err)
 			}
@@ -183,7 +193,8 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 		name, version string
 		iqScore       float64
 	}{
-		{"new", api.HubScoringVersionV13, 100},
+		{"v13", api.HubScoringVersionV13, 100},
+		{"v14", api.HubScoringVersionV14, 100},
 		{"v11", api.HubScoringVersion, 100},
 		{"old", "2026-10-02-v6-total", 0},
 	} {
@@ -210,11 +221,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 				}
 				return
 			}
-			if tc.name == "v11" {
-				if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=json_set(summary_json,'$.verdict.scoring_version',?) WHERE report_id=?`, tc.version, id); err != nil {
-					t.Fatal(err)
-				}
-			}
+			freezeScoringVersion(t, s, id, tc.version)
 			_, snapshot, _ := s.LoadRun(t.Context(), owner, id)
 			expected := ""
 			for _, q := range snapshot.Questions {
@@ -246,7 +253,11 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 				return readScoringReport(t, s, owner, id)
 			}
 			_, before := run()
-			if _, numeric := before["totalScore"].(float64); before["iqScore"] != tc.iqScore || numeric || before["totalScore"] != nil {
+			var expectedInitial any
+			if tc.version == api.HubScoringVersionV14 {
+				expectedInitial = float64(83) // IQ 24/29 weight; failed cache remains applicable.
+			}
+			if before["iqScore"] != tc.iqScore || before["totalScore"] != expectedInitial {
 				t.Errorf("unexpected initial IQ=%v total=%v, calls iq=%d cache=%d", before["iqScore"], before["totalScore"], iqCalls.Load(), cacheCalls.Load())
 			}
 			if _, err := s.RetryReport(t.Context(), owner, store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{"cache"}}); err != nil {
@@ -273,7 +284,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 
 func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 	s, owner, report, cred := scoringReport(t, "Q2")
-	cred.Key = "v12"
+	cred.Key = "v14"
 	id := report.Summary.ReportID
 	checkVersion := func(stage string) {
 		current, err := s.Report(t.Context(), owner, id)
@@ -281,7 +292,7 @@ func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 			t.Errorf("%s: %v", stage, err)
 			return
 		}
-		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV13 {
+		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV14 {
 			t.Errorf("%s scoring version changed: %v", stage, version)
 		}
 	}

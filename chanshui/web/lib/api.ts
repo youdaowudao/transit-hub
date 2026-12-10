@@ -261,6 +261,7 @@ export interface DeepSeekOfficialCheck {
   status?: number;
   pass: boolean;
   skipped?: boolean;
+  not_applicable?: boolean;
   soft?: boolean;
   detail?: string;
 }
@@ -286,6 +287,7 @@ export interface KimiKVVCheck {
   status?: number;
   pass: boolean;
   skipped?: boolean;
+  not_applicable?: boolean;
   soft?: boolean;
   detail?: string;
 }
@@ -454,7 +456,7 @@ export interface DetectVerdict {
     error?: string;
   } | null;
   claude_deep?: {
-    checks: { name: string; title: string; pass: boolean; skipped?: boolean; not_observable?: boolean; status?: number; detail?: string }[];
+    checks: { name: string; title: string; pass: boolean; skipped?: boolean; not_applicable?: boolean; not_observable?: boolean; status?: number; detail?: string }[];
     note: string;
     error?: string;
   } | null;
@@ -485,7 +487,7 @@ export interface DetectVerdict {
     sig_timestamp?: number;
     sig_age_seconds?: number;
     sig_fresh?: boolean;
-    strictness?: { name: string; title?: string; status: number; pass: boolean; skipped?: boolean; detail?: string }[];
+    strictness?: { name: string; title?: string; status: number; pass: boolean; skipped?: boolean; not_applicable?: boolean; detail?: string }[];
     source?: string;
     original_replay?: boolean;
     tamper_rejected?: boolean;

@@ -72,6 +72,9 @@ func ToolsWithTemplate(ctx context.Context, c gateway.Client, model string, time
 		c.PinProtocol(m.Protocol)
 		q.ForceTool = ""
 		q.ToolReply = &gateway.ToolReply{Call: m.ToolCalls[0], Output: token}
+		if gateway.UsesHubV14RetryPolicy(ctx) {
+			q.Validate = func(m gateway.Metrics) error { return gateway.RequiredAnswerError(m, q.MaxTokens) }
+		}
 		follow, err := c.CallMessages(ctx, q)
 		r.Attempts += follow.Attempts
 		v13 := gateway.UsesLogicalRetryPolicy(ctx)

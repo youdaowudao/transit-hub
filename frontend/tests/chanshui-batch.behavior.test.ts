@@ -11,14 +11,27 @@ import { restorationReport, restorationItems } from './fixtures/chanshui-report-
 import { resultCell, memberTimes, validBatchCounts } from '../../chanshui/web/lib/hub-batch-view'
 import type { HubCatalog, HubBatchDetail, HubBatchMember } from '../../chanshui/web/lib/hub-types'
 
-const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存。报告正常结束且仅 count_tokens 返回 HTTP 404 时，仍可保存 totalScore，total.complete 为 false。知识与 Token 用量对比不计分。旧报告保留原题和原分数。'
-const retryNote = 'V11、V12、V13 普通报告和 v0.1.99、v0.1.100、v0.1.106 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
-const judgeNote = '已结束的 V11、V12、V13 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'
+const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存。V14 正常结束时适用项目按实际结果计算总分，验证失败项计0；total.complete=false 表示证据并未全部取得，不阻止已保存的总分。取消、中断或执行中不发布最终分。知识与 Token 用量对比不计分。旧报告保留原题和原分数。'
+const retryNote = 'V11、V12、V13、V14 普通报告和 v0.1.99、v0.1.100、v0.1.106 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
+const judgeNote = '已结束的 V11、V12、V13、V14 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'
 const singleAskNote = '这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。'
-const ordinaryVersion = '2026-12-09-v13-hub'
+const ordinaryVersion = '2026-12-10-v14-hub'
 
+it('V14 batch result uses the stored contribution with incomplete evidence; pending/cancelled members never show a final score',()=>{
+ const saved={totalScore:38,verdict:{scoring_version:ordinaryVersion},total:{complete:false,parts:[
+  {key:'thinking',applicable:true,known:true,points:3,max_points:12,contribution:10},
+  {key:'strictness',applicable:true,known:false,points:7,max_points:15,contribution:28},
+ ]},usage:{total_tokens:399131,requests:85,known_requests:81}};
+ expect(resultCell(saved,'total',undefined,true)).toBe('38 分');
+ expect(resultCell(saved,'strictness',undefined,true)).toContain('计入总分 28');
+ expect(resultCell(saved,'strictness',undefined,true)).toContain('含验证失败');
+ expect(resultCell(saved,'total',undefined,false)).toBe('本轮不公布最终分');
+ expect(resultCell({...saved,totalScore:0},'total',undefined,true)).toBe('0 分');
+ expect(resultCell(saved,'usage',undefined,true)).toContain('另有 4 次请求未提供完整用量');
+ expect(resultCell(saved,'usage',undefined,true)).not.toContain('未确认');
+});
 it('shows the saved incomplete V13 score only for a confirmed finished batch member', () => {
-  const saved = { totalScore: 68, verdict: { scoring_version: ordinaryVersion },
+  const saved = { totalScore: 68, verdict: { scoring_version: '2026-12-09-v13-hub' },
     total: { complete: false, parts: [
       { key: 'thinking', applicable: true, known: true, points: 5, max_points: 12, contribution: 19 },
       { key: 'strictness', applicable: true, known: false, points: 16, max_points: 17, contribution: 49 },
@@ -89,6 +102,7 @@ beforeEach(() => {
 })
 afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function boot(lang?: Lang) {
+  let persistedSettings = {revision: 3, timeoutSeconds: 120, concurrency: 32, memoryLimitMiB: 256, totalTimeoutSeconds: 3600, retries: 0, maxOutputTokens: 4096, maxAttempts: 128};
   const listener = (event: MessageEvent) => {
     const m = event.data
     if (m?.kind === 'chanshui.READY') { reply({ kind: 'chanshui.BOOT', v: 1, generation, workspaceId: catalog.workspaceId, target: {}, visible: true, catalog }); return }
@@ -131,8 +145,9 @@ async function boot(lang?: Lang) {
     if (m.op === 'report' && reportSaved) {respond(reportSaved);return}
     if (m.op === 'items') { respond({items:restorationItems(1).map(i=>({...i,status:'error',result:{...i.result,error:'隔离失败'}}))}); return }
     if (m.op === 'questions' && queryPages) { respond(m.params.cursor ? {items:[{id:'q2',title:'后页题目',kind:'iq',enabled:true,revision:1,order:2}]} : {items:[{id:'q1',title:'首页题目',kind:'iq',enabled:true,revision:1,order:1}],nextCursor:'q2'}); return }
+    if (m.op === 'save-settings') { expect(m.params.revision).toBe(persistedSettings.revision); persistedSettings = {...m.params,revision:persistedSettings.revision+1}; respond(persistedSettings);return; }
     const context = { workspaceId: catalog.workspaceId, targetId: m.params.targetId, groupId: m.params.groupId, baseURL: 'https://fixture.invalid', protocol: 'chat' }
-    const values: Record<string, unknown> = { runtime: runtimeOverride ?? created?.runtime ?? { enabled: true, available: true, active: null }, settings: { revision: 3, timeoutSeconds: 120, concurrency: 32, memoryLimitMiB: 256, totalTimeoutSeconds: 3600, retries: 0, maxOutputTokens: 4096, maxAttempts: 128 }, reports: { items: oldReport ? [oldReport] : [], ...(historyPaged && m.params.scope==='archive' && {nextCursor:'next'}) }, batches: { items: created ? [created] : [], ...(historyPaged && m.params.scope==='archive' && {nextCursor:'next'}) }, context: { ...context, canRun: true, expectedContext: context }, models: { models: ['Model-X', 'model-y'] }, questions: { items: [] }, 'reference-info': {} }
+    const values: Record<string, unknown> = { runtime: runtimeOverride ?? created?.runtime ?? { enabled: true, available: true, active: null }, settings: persistedSettings, reports: { items: oldReport ? [oldReport] : [], ...(historyPaged && m.params.scope==='archive' && {nextCursor:'next'}) }, batches: { items: created ? [created] : [], ...(historyPaged && m.params.scope==='archive' && {nextCursor:'next'}) }, context: { ...context, canRun: true, expectedContext: context }, models: { models: ['Model-X', 'model-y'] }, questions: { items: [] }, 'reference-info': {} }
     respond(values[m.op] ?? {})
   }
   window.addEventListener('message', listener); dispose = () => window.removeEventListener('message', listener)
@@ -164,6 +179,23 @@ it('批量组合确认前只读取选中账号，单问仍可进入；未知受�
   await click('用原编号重试受理'); expect(sent).toEqual([frozen, frozen])
   expect(calls.filter(c => c.op === 'context')).toHaveLength(2)
 })
+it('已保存的并发改变后旧批次清单必须重新核对，受理未知时不能修改并发',async()=>{
+ await boot();await selectBatch();
+ const concurrency=()=>container.querySelector<HTMLInputElement>('#hub-start-concurrency')!;
+ expect(concurrency().value).toBe('32');
+ await act(()=>{Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')!.set!.call(concurrency(),'100');concurrency().dispatchEvent(new Event('input',{bubbles:true}));});await settle();
+ expect(button('开始本批检测').disabled).toBe(true);
+ await click('保存并发');
+ expect(calls.filter(c=>c.op==='save-settings')).toHaveLength(1);
+ expect(calls.find(c=>c.op==='save-settings')?.params).toMatchObject({revision:3,concurrency:100,totalTimeoutSeconds:3600,memoryLimitMiB:256});
+ expect(button('开始本批检测')).toBeUndefined();
+ expect(sent).toHaveLength(0);
+ expect(container.textContent).toContain('运行设置已更新，请重新核对检测清单');
+ await click('核对检测清单');await click('开始本批检测');
+ expect(sent).toHaveLength(1);expect(sent[0].settingsRevision).toBe(4);
+ expect(concurrency().disabled).toBe(true);
+ await click('用原编号重试受理');expect(sent).toEqual([sent[0],sent[0]]);
+});
 it('确认后变为不可见时同源同步保护拒绝首次发送与原号重试', async () => {
   await boot(); await selectBatch(); hideBeforeGuard = true
   await click('开始本批检测'); expect(sent).toHaveLength(0)
@@ -388,7 +420,7 @@ it('shows localized batch confirmation and recovery actions and localized authen
   expect(container.textContent).toContain('Authorization: Bearer <Transit Hub access token>')
   expect(container.textContent).toContain('X-Chanshui-Workspace')
   expect(container.textContent).toContain('pass the returned expectedContext unchanged')
-  expect(container.textContent).toContain('New standard audit reports use scoring_version 2026-12-09-v13-hub.')
+  expect(container.textContent).toContain('New standard audit reports use scoring_version 2026-12-10-v14-hub.')
   expect(container.textContent).not.toContain('{version}')
   expect(container.textContent).not.toContain('2026-12-05-v11-hub')
   const endpointNote = (endpoint: string) =>

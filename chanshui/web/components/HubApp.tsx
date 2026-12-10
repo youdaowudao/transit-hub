@@ -27,6 +27,8 @@ import { canRetryHubItem, isVerifiedHubReport,isWritableHubReport, newItemRead, 
 import { displayTime } from '../lib/hub-crosscheck';
 import { createHubBridge, HubRequestError, type HubBoot } from '../lib/hub-bridge';
 import { catalogAccount, catalogGroup, equivalentCatalog, checkingContext, emptyDraft, missingSelection, modelKey, modelReadReason, pendingWarning, readSections, sectionsStorageKey, selectDraft, storageWarning, upstreamModelIds, verifiedContext, waitingForModels, type DraftAccount } from '../lib/hub-draft';
+import { hasSavedPartialHubScore, HUB_SCORING_VERSION_V13 } from '../lib/report-view';
+import { translateError } from '../lib/error-i18n';
 import { HUB_KINDS, isHubTerminal, newHubID, reportFinishConfirmed, reportPollDecision, reportStatus, selectHubDefaultModel, sidebarDayLabel } from '../lib/hub-policy';
 import type { HubBatchDetail, HubBatchFilter, HubBatchPage, HubBatchRow, HubCall, HubCallOptions, HubCatalog, HubContext, HubItem, HubPage, HubReport, HubRuntime, HubSettings as Settings, HubStartApproval, HubTarget, HubTargetInput } from '../lib/hub-types';
 
@@ -728,7 +730,8 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           return null;
         }
         const firstRejected = method === 'first';
-        const replayRejected = method === 'replay' && ['account', 'context', 'queue'].includes(String(e.details.step));
+        const replayRejected = method === 'replay' && (['account', 'context', 'queue'].includes(String(e.details.step)) ||
+          e.status === 422 && e.details.step === 'selection');
         if (!e.details.reportId && (firstRejected || replayRejected)) {
           storePending(kind);
           setError(`服务器拒绝了本次受理，检测没有开始。${problem(e)} 请检查提示原因后重新操作。`);
@@ -928,6 +931,17 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const itemResumeBlocked = itemReadPaused || itemReader.current?.request !== selectedReportRequest;
   const reportReadHold = itemReadPaused || Boolean(report && !reportFinishConfirmed(report) && isHubTerminal(report.status));
   const retryAllowed = Boolean(report && isWritableHubReport(report) && reportFinishConfirmed(report) && !reportReadHold && (!report.batchId || report.batchFirstFinishedAtMs));
+  const savedReport = object(report?.summary), savedReportTotal = object(savedReport.total);
+  const savedPartialScore = report && (report.status === 'done' || report.status === 'partial') &&
+    reportFinishConfirmed(report) && !reportReadHold && !retryBusy && retryPending?.reportId !== report.reportId &&
+    hasSavedPartialHubScore(object(savedReport.verdict).scoring_version, savedReport.totalScore, savedReportTotal.complete);
+  const historyPartialScore = (row: HubReport) => {
+    const saved = object(row.summary);
+    if (row.finishConfirmed !== true || !['done', 'partial'].includes(row.status) || active?.reportId === row.reportId ||
+        report?.reportId === row.reportId && (reportReadHold || retryBusy || retryPending?.reportId === row.reportId)) return '';
+    return hasSavedPartialHubScore(object(saved.verdict).scoring_version, saved.totalScore, object(saved.total).complete)
+      ? tr('{n} 分（含未验证项）', { n: saved.totalScore as number }) : '';
+  };
   const activeStatus = active && (reportNotice.unconfirmed && report?.reportId === active.reportId && retryRound(report) === retryRound(active) ? '状态待确认' : active.executionPhase ? phaseLabel(active.executionPhase) : reportStatus(active.status));
   const itemReadCount = `已读取${items.length}项回答`;
   let itemReadStatus = itemsReady ? `${itemReadCount}；本次回答已读完。` : `${itemReadCount}；继续读取已保存的结果。`;
@@ -940,12 +954,13 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           <summary>{tr('本次检测内容')}</summary>
           <p className="muted">本浏览器会记住这个工作区上次勾选的项目。再次新建时可以继续调整，勾选不会修改主站。</p>
           <p className="muted">选择分类后使用该分类中全部已启用题目；请在设置里增删或禁用单题。工具、缓存与指纹可能发送多次请求。缓存默认勾选，首次多轮推理可复用会话；没有会话或补测缓存时独立六轮，可取消。在设置中手动禁用或删除的题目仍跳过。</p>
+          <p className="muted">{tr('提交时按型号核对检测项目，不适用的项目不会发送检测请求。')}</p>
           <p className="muted">模型自报检查位于推理题中，默认5分，只对GPT-6系列执行；可在设置里禁用或删除，不修改主站。</p>
           <p className="muted">{tr('默认已选全部检测项目；可以取消不需要的项目。开始后会向所选账号的上游发请求并产生用量，不会修改主站设置。')}</p>
           <label className="hub-checkbox"><input type="checkbox" checked={conversation} onChange={e=>setConversation(e.target.checked)} />{tr('多轮对话')}</label><p className="muted">{tr('把本次推理题连续问在同一段对话里，查看中途是否换路或丢缓存；会增加用量和耗时。')}</p>
           <button type="button" className="btn-secondary" onClick={()=>{const next=['iq','vision'];sectionsRef.current=next;setSections(next);setConversation(false);if(boot)try{localStorage.setItem(sectionsStorageKey(boot.workspaceId),JSON.stringify(next))}catch{setSectionWarning(storageWarning)}}}>{tr('仅测识图与推理')}</button>
           <p className="muted">{tr('普通题使用所选测试接口；Claude专项会调用Messages，DeepSeek和Kimi专项会调用Chat等原生接口。不支持的项目会说明原因。')}</p>
-          <p className="muted">{tr('Claude 深度体检会发送额外请求；强制缓存分别检查无参数、5分钟和1小时。DeepSeek和Kimi专项只在适用型号运行，Token膨胀是有误差的估算且不计总分。')}</p>
+          <p className="muted">{tr('Claude 深度体检会发送额外请求；强制缓存分别检查无参数、5分钟和1小时。DeepSeek和Kimi专项只在适用型号运行，Token 用量对比仅供参考，不计总分。')}</p>
           <HubEstimate sections={sections} model={draft.model} conversation={conversation} iqCount={iqCount} />
           <div className="hub-sections">{HUB_KINDS.map(section => <label key={section.value} className="hub-checkbox"><input type="checkbox" checked={sections.includes(section.value)} onChange={e => toggleSection(section.value, e.target.checked)} />{tr(section.label)}</label>)}</div>
           {sectionWarning && <p role="status" className="muted">{sectionWarning}</p>}
@@ -968,8 +983,18 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           const groups = new Map<string, HubReport[]>();
           rows.forEach(row => { const key = row.groupId ? 'id:' + row.groupId : 'name:' + (row.groupName || '未记录分组'); groups.set(key, [...(groups.get(key) ?? []), row]); });
           return (rows.length > 0 || batchRows.length > 0) && <section key={day}><div className="sidebar-title">{day}</div>{batchRows.map(row => <button type="button" key={row.batchId} data-batch-id={row.batchId} className={'hist-item hub-nav-button' + (batchId === row.batchId && view === 'batch' ? ' active' : '')} onClick={() => openBatch(row.batchId)}><div className="history-model">批量检测 · {row.counts?.ended ?? 0}/{row.counts?.total ?? 0}份已结束</div><div className="history-meta"><b className="hist-badge">{batchStateLabel(row.state)}</b><time className="history-time">{displayTime(row.createdAtMs)}</time></div></button>)}{Array.from(groups).map(([key, reports]) => <section key={key}><div className="sidebar-title">{reports[0].groupName || '未记录分组'}{reports[0].groupId && rows.some(r => r.groupName === reports[0].groupName && r.groupId !== reports[0].groupId) ? ` #${reports[0].groupId}` : ''}</div>{reports.map(row => {
-            const saved = object(row.summary), totalScore = saved.totalScore ?? object(saved.total).score, score = isVerifiedHubReport(row) ? totalScore : totalScore ?? saved.iqScore;
-            return <button type="button" key={row.reportId} data-report-id={row.reportId} className={'hist-item hub-nav-button' + (report?.reportId === row.reportId && view === 'report' ? ' active' : '')} onClick={() => void openReport(row.reportId)}><div className="history-model">{row.accountName}{row.accountId ? ` #${row.accountId}` : ''}</div><div className="history-model">{row.model}</div><div className="history-meta"><b className="hist-badge" title={typeof totalScore === 'number' ? '总分' : '推理分'}>{typeof score === 'number' ? `${isVerifiedHubReport(row) && typeof totalScore !== 'number' ? '推理 ' : ''}${score} 分` : reportStatus(row.status)}</b><time className="history-time">{displayTime(row.createdAtMs)}</time></div><div className="history-model">{hubUsageText(row.summary)}</div>{typeof score === 'number' && row.status !== 'done' && <div className="history-model">{reportStatus(row.status)}</div>}</button>;
+            const saved = object(row.summary), total = object(saved.total);
+            const savedScore = saved.totalScore ?? total.score;
+            const partialScore = hasSavedPartialHubScore(object(saved.verdict).scoring_version, savedScore, total.complete);
+            const partialLabel = partialScore ? historyPartialScore(row) : '';
+            const totalScore = partialScore && !partialLabel ? undefined : savedScore;
+            const score = isVerifiedHubReport(row) ? totalScore : totalScore ?? saved.iqScore;
+            const noScore = object(saved.verdict).scoring_version === HUB_SCORING_VERSION_V13 && saved.totalScore === null &&
+              total.complete === true && row.status === 'done';
+            const scoreLabel = noScore ? tr('本次不计总分') : typeof score !== 'number' ? reportStatus(row.status)
+              : partialScore ? partialLabel
+              : `${isVerifiedHubReport(row) && typeof totalScore !== 'number' ? '推理 ' : ''}${score} 分`;
+            return <button type="button" key={row.reportId} data-report-id={row.reportId} className={'hist-item hub-nav-button' + (report?.reportId === row.reportId && view === 'report' ? ' active' : '')} onClick={() => void openReport(row.reportId)}><div className="history-model">{row.accountName}{row.accountId ? ` #${row.accountId}` : ''}</div><div className="history-model">{row.model}</div><div className="history-meta"><b className="hist-badge" title={typeof totalScore === 'number' ? '总分' : '推理分'}>{scoreLabel}</b><time className="history-time">{displayTime(row.createdAtMs)}</time></div><div className="history-model">{hubUsageText(row.summary)}</div>{typeof score === 'number' && row.status !== 'done' && <div className="history-model">{reportStatus(row.status)}</div>}</button>;
           })}</section>)}</section>;
         })}
         {history.items.length === 0 && batchHistory.items.length === 0 && !historyError && <p className="sidebar-empty">今天和昨天暂无记录。</p>}
@@ -1070,6 +1095,10 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           {report.batchId && <p className="muted">{batchNav.current?.reportId === report.reportId && batchNav.current.id === report.batchId ? '返回原批次及刚才的筛选位置，后台检测继续执行。' : '查看本报告所属批次，后台检测继续执行。'}</p>}
           <details className="fold"><summary>按编号查找其他报告</summary><p className="muted">输入报告编号后查看已保存结果，不会开始检测或修改主站。</p><form className="report-lookup" onSubmit={e => { e.preventDefault(); if (reportLookup.trim()) void openReport(reportLookup.trim()); }}><label className="sr-only" htmlFor="hub-report-id">检测 ID</label><input id="hub-report-id" value={reportLookup} placeholder="粘贴检测 ID" onChange={e => setReportLookup(e.target.value)} /><button type="submit" className="btn-primary">查看报告</button></form></details>
           <h1 className="hero-title">{report.model}</h1>
+          {savedPartialScore && <div className="hub-note">
+            <strong>{tr('{n} 分（含未验证项）', { n: savedReport.totalScore })}</strong>
+            <p>{tr('协议校验的 count_tokens 未完成验证，本项未得分。')} {translateError(savedReportTotal.reason ?? '', tr)}</p>
+          </div>}
           <p className="report-meta">{new Date(report.createdAtMs).toLocaleString('zh-CN')} · {reportNotice.unconfirmed ? '状态待确认' : report.executionPhase && report.executionPhase !== 'ended' ? phaseLabel(report.executionPhase) : reportStatus(report.status)} · 账号：{report.accountName} · 分组：{report.groupName}</p>
           <ReportShare id={report.reportId} identityLabel="报告编号" reportHref={(()=>{if(typeof window==='undefined')return '';const url=new URL(window.parent.location.href);url.searchParams.set('detectorReport',report.reportId);return url.href;})()} actions={<>            <button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button>
             {reportStop && <button type="button" className="btn-secondary" disabled={busy || reportStop.disabled} onClick={() => void stop()}>{reportStop.label}</button>}
@@ -1110,7 +1139,10 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
         <button type="button" className="btn-primary" onClick={() => void findArchive()}>查找{archiveType === 'batch' ? '批次' : '报告'}</button>
         <div className="hub-search field"><label>按批次编号查找<input value={batchLookup} onChange={e => setBatchLookup(e.target.value)} /></label><button type="button" className="btn-secondary" onClick={() => openBatch(batchLookup.trim())}>打开此批次</button></div><p className="muted">按批次编号查看已保存任务，不重新提交或修改主站；暂未找到请稍后再查原编号。</p>
         <div className="hub-search field"><label>按报告编号查找<input value={reportLookup} onChange={e => setReportLookup(e.target.value)} /></label><button type="button" className="btn-secondary" onClick={() => void openReport(reportLookup.trim())}>打开此报告</button></div><p className="muted">输入报告编号后查看已保存结果，不会开始检测或修改主站。</p>
-        {archiveType === 'single' ? <>{archive.items.filter(row => !row.batchId).map(row => <div className="hub-question-row" key={row.reportId}><div><strong>{row.accountName} · {row.model}</strong><p className="muted">{displayTime(row.createdAtMs, true)} · {row.groupName} · {reportStatus(row.status)}</p><p className="muted">{hubUsageText(row.summary)}</p></div><button type="button" className="btn-secondary" onClick={() => void openReport(row.reportId)}>查看报告</button></div>)}{archive.items.length === 0 && <p className="muted">此范围没有报告，可调整日期或直接输入报告编号。</p>}{archive.nextCursor && <button type="button" className="btn-secondary" onClick={() => void findArchive(archive.nextCursor)}>下一页报告</button>}</> : <>{archiveBatches.items.map(row => <div className="hub-question-row" key={row.batchId}><div><strong>批量检测 · {batchStateLabel(row.state)} · {row.counts?.ended}/{row.counts?.total}份已结束</strong><p className="muted">{displayTime(row.createdAtMs, true)}</p></div><button type="button" className="btn-secondary" onClick={() => openBatch(row.batchId)}>查看批次</button></div>)}{archiveBatches.items.length === 0 && <p className="muted">此范围没有批次，可调整日期或直接输入批次编号。</p>}{archiveBatches.nextCursor && <button type="button" className="btn-secondary" onClick={() => void findArchive(archiveBatches.nextCursor)}>下一页批次</button>}{batchMessage && <p role="status" className="hub-error">{batchMessage}</p>}</>}
+        {archiveType === 'single' ? <>{archive.items.filter(row => !row.batchId).map(row => {
+          const partialLabel = historyPartialScore(row);
+          return <div className="hub-question-row" key={row.reportId} data-archive-report-id={row.reportId}><div><strong>{row.accountName} · {row.model}</strong><p className="muted">{displayTime(row.createdAtMs, true)} · {row.groupName} · {reportStatus(row.status)}{partialLabel && <> · <b>{partialLabel}</b></>}</p><p className="muted">{hubUsageText(row.summary)}</p></div><button type="button" className="btn-secondary" onClick={() => void openReport(row.reportId)}>查看报告</button></div>;
+        })}{archive.items.length === 0 && <p className="muted">此范围没有报告，可调整日期或直接输入报告编号。</p>}{archive.nextCursor && <button type="button" className="btn-secondary" onClick={() => void findArchive(archive.nextCursor)}>下一页报告</button>}</> : <>{archiveBatches.items.map(row => <div className="hub-question-row" key={row.batchId}><div><strong>批量检测 · {batchStateLabel(row.state)} · {row.counts?.ended}/{row.counts?.total}份已结束</strong><p className="muted">{displayTime(row.createdAtMs, true)}</p></div><button type="button" className="btn-secondary" onClick={() => openBatch(row.batchId)}>查看批次</button></div>)}{archiveBatches.items.length === 0 && <p className="muted">此范围没有批次，可调整日期或直接输入批次编号。</p>}{archiveBatches.nextCursor && <button type="button" className="btn-secondary" onClick={() => void findArchive(archiveBatches.nextCursor)}>下一页批次</button>}{batchMessage && <p role="status" className="hub-error">{batchMessage}</p>}</>}
       </section>}
 
     </div></main>

@@ -1592,9 +1592,12 @@ const eventSummary = (event: AccountAssetDetail['events'][number]) => {
               <p v-if="selectedDetail.performance.missingFields?.length" class="text-sm text-warning">暂不计算盈亏：缺少 {{ selectedDetail.performance.missingFields.map(missingFieldText).join('、') }}</p>
               <div>
                 <h4 class="mb-2 text-sm font-semibold">每日经营快照</h4>
+                <p class="mb-2 text-xs text-muted-foreground">自动记录保存当时已核对的上游费用和当日主站营收，日结成功后更新。</p>
                 <div v-if="!selectedDetail.dailyStats.length" class="text-sm text-muted-foreground">缺少单号历史快照，可通过手工经营数据补录，不会从站点总额猜测。</div>
                 <div v-for="stat in selectedDetail.dailyStats" :key="stat.businessDate" class="grid grid-cols-2 gap-2 border-b border-border/50 py-2 text-sm sm:grid-cols-4 lg:grid-cols-7">
-                  <p v-if="stat.source === 'automatic' && stat.businessDate === today() && stat.quality !== 'complete'" class="col-span-full text-xs text-warning">这份账号费用尚未按新加坡日期重新核对，请点击‘刷新账号统计’。旧历史记录保留；此操作不会修改主站。</p><span>{{ stat.businessDate }}</span><span>{{ stat.quality === 'complete' ? '完整' : '部分数据' }} · {{ stat.source === 'automatic' ? '自动' : '手工' }}</span>
+                  <p v-if="stat.source === 'automatic' && stat.businessDate === today() && stat.quality !== 'complete'" class="col-span-full text-xs text-warning">这份账号费用尚未按新加坡日期重新核对，请点击‘刷新账号统计’。旧历史记录保留；此操作不会修改主站。</p>
+                  <span>{{ stat.businessDate }}</span>
+                  <span>{{ stat.quality === 'complete' ? (stat.source === 'automatic' ? '已核对' : '完整') : '部分数据' }} · {{ stat.source === 'automatic' ? '自动' : '手工' }}</span>
                   <span>额度 {{ stat.rawQuotaUsedMicros == null ? '—' : (stat.rawQuotaUsedMicros / 1_000_000).toFixed(2) }}</span><span>营收 {{ centsText(stat.revenueCents) }}</span>
                   <span>上游 {{ centsText(stat.upstreamCostCents) }}</span><span>确认成本 {{ centsText(stat.recognizedCostCents) }}</span><span>替代扣减 {{ centsText(stat.replacementDeductionCents) }}</span>
                 </div>

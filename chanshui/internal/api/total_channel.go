@@ -2,9 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
+
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/integrity"
-	"strings"
 )
 
 // claudeChannelParts scores the Claude-only channel evidence: the protocol
@@ -15,14 +16,30 @@ import (
 // because of a temporary failure. A partial or wholly unavailable section is
 // unknown, and must not reweight the remaining successes into a perfect total.
 func checkedPart(key, label string, value any, listKey string, hard bool) integrity.Part {
+	part, _ := scoreChecks(key, label, value, listKey, hard, false)
+	return part
+}
+
+// HubCountTokens404Score retains the missing endpoint in the denominator
+// without treating it as verified. Other unknown checks keep their old rules.
+func HubCountTokens404Score(value map[string]any) (points, max int, reason string) {
+	part, reason := scoreChecks("strictness", "", value, "strictness", false, true)
+	if !part.Known || part.MaxPoints < 2 || reason == "" {
+		return 0, 0, ""
+	}
+	return part.Points, part.MaxPoints, reason
+}
+
+func scoreChecks(key, label string, value any, listKey string, hard, scoreCountTokens404 bool) (integrity.Part, string) {
 	p := integrity.Part{Key: key, Label: label, Applicable: true, MaxPoints: 1}
 	m, _ := value.(map[string]any)
 	if m == nil {
-		return p
+		return p, ""
 	}
 	list, _ := m[listKey].([]any)
 	unknown := len(list) == 0
 	points, max := 0, 0
+	countTokens404 := ""
 	for _, raw := range list {
 		check, _ := raw.(map[string]any)
 		if check == nil {
@@ -36,10 +53,25 @@ func checkedPart(key, label string, value any, listKey string, hard bool) integr
 			continue
 		}
 		if skipped {
+			if notObservable, _ := check["not_observable"].(bool); key == "deep" && status == 200 && notObservable {
+				continue
+			}
 			detail, _ := check["detail"].(string)
 			explicit := status == 0 && (strings.Contains(detail, "没有可用签名") || strings.Contains(detail, "未提供") || strings.Contains(detail, "不适用") || strings.Contains(detail, "仅适用") || strings.Contains(detail, "仅在") || strings.Contains(detail, "K3") || strings.Contains(detail, "第三方") || strings.Contains(detail, "无需"))
 			if !explicit {
 				unknown = true
+			}
+			continue
+		}
+		if scoreCountTokens404 && status == 404 && check["name"] == gateway.CountTokensCheckName && check["pass"] == false {
+			if countTokens404 != "" {
+				unknown = true
+				continue
+			}
+			max++
+			countTokens404, _ = check["detail"].(string)
+			if countTokens404 == "" {
+				countTokens404 = "HTTP 404"
 			}
 			continue
 		}
@@ -59,7 +91,7 @@ func checkedPart(key, label string, value any, listKey string, hard bool) integr
 	if softland, _ := m["softland_detected"].(bool); softland {
 		p.Points = 0
 	}
-	return p
+	return p, countTokens404
 }
 func claudeChannelParts(v Verdict, model string, thinkingSelected bool) []integrity.Part {
 	if !gateway.IsClaude(model) {

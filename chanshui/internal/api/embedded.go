@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/history"
@@ -12,20 +14,39 @@ import (
 )
 
 const (
-	UpstreamVersion         = "360b505a4f4e35473288371e04592206db391d22"
-	PreviousUpstreamVersion = "2023b9ea39b9b10f965d32f236d8a8d461164956"
+	UpstreamVersion    = "5322846049ec9c41f93c42f069223a2b73a85281"
+	upstreamVersion100 = "360b505a4f4e35473288371e04592206db391d22"
+	upstreamVersion99  = "2023b9ea39b9b10f965d32f236d8a8d461164956"
 )
 
+func SingleAskVersions() []string {
+	return []string{upstreamVersion99, upstreamVersion100, UpstreamVersion}
+}
+
 func SupportsSingleAskVersion(version string) bool {
-	return version == UpstreamVersion || version == PreviousUpstreamVersion
+	return slices.Contains(SingleAskVersions(), version)
 }
 
 const (
 	DefaultScoringVersion     = "2026-10-02-v6-total"
 	HubScoringVersion         = "2026-12-05-v11-hub"
+	HubScoringVersionV12      = "2026-12-09-v12-hub"
+	HubScoringVersionV13      = "2026-12-09-v13-hub"
 	HubCachePendingReason     = "缓存尚未确认。可以展开本项查看缺少的回包字段或未完成的轮次，本次报告的总分也暂未确认。"
 	HubCacheUnconfirmedReason = "缓存读写尚未确认，总分暂不公布；详情见下方「缓存读写验证」，确认后总分会更新。"
 )
+
+func HubScoringVersions() []string {
+	return []string{HubScoringVersion, HubScoringVersionV12, HubScoringVersionV13}
+}
+
+func SupportsHubScoringVersion(version string) bool {
+	return slices.Contains(HubScoringVersions(), version)
+}
+
+func UsesHubV12ProbeRules(version string) bool {
+	return version == HubScoringVersionV12 || version == HubScoringVersionV13
+}
 
 // ProbeRunner exposes the original probes without starting Server's HTTP API,
 // worker queue or history cleanup. The caller owns the existing database.
@@ -46,10 +67,23 @@ func NewProbeRunner(ctx context.Context, db *sql.DB, autoSync bool) (*ProbeRunne
 }
 func (r *ProbeRunner) Close() { r.server.stop(); r.server.wg.Wait() }
 func (r *ProbeRunner) Question(ctx context.Context, g gateway.Client, q Request, item iq.Question, scoringVersion string) (QuestionResult, error) {
-	return r.server.askQuestion(ctx, g, q, item, scoringVersion == HubScoringVersion)
+	return r.server.askQuestion(ctx, g, q, item, SupportsHubScoringVersion(scoringVersion))
 }
-func (r *ProbeRunner) Numeric(ctx context.Context, g gateway.Client, q Request) (any, error) {
-	return r.server.numeric(ctx, g, q)
+func (r *ProbeRunner) Numeric(ctx context.Context, g gateway.Client, q Request) (any, []int, error) {
+	if !g.UseV12ProbeRules {
+		evidence, err := r.server.numeric(ctx, g, q)
+		return evidence, nil, err
+	}
+	// An empty, non-nil list still opts into the V12 rules. These indices
+	// belong to the current run and do not appear in the report evidence.
+	completeSamples := []int{}
+	evidence, err := r.server.numericWithCompleteSamples(ctx, g, q, &completeSamples)
+	return evidence, completeSamples, err
+}
+
+func completeNumericMessages(m gateway.Metrics, usable bool) bool {
+	return usable && m.Err == "" && m.Protocol == "messages" && !m.StreamExpected && m.Status == 200 &&
+		m.StopReason == "end_turn" && m.RefusalCategory == "" && !slices.Contains(m.Blocks, "refusal")
 }
 func (r *ProbeRunner) Thinking(ctx context.Context, g gateway.Client, q Request) (any, error) {
 	v, e := thinking.Check(ctx, thinkAdapter{g, q.Timeout}, q.Model)
@@ -66,7 +100,7 @@ func AssembleVerdict(v Verdict, paper []iq.Question, answers map[string]Question
 		v.ScoringVersion = DefaultScoringVersion
 	}
 	var lines []QuestionResult
-	v.IQ, lines = aggregateIQ(paper, answers, v.ScoringVersion == HubScoringVersion)
+	v.IQ, lines = aggregateIQ(paper, answers, SupportsHubScoringVersion(v.ScoringVersion))
 	v.Integrity = buildIntegrity(v, lines, model, selected)
 	v.Total = buildTotalFor(v, model, selected)
 	return v

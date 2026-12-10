@@ -117,6 +117,9 @@ func (s *Service) Start(ctx context.Context, owner Owner, input StartInput) (any
 	}, nil, false)
 	if err != nil {
 		issue := asProblem(err)
+		if issue.Status == 422 && issue.Step == "selection" && issue.OperationResult == "not_started" {
+			return nil, issue
+		}
 		issue.ReportID = input.ReportID
 		if issue.Status >= 500 {
 			s.mu.Lock()

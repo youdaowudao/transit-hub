@@ -14,6 +14,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
@@ -211,7 +212,7 @@ func TestFullAbsorbPrimaryAllFamiliesPersistNewKindsAndConserveAttempts(t *testi
 				t.Fatal(err)
 			}
 			verdict, _ := summary["verdict"].(map[string]any)
-			if verdict["scoring_version"] != "2026-12-05-v11-hub" {
+			if verdict["scoring_version"] != api.HubScoringVersionV13 {
 				t.Errorf("新报告未使用本轮评分版本：%v", verdict["scoring_version"])
 			}
 			if tc.blocked && summary["totalScore"] != float64(0) {
@@ -340,22 +341,59 @@ func TestFullAbsorbPrimaryRawChatPreservesValidBodyBelowEightMiB(t *testing.T) {
 }
 
 func TestFullAbsorbPrimaryAuthenticationPreflightStopsParallelProbes(t *testing.T) {
-	s, owner, id, credential := setupReport(t, []string{"Q2", "tools"}, "chat", func(s *store.Store, owner store.Owner) {
+	for _, tc := range []struct {
+		name, protocol, body, reason string
+		status                       int
+	}{
+		{"native 401", "chat", `{"error":{"code":"invalid_api_key","message":"Authentication failed, fixture preflight response"}}`, "Authentication failed", http.StatusUnauthorized},
+		{"wrapped 200 rejection", "chat", `{"error":{"message":"Authentication failed, fixture preflight response"}}`, "Authentication failed", http.StatusOK},
+		{"Messages top-level model rejection", "anthropic", `{"type":"error","code":"model_not_found","message":"Selected model is not available"}`, "Selected model is not available", http.StatusOK},
+		{"Messages 404 with model code only", "anthropic", `{"code":"model_not_found"}`, "model_not_found", http.StatusNotFound},
+		{"Messages 404 with detail only", "anthropic", `{"detail":"model not found"}`, "model not found", http.StatusNotFound},
+		{"Chat 404 with detail only", "chat", `{"detail":"model not found"}`, "model not found", http.StatusNotFound},
+		{"Messages 404 with authentication detail", "anthropic", `{"detail":"invalid api key"}`, "invalid api key", http.StatusNotFound},
+		{"Chat 404 with authentication detail", "chat", `{"detail":"invalid api key"}`, "invalid api key", http.StatusNotFound},
+		{"Messages 200 with model code only", "anthropic", `{"code":"model_not_found"}`, "model_not_found", http.StatusOK},
+		{"Messages 200 with null data and model code", "anthropic", `{"code":"model_not_found","data":null}`, "model_not_found", http.StatusOK},
+		{"Messages 200 with request metadata and model code", "anthropic", `{"code":"model_not_found","data":{"request_id":"r1","model":"fixture"}}`, "model_not_found", http.StatusOK},
+		{"Messages 200 with a diagnostic wrapper and model code", "anthropic", `{"code":"model_not_found","data":{"message":"model not found"}}`, "model_not_found", http.StatusOK},
+		{"Messages 200 with unrelated token count and model code", "anthropic", `{"code":"model_not_found","input_tokens":5}`, "model_not_found", http.StatusOK},
+		{"Chat 200 with a diagnostic wrapper and model code", "chat", `{"code":"model_not_found","data":{"message":"model not found"}}`, "model_not_found", http.StatusOK},
+		{"Chat 200 with unrelated Messages content and model code", "chat", `{"code":"model_not_found","content":[{"type":"text","text":"wrong protocol"}]}`, "model_not_found", http.StatusOK},
+		{"Chat 200 with model access code only", "chat", `{"code":"model_access_denied"}`, "model_access_denied", http.StatusOK},
+		{"Messages 404 with an official model parameter error", "anthropic", `{"type":"error","error":{"type":"not_found_error","message":"model: fixture"}}`, "model: fixture", http.StatusNotFound},
+		{"Messages 400 with permanent model rejection", "anthropic", `{"error":{"code":"model_not_found"}}`, "model_not_found", http.StatusBadRequest},
+		{"Messages 503 wrapping confirmed credentials rejection", "anthropic", `{"error":{"code":"invalid_api_key","message":"Authentication failed"}}`, "Authentication failed", http.StatusServiceUnavailable},
+		{"Messages 503 returns a plain credentials rejection", "anthropic", "invalid api key", "invalid api key", http.StatusServiceUnavailable},
+		{"Chat 429 wrapping confirmed model rejection", "chat", `{"error":{"code":"model_not_found","message":"Selected model is not available"}}`, "Selected model is not available", http.StatusTooManyRequests},
+		{"Messages 200 with authentication rejection after long details", "anthropic", `{"error":{"type":"invalid_request_error","message":"` + strings.Repeat("长诊断", 450) + ` invalid api key"}}`, "invalid api key", http.StatusOK},
+		{"Chat 200 with authentication rejection after long details", "chat", `{"error":{"type":"invalid_request_error","message":"` + strings.Repeat("长诊断", 450) + ` invalid api key"}}`, "invalid api key", http.StatusOK},
+		{"Chat 200 with empty choices and model code", "chat", `{"code":"model_not_found","choices":[],"usage":{"prompt_tokens":1}}`, "model_not_found", http.StatusOK},
+		{"Messages 404 plain model rejection", "anthropic", "model not found", "model not found", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testFullAbsorbAuthenticationPreflight(t, tc.protocol, tc.body, tc.reason, tc.status)
+		})
+	}
+}
+
+func testFullAbsorbAuthenticationPreflight(t *testing.T, protocol, body, reason string, status int) {
+	t.Helper()
+	s, owner, id, credential := setupReport(t, []string{"Q2", "tools"}, protocol, func(s *store.Store, owner store.Owner) {
 		settings, err := s.Settings(t.Context(), owner)
 		if err != nil {
 			t.Fatal(err)
 		}
 		settings.Concurrency = 4
+		settings.Retries = 1
 		if _, err := s.SaveSettings(t.Context(), owner, settings); err != nil {
 			t.Fatal(err)
 		}
 	})
 	var calls atomic.Int32
-	const reason = "fixture-auth-401: 账号凭据无效，请重新核对该账号密钥"
 	transport := fixtureTransport(func(request *http.Request) (*http.Response, error) {
 		calls.Add(1)
-		body, _ := json.Marshal(map[string]any{"error": map[string]string{"message": reason, "code": "invalid_api_key"}})
-		return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
+		return upstreamFixtureResponse(request, status, "application/json", body), nil
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -380,7 +418,7 @@ func TestFullAbsorbPrimaryAuthenticationPreflightStopsParallelProbes(t *testing.
 	attempts, causeSaved := 0, false
 	for _, item := range items.Items {
 		attempts += item.Attempts
-		causeSaved = causeSaved || bytes.Contains(item.Result, []byte("fixture-auth-401"))
+		causeSaved = causeSaved || bytes.Contains(item.Result, []byte(reason))
 		if item.Status == "queued" || item.Status == "running" {
 			t.Errorf("认证拒绝后留下未结束项目：%s/%s", item.ItemID, item.Status)
 		}

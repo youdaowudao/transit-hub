@@ -6,7 +6,7 @@ import AnimatedNumber from "@/components/AnimatedNumber";
 import ResultSkeleton from "@/components/ResultSkeleton";
 import ErrorFold from "@/components/ErrorFold";
 import Hint from "@/components/Hint";
-import { canonModel, fingerprintState, presentedTotal, probabilityVisible, hasUnconfirmedIQ, HUB_SCORING_VERSION } from "@/lib/report-view";
+import { canonModel, fingerprintState, presentedTotal, probabilityVisible, hasUnconfirmedIQ, usesHubV12ProbeRules, isVerifiedHubScoringVersion } from "@/lib/report-view";
 import { DetectVerdict } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 function ScoreShare({ verdict, part, preserve = false }: { verdict: DetectVerdict; part: string; preserve?: boolean }) {
@@ -70,12 +70,13 @@ export default function ResultCards({
   loading = false,
   showCache = false,
   savedScore = false, preserveTotalScore = false,hideTotal=false, totalLabel = "", questions, sectionContent, questionExtra, onQuestionOpen, collapseVision = false, questionTail, knowledgeExtra,
-  injectionNote, injectionDetail, knowledgeAskLimit,
+  injectionNote, injectionDetail, knowledgeAskLimit, showThinking,
 }: {
   verdict: DetectVerdict;
   model?: string;
   loading?: boolean;
   showCache?: boolean;
+  showThinking?: boolean;
   savedScore?: boolean;hideTotal?:boolean;
   preserveTotalScore?: boolean;
   totalLabel?: string;
@@ -119,7 +120,7 @@ export default function ResultCards({
   const integrity = v.integrity;
   const claude = (model || "").toLowerCase().startsWith("claude-");
   const cache = v.cache;
-  const verifiedHub = v.scoring_version === HUB_SCORING_VERSION;
+  const verifiedHub = isVerifiedHubScoringVersion(v.scoring_version);
   const unconfirmedIQ = hasUnconfirmedIQ(v);
   const cacheSamples = cache?.samples ?? [];
   const thirdCache = cacheSamples.length ? cacheSamples[cacheSamples.length - 1] : undefined;
@@ -206,6 +207,8 @@ export default function ResultCards({
             <span>{tr(diluted ? "假" : "可疑")}</span>
           </div>
         )}
+        {usesHubV12ProbeRules(v.scoring_version) && !v.blacklist && f?.basis === "numeric" &&
+          <p className="muted">{tr("新版四项异常判定只使用完整的非流式 Messages 回包。其他回包仍可用原指纹归因查看。")}</p>}
         {sectionContent?.fingerprint !== undefined ? sectionContent.fingerprint : !f ? (
           <ResultSkeleton label={loading ? tr("指纹检测中…") : tr("暂无结果")} />
         ) : (
@@ -430,7 +433,7 @@ export default function ResultCards({
           </div>
         </section>
       )}
-      {claude && (
+      {(showThinking ?? claude) && (
         <section className="result-card">
           <div className="rc-head">
             <h3>{tr("思维链回传")}</h3>

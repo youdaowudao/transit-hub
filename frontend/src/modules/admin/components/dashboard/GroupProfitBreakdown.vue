@@ -146,11 +146,18 @@ const issueText = (issue: GroupProfitIssue): string => {
     count: issue.count ?? 0,
     groups: joinQuoted(issue.upstreamGroups),
     group: (issue.upstreamGroups ?? [])[0] ?? '',
-    sites: joinQuoted(issue.sites),
     keys: joinQuoted(issue.keys),
     accounts: joinQuoted(issue.accounts),
     time: issue.basis ?? '',
     reason: issue.reason ?? '',
+  }
+  if (issue.kind === 'cost_without_usage') {
+    switch (issue.requestEvidence) {
+      case 'no_requests':
+        return t('admin.dashboard.groups.profit.issue.cost_without_usage_no_requests', params)
+      case 'has_requests':
+        return t('admin.dashboard.groups.profit.issue.cost_without_usage_has_requests', params)
+    }
   }
   // 近 7 天记录读取失败时，后端会给出原因：今天的逐 Key 记录已经读到了（合计为 0），所以不能再让用户去“今日成本”明细里找原因，改用单独的一句。
   const key = issue.kind === 'site_unsplittable' && issue.reason ? 'site_unsplittable_history_failed' : issue.kind

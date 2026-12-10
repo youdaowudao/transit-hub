@@ -454,7 +454,7 @@ export interface DetectVerdict {
     error?: string;
   } | null;
   claude_deep?: {
-    checks: { name: string; title: string; pass: boolean; skipped?: boolean; status?: number; detail?: string }[];
+    checks: { name: string; title: string; pass: boolean; skipped?: boolean; not_observable?: boolean; status?: number; detail?: string }[];
     note: string;
     error?: string;
   } | null;

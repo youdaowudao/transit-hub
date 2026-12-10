@@ -61,12 +61,15 @@ func stageASnapshotResult(t *testing.T, value map[string]any) upstream.KeyUsageF
 func TestHomeCostStageADrilldownUsesSnapshotStatesAndNoLiveRequests(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 	date := businesstime.DateAt(now)
+	cutoff := now.Add(-time.Minute)
+	retainedCutoff := cutoff.Add(-time.Hour)
+	pendingReason := "上游还在统计今天各 Key 的费用"
 	upstreams := &stageASnapshotUpstreams{fakeUpstreamLister: &fakeUpstreamLister{}, result: stageASnapshotResult(t, map[string]any{
 		"BusinessDate": date, "ExpectedSites": 3, "CompletedSites": 2, "AutoRefreshEnabled": false,
 		"Sites": []map[string]any{
-			{"Timezone": "Asia/Singapore", "SiteID": "ok", "SiteName": "ok", "Complete": true, "Status": "ok", "CollectedAt": now, "Items": []upstream.KeyUsageTodayItem{{SiteID: "ok", KeyID: "a", TodayAmount: 3}}},
-			{"Timezone": "Asia/Singapore", "SiteID": "retained", "SiteName": "retained", "Complete": true, "Status": "retained", "CollectedAt": now.Add(-time.Hour), "Error": upstream.ErrorRequest, "Items": []upstream.KeyUsageTodayItem{{SiteID: "retained", KeyID: "b", TodayAmount: 4}}},
-			{"Timezone": "Asia/Singapore", "SiteID": "missing", "Status": "missing", "Error": upstream.ErrorRequest},
+			{"Timezone": "Asia/Singapore", "SiteID": "ok", "SiteName": "ok", "Complete": true, "Status": "ok", "CollectedAt": now, "CoverageEnd": cutoff, "Items": []upstream.KeyUsageTodayItem{{SiteID: "ok", KeyID: "a", TodayAmount: 30}, {SiteID: "ok", KeyID: "second", TodayAmount: 10}}},
+			{"Timezone": "Asia/Singapore", "SiteID": "retained", "SiteName": "retained", "Complete": true, "Status": "retained", "CollectedAt": now.Add(-time.Hour), "CoverageEnd": retainedCutoff, "Error": pendingReason, "Items": []upstream.KeyUsageTodayItem{{SiteID: "retained", KeyID: "b", TodayAmount: 4}}},
+			{"Timezone": "Asia/Singapore", "SiteID": "missing", "Status": "missing", "Error": pendingReason},
 		},
 	})}
 	service := NewMetricsService(nil, nil, upstreams, nil, nil)
@@ -75,7 +78,7 @@ func TestHomeCostStageADrilldownUsesSnapshotStatesAndNoLiveRequests(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.Total != 7 || response.FailedSites != 1 || response.TotalSites != 3 || upstreams.keyUsageCalls != 0 || upstreams.cachedCalls != 1 {
+	if response.Total != 44 || response.FailedSites != 1 || response.TotalSites != 3 || upstreams.keyUsageCalls != 0 || upstreams.cachedCalls != 1 {
 		t.Fatalf("snapshot response=%#v live=%d cache=%d", response, upstreams.keyUsageCalls, upstreams.cachedCalls)
 	}
 	data, _ := json.Marshal(response)
@@ -88,6 +91,20 @@ func TestHomeCostStageADrilldownUsesSnapshotStatesAndNoLiveRequests(t *testing.T
 	for i, status := range []string{"ok", "retained", "missing"} {
 		if sites[i].(map[string]any)["status"] != status {
 			t.Fatalf("site state=%#v", sites[i])
+		}
+	}
+	for index, want := range []time.Time{cutoff, retainedCutoff} {
+		site := sites[index].(map[string]any)
+		if site["coverageEnd"] != want.Format(time.RFC3339) || site["coverageEnd"] == site["collectedAt"] {
+			t.Fatalf("coverage and collection must be distinct: %#v", site)
+		}
+	}
+	if _, exists := sites[2].(map[string]any)["coverageEnd"]; exists {
+		t.Fatalf("missing result showed a coverage timestamp: %s", data)
+	}
+	for _, index := range []int{1, 2} {
+		if sites[index].(map[string]any)["errorKey"] != pendingReason {
+			t.Fatalf("page-facing pending reason must remain exact: %s", data)
 		}
 	}
 }
@@ -107,11 +124,45 @@ func TestHomeCostStageALiveCostIgnoresPublishedAccountSnapshot(t *testing.T) {
 	}
 }
 
+func TestHomeCostStageAGroupProfitAllocatesTheCurrentSiteAmountUsingVerifiedKeyShares(t *testing.T) {
+	fixture := newProfitFixture([]profitSite{{ID: "s", Cost: 50}}, []my_sites.RealConnection{
+		profitConn("s", "one", "10", "已登记账号"),
+	})
+	fixture.upstreams.result.Sites[0].Items = []upstream.KeyUsageTodayItem{
+		{SiteID: "s", KeyID: "one", KeyName: "甲", RawAmount: 30, TodayAmount: 30, RechargeRate: 1},
+		{SiteID: "s", KeyID: "two", KeyName: "乙", RawAmount: 10, TodayAmount: 10, RechargeRate: 1},
+	}
+	requests := int64(2)
+	fixture.platform.adminGroups = []upstream.AdminGroupInfo{{ID: "1", Name: "分组一"}}
+	fixture.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 100}}
+	fixture.platform.accountGroupStats = map[string][]upstream.AccountGroupStat{"10": {{GroupID: "1", Requests: &requests}}}
+	fixture.liveRow(100, 50, 50, 0, 50, "exact")
+
+	response := fixture.run(t)
+	noStandardCost := profitIssues(response, issueCostWithoutUsage)
+	noRegistration := profitIssues(response, issueUnlinkedKeyCost)
+	if len(noStandardCost) != 1 || noStandardCost[0].Amount != 37.5 || noStandardCost[0].RequestEvidence != "has_requests" ||
+		len(noRegistration) != 1 || noRegistration[0].Amount != 12.5 {
+		t.Fatalf("site cost must use the verified Key weights with the current main-site evidence: %+v", response.Issues)
+	}
+	if response.Reconciliation.UnassignedCost == nil || *response.Reconciliation.UnassignedCost != -50 {
+		t.Fatalf("complete site amount must remain counted: %+v", response.Reconciliation)
+	}
+}
+
 func TestHomeCostStageARefreshUsesSyncSnapshotInsteadOfLiveQueries(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 	date := businesstime.DateAt(now)
 	upstreams := &stageASnapshotUpstreams{fakeUpstreamLister: &fakeUpstreamLister{siteCostResults: []upstream.SiteCostForDateResult{{SiteID: "site", RechargeRate: 1, RawCost: 1}}}, result: stageASnapshotResult(t, map[string]any{
-		"BusinessDate": date, "ExpectedSites": 1, "CompletedSites": 1, "Sites": []map[string]any{{"Timezone": "Asia/Singapore", "SiteID": "site", "RechargeRate": 1, "Complete": true, "Status": "ok", "StartedAt": now.Add(time.Minute), "CollectedAt": now.Add(time.Minute), "SyncedRawCost": 1, "CollectedRawCost": 1, "ConsumeDate": date, "Items": []upstream.KeyUsageTodayItem{{SiteID: "site", KeyID: "key", RawAmount: 1, TodayAmount: 1, RechargeRate: 1}}}},
+		"BusinessDate": date, "ExpectedSites": 1, "CompletedSites": 1, "Sites": []map[string]any{{
+			"Timezone": "Asia/Singapore", "SiteID": "site", "RechargeRate": 1, "Complete": true, "Status": "ok",
+			"StartedAt": now.Add(time.Second), "CollectedAt": now.Add(40 * time.Second), "CoverageEnd": now.Add(-59 * time.Second),
+			"SyncedRawCost": 50, "CollectedRawCost": 40, "ConsumeDate": date,
+			"Items": []upstream.KeyUsageTodayItem{
+				{SiteID: "site", KeyID: "one", RawAmount: 30, TodayAmount: 30, RechargeRate: 1},
+				{SiteID: "site", KeyID: "two", RawAmount: 10, TodayAmount: 10, RechargeRate: 1},
+			},
+		}},
 	})}
 	repository := &fakeAccountKeyRunRepository{}
 	service := NewMetricsService(nil, nil, upstreams, nil, &fakeAdminAccounts{current: map[string]string{"user": "workspace"}})
@@ -123,6 +174,10 @@ func TestHomeCostStageARefreshUsesSyncSnapshotInsteadOfLiveQueries(t *testing.T)
 	}
 	if upstreams.syncCalls != 1 || upstreams.keyUsageCalls != 0 || result.Quality != KeyCostQualityComplete || !repository.published {
 		t.Fatalf("refresh=%#v sync=%d live=%d published=%v", result, upstreams.syncCalls, upstreams.keyUsageCalls, repository.published)
+	}
+	if len(repository.runs) != 1 || repository.runs[0].SiteTotalCents != 4000 ||
+		repository.runs[0].KeyTotalCents != 4000 || !repository.runs[0].ObservedAt.Equal(now.Add(40*time.Second)) {
+		t.Fatalf("must publish only the verified range, keeping the original observation time: %+v", repository.runs)
 	}
 }
 

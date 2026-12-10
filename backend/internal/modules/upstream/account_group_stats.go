@@ -1,8 +1,10 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strconv"
 	"strings"
@@ -10,7 +12,7 @@ import (
 	"transithub/backend/internal/shared/businesstime"
 )
 
-// FetchSub2APIAccountGroupStats 只读读取主站某个账号在指定新加坡业务日范围内各分组的实收与标准价。
+// FetchSub2APIAccountGroupStats 只读读取主站某个账号在指定新加坡业务日范围内各分组的用量。
 // 主站对解析失败或小于等于 0 的 account_id 不做过滤，会返回全站数据，所以发请求前必须确认账号 ID 是正整数。
 func (s *PlatformService) FetchSub2APIAccountGroupStats(ctx context.Context, session Session, accountID, startDate, endDate string) ([]AccountGroupStat, error) {
 	accountID = strings.TrimSpace(accountID)
@@ -37,14 +39,30 @@ func (s *PlatformService) fetchSub2APIGroupStats(ctx context.Context, session Se
 		query.Set("account_id", accountID)
 	}
 	options := adminAuthOptions(session)
+	var invalidNumber bool
+	if accountID != "" {
+		// 保留笔数原文，同时核对其他响应数字仍可由原来的 JSON 解码器读取。
+		options.PreserveJSONNumbers = true
+		options.projectJSON = func(raw []byte) {
+			invalidNumber = groupStatsHasInvalidNumber(raw)
+		}
+	}
 	statsURL := session.BaseURL + "/api/v1/admin/dashboard/groups?" + query.Encode()
 	options = optionsWithURLSecrets(options, statsURL)
 	response, err := s.httpClient.requestJSONWithContext(ctx, statsURL, options)
-	if err != nil {
+	if err != nil || invalidNumber {
 		// 响应头已到、读正文时超时或被取消：共享客户端会报成“数据格式不正确”，这里还原成上下文错误，
 		// 调用方才能说“读取超过允许的时间”。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
+		}
+		if invalidNumber {
+			status := response.StatusCode
+			var failure *RequestError
+			if errors.As(err, &failure) {
+				status = failure.StatusCode
+			}
+			return nil, newRequestErrorWithStatus(ErrorInvalidResponse, "", status)
 		}
 		return nil, err
 	}
@@ -53,6 +71,79 @@ func (s *PlatformService) fetchSub2APIGroupStats(ctx context.Context, session Se
 		return nil, failure
 	}
 	return parseSub2APIGroupStatItems(response.Payload, startDate, endDate)
+}
+
+func groupStatsHasInvalidNumber(raw []byte) bool {
+	var payload any
+	var invalidValue *json.UnmarshalTypeError
+	if !errors.As(json.Unmarshal(raw, &payload), &invalidValue) {
+		return false
+	}
+	// 原解码器拒绝了某个数字。只在副本中移开实际分组行的 requests，再用原解码器核对。
+	groupsStart, groupsEnd, ok := groupStatsRawRows(raw)
+	if !ok {
+		return true
+	}
+	rows := raw[groupsStart:groupsEnd]
+	decoder := json.NewDecoder(bytes.NewReader(rows))
+	if opening, err := decoder.Token(); err != nil || opening != json.Delim('[') {
+		return true
+	}
+	probe := bytes.Clone(raw)
+	for decoder.More() {
+		var row json.RawMessage
+		if err := decoder.Decode(&row); err != nil {
+			return true
+		}
+		offset := groupsStart + int(decoder.InputOffset()) - len(row)
+		groupStatsRawField(row, "requests", func(start, end int) {
+			probe[offset+start] = '0'
+			for i := offset + start + 1; i < offset+end; i++ {
+				probe[i] = ' '
+			}
+		})
+	}
+	return json.Unmarshal(probe, &payload) != nil
+}
+
+func groupStatsRawRows(raw []byte) (start, end int, ok bool) {
+	dataStart, dataEnd, hasData := groupStatsRawField(raw, "data", nil)
+	if !hasData {
+		return groupStatsRawField(raw, "groups", nil)
+	}
+	data := raw[dataStart:dataEnd]
+	if data[0] == '[' {
+		return dataStart, dataEnd, true
+	}
+	start, end, ok = groupStatsRawField(data, "groups", nil)
+	return dataStart + start, dataStart + end, ok
+}
+
+// groupStatsRawField 可逐个处理同名字段，返回值取最后一个字段的范围。
+func groupStatsRawField(raw []byte, name string, visit func(start, end int)) (start, end int, found bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if opening, err := decoder.Token(); err != nil || opening != json.Delim('{') {
+		return 0, 0, false
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return 0, 0, false
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return 0, 0, false
+		}
+		if key == name {
+			end = int(decoder.InputOffset())
+			start = end - len(value)
+			found = true
+			if visit != nil {
+				visit(start, end)
+			}
+		}
+	}
+	return start, end, found
 }
 
 // groupStatsBusinessFailure 识别 HTTP 200 + 业务失败码的响应。主站给的原因用本次请求的凭据和响应里的凭据字段遮盖、截断后，
@@ -100,8 +191,7 @@ func dateFieldMismatch(envelope map[string]any, keys []string, want string) bool
 	return false
 }
 
-// parseSub2APIGroupStatItems 严格解析 dashboard/groups 的响应：任何一行缺字段、金额不是有限的非负数、
-// group_id 重复，或者响应里的日期与请求不一致，都按响应无效处理，不把缺失当成 0。
+// parseSub2APIGroupStatItems 校验分组、金额和日期。可选笔数缺失或无效时保留金额。
 func parseSub2APIGroupStatItems(payload any, startDate, endDate string) ([]AccountGroupStat, error) {
 	// 主站有时用 HTTP 200 加非零的 code 表示业务失败：不能把它带的空分组清单当成“没有用量”。
 	// （fetch 已先用 groupStatsBusinessFailure 带着原因报过错；这里是兜底，不带原因。）
@@ -133,6 +223,9 @@ func parseSub2APIGroupStatItems(payload any, startDate, endDate string) ([]Accou
 		if rawID == nil {
 			rawID = record["groupId"]
 		}
+		if number, ok := rawID.(json.Number); ok {
+			rawID = number.String()
+		}
 		groupID, ok := strictNumericID(rawID, true)
 		if !ok {
 			return nil, newRequestError(ErrorInvalidResponse, PlatformSub2API)
@@ -150,7 +243,13 @@ func parseSub2APIGroupStatItems(payload any, startDate, endDate string) ([]Accou
 		if value := firstString(record, []string{"group_name", "groupName", "name"}); value != nil {
 			name = strings.TrimSpace(*value)
 		}
-		stats = append(stats, AccountGroupStat{GroupID: groupID, GroupName: name, ActualCost: *actual, StandardCost: *standard})
+		stat := AccountGroupStat{GroupID: groupID, GroupName: name, ActualCost: *actual, StandardCost: *standard}
+		if number, ok := record["requests"].(json.Number); ok {
+			if count, err := number.Int64(); err == nil && count >= 0 {
+				stat.Requests = &count
+			}
+		}
+		stats = append(stats, stat)
 	}
 	return stats, nil
 }

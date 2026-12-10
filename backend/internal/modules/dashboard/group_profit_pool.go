@@ -645,7 +645,10 @@ func allocatePool(pool *costPool, stats map[string][]upstream.AccountGroupStat) 
 		for _, account := range pool.Accounts {
 			accounts = append(accounts, pool.AccountOf[account])
 		}
-		return nil, &GroupProfitIssue{Kind: issueCostWithoutUsage, Sites: sites, Keys: keys, Accounts: accounts, Amount: pool.Cost}
+		return nil, &GroupProfitIssue{
+			Kind: issueCostWithoutUsage, Sites: sites, Keys: keys, Accounts: accounts,
+			Amount: pool.Cost, RequestEvidence: poolRequestEvidence(pool.Accounts, stats),
+		}
 	}
 	for _, account := range pool.Accounts {
 		for _, stat := range stats[account] {
@@ -656,4 +659,25 @@ func allocatePool(pool *costPool, stats map[string][]upstream.AccountGroupStat) 
 		}
 	}
 	return rows, nil
+}
+
+func poolRequestEvidence(accounts []string, stats map[string][]upstream.AccountGroupStat) string {
+	allZero := len(accounts) > 0
+	for _, account := range accounts {
+		accountStats, ok := stats[account]
+		if !ok {
+			allZero = false
+		}
+		for _, stat := range accountStats {
+			if stat.Requests == nil {
+				allZero = false
+			} else if *stat.Requests > 0 {
+				return "has_requests"
+			}
+		}
+	}
+	if allZero {
+		return "no_requests"
+	}
+	return ""
 }

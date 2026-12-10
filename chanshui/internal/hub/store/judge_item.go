@@ -18,7 +18,7 @@ type JudgeRequest struct {
 	Verdict  string `json:"verdict"`
 }
 
-type RescoreFunc func([]questions.Generated, map[string]Item, string, string) (map[string]any, error)
+type RescoreFunc func(definitions []questions.Generated, items map[string]Item, model, scoringVersion, reportStatus string) (map[string]any, error)
 
 type manualJudgment struct {
 	questions.Judgment
@@ -78,11 +78,11 @@ func (s *Store) JudgeItem(ctx context.Context, o Owner, req JudgeRequest, rescor
 		if err := json.Unmarshal([]byte(snapshotRaw), &snapshot); err != nil {
 			return fmt.Errorf("读取已保存的报告题目：%w", err)
 		}
-		summary, err := rescoreJudgedReport(ctx, tx, req.ReportID, model, summaryRaw, snapshot, rescore, status == "cancelled")
+		summary, err := rescoreJudgedReport(ctx, tx, req.ReportID, model, summaryRaw, snapshot, rescore, status)
 		if err != nil {
 			return err
 		}
-		if status != "cancelled" {
+		if status != "cancelled" && !(scoringVersion == api.HubScoringVersionV13 && status == "interrupted") {
 			status = "partial"
 			if string(summary["complete"]) == "true" {
 				status = "done"
@@ -127,7 +127,7 @@ func writeManualJudgment(ctx context.Context, tx *sql.Tx, req JudgeRequest, mode
 		return err
 	}
 	identityJudge := judge == questions.ModelIdentityJudge && strings.TrimSpace(answer) != "" && questions.ModelIdentityApplies(model)
-	cacheJudge := kind == "cache" && scoringVersion == api.HubScoringVersion
+	cacheJudge := kind == "cache" && api.SupportsHubScoringVersion(scoringVersion)
 	if status != "done" || requestError != "" || !identityJudge && !cacheJudge {
 		return ineligible
 	}
@@ -196,7 +196,7 @@ func writeManualJudgment(ctx context.Context, tx *sql.Tx, req JudgeRequest, mode
 	return err
 }
 
-func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw string, snapshot Snapshot, rescore RescoreFunc, cancelled bool) (map[string]json.RawMessage, error) {
+func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw string, snapshot Snapshot, rescore RescoreFunc, status string) (map[string]json.RawMessage, error) {
 	var summary map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &summary); err != nil {
 		return nil, fmt.Errorf("读取已保存的报告分数：%w", err)
@@ -216,7 +216,7 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 	if err != nil {
 		return nil, fmt.Errorf("读取待重算的逐题分数：%w", err)
 	}
-	calculated, err := rescore(snapshot.Questions, items, model, version)
+	calculated, err := rescore(snapshot.Questions, items, model, version, status)
 	if err != nil {
 		return nil, fmt.Errorf("重算推理分和总分：%w", err)
 	}
@@ -237,7 +237,7 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 		return nil, err
 	}
 	for _, key := range []string{"complete", "total", "totalScore", "parts", "iqMax", "iqScore"} {
-		if cancelled && key == "complete" {
+		if key == "complete" && (status == "cancelled" || (version == api.HubScoringVersionV13 && status == "interrupted")) {
 			continue
 		}
 		if value, ok := calculated[key]; ok {

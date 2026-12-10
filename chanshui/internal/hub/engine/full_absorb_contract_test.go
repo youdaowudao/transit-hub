@@ -8,10 +8,18 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
 
 func TestFullAbsorbBlacklistFinishesWithoutTransportOrFakeAnswers(t *testing.T) {
+	for _, version := range api.HubScoringVersions() {
+		t.Run(version, func(t *testing.T) { verifyBlacklistReport(t, version) })
+	}
+}
+
+func verifyBlacklistReport(t *testing.T, version string) {
+	t.Helper()
 	s, o, id, credential := setup(t, []string{"Q2"}, "chat")
 	credential.BaseURL = "https://sub.jaaak.cc"
 	// Target is frozen at create time, so create the blacklist fixture separately.
@@ -21,6 +29,11 @@ func TestFullAbsorbBlacklistFinishesWithoutTransportOrFakeAnswers(t *testing.T) 
 		t.Fatal(err)
 	}
 	id = req.ReportID
+	if version != api.HubScoringVersionV13 {
+		if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=json_set(summary_json,'$.verdict.scoring_version',?) WHERE report_id=?`, version, id); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var calls atomic.Int32
@@ -46,6 +59,11 @@ func TestFullAbsorbBlacklistFinishesWithoutTransportOrFakeAnswers(t *testing.T) 
 	}
 	if r.Status != "done" || summary["totalScore"] != float64(0) {
 		t.Errorf("名单报告应结束并为0分，实际状态%s/分数%v", r.Status, summary["totalScore"])
+	}
+	verdict := asMap(summary["verdict"])
+	const reason = "名单判零、未发检测请求。名单来自上游调查，并非本次模型实测。"
+	if verdict["scoring_version"] != version || asMap(summary["total"])["reason"] != reason || asMap(verdict["total"])["reason"] != reason {
+		t.Fatalf("名单报告应保留评分版本和固定原因：%v", summary)
 	}
 	items, err := s.ListItems(t.Context(), o, id, store.Filters{})
 	if err != nil {

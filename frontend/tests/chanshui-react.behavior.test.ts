@@ -234,6 +234,24 @@ describe('父页真实HTTP到原检测页面的回收警告', () => {
 })
 
 describe('检测设置实际读写和预设删除', () => {
+  it('展开检测设置时显示安装包现有来源与影响说明', async () => {
+    const call = vi.fn(async (op: string) => {
+      if (op === 'bank-info') return { upstream_sha: '5322846049ec9c41f93c42f069223a2b73a85281', generated_at: '2026-12-09T00:00:00Z' }
+      if (op === 'settings') return settings
+      return { items: [] }
+    })
+    await run(() => root.render(React.createElement(HubSettings, { call, onDirtyChange: () => undefined })))
+    await tick()
+    const label = [...container.querySelectorAll('summary')]
+      .find(summary => summary.textContent === '当前安装包的预设与指纹参考版本')!
+    await run(() => label.click())
+    const detail = label.closest('details')
+    expect(detail?.open).toBe(true)
+    expect(detail?.textContent).toContain('上游版本：5322846049ec')
+    expect(detail?.textContent).toContain('这是检测工具的内嵌版本。主站账号和调度设置不会因此更改。')
+    expect(call.mock.calls.map(([op]) => op)).not.toContain('save-settings')
+  })
+
   it('可保存64并发及7200秒，超出并发范围时保留草稿且不发送保存', async () => {
     const call = vi.fn(async (op: string, params: Record<string, unknown> = {}) => op === 'settings' ? settings : op === 'save-settings' ? { ...params, revision: 2 } : { items: [] })
     await run(() => root.render(React.createElement(HubSettings, { call, onDirtyChange: () => undefined }))); await tick()

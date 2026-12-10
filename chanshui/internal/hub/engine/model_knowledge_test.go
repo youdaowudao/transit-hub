@@ -62,7 +62,7 @@ func TestModelKnowledgeSerialAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := loadKnowledgeProjection(t, report)
-	if len(calls) != 6 || len(first.Rows) != 6 || first.BoundaryReview.Method != knowledge.ModelGroupMethod || first.Status != "unknown" || report.Status != "partial" {
+	if len(calls) != 7 || calls[0] != failedID || calls[1] != failedID || len(first.Rows) != 6 || first.BoundaryReview.Method != knowledge.ModelGroupMethod || first.Status != "unknown" || report.Status != "partial" {
 		t.Fatalf("首次核对错误：请求 %v，状态 %s，结果 %+v", calls, report.Status, first)
 	}
 	if !reflect.DeepEqual(first.BoundaryReview.Know, group.Know) || !reflect.DeepEqual(first.BoundaryReview.Newer, group.Newer) || first.BoundaryReview.Group != group.Name {

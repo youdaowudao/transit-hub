@@ -23,7 +23,7 @@ type HubAntiCheatEvidence struct {
 	IQ      *IQObservation    `json:"iq,omitempty"`
 }
 
-func ObserveHubAntiCheat(kind string, evidence any, answer, thinking, signature string, m *gateway.Metrics, model string) HubAntiCheatEvidence {
+func ObserveHubAntiCheat(kind string, evidence any, answer, thinking, signature string, m *gateway.Metrics, model string, completeNumericSamples []int) HubAntiCheatEvidence {
 	out := HubAntiCheatEvidence{}
 	if kind == "iq" && m != nil {
 		out.IQ = &IQObservation{AnswerPresent: strings.TrimSpace(answer) != "", ThinkingPresent: strings.TrimSpace(thinking) != "", SignaturePresent: strings.TrimSpace(signature) != "", ZeroTokenConfirmed: gateway.ZeroTokenConfirmed(*m), Ms: m.Ms, FirstByteMs: m.FirstByteMs}
@@ -40,7 +40,7 @@ func ObserveHubAntiCheat(kind string, evidence any, answer, thinking, signature 
 	case "tools":
 		v.Tools = evidence
 	}
-	if ac := evaluateAntiCheat(v, model); ac != nil {
+	if ac := evaluateAntiCheatWithNumericSamples(v, model, completeNumericSamples); ac != nil {
 		out.Signals = ac.Signals
 	}
 	return out

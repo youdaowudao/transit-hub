@@ -90,6 +90,63 @@ func TestPrefixReadRoutesUseTheirExactOperationAndParameter(t *testing.T) {
 	}
 }
 
+func TestReportHistoryConfirmsPartialScoreOnlyAfterExecutionIsReleased(t *testing.T) {
+	s, original, _ := fixture(t)
+	owner := Owner{UserID: "user-a", WorkspaceID: "workspace-a"}
+	const currentID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const oldID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	payload := []byte(`{"items":[
+		{"reportId":"` + currentID + `","status":"partial","summary":{"totalScore":68,"total":{"complete":false}}},
+		{"reportId":"` + oldID + `","status":"partial","summary":{"totalScore":null}}
+	],"nextCursor":"page-token"}`)
+	executor := &cleanupExecutor{fakeExecutor: original, payload: payload}
+	s.runner = executor
+
+	for _, stage := range []struct {
+		name   string
+		active *activeTask
+		want   bool
+	}{
+		{name: "saved before exit confirmation", active: &activeTask{Owner: owner, ReportID: currentID}},
+		{name: "execution released", want: true},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			s.active = stage.active
+			req := httptest.NewRequest("GET", "/api/chanshui/reports?scope=sidebar", nil)
+			req.Header.Set(WorkspaceHeader, owner.WorkspaceID)
+			req = req.WithContext(authctx.WithUserID(req.Context(), owner.UserID))
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+
+			var wire struct {
+				Length, V     int
+				Complete      bool
+				PayloadBase64 string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &wire); err != nil || w.Code != 200 || !wire.Complete || wire.V != 1 {
+				t.Fatalf("invalid report history envelope: status=%d payload=%s err=%v", w.Code, w.Body.Bytes(), err)
+			}
+			data, err := base64.StdEncoding.DecodeString(wire.PayloadBase64)
+			if err != nil || len(data) != wire.Length {
+				t.Fatalf("history envelope lost its body length: %v", err)
+			}
+			var projected struct {
+				NextCursor string
+				Items      []struct {
+					ReportID        string
+					FinishConfirmed *bool
+				}
+			}
+			if err := json.Unmarshal(data, &projected); err != nil || len(projected.Items) != 2 ||
+				projected.NextCursor != "page-token" || projected.Items[0].ReportID != currentID ||
+				projected.Items[0].FinishConfirmed == nil || *projected.Items[0].FinishConfirmed != stage.want ||
+				projected.Items[1].ReportID != oldID || projected.Items[1].FinishConfirmed != nil {
+				t.Fatalf("history confirmed the wrong execution stage: %s, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestGenericHTTPCompleteBodyPreservesResultAndReportsCleanupFailure(t *testing.T) {
 	cases := []struct {
 		method, path, body string

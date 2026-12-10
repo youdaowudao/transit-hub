@@ -45,6 +45,14 @@ type rawMessagesEvidence struct {
 // request shapes the typed client does not model: block_binding, context
 // management edits, assistant tool_use turns and extra beta headers.
 func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int, requireCache ...bool) (RawResult, error) {
+	return RetryRawRequest(ctx, false, func(attemptCtx context.Context) (RawResult, int, error) {
+		result, err := c.postMessagesRawOnce(attemptCtx, body, beta, timeoutSeconds, requireCache...)
+		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
+		return result, result.Status, err
+	})
+}
+
+func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, beta string, timeoutSeconds int, requireCache ...bool) (RawResult, error) {
 	var out RawResult
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -75,7 +83,7 @@ func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta 
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return out, fmt.Errorf("%s", Redact(redactKey(err.Error(), c.Key)))
+		return out, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
 	}
 	defer resp.Body.Close()
 	payload, readErr := readResponseBody(resp.Body)
@@ -84,6 +92,7 @@ func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta 
 	usage := Metrics{
 		Status: out.Status, Protocol: "messages", StreamExpected: stream,
 		CacheRequired: len(requireCache) > 0 && requireCache[0],
+		logicalErrors: UsesLogicalRetryPolicy(ctx),
 	}
 	var evidence rawMessagesEvidence
 	if _, hasContext := body["context_management"]; hasContext {
@@ -110,10 +119,13 @@ func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta 
 			err = fmt.Errorf("%s", usage.Err)
 		}
 	}
+	if readErr != nil {
+		readErr = c.rawBodyReadError(usage, err, readErr)
+	}
 	usage = c.finishRawUsage(usage, err, readErr)
 	if readErr != nil {
-		out.Err = rawReadError(readErr, c.Key)
-		return out, fmt.Errorf("%s", out.Err)
+		out.Err = readErr.Error()
+		return out, readErr
 	}
 	if err != nil && (stream || out.Status == http.StatusOK) {
 		out.Err = rawParseError(err, stream, c.Key)
@@ -122,7 +134,10 @@ func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta 
 	if out.Status != http.StatusOK {
 		out.Err = usage.Err
 		if out.Err == "" || err != nil {
-			out.Err = trunc(Redact(redactKey(strings.TrimSpace(string(payload)), c.Key)), 300)
+			out.Err = trunc(Redact(RedactSecret(strings.TrimSpace(string(payload)), c.Key)), 300)
+			if usage.logicalErrors {
+				out.Err = logicalErrorDetail(string(payload), c.Key, 300)
+			}
 		}
 		return out, nil
 	}
@@ -242,6 +257,25 @@ type ChatRawResult struct {
 // /chat/completions) while keeping raw wire bytes, SSE data lines, and usage
 // tracking intact.
 func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (ChatRawResult, error) {
+	result, err := RetryRawRequest(ctx, false, func(attemptCtx context.Context) (ChatRawResult, int, error) {
+		result, err := c.postChatRawOnce(attemptCtx, path, body, timeoutSeconds)
+		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
+		return result, result.Status, err
+	})
+	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(result.Status) {
+		err = fmt.Errorf("HTTP %d，上游请求未完成：%s", result.Status, UpstreamResponseDetail(result.Body, c.Key))
+	}
+	return result, err
+}
+
+func rawRejectionError(ctx context.Context, status int, reason string, err error) error {
+	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(status) && ConfirmedUpstreamRejection(status, reason) {
+		return NoAutomaticRetry(fmt.Errorf("%s", reason))
+	}
+	return err
+}
+
+func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (ChatRawResult, error) {
 	var out ChatRawResult
 	if path == "" {
 		path = "/chat/completions"
@@ -269,7 +303,7 @@ func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]a
 	resp, err := c.http().Do(req)
 	if err != nil {
 		out.Ms = time.Since(start).Milliseconds()
-		return out, fmt.Errorf("%s", Redact(redactKey(err.Error(), c.Key)))
+		return out, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
 	}
 	defer resp.Body.Close()
 	payload, readErr := readResponseBody(resp.Body)
@@ -278,6 +312,7 @@ func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]a
 	out.ContentType = resp.Header.Get("Content-Type")
 	stream := rawEventStream(out.ContentType, payload, body, out.Status)
 	usage := Metrics{Status: out.Status, Protocol: "chat", StreamExpected: stream}
+	usage.logicalErrors = UsesLogicalRetryPolicy(ctx)
 	var parseErr error
 	if stream {
 		parseErr = parseCompatibleEvents(bytes.NewReader(payload), "chat", &usage, true, func(frame string) {
@@ -286,11 +321,14 @@ func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]a
 	} else {
 		parseErr = parseCompatibleReply(payload, "chat", &usage, c.Key, path)
 	}
+	if readErr != nil {
+		readErr = c.rawBodyReadError(usage, parseErr, readErr)
+	}
 	c.finishRawUsage(usage, parseErr, readErr)
 	if readErr != nil {
 		out.SSEData = nil
-		out.Err = rawReadError(readErr, c.Key)
-		return out, fmt.Errorf("%s", out.Err)
+		out.Err = readErr.Error()
+		return out, readErr
 	}
 	if parseErr != nil && (stream || out.Status == http.StatusOK) {
 		out.SSEData = nil
@@ -300,6 +338,9 @@ func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]a
 	out.Body = payload
 	if out.Status != http.StatusOK {
 		out.Err = usage.Err
+		if out.Err == "" && usage.logicalErrors {
+			out.Err = fmt.Sprintf("HTTP %d：%s", out.Status, UpstreamResponseDetail(payload, c.Key))
+		}
 		if out.Err == "" {
 			out.Err = fmt.Sprintf("HTTP %d", out.Status)
 		}
@@ -358,6 +399,17 @@ func rawParseError(err error, stream bool, key string) string {
 	return "上游原始响应无法解析：" + reason + "；本项结果和完整用量尚未确认，请核查后补测"
 }
 
-func rawReadError(err error, key string) string {
-	return "读取上游原始响应中断：" + Redact(redactKey(err.Error(), key)) + "；本项结果和完整用量尚未确认，请核查后补测"
+func (c *Client) rawBodyReadError(m Metrics, parseErr, readErr error) error {
+	reason := "读取上游原始响应中断：" + Redact(redactKey(readErr.Error(), c.Key)) +
+		"；本项结果和完整用量尚未确认，请核查后补测"
+	if m.logicalErrors && !isFinalRequestError(readErr) {
+		refusal := m.Err
+		if parseErr != nil {
+			refusal = parseErr.Error()
+		}
+		if ConfirmedUpstreamRejection(m.Status, refusal) {
+			return NoAutomaticRetry(fmt.Errorf("上游明确拒绝请求：%s；%s", logicalErrorDetail(refusal, c.Key, 220), reason))
+		}
+	}
+	return safeRequestError(readErr, reason)
 }

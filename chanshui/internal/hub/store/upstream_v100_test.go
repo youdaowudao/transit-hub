@@ -9,7 +9,7 @@ import (
 )
 
 func TestUpstream100UsageRepairSeparatesReportTypes(t *testing.T) {
-	for _, version := range []string{"older", "", "2023b9ea39b9b10f965d32f236d8a8d461164956", "360b505a4f4e35473288371e04592206db391d22"} {
+	for _, version := range []string{"older", "", "2023b9ea39b9b10f965d32f236d8a8d461164956", "360b505a4f4e35473288371e04592206db391d22", "5322846049ec9c41f93c42f069223a2b73a85281"} {
 		t.Run(version, func(t *testing.T) {
 			s := memoryStore(t)
 			ctx := t.Context()

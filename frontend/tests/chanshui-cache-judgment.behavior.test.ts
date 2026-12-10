@@ -6,7 +6,7 @@ import HubApp from '../../chanshui/web/components/HubApp'
 import HubReportContent from '../../chanshui/web/components/HubReportContent'
 import { reportVersion } from '../../chanshui/web/lib/hub-report-view'
 import type { HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
-import { HUB_SCORING_VERSION } from '../../chanshui/web/lib/report-view'
+import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12 } from '../../chanshui/web/lib/report-view'
 
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react')
@@ -84,8 +84,9 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     expect(cacheCard().textContent).not.toContain(oldReason)
   })
 
-  it('展开后可调用本报告的人工判定并刷新', async () => {
+  it.each([HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12])('%s 展开后可调用本报告的人工判定并刷新', async scoring_version => {
     const { report, item } = fixture()
+    Object.assign(report.summary!.verdict as object, { scoring_version })
     const call = vi.fn().mockResolvedValue(report)
     const refresh = vi.fn()
     await show(report, item, call, refresh)

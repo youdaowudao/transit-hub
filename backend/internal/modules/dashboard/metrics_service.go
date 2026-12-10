@@ -1337,7 +1337,11 @@ func (s *MetricsService) upstreamKeyUsageTodayForDate(ctx context.Context, userI
 		} else if status == "" {
 			status = "ok"
 		}
-		response.Sites = append(response.Sites, UpstreamKeyUsageSite{SiteID: site.SiteID, SiteName: site.SiteName, Status: status, CollectedAt: site.CollectedAt, ErrorKey: site.Error})
+		item := UpstreamKeyUsageSite{SiteID: site.SiteID, SiteName: site.SiteName, Status: status, CollectedAt: site.CollectedAt, ErrorKey: site.Error}
+		if status != "missing" {
+			item.CoverageEnd = site.CoverageEnd
+		}
+		response.Sites = append(response.Sites, item)
 		if status == "missing" {
 			response.FailedSites++
 			continue

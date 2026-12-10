@@ -306,10 +306,10 @@ type Collection struct {
 	Units   []int
 }
 
-func prefixSentences(model string) int {
-	// Sonnet and Opus cache from 1024 tokens. Haiku caches from 2048.
-	// One prefix above both thresholds keeps the six-turn chain comparable.
-	_ = model
+func prefixSentences(model string, useV12Rules bool) int {
+	if useV12Rules && gateway.IsClaude(model) && gateway.ClaudeMinCacheTokens(model) >= 4096 {
+		return 360
+	}
 	return 170
 }
 
@@ -381,8 +381,10 @@ func CollectWithTemplates(ctx context.Context, c gateway.Client, model string, t
 
 func collect(ctx context.Context, c gateway.Client, model string, timeout int, templates *HubTemplates, verified bool) (Collection, error) {
 	col := Collection{Metrics: make([]gateway.Metrics, 0, cacheTurns), Units: make([]int, 0, cacheTurns)}
-	systemText := cacheSystemText(prefixSentences(model))
-	if templates != nil {
+	var systemText string
+	if templates == nil {
+		systemText = cacheSystemText(prefixSentences(model, c.UseV12ProbeRules))
+	} else {
 		var b strings.Builder
 		b.WriteString(templates.Heading + "\n")
 		for i := 1; i <= 170; i++ {

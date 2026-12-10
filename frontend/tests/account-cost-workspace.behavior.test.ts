@@ -11,6 +11,7 @@ const harness = vi.hoisted(() => ({
   getAdditionalCost: vi.fn(),
   updateAdditionalCost: vi.fn(),
   deleteAdditionalCost: vi.fn(),
+  getAccountAsset: vi.fn(),
   getRechargeFeeRate: vi.fn(),
   listRechargeFeeRateHistory: vi.fn(),
   listAccountAssets: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock('@/modules/admin/api/dashboardAdmin', () => ({
   getAdditionalCost: harness.getAdditionalCost,
   updateAdditionalCost: harness.updateAdditionalCost,
   deleteAdditionalCost: harness.deleteAdditionalCost,
-  getAccountAsset: vi.fn(),
+  getAccountAsset: harness.getAccountAsset,
   getRechargeFeeRate: harness.getRechargeFeeRate,
   listRechargeFeeRateHistory: harness.listRechargeFeeRateHistory,
   listRevenueDiscountRates: vi.fn(async () => ({ items: [] })),
@@ -116,6 +117,7 @@ beforeEach(() => {
   harness.getAdditionalCost.mockReset().mockResolvedValue({ items: [] })
   harness.updateAdditionalCost.mockReset().mockResolvedValue({ items: [] })
   harness.deleteAdditionalCost.mockReset().mockResolvedValue(undefined)
+  harness.getAccountAsset.mockReset()
   harness.getRechargeFeeRate.mockReset().mockResolvedValue({
     id: 'rate-current', effectiveDate: '2026-08-22', rate: 0.016, createdAt: '2026-08-22T08:00:00Z',
   })
@@ -133,6 +135,36 @@ afterEach(() => {
 })
 
 describe('AccountCostWorkspace regression behavior', () => {
+  it('shows verified automatic snapshots alongside the existing manual and partial labels', async () => {
+    const asset = {
+      id: 'asset-verified', batchId: 'batch-a', identifier: '验收账号', platform: 'newapi',
+      accountType: 'openai', channel: '测试渠道', currentStatus: 'active', statsMode: 'automatic', purchaseCostCents: 1000,
+    }
+    const amounts = { rawQuotaUsedMicros: 3_000_000, revenueCents: 310, upstreamCostCents: 220, recognizedCostCents: 120, replacementDeductionCents: 110 }
+    harness.listAccountAssets.mockResolvedValue({ items: [asset], hasMore: false })
+    harness.getAccountAsset.mockResolvedValue({
+      asset, batch: {}, links: [], events: [], performance: {},
+      dailyStats: [
+        { ...amounts, businessDate: '2026-08-21', quality: 'complete', source: 'automatic' },
+        { ...amounts, businessDate: '2026-08-20', quality: 'complete', source: 'manual' },
+        { ...amounts, businessDate: '2026-08-19', quality: 'partial', source: 'automatic' },
+        { ...amounts, businessDate: '2026-08-18', quality: 'partial', source: 'manual' },
+      ],
+    })
+    const wrapper = await mountWorkspace('assets')
+    await findButton(wrapper, '查看 / 操作').trigger('click')
+    await flushPromises()
+
+    const title = wrapper.findAll('h4').find(heading => heading.text() === '每日经营快照')!
+    const section = new DOMWrapper(title.element.parentElement!)
+    const rows = section.findAll('.grid')
+    expect(rows.map(row => row.findAll('span')[1].text())).toEqual(['已核对 · 自动', '完整 · 手工', '部分数据 · 自动', '部分数据 · 手工'])
+    expect(rows[0].text()).toContain('营收 3.10')
+    expect(rows[0].text()).toContain('上游 2.20')
+    expect(section.text()).toContain('自动记录保存当时已核对的上游费用和当日主站营收，日结成功后更新。')
+    expect(harness.getAccountAsset).toHaveBeenCalledExactlyOnceWith(asset.id)
+  })
+
   it('ignores a rejected ledger query from a closed drawer and releases its busy state', async () => {
     const wrapper = await mountWorkspace('ledger')
     let reject!: (reason: Error) => void

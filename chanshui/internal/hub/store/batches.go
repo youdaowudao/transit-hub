@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kiss-kedaya/chanshui/internal/api"
@@ -255,6 +256,18 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 		settings, defs, err := prepareReport(ctx, tx, o, template, r.SettingsRevision)
 		if err != nil {
 			return err
+		}
+		var rejected []string
+		for i, task := range r.Tasks {
+			if !hasApplicableQuestion(defs, task.Model) {
+				rejected = append(rejected, strconv.Itoa(i+1))
+			}
+		}
+		if len(rejected) != 0 {
+			message := "批次清单第 " + strings.Join(rejected, "、") + " 项没有适用的检测项目，请移除这些组合或调整所选项目。本次整批未创建，也未发送检测请求。"
+			issue := Fail(422, message, "selection")
+			issue.Detail = strings.Join(rejected, ",")
+			return issue
 		}
 		createdAt := Now().UnixMilli()
 		if _, err = tx.ExecContext(ctx, `INSERT INTO hub_batches(batch_id,user_id,workspace_id,created_at_ms,request_json) VALUES(?,?,?,?,?)`, r.BatchID, o.UserID, o.WorkspaceID, createdAt, string(canonical)); err != nil {
@@ -629,7 +642,7 @@ func (s *Store) ReadBatch(ctx context.Context, o Owner, f BatchFilters) (BatchDe
 			for _, d := range defs {
 				counts[d.Kind]++
 			}
-			for _, id := range []string{"iq", "vision", "knowledge", "tools", "cache", "injection", "web", "thinking", "fingerprint_numeric", "fingerprint_behavior"} {
+			for _, id := range []string{"iq", "vision", "knowledge", "tools", "cache", "injection", "web", "thinking", "fingerprint_numeric", "fingerprint_behavior", "claude_deep", "cache_force", "deepseek_official", "kimi_kvv", "token_inflation"} {
 				if n := counts[id]; n > 0 {
 					out.Sections = append(out.Sections, BatchSection{id, batchSectionNames[id], n})
 				}

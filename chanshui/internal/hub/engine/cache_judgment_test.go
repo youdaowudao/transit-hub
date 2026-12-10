@@ -53,7 +53,7 @@ func savedCacheJudgment(t *testing.T, s *store.Store, owner store.Owner, id stri
 	return store.Item{}, nil, nil
 }
 
-func cacheJudgmentFixture(t *testing.T, model string, defs []questions.Definition, results map[string]itemResult, states map[string]string) (*store.Store, store.Owner, string, Credential) {
+func cacheJudgmentFixture(t *testing.T, model, scoringVersion string, defs []questions.Definition, results map[string]itemResult, states map[string]string) (*store.Store, store.Owner, string, Credential) {
 	t.Helper()
 	s, owner, id, cred := configuredReport(t, defs, model)
 	if err := s.BeginRun(t.Context(), owner, id); err != nil {
@@ -82,7 +82,7 @@ func cacheJudgmentFixture(t *testing.T, model string, defs []questions.Definitio
 			t.Fatal(err)
 		}
 	}
-	initial := finishedScores(snapshot.Questions, results, model, api.HubScoringVersion)
+	initial := finishedScores(snapshot.Questions, results, model, scoringVersion, true)
 	if err := s.Finish(t.Context(), owner, id, "partial", initial, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestCacheManualJudgmentRescoresTotal(t *testing.T) {
 		"cache": {Judgment: boolJudgment(nil, cacheAutoReason), Evidence: map[string]any{"pass": nil, "reason": cacheAutoReason, "samples": []int{0, 1, 0, 1, 0, 1}}},
 		"Q5":    {Judgment: questions.Judgment{Status: "known", Earned: points(iq.MaxScore), Max: iq.MaxScore}},
 	}
-	s, owner, id, _ := cacheJudgmentFixture(t, "fixture", []questions.Definition{cache, iq}, results, map[string]string{"cache": "done", "Q5": "done"})
+	s, owner, id, _ := cacheJudgmentFixture(t, "fixture", api.HubScoringVersion, []questions.Definition{cache, iq}, results, map[string]string{"cache": "done", "Q5": "done"})
 	_, initial := readScoringReport(t, s, owner, id)
 	before := asMap(initial["total"])["parts"].([]any)[1].(map[string]any)["contribution"].(float64)
 	_, numeric := initial["totalScore"].(float64)
@@ -129,6 +129,37 @@ func TestCacheManualJudgmentRescoresTotal(t *testing.T) {
 	}
 }
 
+func TestV12ManualJudgmentKeepsSavedNumericEvidenceAndReasons(t *testing.T) {
+	cache, _ := questions.Preset("cache")
+	numeric, _ := questions.Preset("fingerprint:numeric")
+	signal := api.AntiCheatSignal{Code: "fp_cyclic_wrap", Section: "fingerprint", Severity: "confirmed", Detail: "保留的数字证据"}
+	results := map[string]itemResult{
+		cache.ID:   {Judgment: boolJudgment(nil, cacheAutoReason), Evidence: map[string]any{"pass": nil}},
+		numeric.ID: {Judgment: questions.Judgment{Status: "reference"}, AntiCheat: api.HubAntiCheatEvidence{Signals: []api.AntiCheatSignal{signal}}},
+	}
+	s, owner, id, _ := cacheJudgmentFixture(t, "gpt-6.1-sol", api.HubScoringVersionV12, []questions.Definition{cache, numeric}, results, map[string]string{cache.ID: "done", numeric.ID: "done"})
+	verify := func(summary map[string]any, reason string, known bool) {
+		t.Helper()
+		verdict := asMap(summary["verdict"])
+		top, nested := asMap(summary["total"]), asMap(verdict["total"])
+		ac := asMap(verdict["anticheat"])
+		signals, parts := slice(ac["signals"]), slice(ac["penalized_parts"])
+		if verdict["scoring_version"] != api.HubScoringVersionV12 || top["reason"] != reason || nested["reason"] != reason || (summary["totalScore"] != nil) != known {
+			t.Fatalf("wrong saved reasons or score: top=%v nested=%v", top, nested)
+		}
+		if ac["summary"] != hubV12AntiCheatSummary || len(parts) != 1 || parts[0] != "fingerprint" || len(signals) != 1 || asMap(signals[0])["code"] != signal.Code || asMap(signals[0])["detail"] != signal.Detail {
+			t.Fatalf("saved numeric evidence changed: %v", ac)
+		}
+	}
+	_, before := readScoringReport(t, s, owner, id)
+	verify(before, api.HubCacheUnconfirmedReason, false)
+	if _, err := s.JudgeItem(t.Context(), owner, store.JudgeRequest{ReportID: id, ItemID: cache.ID, Verdict: "pass"}, RescoreSummary); err != nil {
+		t.Fatal(err)
+	}
+	_, after := readScoringReport(t, s, owner, id)
+	verify(after, hubV12TotalReason, true)
+}
+
 func TestCacheManualJudgmentSurvivesRetryOfOtherItem(t *testing.T) {
 	cache, _ := questions.Preset("cache")
 	iq, _ := questions.Preset("Q5")
@@ -136,7 +167,7 @@ func TestCacheManualJudgmentSurvivesRetryOfOtherItem(t *testing.T) {
 		"cache": {Judgment: boolJudgment(nil, cacheAutoReason), Evidence: map[string]any{"pass": nil, "reason": cacheAutoReason}},
 		"Q5":    {Judgment: questions.Judgment{Status: "unknown", Max: iq.MaxScore}, Error: "隔离推理请求失败"},
 	}
-	s, owner, id, cred := cacheJudgmentFixture(t, "fixture", []questions.Definition{cache, iq}, results, map[string]string{"cache": "done", "Q5": "error"})
+	s, owner, id, cred := cacheJudgmentFixture(t, "fixture", api.HubScoringVersion, []questions.Definition{cache, iq}, results, map[string]string{"cache": "done", "Q5": "error"})
 	if _, err := s.JudgeItem(t.Context(), owner, store.JudgeRequest{ReportID: id, ItemID: "cache", Verdict: "pass"}, RescoreSummary); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +206,7 @@ func TestCacheAndModelIdentityUnconfirmedKeepAllTotalsEmpty(t *testing.T) {
 		}
 	}
 	t.Run("finished", func(t *testing.T) {
-		check(t, finishedScores(defs, results, "gpt-6.2-sol", api.HubScoringVersion))
+		check(t, finishedScores(defs, results, "gpt-6.2-sol", api.HubScoringVersion, true))
 	})
 	t.Run("rescored", func(t *testing.T) {
 		items := map[string]store.Item{}
@@ -186,7 +217,7 @@ func TestCacheAndModelIdentityUnconfirmedKeepAllTotalsEmpty(t *testing.T) {
 			}
 			items[key] = store.Item{ItemID: key, Status: "done", Result: raw}
 		}
-		summary, err := RescoreSummary(defs, items, "gpt-6.2-sol", api.HubScoringVersion)
+		summary, err := RescoreSummary(defs, items, "gpt-6.2-sol", api.HubScoringVersion, "partial")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -214,7 +245,7 @@ func TestFailedCacheStillPublishesPartialTotal(t *testing.T) {
 func TestSavedAutomaticCacheGradeWithoutPassRemainsUnconfirmed(t *testing.T) {
 	cache, _ := questions.Preset("cache")
 	items := map[string]store.Item{"cache": {ItemID: "cache", Status: "done", Result: json.RawMessage(`{"judgment":{"status":"known","earned":1,"max":1},"evidence":{}}`)}}
-	summary, err := RescoreSummary([]questions.Generated{{Definition: cache}}, items, "fixture", api.HubScoringVersion)
+	summary, err := RescoreSummary([]questions.Generated{{Definition: cache}}, items, "fixture", api.HubScoringVersion, "partial")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +271,7 @@ func TestMultipleCacheItemsUseLastApplicableResultAfterManualJudgment(t *testing
 				"cache":  {Judgment: boolJudgment(nil, cacheAutoReason), Evidence: map[string]any{"pass": nil}},
 				other.ID: {Judgment: boolJudgment(&failed, "自动未通过"), Evidence: map[string]any{"pass": false}},
 			}
-			s, owner, id, _ := cacheJudgmentFixture(t, "fixture", []questions.Definition{cache, other}, results, map[string]string{"cache": "done", other.ID: "done"})
+			s, owner, id, _ := cacheJudgmentFixture(t, "fixture", api.HubScoringVersion, []questions.Definition{cache, other}, results, map[string]string{"cache": "done", other.ID: "done"})
 			_, before := readScoringReport(t, s, owner, id)
 			if cacheScorePart(t, before)["known"] != false {
 				t.Fatal("one unconfirmed item must leave the category unconfirmed")
@@ -386,6 +417,7 @@ func TestReviewConversationSeparatesEmptyCompletionFromTruncation(t *testing.T) 
 	} {
 		t.Run(tc.stop, func(t *testing.T) {
 			s, owner, _, credential := setup(t, []string{"Q4"}, "chat")
+			setFixtureRetries(t, s, owner, 1)
 			id := strings.Repeat("b", 32)
 			_, err := s.CreateReport(t.Context(), owner, store.CreateRequest{
 				Conversation: boolOption(true), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: []string{"Q4"},

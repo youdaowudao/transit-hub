@@ -108,7 +108,8 @@ func TestGroupSnapshotFalseAlarmNewAPIInvalidRatioNamesTheGroup(t *testing.T) {
 	if err == nil || err.Error() != "分组“a”的倍率无效：固定倍率缺失或不是有效的非负数值" {
 		t.Fatalf("directory reason must name the group: %v", err)
 	}
-	audit := auditNewAPIGroups(falseAlarmJSON(t, `{"data":{"a":{"ratio":"broken"}}}`), falseAlarmJSON(t, `{"group_ratio":{},"usable_group":{"a":"a"}}`), nil, nil, nil)
+	directory := readNewAPIGroupDirectory(falseAlarmJSON(t, `{"data":{"a":{"ratio":"broken"}}}`))
+	audit := auditNewAPIGroups(directory, falseAlarmJSON(t, `{"group_ratio":{},"usable_group":{"a":"a"}}`), nil, nil, nil, nil)
 	if audit == nil || audit.AllowUpdate || !strings.HasPrefix(audit.Issue, "核查组目录失败：分组“a”的倍率无效：") {
 		t.Fatalf("P10 mismatch: %+v", audit)
 	}

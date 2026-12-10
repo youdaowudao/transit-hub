@@ -383,13 +383,13 @@ func TestStructuredOutputFallbackAndInvalidJSON(t *testing.T) {
 		}
 		return Result{Status: 200, Answer: `{"status":"ok","sum":42}`}, nil
 	})
-	check := structuredOutput(context.Background(), fallback, "claude-opus-4-8", 10)
+	check := structuredOutput(context.Background(), fallback, "claude-opus-4-8", 10, false)
 	if !check.Pass || calls != 2 {
 		t.Fatalf("fallback check = %+v calls=%d", check, calls)
 	}
 
 	fenced := &fakeCaller{result: Result{Status: 200, Answer: "```json\n{\"status\":\"ok\",\"sum\":42}\n```"}}
-	bad := structuredOutput(context.Background(), fenced, "claude-opus-4-8", 10)
+	bad := structuredOutput(context.Background(), fenced, "claude-opus-4-8", 10, false)
 	if bad.Pass || bad.Skipped {
 		t.Fatalf("markdown-fenced output should fail strict structured output: %+v", bad)
 	}
@@ -437,5 +437,44 @@ func TestMinimalSinglePagePDFValidXref(t *testing.T) {
 	gotStart, err := strconv.Atoi(strings.Split(tail, "\n")[0])
 	if err != nil || gotStart != xrefIdx {
 		t.Fatalf("startxref = %d (err=%v), want %d", gotStart, err, xrefIdx)
+	}
+}
+
+func TestV12StructuredStatusAndOriginalBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer        string
+		v12, fallback, want bool
+	}{
+		{"v11 uppercase", `{"status":"OK","sum":42}`, false, false, false},
+		{"v12 uppercase", `{"status":"OK","sum":42}`, true, false, true},
+		{"v12 fallback uppercase", `{"status":"OK","sum":42}`, true, true, true},
+		{"v12 wrong status", `{"status":"okay","sum":42}`, true, false, false},
+		{"v12 wrong sum", `{"status":"ok","sum":41}`, true, false, false},
+		{"v12 wrong number type", `{"status":"ok","sum":"42"}`, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			caller := funcCaller(func(_ context.Context, body map[string]any, beta string, _ int) (Result, error) {
+				calls++
+				if body["max_tokens"] != 64 || beta != structuredBeta {
+					t.Errorf("request %d changed the beta or output budget", calls)
+				}
+				if calls == 1 && tc.fallback {
+					return Result{Status: 400, Err: "output_config: Extra inputs"}, nil
+				}
+				if calls > 1 && body["output_format"] == nil {
+					t.Error("missing original output_format fallback")
+				}
+				return Result{Status: 200, Answer: tc.answer}, nil
+			})
+			check := structuredOutput(t.Context(), caller, "claude-opus-4-8", 10, tc.v12)
+			wantCalls := 1
+			if tc.fallback {
+				wantCalls++
+			}
+			if check.Skipped || check.Pass != tc.want || calls != wantCalls {
+				t.Fatalf("check = %+v, calls = %d", check, calls)
+			}
+		})
 	}
 }

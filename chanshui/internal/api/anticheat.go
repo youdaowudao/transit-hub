@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -91,6 +92,10 @@ type acTools struct {
 // (local replay banks, static fingerprint arrays, forged protobuf signatures,
 // zero-token instant answers, and synthetic tool IDs).
 func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
+	return evaluateAntiCheatWithNumericSamples(v, model, nil)
+}
+
+func evaluateAntiCheatWithNumericSamples(v Verdict, model string, completeNumericSamples []int) *AntiCheatVerdict {
 	var signals []AntiCheatSignal
 	penalized := map[string]bool{}
 	add := func(code, section, title, detail string) {
@@ -111,7 +116,7 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 
 	// 1. Fingerprint anti-replay checks.
 	if fp, ok := decodeInto[acFingerprint](v.Fingerprint); ok && len(fp.Evidence) > 0 {
-		checkFingerprintAntiCheat(fp, add)
+		checkFingerprintAntiCheat(fp, completeNumericSamples, add)
 	}
 
 	// 2. Thinking signature forgery & local replay confession checks.
@@ -215,15 +220,34 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 	}
 }
 
-func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, detail string)) {
-	type parsedSample struct {
-		ev   acFingerprintEvidence
-		nums []int
+const (
+	fpReplayError         = "fp_replay_error"
+	fpFixedCount          = "fp_fixed_count"
+	fpImpossibleSpeed     = "fp_impossible_speed"
+	fpStaticReplay        = "fp_static_replay"
+	fpCyclicWrap          = "fp_cyclic_wrap"
+	fpBlockRotationReplay = "fp_block_rotation_replay"
+)
+
+func IsNumericFingerprintSignal(code string) bool {
+	switch code {
+	case fpReplayError, fpFixedCount, fpImpossibleSpeed, fpStaticReplay, fpCyclicWrap, fpBlockRotationReplay:
+		return true
 	}
-	valid := make([]parsedSample, 0, len(fp.Evidence))
+	return false
+}
+
+type parsedNumericSample struct {
+	ev   acFingerprintEvidence
+	nums []int
+}
+
+func checkFingerprintAntiCheat(fp acFingerprint, completeSamples []int, add func(code, section, title, detail string)) {
+	valid := make([]parsedNumericSample, 0, len(fp.Evidence))
+	var complete []parsedNumericSample
 	fastSamples := []string{}
 
-	for _, ev := range fp.Evidence {
+	for i, ev := range fp.Evidence {
 		lowerErr := strings.ToLower(ev.Error)
 		for _, kw := range []string{
 			"no stored sample of sufficient length",
@@ -232,7 +256,7 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 			"replay service",
 		} {
 			if strings.Contains(lowerErr, kw) {
-				add("fp_replay_error", "fingerprint", "数字指纹暴露本地题库报错", fmt.Sprintf("%s 返回本地回放报错：%s", ev.ID, clipAntiCheat(ev.Error, 120)))
+				add(fpReplayError, "fingerprint", "数字指纹暴露本地题库报错", fmt.Sprintf("%s 返回本地回放报错：%s", ev.ID, clipAntiCheat(ev.Error, 120)))
 				break
 			}
 		}
@@ -244,17 +268,21 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 		if parsedCount == 0 {
 			parsedCount = len(nums)
 		}
-		if parsedCount >= 200 && ev.Ms > 0 && ev.Ms < 1500 {
+		if completeSamples == nil && parsedCount >= 200 && ev.Ms > 0 && ev.Ms < 1500 {
 			fastSamples = append(fastSamples, fmt.Sprintf("%s(%d个数/%dms)", ev.ID, parsedCount, ev.Ms))
 		}
 		if len(nums) >= 80 {
-			valid = append(valid, parsedSample{ev: ev, nums: nums})
+			valid = append(valid, parsedNumericSample{ev: ev, nums: nums})
+		}
+		if slices.Contains(completeSamples, i) {
+			ev.ParsedCount = parsedCount
+			complete = append(complete, parsedNumericSample{ev: ev, nums: nums[:min(len(nums), maxAntiCheatSampleNums)]})
 		}
 	}
 
 	if len(fastSamples) > 0 {
 		add(
-			"fp_impossible_speed",
+			fpImpossibleSpeed,
 			"fingerprint",
 			"数字指纹返回耗时异常（查表/回放）",
 			fmt.Sprintf("超 200 个整数在 1.5s 内返回：%s，明显低于大语言模型正常生成耗时。", strings.Join(fastSamples, "、")),
@@ -269,7 +297,7 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 	bestPair := ""
 	for i := 0; i < len(valid); i++ {
 		for j := i + 1; j < len(valid); j++ {
-			run, distinct := longestCommonNumericRun(valid[i].nums, valid[j].nums)
+			run, distinct, _, _ := longestCommonNumericRun(valid[i].nums, valid[j].nums)
 			if run > bestRun || (run == bestRun && distinct > bestDistinct) {
 				bestRun = run
 				bestDistinct = distinct
@@ -277,9 +305,9 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 			}
 		}
 	}
-	if bestRun >= 25 && bestDistinct >= 15 {
+	if completeSamples == nil && bestRun >= 25 && bestDistinct >= 15 {
 		add(
-			"fp_static_replay",
+			fpStaticReplay,
 			"fingerprint",
 			"数字指纹跨样本静态数组回放",
 			fmt.Sprintf("%s 出现连续 %d 个完全相同的数字片段（含 %d 个不同值），属于预置数组或切片回放。", bestPair, bestRun, bestDistinct),
@@ -289,7 +317,7 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 	// Fixed-count replay check: >= 3 valid samples return the exact same
 	// parsed_count across distinct expected_count values differing by >= 5,
 	// corroborated by fast latency (< 2500ms) or shared >= 12-number fragment.
-	byCount := map[int][]parsedSample{}
+	byCount := map[int][]parsedNumericSample{}
 	for _, s := range valid {
 		c := s.ev.ParsedCount
 		if c == 0 {
@@ -318,7 +346,7 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 		}
 		if maxExp-minExp >= 5 && (fastCount >= 2 || (bestRun >= 12 && bestDistinct >= 8)) {
 			add(
-				"fp_fixed_count",
+				fpFixedCount,
 				"fingerprint",
 				"数字指纹忽略题面长度固定回放",
 				fmt.Sprintf("%d 次采样在不同要求长度（%d～%d）下均固定返回 %d 个整数，疑似查表回放。", len(group), minExp, maxExp, count),
@@ -326,15 +354,18 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 			break
 		}
 	}
+	if len(complete) > 0 {
+		checkFingerprintAntiCheatV12(complete, add)
+	}
 }
 
-func longestCommonNumericRun(a, b []int) (bestLen int, bestDistinct int) {
+func longestCommonNumericRun(a, b []int) (bestLen, bestDistinct, startA, startB int) {
 	if len(a) == 0 || len(b) == 0 {
-		return 0, 0
+		return 0, 0, 0, 0
 	}
 	prev := make([]int, len(b)+1)
 	cur := make([]int, len(b)+1)
-	bestEndA := 0
+	bestEndA, bestEndB := 0, 0
 	for i := 1; i <= len(a); i++ {
 		for j := 1; j <= len(b); j++ {
 			if a[i-1] == b[j-1] {
@@ -342,6 +373,7 @@ func longestCommonNumericRun(a, b []int) (bestLen int, bestDistinct int) {
 				if cur[j] > bestLen {
 					bestLen = cur[j]
 					bestEndA = i
+					bestEndB = j
 				}
 			} else {
 				cur[j] = 0
@@ -350,13 +382,13 @@ func longestCommonNumericRun(a, b []int) (bestLen int, bestDistinct int) {
 		prev, cur = cur, prev
 	}
 	if bestLen == 0 {
-		return 0, 0
+		return 0, 0, 0, 0
 	}
 	seen := make(map[int]struct{}, bestLen)
 	for _, v := range a[bestEndA-bestLen : bestEndA] {
 		seen[v] = struct{}{}
 	}
-	return bestLen, len(seen)
+	return bestLen, len(seen), bestEndA - bestLen, bestEndB - bestLen
 }
 
 func isZeroTokenReported(m acMetrics) bool {

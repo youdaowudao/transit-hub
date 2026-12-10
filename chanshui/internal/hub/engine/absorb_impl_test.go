@@ -79,6 +79,7 @@ func TestAbsorbDefaultClaudeConversationUsesThinkingTextAndSameHistoryFallback(t
 		t.Run(fmt.Sprint(fallback), func(t *testing.T) {
 			s, o, _, credential := setup(t, []string{"Q2"}, "anthropic")
 			id := strings.Repeat("d", 32)
+			setFixtureRetries(t, s, o, 1)
 			_, err := s.CreateReport(t.Context(), o, store.CreateRequest{ReportID: id, TargetID: "1", Model: "claude-opus-4-6", SelectedQuestionIDs: []string{"Q2"}, Target: store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol}})
 			if err != nil {
 				t.Fatal(err)
@@ -122,6 +123,9 @@ func TestAbsorbDefaultClaudeConversationUsesThinkingTextAndSameHistoryFallback(t
 			count := 2
 			if fallback {
 				count = 3
+				if len(requests) != count {
+					t.Fatalf("calls=%d want%d", len(requests), count)
+				}
 				if !reflect.DeepEqual(requests[1]["messages"], requests[2]["messages"]) {
 					t.Fatal("fallback changed conversation history")
 				}
@@ -426,6 +430,7 @@ func TestReviewPreflightForbiddenRequestShapeKeepsSafeUpstreamMessage(t *testing
 		{403, "invalid_api_key", "Invalid credential for this account", true},
 		{404, "model_not_found", "model was not found", true},
 		{403, "gateway_rule", "fixture rule R-88 rejected the tiny preflight shape", false},
+		{403, "permission_denied", "Permission denied by gateway policy: max_tokens must be at least 32", false},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			s, o, id, c := setup(t, []string{"Q2", "injection"}, "chat")

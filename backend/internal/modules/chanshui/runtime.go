@@ -1,6 +1,7 @@
 package chanshui
 
 import (
+	"encoding/json"
 	"reflect"
 	"time"
 )
@@ -232,6 +233,54 @@ func (s *Service) decorateReadReport(owner Owner, id string, result map[string]a
 		result["recoveryReason"] = "读取期间检测状态已变化，请重新核查原报告"
 	}
 }
+
+func historyFinishStatus(data []byte, before, after runtimeSnapshot) []byte {
+	var page map[string]json.RawMessage
+	if json.Unmarshal(data, &page) != nil {
+		return data
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(page["items"], &items) != nil {
+		return data
+	}
+	changed := false
+	for i, raw := range items {
+		var item struct {
+			ReportID, BatchID, Status string
+			Summary                   struct {
+				TotalScore *int
+				Total      struct{ Complete *bool }
+			}
+		}
+		if json.Unmarshal(raw, &item) != nil || item.ReportID == "" || item.Summary.TotalScore == nil ||
+			item.Summary.Total.Complete == nil || *item.Summary.Total.Complete {
+			continue
+		}
+		// This compact total is only saved for the new report scoring policy.
+		// An active, queued or blocked runtime member overrides terminal SQL status.
+		_, busyBefore := before.members[item.ReportID]
+		_, busyAfter := after.members[item.ReportID]
+		confirmed := !busyBefore && !busyAfter && (item.Status == "done" || item.Status == "partial") &&
+			!before.batchFirstFinishUnconfirmed(item.BatchID) && !after.batchFirstFinishUnconfirmed(item.BatchID)
+		var row map[string]json.RawMessage
+		if json.Unmarshal(raw, &row) != nil {
+			continue
+		}
+		row["finishConfirmed"], _ = json.Marshal(confirmed)
+		items[i], _ = json.Marshal(row)
+		changed = true
+	}
+	if !changed {
+		return data
+	}
+	page["items"], _ = json.Marshal(items)
+	out, _ := json.Marshal(page)
+	if len(out) > 64<<10 {
+		return data
+	}
+	return out
+}
+
 func (v runtimeSnapshot) batchBlock(batchID string) (memberSnapshot, bool) {
 	if batchID == "" {
 		return memberSnapshot{}, false

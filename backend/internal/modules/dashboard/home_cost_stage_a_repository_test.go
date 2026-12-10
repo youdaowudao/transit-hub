@@ -99,6 +99,14 @@ func TestHomeCostStageALiveReplacementReadsKeysAndPreservesMatchingRules(t *test
 	}
 	amount := int64(700)
 	assertDeduction(&amount)
+	previousItems := keys.Sites[0].Items
+	keys.Sites[0].Items = []upstream.KeyUsageTodayItem{
+		{SiteID: "site", KeyID: "key", RawAmount: 30, RechargeRate: 1, TodayAmount: 30},
+		{SiteID: "site", KeyID: "without-replacement", RawAmount: 10, RechargeRate: 1, TodayAmount: 10},
+	}
+	cutoffAmount := int64(3000)
+	assertDeduction(&cutoffAmount)
+	keys.Sites[0].Items = previousItems
 	keys.Sites[0].Complete = false
 	keys.Sites[0].Status = "missing"
 	assertDeduction(nil)

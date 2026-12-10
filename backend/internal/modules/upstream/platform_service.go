@@ -1563,93 +1563,75 @@ func (s *PlatformService) fetchSub2APIKeyUsage(ctx context.Context, session Sess
 	return stats, nil
 }
 
-// fetchNewAPIKeyUsageToday 分页拉取 new-api 站点全部 token（不能只取第一页）。
-// token 记录自带分组字段时直接按 token_name+group 查询；否则仅按 token_name 查询自助统计接口
-// （沿用已验证的 self 统计能力，不做 token×全部分组的穷举以控制并发/请求量）。
-// 并发上限 maxKeyConcurrency，只保留今日 quota 换算金额 > 0 的 token。
-func (s *PlatformService) fetchNewAPIKeyUsageToday(ctx context.Context, session Session, _ []GroupInfo, includeZero bool, date string, fallbackCatalog ...*[]KeyUsageTodayStat) ([]KeyUsageTodayStat, error) {
-	if session.Platform != PlatformNewAPI || !session.IsAuthenticated() {
-		return nil, newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	cookieOptions := newAPIAuthOptions(session)
-	if strings.TrimSpace(date) == "" {
-		date = businesstime.Today()
-	}
+const newAPIKeyPageSize = 100
 
-	const pageSize = 100
-	const maxPages = 100
-	type tokenRecord struct {
-		id        string
-		ids       []string
-		name      string
-		groupName string
-	}
-	records := make([]tokenRecord, 0)
-	seen := map[string]bool{}
-	declaredTotal := -1
-	ended := false
-	for page := 1; page <= maxPages; page++ {
-		pageURL := session.BaseURL + "/api/token/?p=" + strconvInt(int64(page)) + "&page_size=" + strconvInt(pageSize)
-		response, err := s.requestKeyUsageJSONWithContext(ctx, pageURL, cookieOptions)
-		if err != nil {
-			return nil, err
-		}
-		items, valid := strictKeyArray(response.Payload)
-		if !valid || len(items) > pageSize {
-			return nil, datedCostError(session.Platform, "metrics", "Token列表缺少数组或单页超过100条，未取得完整列表")
-		}
-		total, hasTotal, totalErr := strictKeyTotal(response.Payload, session.Platform)
-		if totalErr != nil {
-			return nil, totalErr
-		}
-		if hasTotal {
-			if declaredTotal >= 0 && declaredTotal != total {
-				return nil, datedCostError(session.Platform, "metrics", "读取期间Token总数变化，未取得完整列表")
-			}
-			declaredTotal = total
-		}
-		for _, item := range items {
-			record, ok := item.(map[string]any)
-			if !ok {
-				return nil, datedCostError(session.Platform, "metrics", "Token列表包含格式不正确的记录")
-			}
-			id, validID := strictNumericID(record["id"], false)
-			if !validID || seen[id] || strings.TrimSpace(safeString(record, "name")) == "" {
-				return nil, datedCostError(session.Platform, "metrics", "Token编号缺失、无效、重复或名称为空，不能确认完整费用")
-			}
-			seen[id] = true
-			groupName := ""
-			if g := firstString(record, []string{"group"}); g != nil {
-				groupName = strings.TrimSpace(*g)
-			}
-			records = append(records, tokenRecord{
-				id:        id,
-				name:      safeString(record, "name"),
-				groupName: groupName,
-			})
-		}
-		if len(records) > 10000 || declaredTotal >= 0 && len(records) > declaredTotal {
-			return nil, datedCostError(session.Platform, "metrics", "Token数量超过声明总数或10000条上限")
-		}
-		if declaredTotal >= 0 && len(records) == declaredTotal {
-			ended = true
-			break
-		}
-		if len(items) < pageSize {
-			if declaredTotal >= 0 && len(records) != declaredTotal {
-				return nil, datedCostError(session.Platform, "metrics", "Token列表提前结束，数量少于上游声明的总数")
-			}
-			ended = true
-			break
-		}
-	}
-	if !ended {
-		return nil, datedCostError(session.Platform, "metrics", "Token列表达到分页上限仍未结束，不能确认完整费用")
-	}
-	if len(records) == 0 {
-		return nil, nil
-	}
+type newAPIKeyRecord struct {
+	id        string
+	ids       []string
+	name      string
+	groupName string
+}
 
+type newAPIKeyDirectory struct {
+	records       []newAPIKeyRecord
+	seen          map[string]bool
+	declaredTotal int
+	complete      bool
+}
+
+func startNewAPIKeyDirectory() *newAPIKeyDirectory {
+	return &newAPIKeyDirectory{seen: map[string]bool{}, declaredTotal: -1}
+}
+
+func (d *newAPIKeyDirectory) appendPage(payload any) error {
+	items, valid := strictKeyArray(payload)
+	if !valid || len(items) > newAPIKeyPageSize {
+		return datedCostError(PlatformNewAPI, "metrics", "Token列表缺少数组或单页超过100条，未取得完整列表")
+	}
+	total, hasTotal, err := strictKeyTotal(payload, PlatformNewAPI)
+	if err != nil {
+		return err
+	}
+	if hasTotal {
+		if d.declaredTotal >= 0 && d.declaredTotal != total {
+			return datedCostError(PlatformNewAPI, "metrics", "读取期间Token总数变化，未取得完整列表")
+		}
+		d.declaredTotal = total
+	}
+	for _, item := range items {
+		record, ok := item.(map[string]any)
+		if !ok {
+			return datedCostError(PlatformNewAPI, "metrics", "Token列表包含格式不正确的记录")
+		}
+		id, validID := strictNumericID(record["id"], false)
+		name := safeString(record, "name")
+		if !validID || d.seen[id] || strings.TrimSpace(name) == "" {
+			return datedCostError(PlatformNewAPI, "metrics", "Token编号缺失、无效、重复或名称为空，不能确认完整费用")
+		}
+		d.seen[id] = true
+		groupName := ""
+		if g := firstString(record, []string{"group"}); g != nil {
+			groupName = strings.TrimSpace(*g)
+		}
+		d.records = append(d.records, newAPIKeyRecord{id: id, name: name, groupName: groupName})
+	}
+	if len(d.records) > 10000 || d.declaredTotal >= 0 && len(d.records) > d.declaredTotal {
+		return datedCostError(PlatformNewAPI, "metrics", "Token数量超过声明总数或10000条上限")
+	}
+	d.complete = d.declaredTotal >= 0 && len(d.records) == d.declaredTotal
+	if !d.complete && len(items) < newAPIKeyPageSize {
+		if d.declaredTotal >= 0 {
+			return datedCostError(PlatformNewAPI, "metrics", "Token列表提前结束，数量少于上游声明的总数")
+		}
+		d.complete = true
+	}
+	if d.complete {
+		d.records = mergeNewAPIKeyRecords(d.records)
+	}
+	return nil
+}
+
+func mergeNewAPIKeyRecords(records []newAPIKeyRecord) []newAPIKeyRecord {
 	// Missing group on any token prevents a reliable per-group split for its name.
 	missingGroup := make(map[string]bool)
 	for _, record := range records {
@@ -1657,7 +1639,7 @@ func (s *PlatformService) fetchNewAPIKeyUsageToday(ctx context.Context, session 
 			missingGroup[record.name] = true
 		}
 	}
-	merged := make([]tokenRecord, 0, len(records))
+	merged := make([]newAPIKeyRecord, 0, len(records))
 	indexes := make(map[string]int)
 	for _, record := range records {
 		if missingGroup[record.name] {
@@ -1672,17 +1654,105 @@ func (s *PlatformService) fetchNewAPIKeyUsageToday(ctx context.Context, session 
 		indexes[key] = len(merged)
 		merged = append(merged, record)
 	}
-	records = merged
-	if len(fallbackCatalog) > 0 {
+	return merged
+}
+
+func (s *PlatformService) fetchNewAPIKeyPage(ctx context.Context, session Session, page int, pilot bool) (jsonResponse, error) {
+	pageURL := session.BaseURL + "/api/token/?p=" + strconvInt(int64(page)) + "&page_size=" + strconvInt(newAPIKeyPageSize)
+	options := newAPIAuthOptions(session)
+	if pilot {
+		return s.requestNewAPIKeyPilotJSON(ctx, pageURL, options)
+	}
+	return s.requestKeyUsageJSONWithContext(ctx, pageURL, options)
+}
+
+func (s *PlatformService) fetchNewAPIKeyDirectory(ctx context.Context, session Session, preRead *newAPIKeyDirectory) ([]newAPIKeyRecord, error) {
+	page := 1
+	directory := preRead
+	if directory == nil {
+		directory = startNewAPIKeyDirectory()
+	} else {
+		page = 2
+	}
+	const maxPages = 100
+	for ; !directory.complete && page <= maxPages; page++ {
+		response, err := s.fetchNewAPIKeyPage(ctx, session, page, false)
+		if err != nil {
+			return nil, err
+		}
+		if err := directory.appendPage(response.Payload); err != nil {
+			return nil, err
+		}
+	}
+	if !directory.complete {
+		return nil, datedCostError(PlatformNewAPI, "metrics", "Token列表达到分页上限仍未结束，不能确认完整费用")
+	}
+	return directory.records, nil
+}
+
+func (record newAPIKeyRecord) stat(amount float64) KeyUsageTodayStat {
+	groupName := record.groupName
+	if groupName == "" {
+		groupName = "Ungrouped"
+	}
+	return KeyUsageTodayStat{
+		KeyID: record.id, KeyIDs: append([]string(nil), record.ids...), Merged: len(record.ids) > 1,
+		KeyName: record.name, GroupName: groupName, TodayAmount: amount,
+	}
+}
+
+func newAPIStatisticsURL(session Session, start, end int64) string {
+	return session.BaseURL + "/api/log/self/stat?type=2&start_timestamp=" + strconvInt(start) + "&end_timestamp=" + strconvInt(end)
+}
+
+func (s *PlatformService) fetchNewAPIKeyStat(ctx context.Context, session Session, record newAPIKeyRecord, start, end int64, pilot bool) (KeyUsageTodayStat, error) {
+	statURL := newAPIStatisticsURL(session, start, end) + "&token_name=" + url.QueryEscape(record.name)
+	if record.groupName != "" {
+		statURL += "&group=" + url.QueryEscape(record.groupName)
+	}
+	options := newAPIAuthOptions(session)
+	request := s.requestKeyUsageJSONWithContext
+	if pilot {
+		request = s.requestNewAPIKeyPilotJSON
+	}
+	response, err := request(ctx, statURL, options)
+	if err != nil {
+		return KeyUsageTodayStat{}, err
+	}
+	quota := firstNumber(dataRecord(response.Payload), []string{"quota"})
+	amount := quotaToUSDWithUnit(quota, session.QuotaPerUnit)
+	if amount == nil || !finiteNonnegative(*amount) {
+		return KeyUsageTodayStat{}, datedCostError(session.Platform, "metrics", "Token编号 "+record.id+" 缺少quota实际费用字段或金额无效")
+	}
+	return record.stat(*amount), nil
+}
+
+func (s *PlatformService) fetchNewAPIKeyUsageToday(ctx context.Context, session Session, _ []GroupInfo, includeZero bool, date string) ([]KeyUsageTodayStat, error) {
+	return s.fetchNewAPIKeyUsage(ctx, session, includeZero, date, nil, nil)
+}
+
+// Legacy NewAPI usage keeps its bounded concurrency and whole-day query.
+func (s *PlatformService) fetchNewAPIKeyUsage(ctx context.Context, session Session, includeZero bool, date string, preRead *newAPIKeyDirectory, fallbackCatalog *[]KeyUsageTodayStat) ([]KeyUsageTodayStat, error) {
+	if session.Platform != PlatformNewAPI || !session.IsAuthenticated() {
+		return nil, newRequestError(ErrorAuth, PlatformNewAPI)
+	}
+	if strings.TrimSpace(date) == "" {
+		date = businesstime.Today()
+	}
+	records, err := s.fetchNewAPIKeyDirectory(ctx, session, preRead)
+	if err != nil || len(records) == 0 {
+		return nil, err
+	}
+	if fallbackCatalog != nil {
 		catalog := make([]KeyUsageTodayStat, 0, len(records))
 		for _, record := range records {
-			groupName := record.groupName
-			if groupName == "" {
-				groupName = "Ungrouped"
-			}
-			catalog = append(catalog, KeyUsageTodayStat{KeyID: record.id, KeyIDs: append([]string(nil), record.ids...), Merged: len(record.ids) > 1, KeyName: record.name, GroupName: groupName})
+			catalog = append(catalog, record.stat(0))
 		}
-		*fallbackCatalog[0] = catalog
+		*fallbackCatalog = catalog
+	}
+	start, end, err := businessDayUnixBounds(date)
+	if err != nil {
+		return nil, err
 	}
 
 	const maxKeyConcurrency = 4
@@ -1700,60 +1770,22 @@ func (s *PlatformService) fetchNewAPIKeyUsageToday(ctx context.Context, session 
 			return nil, ctx.Err()
 		}
 		wg.Add(1)
-		go func(record tokenRecord) {
+		go func(record newAPIKeyRecord) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			startTS, endTS, err := businessDayUnixBounds(date)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil || len(fallbackCatalog) > 0 && newAPIStatisticsPending(firstErr) && !newAPIStatisticsPending(err) {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
-			}
-			statURL := session.BaseURL + "/api/log/self/stat?type=2&start_timestamp=" + strconvInt(startTS) + "&end_timestamp=" + strconvInt(endTS) + "&token_name=" + url.QueryEscape(record.name)
-			if record.groupName != "" {
-				statURL += "&group=" + url.QueryEscape(record.groupName)
-			}
-			response, err := s.requestKeyUsageJSONWithContext(ctx, statURL, cookieOptions)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil || len(fallbackCatalog) > 0 && newAPIStatisticsPending(firstErr) && !newAPIStatisticsPending(err) {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
-			}
-			quota := firstNumber(dataRecord(response.Payload), []string{"quota"})
-			amountPtr := quotaToUSDWithUnit(quota, session.QuotaPerUnit)
-			if amountPtr == nil || !finiteNonnegative(*amountPtr) {
-				mu.Lock()
-				if firstErr == nil || len(fallbackCatalog) > 0 && newAPIStatisticsPending(firstErr) {
-					firstErr = datedCostError(session.Platform, "metrics", "Token编号 "+record.id+" 缺少quota实际费用字段或金额无效")
-				}
-				mu.Unlock()
-				return
-			}
-			amount := *amountPtr
-			if amount <= 0 && !includeZero {
-				return
-			}
-			groupName := record.groupName
-			if groupName == "" {
-				groupName = "Ungrouped"
-			}
+			stat, err := s.fetchNewAPIKeyStat(ctx, session, record, start, end, false)
 			mu.Lock()
-			stats = append(stats, KeyUsageTodayStat{
-				KeyID:       record.id,
-				KeyIDs:      append([]string(nil), record.ids...),
-				Merged:      len(record.ids) > 1,
-				KeyName:     record.name,
-				GroupName:   groupName,
-				TodayAmount: amount,
-			})
-			mu.Unlock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil || fallbackCatalog != nil && newAPIStatisticsPending(firstErr) && !newAPIStatisticsPending(err) {
+					firstErr = err
+				}
+				return
+			}
+			if stat.TodayAmount > 0 || includeZero {
+				stats = append(stats, stat)
+			}
 		}(record)
 	}
 	wg.Wait()
@@ -1868,6 +1900,8 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		todayCost = &amount
 	}
 	groupsPayload, err := s.httpClient.requestJSON(session.BaseURL+"/api/user/self/groups", cookieOptions)
+	// A redirect can land on the public group directory instead.
+	preferUserRates := err == nil && groupsPayload.Direct
 	if err != nil {
 		groupsPayload, err = s.httpClient.requestJSON(session.BaseURL+"/api/user/groups", cookieOptions)
 		if err != nil {
@@ -1897,7 +1931,12 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	} else if value := firstString(loginData, []string{"group"}); value != nil {
 		groupName = *value
 	}
-	groups := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload)
+	groupDirectory := readNewAPIGroupDirectory(groupsPayload.Payload)
+	var userRates map[string]*float64
+	if preferUserRates {
+		userRates = groupDirectory.userRates()
+	}
+	groups := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload, userRates)
 	groupRatio := newAPIGroupRatio(groupName, groups)
 	quota := firstNumber(selfData, []string{"quota", "balance"})
 	// 订阅直接付款购买、不经过钱包，剩余额度和钱包余额合并为上游余额。
@@ -1927,7 +1966,7 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 		SubscriptionExpireAt: subscription.ExpireAt,
 		Group:                group,
 		Groups:               groups,
-		GroupSnapshotAudit:   auditNewAPIGroups(groupsPayload.Payload, pricingPayload.Payload, groupsErr, pricingErr, groups, cookieOptions),
+		GroupSnapshotAudit:   auditNewAPIGroups(groupDirectory, pricingPayload.Payload, groupsErr, pricingErr, groups, userRates, cookieOptions),
 	}
 	if catalogComplete && metrics.GroupSnapshotAudit.AllowCleanup {
 		selfRecord, _ := self.Payload.(map[string]any)
@@ -2468,7 +2507,7 @@ func (s *PlatformService) fetchNewAPIAdminGroups(session Session) ([]GroupInfo, 
 		log.Printf("new-api pricing request failed base_url=%s err=%v", safeHost(session.BaseURL), err)
 		pricingPayload = jsonResponse{Payload: map[string]any{}}
 	}
-	return newAPIGroups(groupsPayload.Payload, pricingPayload.Payload), nil
+	return newAPIGroups(groupsPayload.Payload, pricingPayload.Payload, nil), nil
 }
 
 // FetchAdminGroupDailyStats 平台中性的分组今日用量统计。
@@ -2834,7 +2873,7 @@ func (s *PlatformService) fetchNewAPIAdminAllGroupsContext(ctx context.Context, 
 		pricingPayload = jsonResponse{Payload: map[string]any{}}
 	}
 
-	groupInfos := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload)
+	groupInfos := newAPIGroups(groupsPayload.Payload, pricingPayload.Payload, nil)
 	ratioMap := make(map[string]*float64, len(groupInfos))
 	platformMap := make(map[string]*string, len(groupInfos))
 	for _, g := range groupInfos {

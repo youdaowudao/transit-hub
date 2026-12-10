@@ -11,6 +11,42 @@ import { restorationReport, restorationItems } from './fixtures/chanshui-report-
 import { resultCell, memberTimes, validBatchCounts } from '../../chanshui/web/lib/hub-batch-view'
 import type { HubCatalog, HubBatchDetail, HubBatchMember } from '../../chanshui/web/lib/hub-types'
 
+const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存。报告正常结束且仅 count_tokens 返回 HTTP 404 时，仍可保存 totalScore，total.complete 为 false。知识与 Token 用量对比不计分。旧报告保留原题和原分数。'
+const retryNote = 'V11、V12、V13 普通报告和 v0.1.99、v0.1.100、v0.1.106 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
+const judgeNote = '已结束的 V11、V12、V13 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'
+const singleAskNote = '这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。'
+const ordinaryVersion = '2026-12-09-v13-hub'
+
+it('shows the saved incomplete V13 score only for a confirmed finished batch member', () => {
+  const saved = { totalScore: 68, verdict: { scoring_version: ordinaryVersion },
+    total: { complete: false, parts: [
+      { key: 'thinking', applicable: true, known: true, points: 5, max_points: 12, contribution: 19 },
+      { key: 'strictness', applicable: true, known: false, points: 16, max_points: 17, contribution: 49 },
+    ] } }
+  expect(resultCell(saved, 'total', undefined, true)).toBe('68 分（含未验证项）')
+  expect(resultCell(saved, 'thinking', undefined, true)).toBe('5/12（计入总分 19）')
+  expect(resultCell(saved, 'strictness', undefined, true)).toBe('16/17（计入总分 49）')
+  expect(resultCell(saved, 'total', undefined, false)).toBe('总分尚未确认')
+  expect(resultCell(saved, 'thinking', undefined, false)).toBe('尚未确认')
+  expect(resultCell(saved, 'strictness', undefined, false)).toBe('尚未确认')
+  expect(resultCell({ ...saved, verdict: { scoring_version: '2026-12-09-v12-hub' } }, 'total', undefined, true)).toBe('总分尚未确认')
+  const unscored = { totalScore: null, total: { complete: true, parts: [{ key: 'iq', applicable: false }] } }
+  expect(resultCell(unscored, 'total', undefined, true)).toBe('本次不计总分')
+  expect(resultCell({ totalScore: 0, total: { complete: true, parts: [] } }, 'total', undefined, true)).toBe('0 分')
+})
+
+it('distinguishes an omitted specialty from an older or incomplete batch summary', () => {
+  const parts = ['fingerprint', 'iq', 'vision', 'injection', 'tools', 'web', 'thinking', 'cache'].map(key => ({ key, applicable: key === 'iq', known: true }))
+  const summary = { verdict: { scoring_version: ordinaryVersion }, total: { parts } }
+  const missing = '尚无板块汇总，请查看报告'
+  expect(resultCell(summary, 'deepseek_official', undefined, true)).toBe('不适用／未选择')
+  expect(resultCell(summary, 'deepseek_official', undefined, false)).toBe(missing)
+  expect(resultCell({ ...summary, verdict: { scoring_version: 'older' } }, 'deepseek_official', undefined, true)).toBe(missing)
+  expect(resultCell({ ...summary, total: { parts: parts.slice(0, 7) } }, 'deepseek_official', undefined, true)).toBe(missing)
+  expect(resultCell({ ...summary, total: { parts: [...parts, { key: 'deepseek_official', applicable: true, known: false }] } },
+    'deepseek_official', undefined, true)).toBe('尚未确认')
+})
+
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
 const React = require('react'), { createRoot } = require('react-dom/client')
 let root: ReturnType<typeof createRoot>, container: HTMLDivElement, dispose: (() => void) | undefined
@@ -42,12 +78,14 @@ let reportSaved: any = null
 let oldReport: ReturnType<typeof restorationReport> | null = null
 let runtimeOverride: any = null
 let holdCancel = false, releaseCancel: (()=>void) | undefined
+let rejectedBatchMembers = ''
 beforeEach(() => {
   vi.stubGlobal('React', React); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('requestAnimationFrame', () => 0); vi.stubGlobal('cancelAnimationFrame', () => undefined)
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); calls = []; sent = []; generation = 1; hideBeforeGuard = false; success = false; created = null; reportSaved = null; oldReport=null; queryPages = false; historyPaged=false; runtimeOverride = null; holdCancel = false; releaseCancel = undefined
+  rejectedBatchMembers = ''
 })
 afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function boot(lang?: Lang) {
@@ -64,6 +102,11 @@ async function boot(lang?: Lang) {
       const guard = new CustomEvent('chanshui.before-start', { cancelable: true, detail: { generation, id: m.id, protocols } })
       if (!m.guardStart || window.dispatchEvent(guard)) { reject({ status: 409, operationResult: 'not_started', message: '检测清单或登录状态已变化，本次没有发送问题。' }); return }
       sent.push(structuredClone(m.params))
+      if (rejectedBatchMembers) {
+        reject({ status: 422, step: 'selection', detail: rejectedBatchMembers, operationResult: 'not_started',
+          message: '批次清单中的型号没有适用项目，本次整批未创建。' })
+        return
+      }
       if (success) {
         const now = Date.now(), [a,b] = m.params.tasks;
         const common = {createdAtMs: now - 10000, status: 'done', phase: 'ended', finishConfirmed: true, accountName: '账号甲', groupName: '分组甲', summary: {total: {complete: true, parts:[{key:'fingerprint',applicable:true,known:true,points:1,max_points:2,contribution:5}]}, totalScore: 55, knowledge:{label:'待核查',status:'unknown',correct:1,total:3}}};
@@ -126,6 +169,36 @@ it('确认后变为不可见时同源同步保护拒绝首次发送与原号重�
   await click('开始本批检测'); expect(sent).toHaveLength(0)
   expect(container.textContent).not.toContain('任务已保存并排队')
 })
+it.each([false, true])('确定的批次适用范围拒绝解除等待并映射原清单序号，原号重放=%s', async replay => {
+  await boot(); await selectBatch()
+  if (replay) {
+    await click('开始本批检测')
+    const original = sent[0]
+    rejectedBatchMembers = '2'
+    await click('用原编号重试受理')
+    expect(sent).toEqual([original, original])
+  } else {
+    rejectedBatchMembers = '2'
+    await click('开始本批检测')
+    expect(sent).toHaveLength(1)
+  }
+  expect(container.textContent).toContain('本次整批未创建')
+  expect(container.textContent).toContain('不适用的型号：2. model-y。')
+  expect(button('用原编号重试受理')).toBeUndefined()
+  expect(button('核对检测清单').disabled).toBe(false)
+  const originalBatchId = sent[0].batchId
+  const accounts = [...container.querySelectorAll('[data-batch-account]')]
+  await check('model-y', accounts[1]); await check('Model-X', accounts[1])
+  rejectedBatchMembers = ''
+  success = true
+  await click('核对检测清单')
+  expect(container.textContent).toContain(originalBatchId)
+  await click('开始本批检测')
+  expect(sent.at(-1)).toMatchObject({ batchId: originalBatchId, tasks: [
+    { targetId: 'a', model: 'Model-X' }, { targetId: 'b', model: 'Model-X' },
+  ] })
+  expect(container.textContent).toContain('批次详情')
+})
 it('带执行阶段的旧终态不得提前结束等待，确认截止到期不会继续读取', () => {
   expect(reportPollDecision({ status: 'done', processExited: true, executionPhase: 'saving_end', finishConfirmed: false, recoveryDeadlineMs: 40000 } as any, null, 200).poll).toBe(true)
   expect(reportPollDecision({ status: 'done', processExited: true, executionPhase: 'paused', finishConfirmed: false, recoveryReason: '写入失败' } as any, null, 200)).toMatchObject({ poll: false, message: expect.stringContaining('写入失败') })
@@ -171,6 +244,12 @@ it('复用单次已读模型，跨组同账号同模型先选组，后页已选�
 it('显示未知、暂计0和原分项，不以0分判错；补测旧timing不造本轮倒计时', () => {
   expect(resultCell({totalScore:null,total:{complete:false,parts:[{key:'cache',applicable:true,known:false,points:0,max_points:1}]}},'cache')).toContain('暂计0分');
   expect(resultCell({totalScore:null,total:{complete:false}},'total')).not.toContain('0 分');
+  const reason = '总分按本报告适用项目的分数汇总。展开项目可查看依据。'
+  const en = (source: string, vars?: Record<string, string | number>) => translate('en', source, vars)
+  expect(resultCell({ totalScore: 0, total: { complete: true, reason } }, 'total', en)).toBe('0 pts')
+  expect(resultCell({ totalScore: null, total: { complete: false, reason } }, 'total', en)).toBe(
+    'Total score unconfirmed (The total combines the scores of the applicable checks in this report. Expand each check to view its evidence.)',
+  )
   expect(resultCell({total:{parts:[{key:'iq',applicable:true,known:true,points:0,max_points:5,contribution:0}]}},'iq')).toBe('0/5（计入总分 0）');
   const member: HubBatchMember = {reportId:'a',status:'running',phase:'running',finishConfirmed:false,retryId:'r',retryAcceptedAtMs:10000,totalTimeoutSeconds:60,timing:{started_at:new Date(1000).toISOString(),total_ms:5000,last_run_ms:5000,runs:1}};
   expect(memberTimes(member,0,20000)).toMatchObject({elapsed:expect.stringContaining('以前累计'),budget:'本轮尚未开始或起点待确认'});
@@ -309,7 +388,13 @@ it('shows localized batch confirmation and recovery actions and localized authen
   expect(container.textContent).toContain('Authorization: Bearer <Transit Hub access token>')
   expect(container.textContent).toContain('X-Chanshui-Workspace')
   expect(container.textContent).toContain('pass the returned expectedContext unchanged')
-  expect(container.textContent).toContain('Retry failed or unfinished itemIds')
+  expect(container.textContent).toContain('New standard audit reports use scoring_version 2026-12-09-v13-hub.')
+  expect(container.textContent).not.toContain('{version}')
+  expect(container.textContent).not.toContain('2026-12-05-v11-hub')
+  const endpointNote = (endpoint: string) =>
+    [...container.querySelectorAll('tr')].find(row => row.querySelector('code')?.textContent === endpoint)?.lastElementChild?.textContent
+  expect(endpointNote('POST /reports/{reportId}/retry')).toBe(translate('en', retryNote))
+  expect(endpointNote('POST /reports/{reportId}/retry?action=judge-item')).toBe(translate('en', judgeNote))
   expect(container.textContent).not.toContain('调度站登录令牌')
   expect(sent).toHaveLength(1)
 })
@@ -317,12 +402,22 @@ it('shows localized batch confirmation and recovery actions and localized authen
 it('has translations for core batch and API guidance in all six supported languages', () => {
   const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
     '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数',
-    '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。',
-    '新报告显式补测失败/未完成 itemIds；使用 retryId、expectedRetryId，不重问成功项；缓存补测独立六轮。']
+    '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。']
   for (const key of keys) {
     const labels = (['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const).map(lang => translate(lang, key))
     expect(labels.every(Boolean)).toBe(true)
     for (const label of labels.slice(2)) expect(label).not.toBe(key)
+  }
+  for (const lang of ['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const) {
+    const version = translate(lang, versionNote, { version: ordinaryVersion })
+    expect(version).toContain(ordinaryVersion)
+    expect(version).not.toContain('{version}')
+    for (const key of [versionNote, retryNote, judgeNote, singleAskNote]) {
+      const label = translate(lang, key)
+      expect(label).toBeTruthy()
+      if (lang === 'zh') expect(label).toBe(key)
+      else expect(label).not.toBe(key)
+    }
   }
 })
 

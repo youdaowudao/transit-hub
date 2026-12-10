@@ -134,6 +134,9 @@ func MeasureWithTemplate(ctx context.Context, gw gateway.Client, model, template
 // billed. Measure the first writing prefix and subtract it from the nominal.
 func measureClaudeThreshold(ctx context.Context, gw gateway.Client, model string, seconds int) (Result, error) {
 	nominal := claudeNominal(model)
+	if gw.UseV12ProbeRules {
+		nominal = gateway.ClaudeMinCacheTokens(model)
+	}
 	r := Result{MaxScore: 10, Mode: "cache_threshold", Nominal: nominal, Note: "Claude 按缓存首写阈值反推隐藏前缀。"}
 	points := []Point{}
 	probe := func(reps int) (int, error) {
@@ -153,16 +156,21 @@ func measureClaudeThreshold(ctx context.Context, gw gateway.Client, model string
 		points = append(points, Point{N: len(text), Input: m.InputTokens, Total: m.InputTokens + write + m.CacheRead, Write: write})
 		return write, nil
 	}
-	lo, hi := 0, 200
-	if nominal >= 2048 {
+	lo, hi, maxHi := 0, 200, 2400
+	if nominal >= 4096 {
+		hi, maxHi = 1500, 4800
+	} else if nominal >= 2048 {
 		hi = 600
 	}
 	wrote, err := probe(hi)
 	if err != nil {
 		return r, err
 	}
-	for wrote == 0 && hi < 2400 {
+	for wrote == 0 && hi < maxHi {
 		lo, hi = hi, hi*2
+		if gw.UseV12ProbeRules {
+			hi = min(hi, maxHi)
+		}
 		wrote, err = probe(hi)
 		if err != nil {
 			return r, err

@@ -183,7 +183,8 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 		name, version string
 		iqScore       float64
 	}{
-		{"new", api.HubScoringVersion, 100},
+		{"new", api.HubScoringVersionV13, 100},
+		{"v11", api.HubScoringVersion, 100},
 		{"old", "2026-10-02-v6-total", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -208,6 +209,11 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 					t.Fatal("old report changed")
 				}
 				return
+			}
+			if tc.name == "v11" {
+				if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET summary_json=json_set(summary_json,'$.verdict.scoring_version',?) WHERE report_id=?`, tc.version, id); err != nil {
+					t.Fatal(err)
+				}
 			}
 			_, snapshot, _ := s.LoadRun(t.Context(), owner, id)
 			expected := ""
@@ -250,7 +256,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 			if queued.Status != "queued" || asMap(carry["verdict"])["scoring_version"] != tc.version || carry["iqScore"] != tc.iqScore {
 				t.Fatalf("cache retry changed original score or rule: %v", carry)
 			}
-			if tc.name == "new" && asMap(asMap(carry["verdict"])["total"])["score"] != nil {
+			if asMap(asMap(carry["verdict"])["total"])["score"] != nil {
 				t.Fatal("queued retry showed a formal total", carry)
 			}
 			read = "0"
@@ -258,7 +264,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 			if iqCalls.Load() != 1 || cacheCalls.Load() != 12 || asMap(after["verdict"])["scoring_version"] != tc.version || after["iqScore"] != tc.iqScore {
 				t.Fatalf("cache-only retry modified the previous IQ: status=%s calls=%d/%d summary=%v", finished.Status, iqCalls.Load(), cacheCalls.Load(), after)
 			}
-			if tc.name == "new" && (finished.Status != "done" || after["totalScore"] == nil) {
+			if finished.Status != "done" || after["totalScore"] == nil {
 				t.Fatal("complete cache result did not restore the total", after)
 			}
 		})
@@ -267,7 +273,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 
 func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 	s, owner, report, cred := scoringReport(t, "Q2")
-	cred.Key = "v7"
+	cred.Key = "v12"
 	id := report.Summary.ReportID
 	checkVersion := func(stage string) {
 		current, err := s.Report(t.Context(), owner, id)
@@ -275,13 +281,13 @@ func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 			t.Errorf("%s: %v", stage, err)
 			return
 		}
-		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersion {
+		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV13 {
 			t.Errorf("%s scoring version changed: %v", stage, version)
 		}
 	}
 	transport := fixtureTransport(func(req *http.Request) (*http.Response, error) {
 		checkVersion("initial run")
-		return fixtureResponse(req, "最终答案: 开车。v7"), nil
+		return fixtureResponse(req, "最终答案: 开车。"+cred.Key), nil
 	})
 	if err := RunOne(t.Context(), s, owner, id, cred, Config{DisableBankSync: true, Transport: transport, Notify: func(event string, _ map[string]any) {
 		if event == "item-saved" {

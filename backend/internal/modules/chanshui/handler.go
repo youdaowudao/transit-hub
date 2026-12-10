@@ -1,6 +1,7 @@
 package chanshui
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -508,23 +509,41 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, 404, map[string]any{"message": "此模型检测页面操作不存在，请刷新页面后重试", "step": "route", "operationResult": "not_started", "retryable": true})
 		return
 	}
+	var transform func([]byte) []byte
+	if operation == "list-reports" {
+		before := s.captureRuntime(owner)
+		transform = func(data []byte) []byte {
+			return historyFinishStatus(data, before, s.captureRuntime(owner))
+		}
+	}
 	response, e := s.runner.Query(r.Context(), Envelope{V: 1, Operation: operation, Owner: owner, Args: args}, nil, false)
 	if e != nil {
 		fail(w, s.withQueryStatus(owner, e))
 		return
 	}
-	writeStreamResult(w, response, operation)
+	writeStreamResult(w, response, operation, transform)
 }
 
 // The final metadata is written only after the helper has been closed. The
 // business payload is encoded directly to the response, using a fixed buffer.
-func writeStreamResult(w http.ResponseWriter, response *QueryResponse, operation string) {
+func writeStreamResult(w http.ResponseWriter, response *QueryResponse, operation string, transform func([]byte) []byte) {
 	closed := false
 	defer func() {
 		if !closed {
 			_ = response.Body.Close()
 		}
 	}()
+	body := io.Reader(response.Body)
+	var readErr error
+	if transform != nil && response.Status == http.StatusOK && response.Length <= 64<<10 {
+		var data []byte
+		data, readErr = io.ReadAll(io.LimitReader(body, response.Length+1))
+		if readErr == nil && int64(len(data)) == response.Length {
+			data = transform(data)
+			response.Length = int64(len(data))
+		}
+		body = bytes.NewReader(data)
+	}
 	contentType, _ := json.Marshal(response.ContentType)
 	w.Header().Set("Content-Type", ResultContentType)
 	w.WriteHeader(response.Status)
@@ -533,8 +552,11 @@ func writeStreamResult(w http.ResponseWriter, response *QueryResponse, operation
 	var encodingErr error
 	if copyErr == nil {
 		encoder := base64.NewEncoder(base64.StdEncoding, w)
-		copied, copyErr = io.CopyBuffer(encoder, io.LimitReader(response.Body, response.Length+1), make([]byte, 32*1024))
+		copied, copyErr = io.CopyBuffer(encoder, io.LimitReader(body, response.Length+1), make([]byte, 32*1024))
 		encodingErr = encoder.Close()
+		if copyErr == nil {
+			copyErr = readErr
+		}
 	}
 	closed = true
 	closeErr := response.Body.Close()

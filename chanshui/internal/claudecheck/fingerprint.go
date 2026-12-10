@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
 
@@ -55,6 +56,7 @@ const hiUnknownInjectionThreshold = 50
 
 func hiUsage(ctx context.Context, c Caller, model string, timeoutSeconds int) Check {
 	check := Check{Name: "hi_usage", Title: "hi 用量指纹"}
+	v13 := gateway.UsesLogicalRetryPolicy(ctx)
 	res, err := c.PostMessagesRaw(ctx, map[string]any{
 		"model": model, "max_tokens": 8,
 		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -66,13 +68,35 @@ func hiUsage(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 	}
 	check.Status = res.Status
 	if res.Status != 200 {
+		if v13 {
+			check.rejectHTTP(ctx, res)
+		} else {
+			check.Detail = fmt.Sprintf("HTTP %d，按不定处理", res.Status)
+		}
 		check.Skipped = true
-		check.Detail = fmt.Sprintf("HTTP %d，按不定处理", res.Status)
 		return check
 	}
 	cacheWrite := res.CacheCreation5m + res.CacheCreation1h
 	hasCache := res.CacheRead > 0 || cacheWrite > 0
 	totalIn := res.InputTokens + res.CacheRead + cacheWrite
+	if v13 {
+		reason := res.interruption()
+		if reason == "" && strings.TrimSpace(res.Answer) == "" {
+			reason = "上游没有返回 hi 的回答正文"
+		}
+		if reason != "" {
+			check.Skipped = true
+			check.Detail = "本次 hi 未能验证：" + reason + "。请核查上游回包后补测。"
+			return check
+		}
+		var valid bool
+		totalIn, valid = res.totalInput()
+		if !valid {
+			check.Skipped = true
+			check.Detail = "本次 hi 输入用量无法核实。请查看上游用量后补测。"
+			return check
+		}
+	}
 	ref, ok := hiReference(model)
 	if !ok {
 		if totalIn > hiUnknownInjectionThreshold {
@@ -84,6 +108,13 @@ func hiUsage(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 			return check
 		}
 		check.Skipped = true
+		if v13 {
+			if !res.CacheUsageValid || totalIn <= 0 {
+				check.Detail = "本次 hi 缺少可核实的完整输入用量。请核查上游回包后补测。"
+				return check
+			}
+			check.NotObservable = true
+		}
 		check.Detail = fmt.Sprintf("没有该型号的官方参考值（in=%d）", totalIn)
 		return check
 	}
@@ -137,7 +168,9 @@ func behaviorInjection(ctx context.Context, c Caller, model string, timeoutSecon
 		}
 		if res.Status != 200 {
 			detail := fmt.Sprintf("HTTP %d", res.Status)
-			if res.Err != "" {
+			if gateway.UsesLogicalRetryPolicy(ctx) {
+				detail = res.httpFailure()
+			} else if res.Err != "" {
 				detail += " " + clip(res.Err, 80)
 			}
 			answers = append(answers, item.name+"="+detail)
@@ -264,53 +297,93 @@ type sigSample struct {
 func signatureFresh(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) Check {
 	check := Check{Name: "signature_fresh", Title: "现签 / 复签"}
 	const beta = "interleaved-thinking-2025-05-14"
-	ask := func(prompt string) (Result, time.Time) {
+	v13 := gateway.UsesLogicalRetryPolicy(ctx)
+	ask := func(prompt string) (Result, time.Time, string) {
+		ctx := gateway.WithLogicalRequest(ctx)
 		body := map[string]any{
 			"model": model, "max_tokens": 900,
 			"thinking":      map[string]any{"type": "adaptive"},
 			"output_config": map[string]string{"effort": "high"},
 			"messages":      []any{map[string]any{"role": "user", "content": prompt}},
 		}
-		res, _ := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
-		if res.Status == 400 {
+		res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+		fallback := res.Status == 400
+		if v13 {
+			fallback = err == nil && gateway.RejectsAdaptiveThinking(res.Status, res.Err)
+		}
+		if fallback && gateway.LogicalRequestAllowed(ctx) {
 			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": 1024}
 			delete(body, "output_config")
 			body["max_tokens"] = 2048
-			res, _ = c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+			res, err = c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
 		}
-		return res, time.Now()
+		at := time.Now()
+		if v13 {
+			attempts := gateway.LogicalRequestAttempts(ctx)
+			if err != nil {
+				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, err)
+			}
+			if res.Status != 200 {
+				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, res.httpFailure())
+			}
+			res.Signature = strings.TrimSpace(res.Signature)
+		}
+		return res, at, ""
 	}
-	first, firstAt := ask("17*19 等于多少？直接给结果。")
-	second, secondAt := ask("41*43 等于多少？直接给结果。")
+	first, firstAt, firstIssue := ask("17*19 等于多少？直接给结果。")
+	second, secondAt, secondIssue := ask("41*43 等于多少？直接给结果。")
+	issues := make([]string, 0, 2)
+	if firstIssue != "" {
+		issues = append(issues, "第一个签名样本请求失败，"+firstIssue)
+	}
+	if secondIssue != "" {
+		issues = append(issues, "第二个签名样本请求失败，"+secondIssue)
+	}
+	requestFailure := ""
+	if len(issues) > 0 {
+		requestFailure = strings.Join(issues, "；") + "。请核查上游回包后补测。"
+	}
 	check.Status = second.Status
 	if check.Status == 0 {
 		check.Status = first.Status
 	}
+	confirmedFailure := func() Check {
+		if v13 && firstIssue == "" && first.Status == 200 {
+			check.Status = first.Status
+		}
+		if requestFailure != "" {
+			check.Detail += "。" + requestFailure
+		}
+		return check
+	}
 
 	samples := make([]sigSample, 0, 3)
 	if s := strings.TrimSpace(first.Signature); s != "" {
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, firstAt)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureWithRules(s, firstAt, opts.UseV12ProbeRules)})
 	}
 	if s := strings.TrimSpace(second.Signature); s != "" {
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, secondAt)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureWithRules(s, secondAt, opts.UseV12ProbeRules)})
 	}
 	if s := strings.TrimSpace(opts.Signature); s != "" {
 		at := opts.SignatureCapturedAt
 		if at.IsZero() {
 			at = firstAt
 		}
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, at)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureWithRules(s, at, opts.UseV12ProbeRules)})
 	}
 	if len(samples) == 0 {
 		check.Skipped = true
 		check.Detail = "两次 thinking 都没拿到签名，无法解析签名时间"
+		if requestFailure != "" {
+			check.Detail = requestFailure
+		}
 		return check
 	}
 
 	for _, s := range samples {
 		if s.info.Forged {
 			check.Detail = fmt.Sprintf("检测到伪造签名信封（%s）", s.info.ForgeReason)
-			return check
+			return confirmedFailure()
 		}
 	}
 
@@ -344,20 +417,30 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 				check.Detail = fmt.Sprintf("历史/缓存复签（%s，%s，ch.f21=%d）",
 					cstTime, ageLabel, worstStale.info.Timestamp)
 			}
-			return check
+			return confirmedFailure()
 		}
 		if identical {
 			firstTS := timestamped[0]
 			check.Detail = fmt.Sprintf("两次签名完全相同，确认为复签/固定签名（ch.f21=%d，%s）",
 				firstTS.info.Timestamp, formatSigCST(firstTS.info.Timestamp))
-			return check
+			return confirmedFailure()
 		}
 		for _, s := range timestamped {
 			if !s.info.Complete {
 				check.Detail = fmt.Sprintf("签名带现时间戳（ch.f21=%d，%s）但信封字段不完整（半成品）",
 					s.info.Timestamp, formatSigCST(s.info.Timestamp))
-				return check
+				return confirmedFailure()
 			}
+		}
+		if requestFailure != "" {
+			check.Skipped = true
+			check.Detail = requestFailure
+			return check
+		}
+		if v13 && (first.Signature == "" || second.Signature == "") {
+			check.Skipped = true
+			check.Detail = "有一次采样没有取得签名，无法完成本次现签验证。请核查上游回包后补测。"
+			return check
 		}
 		check.Pass = true
 		if len(timestamped) >= 2 && first.Signature != "" && second.Signature != "" {
@@ -378,6 +461,11 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 	// claiming fresh without timestamp evidence.
 	if identical {
 		check.Detail = "两次签名完全相同，疑似复签/固定签名"
+		return confirmedFailure()
+	}
+	if requestFailure != "" {
+		check.Skipped = true
+		check.Detail = requestFailure
 		return check
 	}
 	if first.Signature == "" || second.Signature == "" {
@@ -386,7 +474,8 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 		return check
 	}
 	check.Skipped = true
-	if samples[0].info.Authentic && samples[1].info.Authentic {
+	if len(samples) >= 2 && samples[0].info.Authentic && samples[1].info.Authentic {
+		check.NotObservable = v13
 		check.Detail = fmt.Sprintf("标准 v%d 加密信封无明文 ch.f21 时间戳，无法按时间验证现签（仅确认两次签名不同 %d / %d 字节）",
 			samples[0].info.Version, len(first.Signature), len(second.Signature))
 		return check
@@ -411,8 +500,12 @@ func systemPassthrough(ctx context.Context, c Caller, model string, timeoutSecon
 	}
 	check.Status = res.Status
 	if res.Status != 200 {
+		if gateway.UsesLogicalRetryPolicy(ctx) {
+			check.rejectHTTP(ctx, res)
+		} else {
+			check.Detail = fmt.Sprintf("HTTP %d", res.Status)
+		}
 		check.Skipped = true
-		check.Detail = fmt.Sprintf("HTTP %d", res.Status)
 		return check
 	}
 	answer := strings.TrimSpace(res.Answer)

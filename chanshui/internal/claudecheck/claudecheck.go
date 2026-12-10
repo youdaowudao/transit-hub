@@ -6,15 +6,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 // Result mirrors the fields the deep checks read from a Messages response.
 type Result struct {
-	Status     int
-	Err        string
-	Answer     string
-	StopReason string
-	Transforms []string
+	CacheUsageValid bool
+	Status          int
+	Err             string
+	Answer          string
+	StopReason      string
+	Transforms      []string
 	// HasInputTransformations reports whether the upstream sent the field at
 	// all; official Anthropic does not, so absence cannot mean "dropped".
 	HasInputTransformations bool
@@ -38,12 +41,13 @@ type Caller interface {
 
 // Check is one deep-check outcome.
 type Check struct {
-	Name    string `json:"name"`
-	Title   string `json:"title"`
-	Pass    bool   `json:"pass"`
-	Skipped bool   `json:"skipped,omitempty"`
-	Status  int    `json:"status,omitempty"`
-	Detail  string `json:"detail,omitempty"`
+	Name          string `json:"name"`
+	Title         string `json:"title"`
+	Pass          bool   `json:"pass"`
+	Skipped       bool   `json:"skipped,omitempty"`
+	NotObservable bool   `json:"not_observable,omitempty"`
+	Status        int    `json:"status,omitempty"`
+	Detail        string `json:"detail,omitempty"`
 }
 
 // Verdict is the deep Claude audit.
@@ -60,6 +64,7 @@ type Options struct {
 	ThinkingText        string
 	PriorUser           string
 	EffortMaxTokens     int
+	UseV12ProbeRules    bool
 }
 
 const (
@@ -89,7 +94,7 @@ func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, t
 		func() Check { return behaviorInjection(ctx, c, model, timeoutSeconds) },
 		func() Check { return signatureFresh(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return systemPassthrough(ctx, c, model, timeoutSeconds) },
-		func() Check { return structuredOutput(ctx, c, model, timeoutSeconds) },
+		func() Check { return structuredOutput(ctx, c, model, timeoutSeconds, opts.UseV12ProbeRules) },
 		func() Check { return effortScaling(ctx, c, model, timeoutSeconds, opts.EffortMaxTokens) },
 		func() Check { return contextManagement(ctx, c, model, timeoutSeconds) },
 		func() Check { return pdfBilling(ctx, c, model, timeoutSeconds) },
@@ -161,11 +166,8 @@ func binding(ctx context.Context, c Caller, model string, opts Options, timeoutS
 	}
 	check.Status = res.Status
 	switch {
-	case res.Status != 200 && unstable(res.Status):
-		check.Skipped = true
-		check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(res.Status) + "），按不定处理"
 	case res.Status != 200:
-		check.Detail = "HTTP " + fmt.Sprint(res.Status) + " " + clip(res.Err, 160)
+		check.rejectHTTP(ctx, res)
 	case contains(res.Transforms, "thinking_dropped"):
 		check.Pass = true
 		check.Detail = "前缀变更后思维链被丢弃（thinking_dropped）"
@@ -204,21 +206,79 @@ func compact(ctx context.Context, c Caller, model string, timeoutSeconds int) Ch
 	}
 	check.Status = res.Status
 	switch {
-	case res.Status != 200 && unstable(res.Status):
-		check.Skipped = true
-		check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(res.Status) + "），按不定处理"
 	case res.Status != 200:
-		check.Detail = "HTTP " + fmt.Sprint(res.Status) + " " + clip(res.Err, 160)
+		check.rejectHTTP(ctx, res)
 	case strings.EqualFold(res.StopReason, "compaction"):
 		check.Pass = true
 		check.Detail = fmt.Sprintf("stop_reason=compaction（输入 %d tokens）", res.InputTokens)
 	case res.HasCompaction:
 		check.Pass = true
 		check.Detail = fmt.Sprintf("返回 compaction 块（输入 %d tokens）", res.InputTokens)
+	case gateway.UsesLogicalRetryPolicy(ctx):
+		check.Skipped = true
+		interruption := res.interruption()
+		total, valid := res.totalInput()
+		switch {
+		case interruption != "":
+			check.Detail = "本次未观察到压缩事件：" + interruption + "。请核查上游回包后补测。"
+		case !valid || !res.CacheUsageValid:
+			check.Detail = "本次未观察到压缩事件，回包没有完整输入用量。请核查上游回包后补测。"
+		case total < compactTriggerTok:
+			check.NotObservable = true
+			check.Detail = fmt.Sprintf("本次输入 %d tokens，未达到 %d tokens 的压缩触发条件。", total, compactTriggerTok)
+		default:
+			check.Detail = fmt.Sprintf("本次输入 %d tokens，未观察到压缩事件。请核查上游回包后补测。", total)
+		}
 	default:
 		check.Detail = "stop_reason=" + res.StopReason
 	}
 	return check
+}
+
+func (res Result) totalInput() (int, bool) {
+	cache, valid := gateway.AddCacheCounts(res.CacheCreation5m, res.CacheCreation1h)
+	if !valid {
+		return 0, false
+	}
+	cache, valid = gateway.AddCacheCounts(cache, res.CacheRead)
+	if !valid {
+		return 0, false
+	}
+	return gateway.AddCacheCounts(res.InputTokens, cache)
+}
+
+func (res Result) httpFailure() string {
+	reason := gateway.UpstreamErrorDetail(res.Err, "")
+	if reason == "" {
+		reason = "上游未说明原因"
+	}
+	return fmt.Sprintf("HTTP %d %s", res.Status, reason)
+}
+
+func (res Result) interruption() string {
+	switch strings.ToLower(strings.TrimSpace(res.StopReason)) {
+	case "refusal":
+		return "模型拒绝生成回答"
+	case "max_tokens", "length":
+		return "回答达到输出上限"
+	case "incomplete":
+		return "上游标记回答未完成"
+	default:
+		return ""
+	}
+}
+
+func (check *Check) rejectHTTP(ctx context.Context, res Result) {
+	check.Status = res.Status
+	check.Skipped = unstable(ctx, res.Status)
+	switch {
+	case gateway.UsesLogicalRetryPolicy(ctx):
+		check.Detail = fmt.Sprintf("上游请求未完成（%s）。请核查该接口的回包后补测。", res.httpFailure())
+	case check.Skipped:
+		check.Detail = "上游不可用/限流（HTTP " + fmt.Sprint(res.Status) + "），按不定处理"
+	default:
+		check.Detail = "HTTP " + fmt.Sprint(res.Status) + " " + clip(res.Err, 160)
+	}
 }
 
 // compactCorpus builds a record list long enough to cross the trigger. About
@@ -237,7 +297,10 @@ func compactCorpus(tokens int) string {
 
 // unstable marks statuses that say nothing about the channel: outages, rate
 // limits and timeouts. The fingerprint spec calls these 不定 instead of fail.
-func unstable(status int) bool {
+func unstable(ctx context.Context, status int) bool {
+	if gateway.UsesLogicalRetryPolicy(ctx) && status >= 400 && status < 500 {
+		return !gateway.PermanentRequestError(status)
+	}
 	return status >= 500 || status == 429 || status == 408
 }
 

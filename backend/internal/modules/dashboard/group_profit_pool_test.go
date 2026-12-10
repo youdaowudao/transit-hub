@@ -321,6 +321,21 @@ func TestPoolZeroStandardCostReportsT12WithEverything(t *testing.T) {
 	}
 }
 
+func TestPoolMissingAccountResultDoesNotConfirmZeroRequests(t *testing.T) {
+	zero := int64(0)
+	pool := &costPool{Accounts: []string{"1", "2"}, Cost: 2}
+	stats := map[string][]upstream.AccountGroupStat{"1": {{GroupID: "1", Requests: &zero}}}
+	_, unknown := allocatePool(pool, stats)
+	if unknown == nil || unknown.Kind != issueCostWithoutUsage || unknown.RequestEvidence != "" {
+		t.Fatalf("missing account result: %+v", unknown)
+	}
+	stats["2"] = []upstream.AccountGroupStat{}
+	_, noRequests := allocatePool(pool, stats)
+	if noRequests == nil || noRequests.Kind != issueCostWithoutUsage || noRequests.RequestEvidence != "no_requests" {
+		t.Fatalf("explicit empty account result: %+v", noRequests)
+	}
+}
+
 func TestPoolSiteStates(t *testing.T) {
 	missing := siteCostUse{SiteID: "m", SiteName: "缺失站", State: siteCostMissing}
 	skipped := siteCostUse{SiteID: "k", SiteName: "未计入站", State: siteCostSkipped}

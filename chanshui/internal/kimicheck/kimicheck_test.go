@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 type stubClient struct {
@@ -356,6 +358,19 @@ func TestPostChatAutoRetriesMaxCompletionTokens(t *testing.T) {
 	}, 10)
 	if err != nil || res.Status != 200 || calls != 2 {
 		t.Fatalf("retry failed: calls=%d status=%d err=%v", calls, res.Status, err)
+	}
+}
+
+func TestV13PostChatKeepsUnrelatedBadRequest(t *testing.T) {
+	calls := 0
+	stub := stubClient{fn: func(map[string]any) (RawResponse, error) {
+		calls++
+		return RawResponse{Status: 400, Err: "invalid API key; see max_completion_tokens example"}, nil
+	}}
+	ctx := gateway.WithLogicalRetryPolicy(t.Context(), 1)
+	res, err := postChat(ctx, stub, make(chan struct{}, 1), map[string]any{"max_tokens": 16}, 10)
+	if err != nil || calls != 1 || !strings.Contains(res.Err, "invalid API key") {
+		t.Fatalf("sent %d times, response %+v, error %v", calls, res, err)
 	}
 }
 

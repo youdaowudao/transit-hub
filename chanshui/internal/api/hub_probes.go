@@ -35,10 +35,12 @@ func (r *ProbeRunner) Special(ctx context.Context, g gateway.Client, q Request, 
 	switch kind {
 	case "claude_deep":
 		opts.EffortMaxTokens = q.OutputTokens
+		opts.UseV12ProbeRules = g.UseV12ProbeRules
 		return claudecheck.RunWithOptions(ctx, deepAdapter{g, q.Timeout}, q.Model, opts, q.Timeout)
 	case "cache_force":
-		return cacheforce.Run(ctx, cacheForceAdapter{g}, q.Model, q.Timeout), nil
+		return cacheforce.RunWithProbeRules(ctx, cacheForceAdapter{g}, q.Model, q.Timeout, g.UseV12ProbeRules), nil
 	case "deepseek_official":
+		ds.UseV12ProbeRules = g.UseV12ProbeRules
 		return deepseekcheck.Run(ctx, deepseekAdapter{g}, q.Model, ds, q.Timeout), nil
 	case "kimi_kvv":
 		return kimicheck.Run(ctx, kimiAdapter{g}, q.Model, q.Timeout), nil

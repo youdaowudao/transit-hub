@@ -5,6 +5,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import HubReportContent from '../../chanshui/web/components/HubReportContent'
 import {canRetryHubItem,hasOriginalItemDTO,hubReportView,isWritableHubReport,itemLabel,reportVersion} from '../../chanshui/web/lib/hub-report-view'
 import {resultCell} from '../../chanshui/web/lib/hub-batch-view'
+import {HUB_SCORING_VERSION,HUB_SCORING_VERSION_V12} from '../../chanshui/web/lib/report-view'
 import source from './fixtures/chanshui-blacklist-report.json'
 const require=createRequire(path.resolve(process.cwd(),'../chanshui/web/package.json'))
 const React=require('react'),{createRoot}=require('react-dom/client')
@@ -22,17 +23,20 @@ it.each(['native','summary','nested-only'])('真实Go名单报告%s分支保留0
  for(const item of blocked){expect(hasOriginalItemDTO(item)).toBe(false);expect(canRetryHubItem(item)).toBe(false);expect(itemLabel(item,'done')).toBe('未发送请求')}
  const call=vi.fn(),retry=vi.fn();await React.act(()=>root.render(React.createElement(HubReportContent,{report,items,complete:true,itemsReadVersion:reportVersion(report),retryHold:false,readHold:false,call,onRetry:retry,onRefresh:vi.fn()})))
  expect(container.textContent).toContain('名单判零、未发检测请求')
+ expect([...container.querySelectorAll('h3')].some(heading=>heading.textContent==='思维链回传')).toBe(false)
+ expect(container.querySelectorAll('details[data-item-id="thinking"]')).toHaveLength(1)
  for(const item of blocked){const fold=container.querySelector(`details[data-item-id="${item.itemId}"]`);expect(fold,item.itemId).toBeTruthy();expect(fold?.textContent).toContain(item.result.evidence.reason);expect(fold?.textContent).toContain(item.result.evidence.source);expect(fold?.textContent).toContain('未发送请求')}
  expect(container.textContent).toContain('本轮未提问的题目与原因');expect(container.textContent).toContain('保持原来的未提问状态');expect(container.textContent).not.toContain('串行二分');expect(container.textContent).not.toContain('每次最多提问');expect(container.textContent).not.toContain('最大残差');expect(container.textContent).not.toContain('探针原始证据命中');expect(container.textContent).not.toContain('模型自报检查尚未确认')
  expect([...container.querySelectorAll('button')].some(b=>/补测|人工判为/.test(b.textContent??''))).toBe(false)
  expect(call).not.toHaveBeenCalled();expect(retry).not.toHaveBeenCalled();expect(JSON.stringify({report,items})).toBe(before)
  expect(resultCell(report.summary,'total')).toBe('0 分')
 })
-it('只读摘要和未读齐题目仍显示保存的政策0分，不生成普通实测结论',async()=>{
- const {report}=data();const view=hubReportView(report,[],false)
+it.each([HUB_SCORING_VERSION,HUB_SCORING_VERSION_V12])('%s 只读摘要和未读齐题目仍显示保存的政策0分，不生成普通实测结论',async(scoring_version)=>{
+ const {report}=data();report.summary.verdict.scoring_version=scoring_version;const view=hubReportView(report,[],false)
  expect(view.verdict.total?.score).toBe(0);for(const key of probeKeys)expect((view.verdict as any)[key]).toBeNull()
  const call=vi.fn();await React.act(()=>root.render(React.createElement(HubReportContent,{report,items:[],complete:false,itemsReadVersion:'',retryHold:false,readHold:false,call,onRetry:vi.fn(),onRefresh:vi.fn()})))
  expect(container.querySelector('.score-hero .sr-only')?.textContent).toBe('0');expect(container.textContent).toContain('0分来自名单规则');expect(container.querySelector('.sh-channel')).toBeNull();expect(call).not.toHaveBeenCalled()
+ expect(container.textContent).not.toContain('已记录回包异常')
 })
 it('缺少报告级名单字段时也不能把逐题或summary中的blocked对象当普通DTO',()=>{
  const {report,items}=data();delete report.summary.blacklist;delete report.summary.verdict.blacklist

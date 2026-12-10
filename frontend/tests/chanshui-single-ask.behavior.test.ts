@@ -56,6 +56,7 @@ for (const [scenario, upstreamVersion] of [
   ['start-response-lost', '2023b9ea39b9b10f965d32f236d8a8d461164956'],
   ['retry-response-lost', '2023b9ea39b9b10f965d32f236d8a8d461164956'],
   ['retry-response-lost', '360b505a4f4e35473288371e04592206db391d22'],
+  ['retry-response-lost', '5322846049ec9c41f93c42f069223a2b73a85281'],
   ['retry-response-lost', 'older'],
 ] as const) it(`单问单答${scenario}（${upstreamVersion.slice(0, 6)}）按版本使用同一报告`, async () => {
   vi.stubGlobal('React', React); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -112,7 +113,11 @@ for (const [scenario, upstreamVersion] of [
       expect(starts).toHaveLength(1); expect(checks - selectionChecks).toBe(1)
       expect(retries).toHaveLength(0)
       await click('查看原问答记录')
+      expect(node.textContent).toContain('这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。')
+      expect(node.querySelector('.score-hero, .total-card')).toBeNull()
+      expect(node.textContent).not.toContain('人工判为')
       if (upstreamVersion === 'older') {
+        expect(node.textContent).toContain('这是升级前的记录')
         const retryButton = [...node.querySelectorAll('button')].find(button => button.textContent === '补测失败项（1）')
         expect(retryButton?.disabled).toBe(true)
         await act(() => retryButton!.click())
@@ -120,6 +125,7 @@ for (const [scenario, upstreamVersion] of [
         expect(retries).toHaveLength(0)
         return
       }
+      expect(node.textContent).not.toContain('这是升级前的记录')
       await click('补测失败项（1）')
       expect(retries).toHaveLength(1); expect(retries[0]).toMatchObject({ reportId: firstId, itemIds: ['custom:' + firstId] })
       await click('核查运行状态'); expect(starts).toHaveLength(1); expect(retries).toHaveLength(1)

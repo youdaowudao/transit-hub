@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"regexp"
@@ -309,19 +310,23 @@ func quotaToUSDValueWithUnit(value *float64, quotaPerUnit float64) float64 {
 	return *converted
 }
 
-func newAPIGroups(groupsPayload any, pricingPayload any) []GroupInfo {
-	groupsRecord := dataRecord(groupsPayload)
+func newAPIGroups(groupsPayload, pricingPayload any, userRates map[string]*float64) []GroupInfo {
 	pricingRecord := dataRecord(pricingPayload)
-	groupRatios := map[string]*float64{}
-	for name, source := range groupsRecord {
-		if ratio := firstNumber(source, []string{"ratio", "rate", "multiplier"}); ratio != nil {
-			groupRatios[name] = ratio
+	groupRatios := maps.Clone(userRates)
+	// A nil map means this is an admin or compatibility lookup. An empty
+	// validated user directory must not read groups from the response wrapper.
+	if groupRatios == nil {
+		groupRatios = map[string]*float64{}
+		for name, source := range dataRecord(groupsPayload) {
+			if ratio := firstNumber(source, []string{"ratio", "rate", "multiplier"}); ratio != nil {
+				groupRatios[name] = ratio
+			}
 		}
 	}
 	if values, ok := pricingRecord["group_ratio"].(map[string]any); ok {
 		for name, source := range values {
 			if ratio := readNumber(source); ratio != nil {
-				groupRatios[name] = ratio
+				groupRatios[name] = selectNewAPIGroupRate(name, userRates[name], ratio)
 			}
 		}
 	}
@@ -363,6 +368,13 @@ func newAPIGroups(groupsPayload any, pricingPayload any) []GroupInfo {
 		appendGroup(name)
 	}
 	return result
+}
+
+func selectNewAPIGroupRate(name string, userRate, pricingRate *float64) *float64 {
+	if userRate != nil && !strings.EqualFold(name, "auto") {
+		return userRate
+	}
+	return pricingRate
 }
 
 func newAPIGroupPlatforms(pricingPayload any) map[string]*string {

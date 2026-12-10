@@ -233,7 +233,8 @@ func upstreamSavedCheck(list any, name string) map[string]any {
 }
 
 func TestUpstream100SingleAskVersion(t *testing.T) {
-	for _, version := range []string{upstream99, upstream100, "older", ""} {
+	const upstream106 = "5322846049ec9c41f93c42f069223a2b73a85281"
+	for _, version := range []string{upstream99, upstream100, upstream106, "older", ""} {
 		t.Run("snapshot "+version, func(t *testing.T) {
 			ctx := t.Context()
 			s, owner, _, credential := setup(t, []string{"Q2"}, "chat")
@@ -242,6 +243,9 @@ func TestUpstream100SingleAskVersion(t *testing.T) {
 			if version == upstream100 {
 				credential.Key = "360b"
 			}
+			if version == upstream106 {
+				credential.Key = "5322"
+			}
 			if _, err := s.CreateReport(ctx, owner, store.CreateRequest{ReportID: id, TargetID: "1", Model: "fixture", SingleAsk: &api.SingleAskInput{Prompt: "fixture question"}, Target: store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol}}); err != nil {
 				t.Fatal(err)
 			}
@@ -249,8 +253,8 @@ func TestUpstream100SingleAskVersion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if snap.UpstreamVersion != upstream100 || asMapValue(report.Summary.Summary)["upstreamVersion"] != upstream100 {
-				t.Errorf("new single ask does not carry frozen .100: %s", snap.UpstreamVersion)
+			if snap.UpstreamVersion != upstream106 || asMapValue(report.Summary.Summary)["upstreamVersion"] != upstream106 {
+				t.Errorf("new single ask does not carry frozen .106: %s", snap.UpstreamVersion)
 			}
 			if _, err = s.RuntimeDB().ExecContext(ctx, "UPDATE hub_reports SET snapshot_json=json_set(snapshot_json,'$.upstreamVersion',?),summary_json=json_set(summary_json,'$.upstreamVersion',?) WHERE report_id=?", version, version, id); err != nil {
 				t.Fatal(err)
@@ -271,7 +275,7 @@ func TestUpstream100SingleAskVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 			retry := store.RetryRequest{ReportID: id, RetryID: strings.Repeat("c", 32), ItemIDs: []string{"custom:" + id}}
-			if version != upstream99 && version != upstream100 {
+			if version != upstream99 && version != upstream100 && version != upstream106 {
 				if _, err = s.RetryReport(ctx, owner, retry); err == nil || calls != 0 || report.Status != "interrupted" {
 					t.Fatalf("unsupported report started or became writable: %s, calls=%d, err=%v", report.Status, calls, err)
 				}
@@ -307,6 +311,7 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 		{"readable rejection", "max", "Upstream policy rejected max output.", 401, false},
 		{"escaped error type", "max", `{"type":"\u0065rror","content":[],"stop_reason":"max_tokens"}`, 200, false},
 		{"escaped error", `fixture-"route\token`, "", 401, false},
+		{"escaped V13 error envelope", `fixture-"protocol/<&>\token🐈`, "", 200, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -319,6 +324,9 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 			}
 			encoded, _ := json.Marshal(tc.key)
 			escapedKey := string(encoded[1 : len(encoded)-1])
+			quotedKey := fmt.Sprintf("%q", tc.key)
+			escapedWithoutHTML := quotedKey[1 : len(quotedKey)-1]
+			alternateEscaped := strings.NewReplacer("fixture", `\u0066ixture`, "/", `\/`, "🐈", `\ud83d\udc08`).Replace(escapedKey)
 			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				_, body := requestPrompt(t, r)
 				status, raw := 400, `{"error":{"message":"isolated rejection"}}`
@@ -332,6 +340,12 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 					status, raw = tc.status, tc.response
 					if tc.name == "escaped error" {
 						message, _ := json.Marshal(map[string]string{"message": "fixture rejection " + tc.key, "debug": tc.key})
+						raw = string(message)
+					}
+					if tc.name == "escaped V13 error envelope" {
+						message, _ := json.Marshal(map[string]any{
+							"type": "error", "error": map[string]string{"type": "authentication_error", "message": "fixture authentication failed " + tc.key + " " + escapedKey + " " + escapedWithoutHTML + " " + alternateEscaped},
+						})
 						raw = string(message)
 					}
 				case body["max_tokens"] == nil && tc.name == "escaped error":
@@ -366,7 +380,7 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 			if !protocolScored {
 				t.Error("summary omitted protocol scoring")
 			}
-			if tc.name == "escaped error" {
+			if tc.name == "escaped error" || tc.name == "escaped V13 error envelope" {
 				doubleEncoded, _ := json.Marshal(escapedKey)
 				doubleEscapedKey := string(doubleEncoded[1 : len(doubleEncoded)-1])
 				for _, raw := range []string{string(page.Items[0].Result), storedSummary} {
@@ -374,10 +388,15 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 						t.Error("persisted report exposed raw or reversibly escaped data")
 					}
 				}
-				for _, name := range []string{"zero_max_tokens", "beta_docs_link", "missing_max_tokens"} {
+				names := []string{"zero_max_tokens"}
+				if tc.name == "escaped error" {
+					names = append(names, "beta_docs_link", "missing_max_tokens")
+				}
+				for _, name := range names {
 					check := upstreamSavedCheck(asMap(asMapValue(page.Items[0].Result)["evidence"])["strictness"], name)
 					detail, _ := check["detail"].(string)
-					if detail == "" || strings.Contains(detail, tc.key) || strings.Contains(detail, escapedKey) || strings.Contains(detail, `"debug"`) {
+					if detail == "" || strings.Contains(detail, tc.key) || strings.Contains(detail, escapedKey) ||
+						strings.Contains(detail, escapedWithoutHTML) || strings.Contains(detail, alternateEscaped) || strings.Contains(detail, `"debug"`) {
 						t.Errorf("saved diagnostic for %s is missing or unsafe", name)
 					}
 				}
@@ -392,6 +411,10 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 			}
 			if tc.name == "escaped error type" && check["skipped"] != true {
 				t.Error("persisted zero-output check missed the escaped error envelope")
+			}
+			if tc.name == "escaped V13 error envelope" &&
+				(check["skipped"] != true || !strings.Contains(fmt.Sprint(check["detail"]), "fixture authentication failed")) {
+				t.Error("persisted error envelope lost its unresolved state or readable cause")
 			}
 		})
 	}

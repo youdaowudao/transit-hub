@@ -27,9 +27,10 @@ type Client interface {
 // Options lets the caller pass already-collected evidence from tools/web probes
 // so a full audit avoids firing redundant upstream requests.
 type Options struct {
-	ToolCallID   string
-	SearchPassed *bool
-	SearchDetail string
+	ToolCallID       string
+	SearchPassed     *bool
+	SearchDetail     string
+	UseV12ProbeRules bool
 }
 
 type Check struct {
@@ -61,6 +62,7 @@ type Verdict struct {
 
 var (
 	hex32Re      = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	fpProdRe     = regexp.MustCompile(`^fp_[0-9a-f]{8,16}_prod[0-9a-z_]+$`)
 	officialIDRe = regexp.MustCompile(`^call_\d{1,2}_[A-Za-z0-9_-]{8,}$`)
 	requestIDRe  = regexp.MustCompile(`request_id:\s*[0-9a-fA-F-]{16,}`)
 )
@@ -219,7 +221,7 @@ func Run(ctx context.Context, client Client, model string, opts Options, timeout
 		observedFP = extractFingerprint(toolRes.Body)
 	}
 	expectedFP := expectedFingerprint(model)
-	fpCheck := evalSystemFingerprint(observedFP, expectedFP, lpValid || sseValid || toolValid)
+	fpCheck := evalSystemFingerprint(observedFP, expectedFP, lpValid || sseValid || toolValid, opts.UseV12ProbeRules)
 
 	var searchCheck Check
 	if opts.SearchPassed != nil {
@@ -634,7 +636,7 @@ func evalSSEWire(res RawResponse, err error) Check {
 	return c
 }
 
-func evalSystemFingerprint(observed, expected string, responseAvailable bool) Check {
+func evalSystemFingerprint(observed, expected string, responseAvailable, useV12Rules bool) Check {
 	c := Check{Name: "system_fingerprint", Title: "系统指纹基线"}
 	if observed == "" {
 		if !responseAvailable {
@@ -644,17 +646,31 @@ func evalSystemFingerprint(observed, expected string, responseAvailable bool) Ch
 		}
 		c.Pass = false
 		c.Detail = "响应缺失 system_fingerprint（官方固定返回 32 位十六进制哈希）"
+		if useV12Rules {
+			c.Detail = "响应缺失 system_fingerprint，请核对上游回包后补测。"
+		}
 		return c
 	}
-	if !hex32Re.MatchString(observed) {
+	isFPProd := useV12Rules && fpProdRe.MatchString(observed)
+	if !hex32Re.MatchString(observed) && !isFPProd {
 		c.Pass = false
 		c.Detail = fmt.Sprintf("system_fingerprint 格式非官方 32 位 hex：%s", observed)
+		if useV12Rules {
+			c.Detail = fmt.Sprintf("system_fingerprint 格式无效，应为 32 位十六进制或 fp_*_prod*。实测 %s，请核对上游回包后补测。", observed)
+		}
 		return c
 	}
 	if expected == "" {
 		c.Pass = true
 		c.Soft = true
 		c.Detail = fmt.Sprintf("符合官方 32 位 hex 格式（%s，该型号暂无静态快照）", observed)
+		if useV12Rules {
+			format := "32 位十六进制"
+			if isFPProd {
+				format = "fp_*_prod*"
+			}
+			c.Detail = fmt.Sprintf("收到符合 %s 格式的系统指纹 %s。该型号暂无静态快照。", format, observed)
+		}
 		return c
 	}
 	if observed == expected {

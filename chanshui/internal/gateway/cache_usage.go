@@ -127,6 +127,10 @@ func thinkingCount(usage map[string]json.RawMessage) CacheCount {
 }
 
 func messagesUsage(usage map[string]json.RawMessage, m *Metrics, delta bool) {
+	applyMessagesUsage(usage, m, delta, false)
+}
+
+func applyMessagesUsage(usage map[string]json.RawMessage, m *Metrics, delta, keepValid bool) {
 	if len(usage) == 0 {
 		return
 	}
@@ -136,22 +140,21 @@ func messagesUsage(usage map[string]json.RawMessage, m *Metrics, delta bool) {
 		Input: cacheCount(usage["input_tokens"]), Output: cacheCount(usage["output_tokens"]),
 		Thinking: thinkingCount(usage),
 	}
-	m.applyUsage(usage, next, usage["cache_creation"], false, delta)
+	m.applyUsage(usage, next, usage["cache_creation"], false, delta, keepValid)
 }
 
-func (m *Metrics) applyUsage(raw map[string]json.RawMessage, next CacheUsage, split json.RawMessage, inclusive, messageDelta bool) {
+func (m *Metrics) applyUsage(raw map[string]json.RawMessage, next CacheUsage, split json.RawMessage, inclusive, messageDelta, keepValid bool) {
 	markUsageValidity(m, raw)
 	m.reportedThinkingOrTotal = m.reportedThinkingOrTotal || next.Thinking.Value > 0
 	if m.CacheUsage == nil {
 		m.CacheUsage = &CacheUsage{}
 	}
 	usage := m.CacheUsage
+	previousFive, previousHour := m.cacheWriteFive, m.cacheWriteHour
 	placeholder := messageDelta && usage.Read.State == CacheCountValid && usage.Read.Value > 0 &&
 		next.Read.State == CacheCountValid && next.Read.Value == 0
 	if !placeholder && next.Write.State == CacheCountValid {
-		var fields map[string]json.RawMessage
-		json.Unmarshal(split, &fields)
-		five, hour := cacheCount(fields["ephemeral_5m_input_tokens"]), cacheCount(fields["ephemeral_1h_input_tokens"])
+		five, hour := cacheWriteTiers(split)
 		aggregate := raw["cache_creation_input_tokens"] != nil
 		if inclusive {
 			aggregate = raw["cache_write_tokens"] != nil || raw["cache_creation_input_tokens"] != nil ||
@@ -176,9 +179,29 @@ func (m *Metrics) applyUsage(raw map[string]json.RawMessage, next CacheUsage, sp
 			}
 		}
 	}
+	if keepValid {
+		if usage.Write.State == CacheCountValid && next.Write.State == CacheCountInvalid {
+			m.cacheWriteFive, m.cacheWriteHour = previousFive, previousHour
+		}
+		next.Read = keepValidCount(usage.Read, next.Read)
+		next.Write = keepValidCount(usage.Write, next.Write)
+		next.Input = keepValidCount(usage.Input, next.Input)
+		next.Output = keepValidCount(usage.Output, next.Output)
+		next.Thinking = keepValidCount(usage.Thinking, next.Thinking)
+	}
 	usage.merge(next, placeholder)
+	m.projectUsage(inclusive)
+}
 
+func cacheWriteTiers(split json.RawMessage) (CacheCount, CacheCount) {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(split, &fields)
+	return cacheCount(fields["ephemeral_5m_input_tokens"]), cacheCount(fields["ephemeral_1h_input_tokens"])
+}
+
+func (m *Metrics) projectUsage(inclusive bool) {
 	// Both verification and token accounting project the same observations.
+	usage := m.CacheUsage
 	m.UsagePresent = usage.Input.State == CacheCountValid
 	m.OutputReported = usage.Output.State == CacheCountValid
 	m.CacheReadReported = usage.Read.State == CacheCountValid
@@ -197,6 +220,15 @@ func (m *Metrics) applyUsage(raw map[string]json.RawMessage, next CacheUsage, sp
 			m.CacheReadReported, m.CacheWriteReported = false, false
 		}
 	}
+}
+
+// An invalid observation still flags the response, but cannot erase a count
+// already read from the same failed request. A valid zero remains authoritative.
+func keepValidCount(previous, next CacheCount) CacheCount {
+	if previous.State == CacheCountValid && next.State == CacheCountInvalid {
+		return CacheCount{}
+	}
+	return next
 }
 
 // The raw fields stay available while subsequent usage frames are merged.

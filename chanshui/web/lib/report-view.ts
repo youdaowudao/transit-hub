@@ -3,6 +3,24 @@ import type { DetectVerdict } from "@/lib/api";
 // Formatting only: scoring and fingerprint inference remain on the Go backend.
 
 export const HUB_SCORING_VERSION = '2026-12-05-v11-hub';
+export const HUB_SCORING_VERSION_V12 = '2026-12-09-v12-hub';
+export const HUB_SCORING_VERSION_V13 = '2026-12-09-v13-hub';
+
+export function isVerifiedHubScoringVersion(version: unknown): boolean {
+  return version === HUB_SCORING_VERSION || usesHubV12ProbeRules(version);
+}
+
+export function usesHubV12ProbeRules(version: unknown): boolean {
+  return version === HUB_SCORING_VERSION_V12 || version === HUB_SCORING_VERSION_V13;
+}
+
+export function hasSavedPartialHubScore(version: unknown, score: unknown, complete: unknown): boolean {
+  return version === HUB_SCORING_VERSION_V13 && typeof score === 'number' && Number.isFinite(score) && complete === false;
+}
+
+export function isHubPartialScorePart(key: string): boolean {
+  return key === 'thinking' || key === 'strictness';
+}
 
 /** Read the existing unknown-IQ fields emitted for an unfinished self report. */
 export function hasUnconfirmedIQ(verdict: DetectVerdict): boolean {
@@ -348,6 +366,7 @@ export function effectiveClaudeDeepChecks(v: DetectVerdict) {
   if (!stale && !forged) return raw;
   return raw.map((c) => {
     if (c.name !== "signature_fresh" || (!c.pass && !c.skipped)) return c;
+    if (v.scoring_version === HUB_SCORING_VERSION_V13 && c.skipped) return c;
     if (forged) {
       return {
         ...c,
@@ -391,8 +410,10 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
     }
   }
 
+  const hubV12 = usesHubV12ProbeRules(v.scoring_version) && !v.blacklist;
   const f = v.fingerprint;
-  if (f && !f.error && fp !== "match") {
+  const hasFingerprintFinding = f && !f.error && fp !== "match";
+  if (!hubV12 && hasFingerprintFinding) {
     const top = f.top_display || f.top_model || f.family_name || "?";
     if (fp === "fake") add("bad", "指纹显示实际是 {model}（{p}%）", { model: top, p: ((f.top_prob ?? 0) * 100).toFixed(1) });
     else add("warn", "指纹更像 {model}，证据不足以判假", { model: top });
@@ -482,15 +503,6 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
       });
     }
   }
-  const ti = v.token_inflation;
-  if (ti && !ti.error && ti.status === "inflated") {
-    const fmt = (n: number | null | undefined) =>
-      typeof n === "number" && Number.isFinite(n) ? `${n >= 0 ? "+" : ""}${n.toFixed(1)}%` : "—";
-    add("note", "Token 计量明显膨胀（输入 {inPct} / 输出 {outPct}，暂不计分）", {
-      inPct: fmt(ti.input_inflation_pct),
-      outPct: fmt(ti.output_inflation_pct),
-    });
-  }
   // A probe that errored is scored 0 by the backend, which reads as "bad" when
   // it only means "no answer". Count them so the score is not over-trusted.
   const iq = v.iq;
@@ -514,7 +526,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
   }
   const failedParts = parts.filter((p) => errored[p.key]);
   const failedWeight = failedParts.reduce((n, p) => n + (p.coefficient || 0), 0);
-  if (failedParts.length > 0) add("note", "{n} 项请求失败，按 0 分计入", { n: failedParts.length });
+  if (!hubV12 && failedParts.length > 0) add("note", "{n} 项请求失败，按 0 分计入", { n: failedParts.length });
 
   const order: Record<FindingTone, number> = { bad: 0, warn: 1, note: 2 };
   findings.sort((a, b) => order[a.tone] - order[b.tone]);
@@ -524,7 +536,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
       ? "fake"
       : weight > 0 && failedWeight / weight >= 0.4
         ? "unknown"
-        : fp === "suspicious" || findings.some((item) => item.tone !== "note")
+        : fp === "suspicious" || hasFingerprintFinding || findings.some((item) => item.tone !== "note")
           ? "caution"
           : "ok";
   const tone: ReportVerdict["tone"] =
@@ -562,7 +574,9 @@ export function channelChips(v: DetectVerdict): Chip[] {
 
   const fresh = checks.get("signature_fresh");
   const t = v.thinking;
-  if (thinkingHasStaleSignature(t) || t?.sig_forged) {
+  if (v.scoring_version === HUB_SCORING_VERSION_V13 && fresh?.skipped) {
+    push("fresh", "现签", "不定", "unsure");
+  } else if (thinkingHasStaleSignature(t) || t?.sig_forged) {
     push("fresh", "现签", "复签", "no");
   } else if (fresh) {
     if (fresh.skipped) {

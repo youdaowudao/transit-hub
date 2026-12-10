@@ -2,6 +2,7 @@ package cacheforce
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 )
@@ -84,5 +85,49 @@ func TestMissingCacheFieldsNeverProvePassthrough(t *testing.T) {
 	v := Run(context.Background(), missingUsageCaller{}, "claude-opus-5", 10)
 	if v.Forced != nil || v.Tier5m != nil || v.Tier1h != nil {
 		t.Fatalf("missing fields became measured zeros: %+v", v)
+	}
+}
+
+type firstUsageCaller struct {
+	first Result
+	calls int
+}
+
+func (c *firstUsageCaller) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeout int) (Result, error) {
+	c.calls++
+	if c.calls == 1 {
+		return c.first, nil
+	}
+	return (fakeCaller{}).PostMessagesRaw(ctx, body, beta, timeout)
+}
+
+func TestV12ForcedCacheUsesFirstUsageAndStrictRatio(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		input, read, written int
+		complete, v12        bool
+		want                 string
+	}{
+		{"v11 keeps tiny-input rule", 499, 1000, 1000, true, false, "unknown"},
+		{"V12 above four times", 499, 1000, 1000, true, true, "forced"},
+		{"V12 equal to four times", 500, 1000, 1000, true, true, "unknown"},
+		{"V12 below write threshold", 2, 1999, 0, true, true, "unknown"},
+		{"V12 large input", math.MaxInt, 2000, 0, true, true, "unknown"},
+		{"V12 normal passthrough", 4000, 0, 0, true, true, "passthrough"},
+		{"V12 missing usage", 2, 2000, 0, false, true, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caller := &firstUsageCaller{first: Result{Status: 200, UsageComplete: tc.complete, InputTokens: tc.input, CacheRead: tc.read, CacheCreation5m: tc.written}}
+			got := RunWithProbeRules(t.Context(), caller, "claude-opus-5", 1, tc.v12)
+			kind := "unknown"
+			if got.Forced != nil && *got.Forced {
+				kind = "forced"
+			} else if got.Forced != nil {
+				kind = "passthrough"
+			}
+			if kind != tc.want || tc.complete && caller.calls != 6 || !tc.complete && caller.calls != 1 {
+				t.Fatalf("verdict=%+v calls=%d", got, caller.calls)
+			}
+		})
 	}
 }

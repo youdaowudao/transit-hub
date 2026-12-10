@@ -1090,29 +1090,33 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
         }}
       /></div>}
       {view === 'report' && report && <>
-        <section className="hero-card">
-          <div className="section-heading"><div><span className="step">报告</span><h2>本站检测报告</h2></div>{report.batchId && <button type="button" className="btn-secondary" onClick={returnBatch}>{tr('返回批次')}</button>}</div>
+        <section className="hero-card hub-report-header">
+          <div className="hub-report-top">
+            <div className="hub-report-identity">
+              <span className="hub-report-kicker">本站检测报告</span>
+              <h1 className="hero-title">{report.model}</h1>
+              <p className="report-meta">{new Date(report.createdAtMs).toLocaleString('zh-CN')} · {reportNotice.unconfirmed ? '状态待确认' : report.executionPhase && report.executionPhase !== 'ended' ? phaseLabel(report.executionPhase) : reportStatus(report.status)} · 账号：{report.accountName} · 分组：{report.groupName}</p>
+            </div>
+            <div className="hub-report-actions">
+              {report.batchId && <button type="button" className="btn-secondary" onClick={returnBatch}>{tr('返回批次')}</button>}
+              <button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button>
+              {reportStop && <button type="button" className="btn-secondary" disabled={busy || reportStop.disabled} onClick={() => void stop()}>{reportStop.label}</button>}
+              <button type="button" className="btn-secondary" disabled={retryBusy || (!retryPending && (!itemsReady || !retryAllowed || !items.some(canRetryHubItem)))}
+                onClick={retryBusy ? undefined : retryPending
+                  ? () => void confirmRetry(retryPending)
+                  : () => void retryItems(items.filter(canRetryHubItem).map(item => item.itemId))}>
+                {retryBusy ? tr('正在确认补测…') : retryPending ? tr('用原操作确认补测受理') : tr('补测失败项（{count}）', { count: items.filter(canRetryHubItem).length })}
+              </button>
+              <button type="button" className="btn-secondary" onClick={() => { chooseDraft({ targetId: report.targetId, groupId: report.groupId }, true); switchMode('single'); changeView('new'); }}>重新检测（新任务）</button>
+            </div>
+          </div>
+          <p className="muted hub-report-action-note">{tr('核查只读取状态；补测只重问失败或未完成项，保留成功结果并更新本报告（可能产生费用）；重新检测打开新建页，确认后才执行。以上操作不修改主站。')}{reportNotice.unconfirmed || pausesItemReads(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !isHubTerminal(report.status) ? tr('本轮正在运行或等待，结束后可再补测。') : !reportFinishConfirmed(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !itemsReady ? '本轮题目和回答还没读齐。请等待读取完成，或按提示继续读取后再补测或人工判定。' : !items.some(canRetryHubItem) ? tr('当前没有需要补测的失败项目。') : ''}</p>
           {report.batchId && <p className="muted">{batchNav.current?.reportId === report.reportId && batchNav.current.id === report.batchId ? '返回原批次及刚才的筛选位置，后台检测继续执行。' : '查看本报告所属批次，后台检测继续执行。'}</p>}
-          <details className="fold"><summary>按编号查找其他报告</summary><p className="muted">输入报告编号后查看已保存结果，不会开始检测或修改主站。</p><form className="report-lookup" onSubmit={e => { e.preventDefault(); if (reportLookup.trim()) void openReport(reportLookup.trim()); }}><label className="sr-only" htmlFor="hub-report-id">检测 ID</label><input id="hub-report-id" value={reportLookup} placeholder="粘贴检测 ID" onChange={e => setReportLookup(e.target.value)} /><button type="submit" className="btn-primary">查看报告</button></form></details>
-          <h1 className="hero-title">{report.model}</h1>
           {savedPartialScore && <div className="hub-note">
             <strong>{tr('{n} 分（含未验证项）', { n: savedReport.totalScore })}</strong>
             <p>{tr('协议校验的 count_tokens 未完成验证，本项未得分。')} {translateError(savedReportTotal.reason ?? '', tr)}</p>
           </div>}
-          <p className="report-meta">{new Date(report.createdAtMs).toLocaleString('zh-CN')} · {reportNotice.unconfirmed ? '状态待确认' : report.executionPhase && report.executionPhase !== 'ended' ? phaseLabel(report.executionPhase) : reportStatus(report.status)} · 账号：{report.accountName} · 分组：{report.groupName}</p>
-          <ReportShare id={report.reportId} identityLabel="报告编号" reportHref={(()=>{if(typeof window==='undefined')return '';const url=new URL(window.parent.location.href);url.searchParams.set('detectorReport',report.reportId);return url.href;})()} actions={<>            <button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button>
-            {reportStop && <button type="button" className="btn-secondary" disabled={busy || reportStop.disabled} onClick={() => void stop()}>{reportStop.label}</button>}
-            <button type="button" className="btn-secondary" disabled={retryBusy || (!retryPending && (!itemsReady || !retryAllowed || !items.some(canRetryHubItem)))}
-              onClick={retryBusy ? undefined : retryPending
-                ? () => void confirmRetry(retryPending)
-                : () => void retryItems(items.filter(canRetryHubItem).map(item => item.itemId))}>
-              {retryBusy ? tr('正在确认补测…') : retryPending ? tr('用原操作确认补测受理') : tr('补测失败项（{count}）', { count: items.filter(canRetryHubItem).length })}
-            </button>
-            <button type="button" className="btn-secondary" onClick={() => { chooseDraft({ targetId: report.targetId, groupId: report.groupId }, true); switchMode('single'); changeView('new'); }}>重新检测（新任务）</button>
-</>} />
-          <p className="muted">报告链接通过本站登录和当前工作区权限校验；复制链接不会公开报告。报告长期保存在磁盘，可在原报告补测失败项。</p>
-          <p className="muted">只重新读取任务状态，不会开始检测或修改主站。</p>
-          <p className="muted">{tr('补测只重新提问失败或未完成项，成功结果保留，结果更新到本报告；可能产生请求费用，不修改主站。')}{reportNotice.unconfirmed || pausesItemReads(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !isHubTerminal(report.status) ? tr('本轮正在运行或等待，结束后可再补测。') : !reportFinishConfirmed(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !itemsReady ? '本轮题目和回答还没读齐。请等待读取完成，或按提示继续读取后再补测或人工判定。' : !items.some(canRetryHubItem) ? tr('当前没有需要补测的失败项目。') : ''}</p>
+          <ReportShare id={report.reportId} identityLabel="报告编号" reportHref={(()=>{if(typeof window==='undefined')return '';const url=new URL(window.parent.location.href);url.searchParams.set('detectorReport',report.reportId);return url.href;})()} />
           {report.batchId && !report.batchFirstFinishedAtMs && <p className="muted">{tr('请先等本批首次执行结束，再补测这份报告的失败或未完成项；已保存回答保留。')}</p>}
           {reportStop && <p className="muted">{reportStop.label === '取消等待' ? '只取消这一份尚未开始的任务，不发送检测题目；其他任务继续保留。' : reportStop.label === '再次停止' ? '只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。上次调用未返回时请先检查环境。' : '只停止这一份检测，已保存回答保留，不修改主站；其他等待任务在结束处理完成后继续。'}</p>}
           {report.status === 'queued' && (!report.executionPhase || report.executionPhase === 'queued') && typeof report.queuePosition === 'number' && <p role="status" className="muted">已加入等待，前面还有{Math.max(0, report.queuePosition)}份报告；轮到后自动开始，此时尚未发送检测题目。</p>}
@@ -1124,7 +1128,10 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           <div className="hub-read-status" role={itemError ? 'alert' : 'status'}>{itemError || itemReadStatus}</div>
           {itemError && <button type="button" className="btn-secondary" disabled={itemBusy || itemResumeBlocked} title="只读取已保存的回答，不重新检测。" onClick={() => void loadItems(report.reportId, true, true)}>继续读取回答</button>}
           {itemError && itemResumeBlocked && <p className="muted">请先核查运行状态，再读取最新题目和回答。</p>}
-          <details className="fold"><summary>运行与资源详情</summary><CheckedMemory report={report} /><p className="muted">结果只供人工检阅，不会自动降权、停用或恢复账号。配置不同的报告不宜只比较总分。</p></details>
+          <div className="hub-report-details">
+            <details className="fold"><summary>按编号查找其他报告</summary><p className="muted">输入报告编号后查看已保存结果，不会开始检测或修改主站。</p><form className="report-lookup" onSubmit={e => { e.preventDefault(); if (reportLookup.trim()) void openReport(reportLookup.trim()); }}><label className="sr-only" htmlFor="hub-report-id">检测 ID</label><input id="hub-report-id" value={reportLookup} placeholder="粘贴检测 ID" onChange={e => setReportLookup(e.target.value)} /><button type="submit" className="btn-primary">查看报告</button></form></details>
+            <details className="fold"><summary>运行与资源详情</summary><CheckedMemory report={report} /><p className="muted">报告链接通过本站登录和当前工作区权限校验；复制链接不会公开报告。报告长期保存在磁盘，可在原报告补测失败项。</p><p className="muted">结果只供人工检阅，不会自动降权、停用或恢复账号。配置不同的报告不宜只比较总分。</p></details>
+          </div>
         </section>
         <HubReportContent key={report.reportId} report={report} items={items} complete={itemsComplete} itemsReadVersion={itemsReadVersion}
           retryHold={retryBusy || retryPending?.reportId === report.reportId} readHold={reportReadHold}

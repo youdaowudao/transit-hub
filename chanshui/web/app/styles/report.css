@@ -235,24 +235,6 @@
   color: var(--muted);
 }
 
-.sh-pending-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.sh-pending-ring {
-  width: 36px;
-  height: 36px;
-  flex: none;
-}
-.sh-pending-track {
-  stroke: color-mix(in srgb, var(--line-strong) 48%, transparent);
-}
-.sh-pending-fill {
-  stroke: var(--accent);
-  transition: stroke-dashoffset 0.45s var(--ease-out);
-}
-
 .sh-part > i {
   height: 6px;
   border-radius: var(--r-chip);
@@ -727,7 +709,6 @@ html[data-mode="dark"] .results-loading .skeleton-line::after {
 /* ---- Reduced Motion ---- */
 @media (prefers-reduced-motion: reduce) {
   .sh-arc-fill,
-  .sh-pending-fill,
   .timeline-ring-fill,
   .stage-emblem-orbit {
     animation: none !important;
@@ -1143,4 +1124,156 @@ html[data-mode="dark"] .results-loading .skeleton-line::after {
   .report-index-tokens {
     corner-shape: round;
   }
+}
+
+/* Embedded report: keep the decision and controls close to live progress.
+   Standalone history keeps its existing layout. */
+.hub-main .history-page > .hub-report-header {
+  padding: 16px 20px;
+}
+.hub-report-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 20px;
+  flex-wrap: wrap;
+}
+.hub-report-identity {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.hub-report-kicker {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+.hub-report-header .hero-title {
+  margin-bottom: 4px;
+  font-size: 23px;
+}
+.hub-report-header .report-meta {
+  display: block;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.hub-report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.hub-report-actions .btn-secondary {
+  min-height: 34px;
+  padding: 7px 11px;
+  font-size: 13px;
+  white-space: normal;
+}
+.hub-report-header > .muted {
+  margin: 6px 0;
+  line-height: 1.5;
+}
+.hub-report-header > .hub-report-action-note {
+  margin: 8px 0;
+  font-size: 13px;
+}
+.hub-report-header .report-share {
+  position: relative;
+  margin: 8px 0;
+  padding: 7px 10px;
+  gap: 6px 12px;
+}
+.hub-report-header .report-identity {
+  flex: 1 1 240px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+}
+.hub-report-header .report-share-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hub-report-header .report-share-buttons > * {
+  min-height: 30px;
+  padding: 5px 9px;
+}
+.hub-report-header .report-share-status[data-visible="false"] {
+  position: absolute;
+  min-height: 0;
+  height: 0;
+  overflow: hidden;
+}
+.hub-report-header .hub-read-status {
+  min-height: 0;
+  margin-top: 6px;
+}
+.hub-report-details {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0 20px;
+}
+.hub-report-details > .fold {
+  min-width: 0;
+  margin-top: 4px;
+}
+.hub-report-details > .fold[open] {
+  flex-basis: 100%;
+}
+.hub-report-details .report-lookup {
+  flex-wrap: wrap;
+  margin-bottom: 0;
+}
+.hub-main .history-page .timeline .section-heading {
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.hub-main .history-page .timeline-summary-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+  gap: 8px;
+}
+.hub-main .timeline-toggle {
+  min-height: 32px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.hub-main .history-page .probe-grid[hidden] {
+  display: none;
+}
+.hub-main .history-page .timeline:has(.probe-grid[hidden]) .progress-track {
+  margin-bottom: 0;
+}
+/* Two tracks only when the content itself is wide enough. Long evidence and
+   future cards span both tracks unless explicitly marked as a short pair. */
+.hub-main .history-page .results {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(340px, calc(50% - 7px))), 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.hub-main .history-page .results > .result-card {
+  grid-column: 1 / -1;
+}
+.hub-main .history-page .results > .result-card.is-half {
+  grid-column: auto;
+}
+.hub-main .history-page .strict-check-rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  gap: 6px 28px;
+}
+.hub-main .history-page .strict-check-rows .check-row > i {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.hub-main .history-page .strict-check-rows .check-row > b {
+  flex-shrink: 0;
 }

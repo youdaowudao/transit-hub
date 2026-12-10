@@ -11,6 +11,7 @@ import {SingleAnswer} from './SingleAskPanel';
 import {object} from '../lib/hub-report-view';
 import type {Metrics} from '../lib/api';
 import ProbeTimeline from './ProbeTimeline';
+import { retryRound } from './HubBatchView';
 import HubQuestionDetails from './HubQuestionDetails';
 import { HubProbeEvidence } from './ProbeEvidence';
 import { hubReportView, itemJudgment, canRetryHubItem, hasOriginalItemDTO, isVerifiedHubReport, isCurrentHubReport, isWritableHubReport, isBlockedHubItem, reportVersion } from '../lib/hub-report-view';
@@ -330,26 +331,29 @@ export default function HubReportContent({
   const timing = startedAt && (!ended || report.updatedAtMs) ? { started_at: new Date(startedAt).toISOString(), ...(ended ? { finished_at: new Date(report.updatedAtMs!).toISOString() } : {}), total_ms: ended ? Math.max(0, report.updatedAtMs! - startedAt) : 0, last_run_ms: 0, runs: 1 } : undefined;
   if(singleAsk){const item=items[0],raw=object(object(item?.result?.evidence).single_ask);return <>
     {!currentReport && <p className="hub-note">{tr('这是升级前的记录，保留原问题与回答；如需再次请求，请新建单问单答。')}</p>}
+    <ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel} timing={view.verdict.timing||timing} progress={progress}/>
     <HubUsage usage={object(object(report.summary).usage)}/>
     <section className="result-card"><h3>单问单答</h3><p className="muted">{tr('这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。')}</p>
     {item && <details className="question" data-item-id={item.itemId}><summary><span>本次问题与回答</span><b>{item.status === 'error' ? '请求失败' : pendingLabel && ['queued', 'running'].includes(item.status) ? pendingLabel : ended ? item.status === 'queued' ? '本次未执行' : item.status === 'running' ? '未完成' : '已结束' : '等待回答'}</b></summary><pre>{item.prompt}</pre>{item.result?.error && <p className="error-box" role="alert">{item.result.error}</p>}<SingleAnswer model={report.model} answer={Object.keys(raw).length?raw as Metrics:null} />{extras(item.itemId)}</details>}
-    </section><ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel} timing={view.verdict.timing||timing} progress={progress}/></>;
+    </section></>;
   }
   return <>
     {view.native && items.some(item=>item.status==='done'&&!isBlockedHubItem(item)&&item.definition.judge.type!=='model_identity'&&!hasOriginalItemDTO(item)&&!['not_asked','not_applicable'].includes(itemJudgment(item).status??'')) && <p className="muted">本报告含自定义或旧格式结果，已保存回答可逐项展开；旧版未保存的原诊断不能补回，成功结果不会重新提问。</p>}
     {!blocked && !currentReport && !view.native && ended && <p className="muted">这是旧版接入保存的报告；已有回答保留，但当时未保存的原版诊断不能补回。如需新版检测，请新建一份。</p>}
     {!currentReport && <p className="hub-note">{tr('这是升级前的报告，保留原题和原分数；如需新版检测，请新建一份。')}</p>}
     {blocked && <p className="error-box">名单判零、未发检测请求。此地址命中上游项目列出的作假名单；来源与原因可在逐题明细查看。</p>}
+    <ProbeTimeline key={retryRound(report)} probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel}
+      timing={view.native ? view.verdict.timing || timing : timing} progress={progress} collapsible retryActive={retryActive}/>
     <HubUsage usage={object(singleAsk?object(report.summary).usage:object(object(report.summary).verdict).usage)} />
-    {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={collecting} finished={finishedScore} progress={{done:progress.finished,total:progress.total}}/>}
+    {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={collecting} finished={finishedScore}/>}
     {verified && originalVerdict.conversation && <ConversationPanel data={originalVerdict.conversation}/>}
     {verified && <HubSpecialCards verdict={originalVerdict} model={report.model} loading={collecting} finished={finishedScore}/>}
     {(verified || blocked) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','token_inflation'].flatMap(kind=>(view.groups[kind]??[]).map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} verifiedScoring readOnly={readOnly}/>))}
     {!blocked && <HubCrossCheckCard cross={crossView} items={items} onRetry={retryCross} onRefresh={() => void refreshCross()} refreshing={manualRefresh} />}
     <ResultCards hideTotal={verified} verdict={view.native ? originalVerdict : view.verdict} model={report.model} loading={collecting} showCache={view.cacheView?.visible ?? Boolean(view.groups.cache)} showThinking={showThinkingResult} savedScore={!currentReport || !view.native} preserveTotalScore={!currentReport || preserveTotalScore} totalLabel={view.totalLabel === '补测中' && !retryRunning ? '总分尚未确认' : view.totalLabel} questions={questions} sectionContent={sectionContent} questionExtra={view.native ? extras : undefined} onQuestionOpen={view.native ? id=>void openQuestion(id) : undefined} collapseVision={view.native} questionTail={customIQ} knowledgeExtra={knowledgeDetail} knowledgeAskLimit={knowledgeAskLimit}
       injectionNote={injection ? ['cache_threshold','visible_injection'].includes(object(injection.result?.evidence).mode) ? '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本保持未确认，不套用旧的两个样本说明。' : INJECTION_NOTE : undefined} injectionDetail={injection ? <HubInjectionDetail item={injection} cross={crossView} model={report.model} call={call} /> : undefined} />
-    <ProbeTimeline probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel} timing={view.native ? view.verdict.timing || timing : timing} progress={progress}>
-      {!showThinkingResult && (ended || blocked) && questions.thinking}
-    </ProbeTimeline>
+    {!showThinkingResult && (ended || blocked) && questions.thinking && <section className="result-card">
+      <h3>{tr("思维题明细")}</h3>{questions.thinking}
+    </section>}
   </>;
 }

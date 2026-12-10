@@ -435,6 +435,7 @@ describe('原版报告恢复的业务回归', () => {
     expect([...container.querySelectorAll('h3')].some(heading => heading.textContent === '思维链回传')).toBe(false)
     const fold = container.querySelector('details[data-item-id="thinking"]')
     expect(fold).toBeTruthy()
+    expect(fold?.closest('.result-card')?.querySelector('h3')?.textContent).toBe('思维题明细')
     await act(() => fold!.querySelector('summary')!.click())
     const retry = [...fold!.querySelectorAll('button')].find(button => button.textContent === '补测此项')
     expect(retry?.disabled).toBe(false)

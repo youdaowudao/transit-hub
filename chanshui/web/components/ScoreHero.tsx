@@ -2,7 +2,6 @@
 import type { CSSProperties } from "react";
 import AnimatedNumber from "./AnimatedNumber";
 import Hint from "./Hint";
-import ResultSkeleton from "./ResultSkeleton";
 import { DetectVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
 import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
@@ -47,14 +46,12 @@ export default function ScoreHero({
   fp,
   claude,
   loading,
-  progress,
   finished = false,
 }: {
   verdict: DetectVerdict;
   fp: FingerprintState;
   claude: boolean;
   loading: boolean;
-  progress?: { done: number; total: number | null };
   finished?: boolean;
 }) {
   const { t: tr, lang, locale } = useI18n();
@@ -65,64 +62,11 @@ export default function ScoreHero({
   const result = reportVerdict(verdict, fp);
   if (!total || !result) {
     if (!loading) return null;
-    // Keep the slot (no layout jump when the verdict lands) and show how far
-    // the audit is, so progress is visible without scrolling to the timeline.
-    const totalItems = progress?.total ?? 0;
-    const pendingRatio = progress && totalItems > 0 ? Math.min(1, Math.max(0, progress.done / totalItems)) : 0;
-    const pendingR = 14;
-    const pendingC = 2 * Math.PI * pendingR;
+    // ProbeTimeline is the single source of visible progress.
     return (
       <section className="result-card score-hero is-pending" aria-busy="true">
         <h2 className="sh-kicker">{tr("检测结论")}</h2>
-        {progress && totalItems > 0 ? (
-          <>
-            <div className="sh-pending-head">
-              <svg className="sh-pending-ring" viewBox="0 0 36 36" aria-hidden="true">
-                <circle
-                  className="sh-pending-track"
-                  cx="18"
-                  cy="18"
-                  r={pendingR}
-                  fill="none"
-                  strokeWidth="3"
-                />
-                <circle
-                  className="sh-pending-fill"
-                  cx="18"
-                  cy="18"
-                  r={pendingR}
-                  fill="none"
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                  strokeDasharray={pendingC}
-                  strokeDashoffset={pendingC * (1 - pendingRatio)}
-                  transform="rotate(-90 18 18)"
-                />
-              </svg>
-              <p className="sh-headline">
-                {tr("正在收集证据")}
-                <span className="sh-count">
-                  {progress.done} / {totalItems} 项已处理
-                </span>
-              </p>
-            </div>
-            <div
-              className="progress-track is-pill"
-              role="progressbar"
-              aria-label={tr("已完成探针")}
-              aria-valuemin={0}
-              aria-valuemax={totalItems}
-              aria-valuenow={progress.done}
-            >
-              <div style={{ transform: "scaleX(" + pendingRatio + ")" }} />
-            </div>
-            <p className="sh-lede">{tr("检测完成后在这里给出结论")}</p>
-          </>
-        ) : progress && progress.total === null ? (
-          <p className="sh-lede">正在读取项目总数</p>
-        ) : (
-          <ResultSkeleton label={tr("检测完成后在这里给出结论")} />
-        )}
+        <p className="sh-lede">{tr("检测完成后在这里给出结论")}</p>
       </section>
     );
   }

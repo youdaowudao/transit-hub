@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HubApp from '../../chanshui/web/components/HubApp'
 import HubReportContent from '../../chanshui/web/components/HubReportContent'
+import ProbeTimeline from '../../chanshui/web/components/ProbeTimeline'
 import { reportVersion } from '../../chanshui/web/lib/hub-report-view'
 import type { HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
 import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12 } from '../../chanshui/web/lib/report-view'
@@ -202,16 +203,43 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     const running: HubReport = { ...report, status: 'running', executionPhase: 'running', processExited: false, finishConfirmed: false,
       summary: { verdict: { scoring_version: HUB_SCORING_VERSION, timing: {} } }, itemCounts: { done: 7, running: 1, queued: 57 } }
     await show(running, item, vi.fn(), vi.fn(), '')
-    expect(container.querySelector('.score-hero [role="progressbar"]')?.getAttribute('aria-valuemax')).toBe('65')
+    expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(1)
+    expect(container.querySelector('.score-hero [role="progressbar"]')).toBeNull()
+    expect(container.querySelector('.timeline')!.compareDocumentPosition(container.querySelector('.score-hero')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(container.querySelector('.timeline [role="progressbar"]')?.getAttribute('aria-valuemax')).toBe('65')
-    expect(container.querySelector('.score-hero')?.textContent).toContain('7 / 65')
+    expect(container.querySelector('.timeline')?.textContent).toContain('7 / 65')
+    expect(container.querySelector('.score-hero')?.textContent).not.toContain('7 / 65')
     await show({ ...running, itemCounts: undefined }, item, vi.fn(), vi.fn(), '')
-    expect(container.querySelector('.score-hero')?.textContent).toContain('正在读取项目总数')
+    expect(container.querySelector('.timeline')?.textContent).toContain('正在读取项目总数')
+    expect(container.querySelector('.score-hero')?.textContent).not.toContain('正在读取项目总数')
     expect(container.querySelector('.timeline [role="progressbar"]')?.hasAttribute('aria-valuemax')).toBe(false)
     await show({ ...running, executionPhase: 'unknown' }, { ...item, status: 'running' }, vi.fn(), vi.fn(), '')
     expect(container.textContent).toContain('检测状态待确认')
     expect(container.textContent).not.toContain('正在收集证据')
     expect(container.querySelector('.probe-running')).toBeNull()
+  })
+
+  it('新补测第一次读到即结束时也重置逐项进度；同轮次读取不重置', async () => {
+    const { report, item } = fixture()
+    const toggle = () => container.querySelector<HTMLButtonElement>('.timeline-toggle')!
+    const open = () => toggle().getAttribute('aria-expanded')
+    await show(report, item)
+    expect(open()).toBe('true')
+    await React.act(async () => toggle().click())
+    expect(open()).toBe('false')
+    await show({ ...report, updatedAtMs: 3 }, item)
+    expect(open()).toBe('false')
+    const failed = { ...report, retryId: 'new-round', updatedAtMs: 4 }
+    await show(failed, { ...item, status: 'error', result: { ...item.result, error: '本轮请求失败' } })
+    expect(open()).toBe('true')
+    expect(container.querySelector('.probe-grid')?.textContent).toContain('本轮请求失败')
+    await React.act(async () => toggle().click())
+    expect(open()).toBe('false')
+    await React.act(async () => toggle().click())
+    expect(open()).toBe('true')
+    const completed = fixture({ known: true })
+    await show({ ...completed.report, retryId: 'next-round', updatedAtMs: 5 }, completed.item)
+    expect(open()).toBe('false')
   })
 
   it('首次检测未知项不公布总分，缓存区块只说明当前进度', async () => {
@@ -326,5 +354,80 @@ describe('模型检测报告的缓存人工判定和总分', () => {
     } finally {
       window.removeEventListener('message', onRequest)
     }
+  })
+})
+
+
+describe('报告逐项进度展开规则', () => {
+  const done = { id: 'Q1', name: '第一题', status: 'done', ms: 1000 }
+  const skipped = { id: 'Q2', name: '未提问题目', status: 'done', ms: 0 }
+  type Props = import('react').ComponentProps<typeof ProbeTimeline>
+  const render = (overrides: Partial<Props> = {}, round = 'initial') => React.act(async () => root.render(React.createElement(ProbeTimeline, {
+    key: round, probes: [done, skipped], status: 'done', executionPhase: 'ended', collapsible: true,
+    progress: { total: 2, finished: 2, unfinished: 0, statusTexts: { Q2: '本次未提问' } },
+    ...overrides,
+  })))
+  const toggle = () => container.querySelector<HTMLButtonElement>('.timeline-toggle')!
+  const list = () => container.querySelector<HTMLDivElement>('.probe-grid')!
+  const expectExpanded = (expanded: boolean) => {
+    expect(toggle().getAttribute('aria-expanded')).toBe(String(expanded))
+    expect(list().hidden).toBe(!expanded)
+    expect(toggle().getAttribute('aria-controls')).toBe(list().id)
+  }
+  it('已确认正常完成默认收起；未提问不是失败，摘要及明细均保留', async () => {
+    await render()
+    expectExpanded(false)
+    expect(container.querySelector('.progress-count')?.textContent).toContain('2 / 2')
+    expect(container.textContent).toContain('检测报告已生成')
+    await React.act(async () => toggle().click())
+    expectExpanded(true); expect(list().textContent).toContain('本次未提问')
+    await render()
+    expectExpanded(true)
+  })
+  it.each([
+    { status: 'running', executionPhase: 'running' },
+    { status: 'queued', executionPhase: 'queued' },
+    { status: 'partial', executionPhase: 'ended' },
+    { status: 'cancelled', executionPhase: 'ended' },
+    { status: 'done', executionPhase: 'unknown' },
+    { probes: [{ ...done, status: 'error', error: '上游请求超时' }] },
+    { progress: { total: 2, finished: 1, unfinished: 1, statusTexts: {} } },
+    { progress: { total: 2, finished: 2, unfinished: 0, statusTexts: { Q1: '尚未确认' } } },
+  ])('非正常完成保持展开：%j', async (overrides) => {
+    await render(overrides as Partial<Props>)
+    expectExpanded(true)
+  })
+  it('已确认结束的报告读取保存题目时不先展开，读齐有异常才展开', async () => {
+    await render({ probes: [], pendingLabel: '正在读取本题最新状态',
+      progress: { total: null, finished: 0, unfinished: 0, statusTexts: {} } })
+    expectExpanded(false)
+    expect(container.textContent).toContain('正在读取项目总数')
+    await render()
+    expectExpanded(false)
+    await render({ probes: [{ ...done, status: 'error', error: '已保存的请求失败' }] })
+    expectExpanded(true)
+    expect(list().textContent).toContain('已保存的请求失败')
+  })
+  it('人工收起或展开不被轮询覆盖，新补测重新展开，刷新补测不重复重置', async () => {
+    await render({ status: 'running', executionPhase: 'running' })
+    expectExpanded(true)
+    await React.act(async () => toggle().click())
+    expectExpanded(false)
+    await render({ status: 'running', executionPhase: 'running' })
+    expectExpanded(false)
+    await render()
+    expectExpanded(false)
+    await render({ status: 'queued', executionPhase: 'queued', retryActive: true }, 'new-round')
+    expectExpanded(true)
+    await React.act(async () => toggle().click())
+    await render({ status: 'running', executionPhase: 'running', retryActive: true }, 'new-round')
+    expectExpanded(false)
+    await render({}, 'new-round')
+    expectExpanded(false)
+  })
+  it('独立历史页与单问单答仍直接展示列表、不新增折叠控件', async () => {
+    await render({ collapsible: false })
+    expect(toggle()).toBeNull()
+    expect(list().hidden).toBe(false)
   })
 })

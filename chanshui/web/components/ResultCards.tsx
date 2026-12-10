@@ -194,7 +194,7 @@ export default function ResultCards({
           </div>
         </section>
       )}
-      <section className={"result-card" + (diluted ? " fingerprint-bad" : "")}>
+      <section className={"result-card is-half" + (diluted ? " fingerprint-bad" : "")}>
         <div className="rc-head">
           <CardTitle title={tr("模型指纹归因")} label={tr("指纹归因说明")} text={unconfirmed ? tr("数字指纹只在现有参考之间比较。这两款暂时分不开，当前无法确认具体型号。") : f?.note} />
           <span className="rc-score">
@@ -324,7 +324,7 @@ export default function ResultCards({
         )}
       {questions?.fingerprint}
       </section>
-      <section className="result-card">
+      <section className="result-card is-half">
         <div className="rc-head">
           <CardTitle title={tr("注入大小")} label={tr("注入估计说明")} text={injectionNote ?? a?.note} />
           <span className="rc-score">
@@ -791,7 +791,7 @@ export default function ResultCards({
           [tr("联网检测"), v.web],
         ] as const
       ).map(([title, result]) => (
-        <section className="result-card" key={title}>
+        <section className="result-card is-half" key={title}>
           <div className="rc-head">
             <h3>{title}</h3>
             <span className="rc-score">

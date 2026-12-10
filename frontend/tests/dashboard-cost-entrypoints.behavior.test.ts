@@ -229,8 +229,7 @@ describe('Dashboard cost entrypoint behavior', () => {
   it('D2 group profit shows this read\'s collection time and each group\'s revenue, cost, profit and margin', async () => {
     harness.getGroupProfitToday.mockResolvedValue(profitResponse())
     const wrapper = await mountDashboard()
-    await wrapper.findAll('button').find(button => button.text() === '利润')!.trigger('click')
-    await flushPromises()
+    expect(wrapper.get('[data-testid="dashboard-revenue-panel"]').text()).toContain('分组营收')
     expect(wrapper.text()).toContain('11:04')
     const row = wrapper.get('[data-group-id="1"]').text()
     expect(row).toContain('分组一')
@@ -243,8 +242,6 @@ describe('Dashboard cost entrypoint behavior', () => {
   it('D2 explains that same-name Keys cannot be split, naming the site, the Key and the amount', async () => {
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({ issues: [profitIssue({ kind: 'merged_key_unsplittable', siteName: '站点甲', keyName: '同名Key', amount: 12.5 })] }))
     const wrapper = await mountDashboard()
-    await wrapper.findAll('button').find(button => button.text() === '利润')!.trigger('click')
-    await flushPromises()
     const issues = wrapper.get('[data-testid="group-profit-issues"]').text()
     expect(issues).toContain('登记提醒（1）')
     expect(issues).toContain('站点“站点甲”有多把名为“同名Key”的 Key')

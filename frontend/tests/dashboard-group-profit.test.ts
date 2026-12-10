@@ -11,10 +11,9 @@ const breakdownSource = readFileSync(
 )
 
 describe('dashboard group contribution display', () => {
-  // 原断言：保留营收模式并新增利润模式。含义不变；利润金额的标签改由利润组件使用 admin.dashboard.groups.profit.* 文案。
-  it('keeps the original revenue mode and adds a profit mode', () => {
-    expect(dashboardSource).toContain("type GroupMetricMode = 'profit' | 'revenue'")
-    expect(dashboardSource).toContain("const groupMetricModes: GroupMetricMode[] = ['profit', 'revenue']")
+  it('keeps revenue and profit in separate dashboard panels', () => {
+    expect(dashboardSource).toContain('data-testid="dashboard-revenue-panel"')
+    expect(dashboardSource).toContain('data-testid="dashboard-profit-panel"')
     expect(dashboardSource).toContain("t('admin.dashboard.groups.revenueAmount')")
     expect(breakdownSource).toContain("t('admin.dashboard.groups.profitAmount')")
   })

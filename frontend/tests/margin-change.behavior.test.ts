@@ -140,7 +140,7 @@ describe('margin change tables', () => {
     const wrapper = await mountMargin()
     await expand(wrapper)
     expect(wrapper.text()).toContain('各分组营收占比的变化')
-    expect(wrapper.text()).toContain('低毛利分组的占比上升，会拉低整体利润率。各分组今天的毛利率，见上方“分组贡献”的利润明细。')
+    expect(wrapper.text()).toContain('低毛利分组的占比上升，会拉低整体利润率。各分组今天的毛利率，见上方“今日分组利润明细”。')
     const rows = wrapper.findAll('[data-testid="margin-groups"] tr[data-group-id]').map(item => item.findAll('td').map(cell => cell.text()))
     expect(rows).toEqual([['低毛利分组', '60.0%', '40.0%', '+20.0'], ['高毛利分组', '40.0%', '60.0%', '-20.0']])
     expect(wrapper.find('[data-testid="margin-range-note"]').exists()).toBe(false)

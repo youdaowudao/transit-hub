@@ -41,20 +41,20 @@ const deltaIcon = computed(() => {
   <component
     :is="clickable ? 'button' : 'div'"
     :type="clickable ? 'button' : undefined"
-    class="min-h-[132px] w-full rounded-lg border border-border/60 bg-card p-4 text-left shadow-sm sm:min-h-[142px] sm:p-5"
+    class="min-h-[106px] w-full rounded-lg border border-border/60 bg-card p-3 text-left shadow-sm sm:min-h-[112px] sm:p-4"
     :class="{ 'cursor-pointer transition-[border-color,box-shadow,transform] hover:border-primary/30 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px': clickable }"
     @click="clickable && emit('click')"
   >
     <div class="flex items-start justify-between">
       <div class="min-w-0">
         <p class="text-xs font-medium leading-5 text-muted-foreground sm:text-sm">{{ label }}</p>
-        <p class="mt-2 break-words text-lg font-bold leading-tight tabular-nums text-foreground sm:text-xl xl:text-2xl">{{ value }}</p>
+        <p class="mt-1 break-words text-lg font-bold leading-tight tabular-nums text-foreground sm:text-xl xl:text-2xl">{{ value }}</p>
       </div>
       <div :class="['shrink-0 rounded-lg p-2 sm:p-2.5', iconClass]">
         <component :is="icon" class="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
       </div>
     </div>
-    <div class="mt-3 flex min-h-5 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs sm:mt-4">
+    <div class="mt-2 flex min-h-5 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
       <span v-if="statusText" class="inline-flex min-w-0 items-center gap-1 font-medium text-warning">
         <TriangleAlert class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span class="break-words">{{ statusText }}</span>

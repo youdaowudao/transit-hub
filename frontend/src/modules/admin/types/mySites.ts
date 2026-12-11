@@ -6,7 +6,7 @@ export interface MySiteGroupRef {
 export type AutoPricingSource = 'primary_upstream' | 'lowest_upstream' | 'highest_upstream' | 'average_upstream'
 export type AutoPricingStrategy = 'fixed' | 'percentage'
 export type AutoPricingRunStatus = 'applied' | 'skipped' | 'threshold_exceeded' | 'failed'
-export type AutoPricingRunTrigger = 'after_sync' | 'manual'
+export type AutoPricingRunTrigger = 'after_sync' | 'manual' | 'connection_cleanup'
 
 export interface AutoPricingRunResult {
   status?: AutoPricingRunStatus
@@ -102,6 +102,10 @@ export interface RealConnectRequest {
   addToPricingMapping?: boolean
   operationId?: string
   accountSettings?: ImportAccountSettings
+  upstreamKeyId?: string
+  adminGroupId?: string
+  adminResourceId?: string
+  replaceAdminCredential?: boolean
 }
 
 export interface ImportAccountSettings {
@@ -241,7 +245,7 @@ export interface RealConnection {
   ownGroupNames?: string[]
   ownGroupName?: string
   groupType: string
-  provisioningMode?: 'legacy' | 'managed' | 'existing' | string
+  provisioningMode?: 'legacy' | 'managed' | 'existing' | 'managed_key' | 'managed_account' | string
   status?: string
   upstreamPlatform?: string
   adminPlatform?: string
@@ -375,6 +379,9 @@ export interface ScopedCheckResult {
   confirmedStatuses: Record<string, 'active' | 'missing'>
   issues: ScopedCheckIssue[]
   storageUncertain: boolean
+  /** Both absent in pre-cleanup responses. */
+  cleanedConnectionIds?: string[]
+  upstreamCleanupFailedCount?: number
   newAPIGroupRegistration?: NewAPIGroupRegistration | null
 }
 

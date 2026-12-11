@@ -89,16 +89,18 @@ type ScopedCheckIssue struct {
 	HTTPStatus   int    `json:"httpStatus,omitempty"`
 }
 type ScopedCheckResult struct {
-	WorkspaceAdminAccountID  string                                   `json:"workspaceAdminAccountId"`
-	Total                    int                                      `json:"total"`
-	ConfirmedConnectionIDs   []string                                 `json:"confirmedConnectionIds"`
-	UnconfirmedConnectionIDs []string                                 `json:"unconfirmedConnectionIds"`
-	SkippedConnectionIDs     []string                                 `json:"skippedConnectionIds"`
-	ChangedConnectionIDs     []string                                 `json:"changedConnectionIds"`
-	ConfirmedStatuses        map[string]string                        `json:"confirmedStatuses"`
-	Issues                   []ScopedCheckIssue                       `json:"issues"`
-	StorageUncertain         bool                                     `json:"storageUncertain"`
-	NewAPIGroupRegistration  *upstream.NewAPIGroupRegistrationSummary `json:"newAPIGroupRegistration,omitempty"`
+	WorkspaceAdminAccountID    string                                   `json:"workspaceAdminAccountId"`
+	Total                      int                                      `json:"total"`
+	ConfirmedConnectionIDs     []string                                 `json:"confirmedConnectionIds"`
+	UnconfirmedConnectionIDs   []string                                 `json:"unconfirmedConnectionIds"`
+	SkippedConnectionIDs       []string                                 `json:"skippedConnectionIds"`
+	ChangedConnectionIDs       []string                                 `json:"changedConnectionIds"`
+	ConfirmedStatuses          map[string]string                        `json:"confirmedStatuses"`
+	Issues                     []ScopedCheckIssue                       `json:"issues"`
+	StorageUncertain           bool                                     `json:"storageUncertain"`
+	CleanedConnectionIDs       []string                                 `json:"cleanedConnectionIds"`
+	UpstreamCleanupFailedCount int                                      `json:"upstreamCleanupFailedCount"`
+	NewAPIGroupRegistration    *upstream.NewAPIGroupRegistrationSummary `json:"newAPIGroupRegistration,omitempty"`
 }
 
 // ScopedConnectionSnapshot is an ephemeral PostgreSQL identity/version snapshot.
@@ -127,6 +129,8 @@ type InventoryGroupBindingMetadata struct {
 type ScopedStatusApplyResult struct {
 	ConfirmedConnectionIDs []string
 	ChangedConnectionIDs   []string
+	// Missing snapshots carry the newly committed row version, never an identity supplied by a caller.
+	ConfirmedMissingSnapshots []ScopedConnectionSnapshot
 }
 type ScopedStorageError struct {
 	Uncertain bool

@@ -58,6 +58,16 @@ const save = async () => {
 watch(() => [scopeKey(), props.switching], () => { reset(); if (!props.switching) void load() }, { immediate: true, flush: 'sync' })
 onBeforeUnmount(reset)
 const statusText = computed(() => recent.value ? ({ running: '正在核对', success: '核对成功', partial: '部分确认', failed: '核对未完成', skipped: '本次未执行检查', unknown: '上次核对结果尚未确认，请手动核对，不会自动重跑。' }[recent.value.status] || '执行结果尚未确认') : '')
+const recentSummary = computed(() => {
+  const row = recent.value
+  if (!row) return ''
+  const clean = row.cleaned, failed = row.upstreamCleanupFailed
+  const base = `本次确认 ${row.confirmedActive} 条对接的主站账号仍在、${row.confirmedMissing} 条已删除；${row.unconfirmed} 条未确认，${row.skipped} 条未检查。`
+  if (clean === undefined && failed === undefined) return base
+  if (typeof clean !== 'number' || !Number.isSafeInteger(clean) || clean < 0 || clean > row.confirmedMissing ||
+      typeof failed !== 'number' || !Number.isSafeInteger(failed) || failed < 0 || failed > clean) return base + '清理结果无法确认，请重新核对。'
+  return `确认仍在 ${row.confirmedActive} 条，已清理本地对接 ${clean} 条，${row.confirmedMissing - clean} 条待下次继续，${row.unconfirmed} 条未确认，${row.skipped} 条不适用；上游 Key 清理异常 ${failed} 条（见通知或本次详情）。不会删除仍存在的主站账号，也不修改它们的成本倍率和调度。`
+})
 const displayTime = (value: string) => { const date = new Date(value); return Number.isNaN(date.getTime()) ? '时间未确认' : new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Singapore', dateStyle: 'short', timeStyle: 'short' }).format(date) }
 </script>
 
@@ -89,7 +99,7 @@ const displayTime = (value: string) => { const date = new Date(value); return Nu
     <p v-if="recentError" role="alert" class="text-xs text-warning">{{ recentError }}</p>
     <div v-else-if="recent" class="text-xs leading-5 text-muted-foreground" role="status">
       <p>最近定时核对：{{ displayTime(recent.startedAt) }}，{{ statusText }}</p>
-      <p v-if="recent.status !== 'running' && recent.status !== 'unknown'">本次确认 {{ recent.confirmedActive }} 条对接的主站账号仍在、{{ recent.confirmedMissing }} 条已删除；{{ recent.unconfirmed }} 条未确认，{{ recent.skipped }} 条未检查。未删除任何记录，未修改成本倍率、账号名称、调度或上游 Key。</p>
+      <p v-if="recent.status !== 'running' && recent.status !== 'unknown'">{{ recentSummary }}</p>
       <p v-if="recent.reason">{{ recent.reason }} {{ recent.next }}</p>
       <p v-for="(line, index) in groupRegistrationLines(recent.newAPIGroupRegistration)" :key="index" class="break-words">{{ line }}</p>
     </div>

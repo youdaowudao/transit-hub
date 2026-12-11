@@ -289,3 +289,51 @@ func splitModels(models string) []string {
 	}
 	return out
 }
+
+// ReadSub2APIImportAccountCredentialContext is the strict, server-only reuse
+// counterpart to ResolveProbeCredentialContext. Do not use discovery aliases
+// or an older list URL: these exact credential fields are the ones we update.
+func (s *PlatformService) ReadSub2APIImportAccountCredentialContext(ctx context.Context, session Session, expected Sub2APIImportConfiguration) (ProbeCredential, error) {
+	accountID, valid := strictSub2APIInventoryID(expected.ID)
+	if !valid || accountID != expected.ID || session.Platform != PlatformSub2API || !session.IsAuthenticated() || expected.Type != "apikey" {
+		return ProbeCredential{}, newProbeCredentialError(ReasonCredentialUnavailable)
+	}
+	options := adminAuthOptions(session)
+	options.NoRedirect = true
+	options.ImportDiagnostics = true
+	response, err := s.httpClient.requestJSONWithContext(ctx, session.BaseURL+"/api/v1/admin/accounts/data?ids="+url.QueryEscape(accountID)+"&include_proxies=false", options)
+	if err != nil {
+		// This operation retrieves previously unknown secrets; never surface
+		// arbitrary export response text.
+		return ProbeCredential{}, newProbeCredentialError(ReasonExportUnavailable)
+	}
+	data, ok := strictImportSub2APIData(response.Payload)
+	accounts, valid := data["accounts"].([]any)
+	if !ok || !valid || len(accounts) != 1 {
+		return ProbeCredential{}, newProbeCredentialError(ReasonCredentialUnavailable)
+	}
+	account, valid := accounts[0].(map[string]any)
+	if !valid || account["type"] != "apikey" || account["platform"] != expected.Platform || account["name"] != expected.Name {
+		return ProbeCredential{}, newProbeCredentialError(ReasonCredentialUnavailable)
+	}
+	// The actual export contract omits IDs; when provided they must agree.
+	if raw, present := account["id"]; present {
+		id, ok := strictSub2APIInventoryID(raw)
+		if !ok || id != accountID {
+			return ProbeCredential{}, newProbeCredentialError(ReasonCredentialUnavailable)
+		}
+	}
+	credentials, valid := account["credentials"].(map[string]any)
+	if !valid {
+		return ProbeCredential{}, newProbeCredentialError(ReasonCredentialUnavailable)
+	}
+	key, keyOK := credentials["api_key"].(string)
+	if !keyOK || !CompleteImportCredential(key) {
+		return ProbeCredential{}, newProbeCredentialError(ReasonCredentialsRedacted)
+	}
+	base, baseOK := credentials["base_url"].(string)
+	if !baseOK || strings.TrimSpace(base) == "" || strings.TrimSpace(base) != base {
+		return ProbeCredential{}, newProbeCredentialError(ReasonBaseURLUnavailable)
+	}
+	return ProbeCredential{BaseURL: base, Key: key}, nil
+}

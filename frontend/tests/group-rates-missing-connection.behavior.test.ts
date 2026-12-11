@@ -154,7 +154,7 @@ describe('group rates missing main account behavior', () => {
     expect(activeRow.text()).not.toContain('主站账号已删除')
 
     const missingRow = rowByGroup(wrapper, '失效分组')
-    expect(missingRow.text()).toContain('可重新对接')
+    expect(missingRow.text()).toContain('旧对接待清理')
     expect(missingRow.text()).not.toContain('已对接')
     expect(missingRow.text()).toContain('已用于调价')
     expect(missingRow.text()).not.toContain('清理本地失效对接')
@@ -183,17 +183,20 @@ describe('group rates missing main account behavior', () => {
     expect(harness.listRealConnections).toHaveBeenCalledTimes(3)
   })
 
-  it('can directly reconnect a confirmed missing account while keeping the old pricing mapping', async () => {
+  it('allows only normal configuration after cleanup confirms the missing row', async () => {
     const wrapper = await mountView()
     const missingRow = rowByGroup(wrapper, '失效分组')
-    const reconnect = missingRow.findAll('button').find(button => button.text().trim() === '重新对接')
-    expect(reconnect).toBeDefined()
+    expect(missingRow.text()).toContain('旧对接待清理')
+    expect(missingRow.findAll('button').some(button => ['重新对接','配置对接'].includes(button.text().trim()))).toBe(false)
+    harness.listRealConnections.mockResolvedValue([connections[0]!])
+    harness.checkRealConnections.mockResolvedValueOnce({workspaceAdminAccountId:'workspace-c5',total:2,confirmedConnectionIds:connections.map(c=>c.id),confirmedStatuses:{'connection-active':'active','connection-missing':'missing'},unconfirmedConnectionIds:[],changedConnectionIds:[],skippedConnectionIds:[],issues:[],storageUncertain:false,cleanedConnectionIds:['connection-missing'],upstreamCleanupFailedCount:0})
     expect(rowByGroup(wrapper, '正常分组').text()).not.toContain('重新对接')
-    await reconnect!.trigger('click')
+    await wrapper.findAll('button').find(b=>b.text().includes('刷新数据'))!.trigger('click'); await flushPromises()
+    await rowByGroup(wrapper,'失效分组').findAll('button').find(b=>b.text().trim()==='配置对接')!.trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
-    expect(dialog.text()).toContain('重新对接')
-    expect(dialog.text()).toContain('原调价映射仍保留')
+    expect(dialog.text()).toContain('配置 失效站点 · 失效分组')
+    expect(dialog.text()).not.toContain('原调价映射仍保留')
     expect(harness.realDisconnect).not.toHaveBeenCalled()
     expect(harness.realConnect).not.toHaveBeenCalled()
   })
@@ -203,10 +206,10 @@ describe('group rates missing main account behavior', () => {
     harness.checkRealConnections.mockResolvedValueOnce(response([])).mockResolvedValueOnce(response([connections[1]!]))
     const wrapper=await mountView(); const active=()=>rowByGroup(wrapper,'正常分组').findAll('button').at(-1)!
     expect(active().element).toHaveProperty('disabled',true)
-    const reconnect=rowByGroup(wrapper,'失效分组').findAll('button').find(b=>b.text().trim()==='重新对接')!
-    await reconnect.trigger('click');await flushPromises()
+    await wrapper.findAll('button').find(b=>b.text().includes('刷新数据'))!.trigger('click');await flushPromises()
     expect(harness.checkRealConnections.mock.calls[1]![0]).toMatchObject({mode:'manual',groupRefs:expect.arrayContaining([{siteId:'site-active',groupId:'active-group',groupName:'正常分组'},{siteId:'site-missing',groupId:'missing-group',groupName:'失效分组'}])})
-    expect(wrapper.get('[role="dialog"]').text()).toContain('重新对接')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(rowByGroup(wrapper,'失效分组').text()).not.toContain('配置对接')
     expect(active().element).toHaveProperty('disabled',true)
     expect(harness.realDisconnect).not.toHaveBeenCalled()
   })
@@ -221,10 +224,10 @@ describe('group rates missing main account behavior', () => {
       return {...unconfirmed,confirmedConnectionIds:latest.map(c=>c.id),confirmedStatuses:Object.fromEntries(latest.map(c=>[c.id,'active'])),unconfirmedConnectionIds:[]}
     })
     const w=await mountView()
-    await rowByGroup(w,'失效分组').findAll('button').find(b=>b.text().trim()==='重新对接')!.trigger('click');await flushPromises()
+    await w.findAll('button').find(b=>b.text().includes('刷新数据'))!.trigger('click');await flushPromises()
     expect(w.find('[role="dialog"]').exists()).toBe(false);expect(harness.realConnect).not.toHaveBeenCalled();expect(harness.realDisconnect).not.toHaveBeenCalled()
     if(kind==='failed'){expect(w.text()).toContain('主站暂时无法读取');expect(rowByGroup(w,'正常分组').findAll('button').at(-1)!.element).toHaveProperty('disabled',true)}
-    else{expect(w.text()).toContain('主站账号仍存在');expect(rowByGroup(w,'失效分组').text()).not.toContain('重新对接')}
+    else{expect(rowByGroup(w,'失效分组').text()).toContain('已对接');expect(rowByGroup(w,'失效分组').text()).not.toContain('重新对接')}
   })
 
   it('prefers an active connection over a missing duplicate for the same target', async () => {
@@ -241,7 +244,7 @@ describe('group rates missing main account behavior', () => {
     const wrapper = await mountView()
     const duplicateRow = rowByGroup(wrapper, '失效分组')
     expect(duplicateRow.text()).toContain('已对接')
-    expect(duplicateRow.text()).not.toContain('可重新对接')
+    expect(duplicateRow.text()).not.toContain('旧对接待清理')
   })
 
   it('reads locally before manual checking and requires reconfirmation after a lost result', async () => {
@@ -261,10 +264,10 @@ describe('group rates missing main account behavior', () => {
     expect(harness.checkRealConnections).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('刷新')
     const missingRow = rowByGroup(wrapper, '失效分组')
-    expect(missingRow.text()).toContain('可重新对接')
+    expect(missingRow.text()).toContain('旧对接待清理')
     expect(missingRow.text()).not.toContain('清理本地失效对接')
     harness.checkRealConnections.mockRejectedValueOnce(new Error('inventory unavailable'))
-    await missingRow.findAll('button').find(button => button.text().trim() === '重新对接')!.trigger('click')
+    await refresh.trigger('click')
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     expect(harness.realConnect).not.toHaveBeenCalled()

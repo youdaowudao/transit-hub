@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
+	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/workspacescope"
 )
 
@@ -186,14 +188,35 @@ func (r *Repository) ValidateInventoryWorkspace(ctx context.Context, scope works
 }
 
 func (r *Repository) ApplyScopedConnectionStatuses(ctx context.Context, snapshots []ScopedConnectionSnapshot, determined map[string]string) (ScopedStatusApplyResult, error) {
-	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, nil, false)
+	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, nil, false, nil)
 }
 
 func (r *Repository) ApplyInventoryConnectionStatuses(ctx context.Context, scope workspacescope.Scope, current bool, snapshots []ScopedConnectionSnapshot, determined map[string]string) (ScopedStatusApplyResult, error) {
-	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, &scope, current)
+	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, &scope, current, nil)
 }
 
-func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshots []ScopedConnectionSnapshot, determined map[string]string, scope *workspacescope.Scope, current bool) (ScopedStatusApplyResult, error) {
+// CaptureCleanupWorkspace is only called when an explicit scoped check has
+// obtained fresh deletion evidence; the save/cleanup transactions check this
+// same birth identity before permitting any delete.
+func (r *Repository) CaptureCleanupWorkspace(ctx context.Context, user, workspace string) (workspacescope.Scope, error) {
+	var created time.Time
+	var platform string
+	err := r.db.QueryRow(ctx, `SELECT a.created_at,a.platform FROM users u JOIN admin_accounts a
+	  ON a.id=u.current_admin_account_id AND a.user_id=u.id WHERE u.id=$1 AND a.id=$2`, user, workspace).Scan(&created, &platform)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && platform != string(upstream.PlatformSub2API)) {
+		return workspacescope.Scope{}, workspacescope.ErrChanged
+	}
+	if err != nil {
+		return workspacescope.Scope{}, err
+	}
+	return workspacescope.Scope{UserID: user, AdminAccountID: workspace, CreatedAt: created.Format(time.RFC3339Nano)}, nil
+}
+
+func (r *Repository) ApplyConfirmedMissingStatuses(ctx context.Context, scope workspacescope.Scope, current bool, snapshots []ScopedConnectionSnapshot, determined map[string]string, session upstream.Session) (ScopedStatusApplyResult, error) {
+	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, &scope, current, &session)
+}
+
+func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshots []ScopedConnectionSnapshot, determined map[string]string, scope *workspacescope.Scope, current bool, expectedSession *upstream.Session) (ScopedStatusApplyResult, error) {
 	result := ScopedStatusApplyResult{ConfirmedConnectionIDs: make([]string, 0), ChangedConnectionIDs: make([]string, 0)}
 	if len(determined) == 0 {
 		return result, nil
@@ -212,6 +235,17 @@ func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshot
 	if scope != nil {
 		if err = workspacescope.Lock(ctx, tx, *scope, current); err != nil {
 			return result, &ScopedStorageError{Cause: err}
+		}
+	}
+	if expectedSession != nil {
+		// Deletion evidence is bound to the verified main login. Lock the
+		// existing state in the same order as checked unlink and imports.
+		state, stateErr := scanState(tx.QueryRow(ctx, `SELECT user_id,admin_account_id,base_url,email,session,mappings,own_groups FROM my_site_states WHERE user_id=$1 AND admin_account_id=$2 FOR UPDATE`, scope.UserID, scope.AdminAccountID), r.box)
+		if stateErr != nil {
+			return result, &ScopedStorageError{Cause: stateErr}
+		}
+		if state == nil || !reflect.DeepEqual(state.Session, *expectedSession) || !fullAdminDeletionEvidence(state.Session) {
+			return result, &ScopedStorageError{Cause: workspacescope.ErrChanged}
 		}
 	}
 	for _, snapshot := range ordered {
@@ -235,13 +269,30 @@ func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshot
 			result.ChangedConnectionIDs = append(result.ChangedConnectionIDs, snapshot.ID)
 			continue
 		}
-		tag, updateErr := tx.Exec(ctx, `UPDATE real_connections SET status=$11 WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3 AND upstream_site_id=$4 AND upstream_group_id=$5 AND upstream_group_name=$6 AND admin_account_id=$7 AND admin_platform=$8 AND status=$9 AND xmin::text=$10`, snapshot.ID, snapshot.UserID, snapshot.WorkspaceAdminAccountID, snapshot.UpstreamSiteID, snapshot.UpstreamGroupID, snapshot.UpstreamGroupName, snapshot.AdminAccountID, snapshot.AdminPlatform, snapshot.Status, snapshot.Xmin, status)
-		if updateErr != nil {
-			return ScopedStatusApplyResult{ChangedConnectionIDs: result.ChangedConnectionIDs}, &ScopedStorageError{Cause: updateErr}
-		}
-		if tag.RowsAffected() != 1 {
-			result.ChangedConnectionIDs = append(result.ChangedConnectionIDs, snapshot.ID)
-			continue
+		const updateStatusSQL = `UPDATE real_connections SET status=$11 WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3 AND upstream_site_id=$4 AND upstream_group_id=$5 AND upstream_group_name=$6 AND admin_account_id=$7 AND admin_platform=$8 AND status=$9 AND xmin::text=$10`
+		args := []any{snapshot.ID, snapshot.UserID, snapshot.WorkspaceAdminAccountID, snapshot.UpstreamSiteID, snapshot.UpstreamGroupID, snapshot.UpstreamGroupName, snapshot.AdminAccountID, snapshot.AdminPlatform, snapshot.Status, snapshot.Xmin, status}
+		if expectedSession != nil && status == ConnectionStatusMissing {
+			var version string
+			err = tx.QueryRow(ctx, updateStatusSQL+" RETURNING xmin::text", args...).Scan(&version)
+			if errors.Is(err, pgx.ErrNoRows) {
+				result.ChangedConnectionIDs = append(result.ChangedConnectionIDs, snapshot.ID)
+				continue
+			}
+			if err != nil {
+				return ScopedStatusApplyResult{ChangedConnectionIDs: result.ChangedConnectionIDs}, &ScopedStorageError{Cause: err}
+			}
+			confirmed := snapshot
+			confirmed.Status, confirmed.Xmin = status, version
+			result.ConfirmedMissingSnapshots = append(result.ConfirmedMissingSnapshots, confirmed)
+		} else {
+			tag, updateErr := tx.Exec(ctx, updateStatusSQL, args...)
+			if updateErr != nil {
+				return ScopedStatusApplyResult{ChangedConnectionIDs: result.ChangedConnectionIDs}, &ScopedStorageError{Cause: updateErr}
+			}
+			if tag.RowsAffected() != 1 {
+				result.ChangedConnectionIDs = append(result.ChangedConnectionIDs, snapshot.ID)
+				continue
+			}
 		}
 		result.ConfirmedConnectionIDs = append(result.ConfirmedConnectionIDs, snapshot.ID)
 	}

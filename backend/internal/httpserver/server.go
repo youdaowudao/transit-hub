@@ -191,6 +191,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	runStorageStartup(cfg, notificationsRepository.EnsureSchema)
 	upstreamRepository.SetRateNoticeWriter(notificationsRepository)
 	notificationService := notifications.NewService(notificationsRepository)
+	mySitesService.SetCleanupNoticeWriter(notificationService)
 	notifications.RegisterRoutes(server.mux, notificationService)
 	signupRiskService := signup_risk.NewService(notificationsRepository, mySitesService, platformService)
 	server.signupRiskService = signupRiskService
@@ -258,6 +259,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	mySitesService.SetGroupObservationReader(connHealthService)
 	mySitesService.SetSafeAdminAccountDeletion(connHealthService)
 	mySitesService.SetManagedAccountGroupChanger(connHealthService)
+	mySitesService.SetManagedAccountCredentialChanger(connHealthService)
 	connection_health.RegisterRoutes(server.mux, connHealthService)
 	server.connectionHealthService = connHealthService
 	server.chanshuiService = chanshui.NewService(cfg, adminAccountsService, connHealthService)

@@ -1,6 +1,7 @@
 package my_sites
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -47,8 +48,18 @@ func TestT12WalkthroughCancelOldLinkThenRegisterTheAccountInUse(t *testing.T) {
 	}
 
 	// 2. 只在 X 那一行取消对接：仅取消关联，保留调价数据源。
-	if err := repo.DeleteRealConnectionWithPricingMappingChecked(t.Context(), x, false, nil); err != nil {
+	runtime := &cleanupRuntimeRecorder{}
+	if err := repo.DeleteRealConnectionWithPricingMappingChecked(t.Context(), x, false, func(ctx context.Context, conn RealConnection) error {
+		if conn.ID != x.ID {
+			t.Fatal("runtime cleanup escaped the selected active connection")
+		}
+		return runtime.CleanupRealConnectionRuntime(ctx, conn.UserID, conn.WorkspaceAdminAccountID, conn.ID)
+	}); err != nil {
 		t.Fatalf("取消 X 行的对接失败：%v", err)
+	}
+
+	if runtime.calls != 1 {
+		t.Fatal("active Sub2API unlink did not clean the old runtime exactly once")
 	}
 
 	// 取消之后、重新登记之前：X 的调价数据源仍在（没有勾选“同时移除调价数据源”）。
@@ -101,4 +112,44 @@ func walkthroughTargets(t *testing.T, repo *Repository) map[string]int {
 		}
 	}
 	return targets
+}
+
+// Migrations added admin_platform with an empty default. The old scoped check
+// already regards these rows as applicable inside a Sub2API workspace; local
+// unlink must clear their running state too, without assuming other platforms.
+func TestCheckedUnlinkLegacyActiveRuntimeUsesStoredWorkspacePlatformPostgres(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		platform    upstream.Platform
+		wantRuntime int
+	}{
+		{"Sub2API", upstream.PlatformSub2API, 1},
+		{"NewAPI", upstream.PlatformNewAPI, 0},
+		{"unknown", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, repo := openMySitesCleanupPostgres(t)
+			if err := repo.Save(t.Context(), State{UserID: "user-1", AdminAccountID: "workspace-1", Session: upstream.Session{Platform: tc.platform}}); err != nil {
+				t.Fatal(err)
+			}
+			conn := walkthroughConnection("legacy-active", "141", "legacy")
+			conn.AdminPlatform = ""
+			conn.PricingMappingEnabled = false
+			if err := repo.SaveRealConnection(t.Context(), conn); err != nil {
+				t.Fatal(err)
+			}
+			runtime := &cleanupRuntimeRecorder{}
+			service := NewService(repo, nil, nil)
+			service.SetAdminAccountResolver(testAdminResolver{currentID: "workspace-1"})
+			service.SetConnectionRuntimeCleaner(runtime)
+			expected := expectedConnectionIdentity(conn)
+			if err := service.RealDisconnect(t.Context(), "user-1", RealDisconnectRequest{Mode: "unlink", ConnectionID: conn.ID, ExpectedConnection: &expected}); err != nil {
+				t.Fatal(err)
+			}
+			assertCleanupConnectionCount(t, pool, conn.ID, 0)
+			if runtime.calls != tc.wantRuntime {
+				t.Fatalf("runtime cleanup calls=%d want=%d", runtime.calls, tc.wantRuntime)
+			}
+		})
+	}
 }

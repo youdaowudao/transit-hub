@@ -77,13 +77,14 @@ const chooseGroup = async (wrapper: VueWrapper, name = '表单分组甲') => {
   await dialog(wrapper).findAll('label').find(label => label.text().includes(name))!.get('input[type="checkbox"]').setValue(true)
 }
 const submit = async (wrapper: VueWrapper) => { await dialog(wrapper).get('form').trigger('submit'); await flushPromises() }
+const chooseReuse = async (wrapper: VueWrapper) => { await dialog(wrapper).findAll('button').find(b=>b.text().trim()==='使用已有 Key')!.trigger('click'); await dialog(wrapper).findAll('button').find(b=>b.text().trim()==='使用已有账号')!.trigger('click'); await flushPromises() }
 const submitButton = (wrapper: VueWrapper) => dialog(wrapper).get('button[type="submit"]')
 
 beforeEach(() => {
   harness.currentAccount.value = { id: 'workspace-c5', displayName: 'C5 隔离工作区', platform: 'sub2api' }
   harness.platform = 'sub2api'
   harness.dashboardFailure = false
-  harness.bindingResponse = async () => json({ connection: {} })
+  harness.bindingResponse = async (req: RealConnectRequest) => { const result = success(req); return json({ ...result, connection: {...result.connection, ownGroupIds: [req.adminGroupId!], provisioningMode: req.upstreamKeyId ? 'existing' : 'managed_key', canDeleteRemote: false}, configuration: {...result.configuration, observation: 'current', ownGroups: [{id: req.adminGroupId!,name: '主站已有分组'}], modelState: 'current_unrestricted', models: []} }) }
   harness.keyResponse = async () => json([{ id: '207', name: '既有 Key', status: 'active', groupId: '21', groupName: 'C5 上游组' }])
   harness.resourceResponse = async () => json([{ id: '101', name: '既有主站账号', platform: 'openai', type: 'apikey', status: 'active', groupIds: ['10'] }])
   harness.requests.splice(0)
@@ -96,6 +97,7 @@ beforeEach(() => {
     if (String(url).includes('/my-sites/own-group-rates')) return json({ workspaceAdminAccountId: new URL(String(url), 'http://local').searchParams.get('workspaceAdminAccountId'), groups: [] })
     if (url === '/api/my-sites/real-connect') {
       const request = JSON.parse(String(options.body))
+      if (request.adminResourceId) { harness.bindings.push(request); return harness.bindingResponse(request) }
       harness.requests.push(request)
       return harness.importResponse(request)
     }
@@ -245,7 +247,7 @@ describe('C5 actual API to group-rates import component', () => {
   it('keeps binding existing resources free of new account settings and resets settings on return', async () => {
     const wrapper = await openView()
     await dialog(wrapper).get('#import-concurrency').setValue('123')
-    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click'); await flushPromises()
+    await chooseReuse(wrapper)
     expect(dialog(wrapper).find('#import-concurrency').exists()).toBe(false)
     expect(dialog(wrapper).find('[data-import-priority-explain]').exists()).toBe(false)
     await dialog(wrapper).get('input[type="radio"]').setValue(true)
@@ -255,6 +257,8 @@ describe('C5 actual API to group-rates import component', () => {
     expect(harness.bindings).toHaveLength(1)
     expect(harness.bindings[0]).not.toHaveProperty('accountSettings')
     expect(harness.requests).toHaveLength(0)
+    expect(dialog(wrapper).get('[data-import-success]').text()).toContain('主站已有分组')
+    await dialog(wrapper).findAll('button').find(b=>b.text().trim()==='完成')!.trigger('click'); await flushPromises()
     await wrapper.findAll('button').find(button => button.text().trim() === '配置对接')!.trigger('click'); await flushPromises()
     expect(dialog(wrapper).get('#import-concurrency').element).toHaveProperty('value', '50')
   })
@@ -598,16 +602,16 @@ describe('approved import selection regression', () => {
     expect(submitButton(wrapper).element).toHaveProperty('disabled', true)
   })
   it('RED busy received by binding locks saving and mode changes', async () => {
-    harness.bindingResponse = async () => json({ message: 'admin.mySites.errors.importInProgress' }, 409)
+    harness.bindingResponse = async () => json(failure({message:'admin.mySites.errors.importInProgress',stage:'validation',cleanup:'pending',retryAllowed:false,upstreamKeyId:undefined}),409)
     const wrapper = await openView()
-    await dialog(wrapper).findAll('button').find(b => b.text().includes('使用已有资源'))!.trigger('click'); await flushPromises()
+    await chooseReuse(wrapper)
     await dialog(wrapper).get('input[type="radio"][value="207"]').setValue(true)
-    await dialog(wrapper).get('select').setValue('10'); await flushPromises()
+    await dialog(wrapper).get('#existing-admin-group').setValue('10'); await flushPromises()
     await dialog(wrapper).get('input[type="radio"][value="101"]').setValue(true)
     await submit(wrapper)
     expect(dialog(wrapper).text()).toContain('这个上游分组正在导入或绑定')
     expect(submitButton(wrapper).element).toHaveProperty('disabled', true)
-    const automatic = dialog(wrapper).findAll('button').find(b => b.text().includes('自动创建资源'))!
+    const automatic = dialog(wrapper).findAll('button').find(b => b.text().trim()==='新建账号')!
     expect(automatic.element).toHaveProperty('disabled', true)
     await automatic.trigger('click'); await submit(wrapper)
     expect(harness.bindings).toHaveLength(1); expect(harness.requests).toHaveLength(0)
@@ -617,7 +621,7 @@ describe('approved import selection regression', () => {
 
 describe('binding response isolation and failure display', () => {
   const setupBinding = async (wrapper: VueWrapper) => {
-    await dialog(wrapper).findAll('button').find(b=>b.text().includes('使用已有资源'))!.trigger('click'); await flushPromises()
+    await chooseReuse(wrapper)
     await dialog(wrapper).get('input[type="radio"][value="207"]').setValue(true)
     await dialog(wrapper).get('#existing-admin-group').setValue('10'); await flushPromises()
     await dialog(wrapper).get('input[type="radio"][value="101"]').setValue(true)
@@ -642,14 +646,14 @@ describe('binding response isolation and failure display', () => {
   it('ignores stale Key loading after returning to automatic creation', async () => {
     const response=deferred<Response>(); harness.keyResponse=()=>response.promise
     const wrapper=await openView()
-    await dialog(wrapper).findAll('button').find(b=>b.text().includes('使用已有资源'))!.trigger('click')
-    await dialog(wrapper).findAll('button').find(b=>b.text().includes('自动创建资源'))!.trigger('click'); await flushPromises()
+    await chooseReuse(wrapper)
+    await dialog(wrapper).findAll('button').find(b=>b.text().trim()==='新建账号')!.trigger('click'); await dialog(wrapper).findAll('button').find(b=>b.text().trim()==='新建 Key')!.trigger('click'); await flushPromises()
     response.resolve(json([{id:'old-key',name:'过期Key',status:'active'}])); await flushPromises()
     expect(dialog(wrapper).text()).not.toContain('过期Key')
     expect(dialog(wrapper).get('[data-import-platform-select]').element).toHaveProperty('value','openai')
   })
   it('shows connectionExists distinctly and keeps other binding failures readable', async () => {
-    harness.bindingResponse=async()=>json({message:'admin.mySites.errors.connectionExists'},409)
+    harness.bindingResponse=async()=>json(failure({message:'admin.mySites.errors.connectionExists',stage:'validation',cleanup:'not_needed',retryAllowed:true,upstreamKeyId:undefined}),400)
     const wrapper=await openView(); await setupBinding(wrapper); await submit(wrapper)
     expect(dialog(wrapper).text()).toContain('已经存在')
     expect(dialog(wrapper).find('[data-import-pending]').exists()).toBe(false)
@@ -1056,9 +1060,9 @@ describe('Grok complete import result and existing binding interaction', () => {
     harness.resourceResponse = async () => json([{ id: '101', name: '既有 Grok 账号', platform: 'grok', type: 'apikey', status: 'active', groupIds: ['20', '21'] }])
     const wrapper = await openView('grok')
     expect(dialog(wrapper).text()).toContain(hint)
-    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click'); await flushPromises()
+    await chooseReuse(wrapper)
     expect(dialog(wrapper).text()).not.toContain(hint)
-    expect(dialog(wrapper).text()).toContain('关联已有上游 Key/Token 和管理端账号/渠道，不创建或接管远端资源。')
+    expect(dialog(wrapper).text()).toContain('保留原账号配置；如需换上游，将只修改上游地址与 Key。')
     expect(dialog(wrapper).find('[data-import-platform-select]').exists()).toBe(false)
     expect(dialog(wrapper).find('#import-concurrency').exists()).toBe(false)
     await dialog(wrapper).get('input[type="radio"][value="207"]').setValue(true)
@@ -1069,7 +1073,7 @@ describe('Grok complete import result and existing binding interaction', () => {
     expect(harness.bindings[0]).toMatchObject({ adminGroupId: '20', adminResourceId: '101', upstreamKeyId: '207' })
     expect(harness.bindings[0]).not.toHaveProperty('accountSettings')
     expect(harness.requests).toHaveLength(0)
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(dialog(wrapper).get('[data-import-success]').text()).toContain('主站已有分组')
   })
 })
 
@@ -1097,7 +1101,7 @@ describe('connect dialog shows each main-site group multiplier with its estimate
   }
   const profitCell = (wrapper: VueWrapper, name: string) => dialog(wrapper).findAll('label').find(label => label.text().includes(name))!.get('[data-connect-group-profit]')
   const marginLine = (wrapper: VueWrapper, name: string) => profitCell(wrapper, name).findAll('span').find(span => span.text().startsWith('利润率'))!
-  const chooseBind = async (wrapper: VueWrapper) => { await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click'); await flushPromises() }
+  const chooseBind = async (wrapper: VueWrapper) => { await chooseReuse(wrapper) }
   const bindOptions = (wrapper: VueWrapper) => dialog(wrapper).get('#existing-admin-group').findAll('option').filter(option => option.attributes('value'))
 
   it('automatic creation rows show multiplier, margin with the list color rule, and a reason for a zero multiplier', async () => {
@@ -1217,9 +1221,104 @@ it.each(['newapi','sub2api'])('only explains new group registration for applicab
   const wrapper=await openView('openai',platform)
   expect(dialog(wrapper).text().includes('新建主站账号时会同时登记这个上游 Key 的分组')).toBe(platform==='newapi')
   expect(dialog(wrapper).text()).not.toContain('已有账号的上游分组将在后续')
-  await dialog(wrapper).findAll('button').find(button=>button.text().includes('使用已有资源'))!.trigger('click');await flushPromises()
+  await chooseReuse(wrapper)
   expect(dialog(wrapper).text().includes('已有账号的上游分组将在后续分组健康刷新或主站账号核对时确认补齐')).toBe(platform==='newapi')
   expect(dialog(wrapper).text()).not.toContain('新建主站账号时会同时登记')
   expect(harness.requests).toHaveLength(0)
   expect(harness.bindings).toHaveLength(0)
+})
+
+describe('ordinary import chooses Key and main account independently', () => {
+  const chooseKey = async (wrapper: VueWrapper) => {
+    await dialog(wrapper).findAll('button').find(b => b.text().trim() === '使用已有 Key')!.trigger('click')
+    await flushPromises()
+    await dialog(wrapper).get('input[type="radio"][value="207"]').setValue(true)
+  }
+  const chooseAccount = async (wrapper: VueWrapper) => {
+    await dialog(wrapper).findAll('button').find(b => b.text().trim() === '使用已有账号')!.trigger('click')
+    await dialog(wrapper).get('#existing-admin-group').setValue('10')
+    await flushPromises()
+    await dialog(wrapper).get('input[type="radio"][value="101"]').setValue(true)
+  }
+  const acknowledgment = (wrapper: VueWrapper) => dialog(wrapper).findAll('label')
+    .find(l => l.text().includes('确认必要时更换'))!.get('input[type="checkbox"]')
+
+  it('reuses a Key without losing new-account form settings or sending a complete Key value', async () => {
+    harness.keyResponse = async () => json([{ id:'207', name:'既有 Key', key:'fixture-not-a-credential', keyPreview:'fixture-private-preview', status:'active', groupId:'21', groupName:'C5 上游组' }])
+    harness.importResponse = async (req:RealConnectRequest)=>{const result=success(req);return json({...result,connection:{...result.connection,provisioningMode:'managed_account',canDeleteRemote:false}})}
+    const w = await openView()
+    await dialog(w).get('#import-concurrency').setValue('72')
+    await chooseGroup(w)
+    await chooseKey(w)
+    expect(dialog(w).text()).toContain('Key 编号 207')
+    expect(dialog(w).text()).not.toContain('fixture-not-a-credential')
+    expect(dialog(w).text()).not.toContain('fixture-private-preview')
+    expect(dialog(w).get('#import-concurrency').element).toHaveProperty('value','72')
+    await submit(w)
+    expect(harness.requests).toHaveLength(1)
+    expect(harness.requests[0]).toMatchObject({upstreamKeyId:'207', ownGroupIds:['10'], accountSettings:{concurrency:72}})
+    expect(harness.requests[0]).not.toHaveProperty('upstreamKey')
+    expect(harness.requests[0]).not.toHaveProperty('adminResourceId')
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it('creates a new Key to reuse an existing account only after explicit acknowledgment', async () => {
+    const w = await openView()
+    await chooseAccount(w)
+    expect(dialog(w).find('#import-concurrency').exists()).toBe(false)
+    expect(dialog(w).text()).toContain('现有分组：表单分组甲')
+    expect(dialog(w).text()).toContain('只修改所选主站账号的上游地址和 Key')
+    expect(submitButton(w).element).toHaveProperty('disabled',true)
+    await submit(w)
+    expect(harness.bindings).toHaveLength(0)
+    await acknowledgment(w).setValue(true)
+    await submit(w)
+    expect(harness.bindings).toEqual([expect.objectContaining({adminGroupId:'10',adminResourceId:'101',groupType:'openai',ownGroupIds:[],replaceAdminCredential:true})])
+    expect(harness.bindings[0]).not.toHaveProperty('accountSettings')
+    expect(harness.bindings[0]).not.toHaveProperty('upstreamKeyId')
+    expect(dialog(w).get('[data-import-success]').text()).toContain('主站已有分组')
+  })
+
+  it('both existing resources can bind without edits, and an explicit mismatch failure can be retried with acknowledgment', async () => {
+    harness.bindingResponse = async ()=>json(failure({message:'admin.mySites.errors.importSettingsInvalid',stage:'validation',cleanup:'not_needed',retryAllowed:true,upstreamKeyId:undefined}),400)
+    const w=await openView()
+    await chooseKey(w)
+    await chooseAccount(w)
+    expect(acknowledgment(w).element).toHaveProperty('checked',false)
+    await submit(w)
+    expect(harness.bindings[0]).toMatchObject({upstreamKeyId:'207',adminGroupId:'10',adminResourceId:'101',groupType:'openai',ownGroupIds:[]})
+    expect(harness.bindings[0].replaceAdminCredential).not.toBe(true)
+    expect(harness.bindings[0]).not.toHaveProperty('accountSettings')
+    expect(dialog(w).find('[data-import-pending]').exists()).toBe(false)
+    expect(submitButton(w).element).toHaveProperty('disabled',false)
+    await acknowledgment(w).setValue(true)
+    await submit(w)
+    expect(harness.bindings[1]).toMatchObject({replaceAdminCredential:true})
+  })
+
+  it('filters non-API-Key or other-platform accounts and clears acknowledgment when the selected account changes', async () => {
+    harness.resourceResponse=async()=>json([
+      {id:'101', name:'可复用账号甲', platform:'openai', type:'apikey', status:'active',groupIds:['10']},
+      {id:'102', name:'可复用账号乙', platform:'openai', type:'apikey', status:'active',groupIds:['10']},
+      {id:'103', name:'不同平台账号', platform:'gemini', type:'apikey',status:'active',groupIds:['10']},
+      {id:'104', name:'非 API Key 账号', platform:'openai', type:'oauth',status:'active',groupIds:['10']},
+    ])
+    const w=await openView()
+    await chooseAccount(w)
+    expect(dialog(w).text()).not.toContain('不同平台账号')
+    expect(dialog(w).text()).not.toContain('非 API Key 账号')
+    await acknowledgment(w).setValue(true)
+    await dialog(w).get('input[type="radio"][value="102"]').setValue(true)
+    expect(acknowledgment(w).element).toHaveProperty('checked',false)
+    expect(submitButton(w).element).toHaveProperty('disabled',true)
+  })
+
+  it('rejects a reused-resource response for the wrong account even when other configuration is valid', async () => {
+    harness.bindingResponse=async(req:RealConnectRequest)=>{const result=success(req);return json({...result,connection:{...result.connection,adminAccountId:'999',provisioningMode:'existing'}})}
+    const w=await openView()
+    await chooseKey(w); await chooseAccount(w); await submit(w)
+    expect(dialog(w).find('[data-import-pending]').exists()).toBe(true)
+    expect(dialog(w).find('[data-import-success]').exists()).toBe(false)
+    expect(submitButton(w).element).toHaveProperty('disabled',true)
+  })
 })

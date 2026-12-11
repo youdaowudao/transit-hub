@@ -14,11 +14,11 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
 )
 
-// Complete built-in catalogues use the original serial request loop. The
-// observers only attach item ownership, attempts and storage.
-func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id string, defs []questions.Generated, allDefs []questions.Generated, previous map[string]any, crossYear, previousCrossYear bool, g gateway.Client, timeout int, model string, retry *store.Retry, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex, fail func(error), notify func(string, map[string]any)) (map[string]any, error) {
+// Adaptive built-in catalogues retain their original serial request loop.
+// Fixed model groups use the same per-item executor with bounded concurrency.
+func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id string, defs []questions.Generated, allDefs []questions.Generated, previous map[string]any, crossYear, previousCrossYear bool, g gateway.Client, timeout, concurrency int, model string, retry *store.Retry, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex, fail func(error), notify func(string, map[string]any)) (map[string]any, error) {
 	if asMap(previous["boundary_review"])["method"] == knowledge.ModelGroupMethod {
-		return modelKnowledge(ctx, s, o, id, defs, allDefs, model, asMap(previous["boundary_review"]), retry, g.ProtocolFor(model), execute, results, mu)
+		return modelKnowledge(ctx, s, o, id, defs, allDefs, model, asMap(previous["boundary_review"]), retry, g.ProtocolFor(model), concurrency, execute, results, mu, fail)
 	}
 	byPrompt := map[string]questions.Generated{}
 	byID := map[string]bool{}
@@ -250,7 +250,7 @@ func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id st
 	return asMap(verdict), executionErr
 }
 
-func modelKnowledge(ctx context.Context, s *store.Store, o store.Owner, reportID string, defs, allDefs []questions.Generated, model string, review map[string]any, retry *store.Retry, protocol string, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex) (map[string]any, error) {
+func modelKnowledge(ctx context.Context, s *store.Store, o store.Owner, reportID string, defs, allDefs []questions.Generated, model string, review map[string]any, retry *store.Retry, protocol string, concurrency int, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex, fail func(error)) (map[string]any, error) {
 	// Use the group saved when the report was created; fall back for reports saved before groups were recorded.
 	group, ok := knowledge.SavedGroup(review)
 	if !ok {
@@ -264,7 +264,11 @@ func modelKnowledge(ctx context.Context, s *store.Store, o store.Owner, reportID
 		selected["knowledge:"+id] = true
 	}
 	var runErr error
+	var jobs []probeJob
 	for _, q := range defs {
+		if runErr = ctx.Err(); runErr != nil {
+			break
+		}
 		if !selected[q.Definition.ID] {
 			if retry == nil {
 				continue
@@ -279,10 +283,16 @@ func modelKnowledge(ctx context.Context, s *store.Store, o store.Owner, reportID
 			mu.Unlock()
 			continue
 		}
-		if _, err := execute(q); err != nil {
-			runErr = err
-			break
-		}
+		jobs = append(jobs, probeJob{definition: q.Definition, run: func() error {
+			_, err := execute(q)
+			return err
+		}})
+	}
+	if runErr == nil {
+		// This is a fixed selection, not an adaptive search. Reuse the
+		// existing bounded workers and the report-wide HTTP attempt limit.
+		runProbeBatches(ctx, concurrency, fail, jobs)
+		runErr = ctx.Err()
 	}
 	var rows []knowledge.Row
 	attempts := 0

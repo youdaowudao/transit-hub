@@ -49,3 +49,16 @@ describe('cleanup critical association identity and current price', () => {
     const values = prices(await open()); expect(values[0]).not.toContain('2x'); expect(values[1]).toBe('—'); expect(values[2]).toBe('—')
   })
 })
+
+it.each([false,true])('explains stopped primary pricing without claiming cleanup while the source still exists: %s', async stillPresent => {
+  api.getMySiteMappingOptions.mockResolvedValue({
+    ownGroups:[{ id:'10',groupName:'自有组',siteName:'主站',multiplier:30,platform:'openai',status:'active',isExclusive:false,subscriptionType:'' }],
+    mappings:[{ ownGroup:'自有组', upstreamTargets:stillPresent?[{siteId:'site',groupName:'同名组'}]:[], enableAutoPricing:stillPresent, autoPricingSource:'primary_upstream',
+      primaryUpstreamSiteId:stillPresent?'site':'',primaryUpstreamGroupName:stillPresent?'同名组':'',lastAutoPricingRun:{status:'skipped',reason:'main_account_missing',trigger:stillPresent?'after_sync':'connection_cleanup'} }],
+  })
+  const w=await open()
+  if(stillPresent) {
+    expect(w.text()).toContain('对应主站账号尚未找到')
+    expect(w.text()).not.toContain('原主要参考来源已随失效对接清理')
+  } else expect(w.text()).toContain('原主要参考来源已随失效对接清理，自动调价已停止')
+})

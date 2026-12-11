@@ -116,7 +116,9 @@ describe('main-site groups entry and read behavior', () => {
         if (mode === 'deleted') h.rates[0].deleted = true;
         const w = await open(); expect(button(w, '修改主站分组')).toBeUndefined(); expect(groupReads()).toHaveLength(0);
         if (mode === 'missing') {
-            expect(button(w, '重新对接')).toBeDefined();
+            expect(button(w, '重新对接')).toBeUndefined();
+            expect(button(w, '配置对接')).toBeUndefined();
+            expect(row(w).text()).toContain('旧对接待清理');
             expect(row(w).text()).not.toContain('清理本地失效对接');
         }
         else if (mode === 'unconnected') expect(button(w, '配置对接')).toBeDefined();
@@ -289,7 +291,7 @@ describe('main-site groups result and lifecycle behavior', () => {
     });
     it('V11 opening and closing the editor leaves cancel modes and group type editing intact', async () => {
         const w = await open(); await click(w, '修改主站分组'); await click(w, '取消');
-        await click(w, '取消对接'); expect(editor(w).text()).toContain('仅取消关联'); expect(editor(w).text()).toContain('删除账号和 Key');
+        await click(w, '取消对接'); expect(editor(w).text()).toContain('仅解除本地对接'); expect(editor(w).text()).toContain('删除账号和 Key');
         expect(editor(w).text()).not.toContain('保存主站分组'); await click(w, '取消');
         const typeAction = row(w).findAll('button').find(b => b.attributes('aria-label')?.includes('的保存分类'));
         expect(typeAction).toBeDefined(); await typeAction!.trigger('click'); await flushPromises();
@@ -351,4 +353,21 @@ describe('main-site group editor account name fallback',()=>{
     expect(groupReads()).toHaveLength(1)
     expect(groupWrites()).toHaveLength(0)
   })
+})
+
+it.each(['managed_account', 'managed_key'])('mixed ownership %s only unlinks locally; editing groups requires an account created here', async mode => {
+    h.connections[0].provisioningMode=mode
+    // Even an old response mistakenly allowing remote deletion must not expose it for a mixed ownership row.
+    h.connections[0].canDeleteRemote=true
+    const w=await open()
+    if(mode==='managed_account'){
+        expect(button(w,'修改主站分组')).toBeDefined()
+        await click(w,'修改主站分组')
+        expect(editor(w).text()).toContain('解除本地关联')
+        expect(editor(w).text()).not.toContain('删除账号和 Key')
+        await click(w,'取消')
+    } else expect(button(w,'修改主站分组')).toBeUndefined()
+    await click(w,'取消对接')
+    expect(editor(w).text()).toContain('仅解除本地对接')
+    expect(editor(w).text()).not.toContain('删除账号和 Key')
 })

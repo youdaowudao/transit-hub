@@ -20,11 +20,13 @@ const (
 )
 
 const (
-	ProvisioningModeLegacy   = "legacy"
-	ProvisioningModeManaged  = "managed"
-	ProvisioningModeExisting = "existing"
-	ConnectionStatusActive   = "active"
-	ConnectionStatusMissing  = "missing"
+	ProvisioningModeLegacy         = "legacy"
+	ProvisioningModeManaged        = "managed"
+	ProvisioningModeManagedKey     = "managed_key"
+	ProvisioningModeManagedAccount = "managed_account"
+	ProvisioningModeExisting       = "existing"
+	ConnectionStatusActive         = "active"
+	ConnectionStatusMissing        = "missing"
 )
 
 // MappingRequest 前端保存映射关系时的请求体，包含自动调价配置字段。
@@ -174,9 +176,13 @@ type RealConnectRequest struct {
 	OwnGroupIDs       []string `json:"ownGroupIds"`
 	// AddToPricingMapping is a pointer so rolling deployments preserve the old
 	// behavior: an omitted field still adds the target to automatic pricing.
-	AddToPricingMapping *bool                         `json:"addToPricingMapping"`
-	OperationID         string                        `json:"operationId"`
-	AccountSettings     *ImportAccountSettingsRequest `json:"accountSettings,omitempty"`
+	AddToPricingMapping    *bool                         `json:"addToPricingMapping"`
+	OperationID            string                        `json:"operationId"`
+	AccountSettings        *ImportAccountSettingsRequest `json:"accountSettings,omitempty"`
+	UpstreamKeyID          string                        `json:"upstreamKeyId,omitempty"`
+	AdminGroupID           string                        `json:"adminGroupId,omitempty"`
+	AdminResourceID        string                        `json:"adminResourceId,omitempty"`
+	ReplaceAdminCredential bool                          `json:"replaceAdminCredential,omitempty"`
 }
 
 // RealDisconnectRequest 取消真实对接请求体。

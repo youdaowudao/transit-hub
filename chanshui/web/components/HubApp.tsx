@@ -10,7 +10,7 @@ import ThemeMenu from './ThemeMenu';
  import LanguageMenu from './LanguageMenu';
  import Feedback from './Feedback';
  import HubStats from './HubStats';
- import {HubEstimate,hubUsageText} from './HubUsage';
+ import {HubEstimate,HubExecutionNotes,hubUsageText} from './HubUsage';
  import {useI18n} from '../lib/i18n';
 import KnowledgeDates from './KnowledgeDates';
 import GitHubLink from './GitHubLink';
@@ -103,7 +103,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const concurrencyReady = Boolean(settings && !concurrencyBusy && validHubConcurrency(Number(concurrencyValue)) && !concurrencyChanged);
   const concurrencyReadyRef = useRef(concurrencyReady); concurrencyReadyRef.current = concurrencyReady;
   const sectionsRef = useRef(sections);
- const [conversation,setConversation]=useState(true);
+ const [conversation,setConversation]=useState(false);
  const [iqCount,setIQCount]=useState<number|undefined>(undefined);
  const {t:tr}=useI18n();
   const [sectionWarning, setSectionWarning] = useState('');
@@ -1022,11 +1022,11 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const sectionPicker = <details className="fold hub-section-picker" open>
           <summary>{tr('本次检测内容')}</summary>
           <p className="muted">本浏览器会记住这个工作区上次勾选的项目。再次新建时可以继续调整，勾选不会修改主站。</p>
-          <p className="muted">选择分类后使用该分类中全部已启用题目；请在设置里增删或禁用单题。工具、缓存与指纹可能发送多次请求。缓存默认勾选，首次多轮推理可复用会话；没有会话或补测缓存时独立六轮，可取消。在设置中手动禁用或删除的题目仍跳过。</p>
+          <p className="muted">选择分类后使用该分类中全部已启用题目；请在设置里增删或禁用单题。工具、缓存与指纹可能发送多次请求。缓存默认勾选，可取消。在设置中手动禁用或删除的题目仍跳过。</p>
           <p className="muted">{tr('提交时按型号核对检测项目，不适用的项目不会发送检测请求。')}</p>
           <p className="muted">模型自报检查位于推理题中，默认5分，只对GPT-6系列执行；可在设置里禁用或删除，不修改主站。</p>
           <p className="muted">{tr('默认已选全部检测项目；可以取消不需要的项目。开始后会向所选账号的上游发请求并产生用量，不会修改主站设置。')}</p>
-          <label className="hub-checkbox"><input type="checkbox" checked={conversation} onChange={e=>setConversation(e.target.checked)} />{tr('多轮对话')}</label><p className="muted">{tr('把本次推理题连续问在同一段对话里，查看中途是否换路或丢缓存；会增加用量和耗时。')}</p><p className="muted">{tr('协议检查可与多轮同时执行；思维回放会在获得所需回答后完成。')}</p>
+          <label className="hub-checkbox"><input type="checkbox" checked={conversation} onChange={e=>setConversation(e.target.checked)} />{tr('完整多轮对话（可选）')}</label><p className="muted">{tr('默认逐题独立并行。如果勾选，推理题将在同一段对话中依次询问，检查上下文延续和缓存衔接，耗时可能更长；两种方式的证据不完全相同。勾选不会开始检测或修改主站。')}</p>
           <button type="button" className="btn-secondary" onClick={()=>{const next=['iq','vision'];sectionsRef.current=next;setSections(next);setConversation(false);if(boot)try{localStorage.setItem(sectionsStorageKey(boot.workspaceId),JSON.stringify(next))}catch{setSectionWarning(storageWarning)}}}>{tr('仅测识图与推理')}</button>
           <p className="muted">{tr('普通题使用所选测试接口；Claude专项会调用Messages，DeepSeek和Kimi专项会调用Chat等原生接口。不支持的项目会说明原因。')}</p>
           <p className="muted">{tr('Claude 深度体检会发送额外请求；强制缓存分别检查无参数、5分钟和1小时。DeepSeek和Kimi专项只在适用型号运行，Token 用量对比仅供参考，不计总分。')}</p>
@@ -1158,6 +1158,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           open: () => void openReport(pending.single!.reportId),
         }}
       /></div>}
+      {view === 'new' && boot && <HubExecutionNotes settings={settings} />}
       {view === 'report' && report && <>
         <section className="hero-card hub-report-header">
           <div className="hub-report-top">

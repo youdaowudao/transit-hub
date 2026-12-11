@@ -466,7 +466,8 @@ describe('upstream site and binding problem guidance', () => {
     ])
     expect(wrapper.text()).toContain('出错站点: 上游站点同步：网络不可达')
     expect(wrapper.text().match(/站点问题见上方/g)).toHaveLength(1)
-    expect(wrapper.text()).toContain('上游找不到这个 Key（可能已删除）')
+    expect(wrapper.text()).toContain('上游 Key 资料已查不到（可能已删除），不会自动删除主站账号')
+    expect(wrapper.text()).toContain('请到分组倍率仅解除本地对接，再配置对接并选择已有主站账号')
     expect(wrapper.find('a[href="/admin/group-rates?cleanup=stale"]').exists()).toBe(false)
   })
 

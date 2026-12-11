@@ -92,7 +92,7 @@ describe('scoped group rates critical business contract', () => {
   it('offers guarded reconnect instead of direct missing cleanup and rereads locally only once', async () => {
     h.connections[0].status = 'missing'; h.check = async () => { throw new TypeError('network disconnected') }
     const w = await open()
-    expect(row(w).text()).toContain('可重新对接')
+    expect(row(w).text()).toContain('旧对接待清理')
     expect(row(w).text()).not.toContain('清理本地失效对接')
     expect(checks()).toHaveLength(1)
     expect(h.calls.filter(c => c.path.includes('/list-scoped'))).toHaveLength(2)

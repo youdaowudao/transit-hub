@@ -70,6 +70,8 @@ func TestStageAFullDeleteRejectedOrUnknownPreservesKeyAndLocalConnection(t *test
 
 func TestStageAUnlinkPreservesRemotePending(t *testing.T) {
 	service, repo, deletes := stageAResourceService(t)
+	cleaner := &cleanupRuntimeRecorder{}
+	service.SetConnectionRuntimeCleaner(cleaner)
 	repo.connection = &RealConnection{ID: "connection", UserID: "user-1", WorkspaceAdminAccountID: "admin-1", UpstreamSiteID: "site-1", AdminAccountID: "22", UpstreamKeyID: "11", Status: ConnectionStatusActive, ProvisioningMode: ProvisioningModeManaged}
 	safe := &stageATestSafeDeletion{pending: map[string]string{"22": "persistent-uncertain-dispatch"}, apply: func(context.Context, string, string, upstream.Session, string, string) error {
 		t.Fatal("unlink entered remote pending mutation")
@@ -79,7 +81,7 @@ func TestStageAUnlinkPreservesRemotePending(t *testing.T) {
 	if err := service.RealDisconnect(t.Context(), "user-1", RealDisconnectRequest{ConnectionID: "connection", Mode: "unlink"}); err != nil {
 		t.Fatal(err)
 	}
-	if safe.calls != 0 || *deletes != 0 || safe.pending["22"] != "persistent-uncertain-dispatch" || repo.deleteCalls != 1 || repo.connection != nil {
+	if cleaner.calls != 1 || safe.calls != 0 || *deletes != 0 || safe.pending["22"] != "persistent-uncertain-dispatch" || repo.deleteCalls != 1 || repo.connection != nil {
 		t.Fatal("unlink changed remote protection or did not unlink local row")
 	}
 }

@@ -315,7 +315,7 @@ func (s *PlatformService) findImportNewAPITokenContext(ctx context.Context, sess
 }
 
 func (s *PlatformService) DeleteImportUpstreamCredentialContext(ctx context.Context, session Session, id string, importOptions ...ImportCredentialOptions) (_ string, resultErr error) {
-	disableRedirects := session.Platform == PlatformNewAPI && len(importOptions) > 0 && importOptions[0].DisableRedirects
+	disableRedirects := len(importOptions) > 0 && importOptions[0].DisableRedirects
 	if disableRedirects {
 		defer func() { resultErr = importCredentialStepError(resultErr, "清理本次上游 Key 时失败。") }()
 	}

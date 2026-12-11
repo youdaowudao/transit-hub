@@ -148,7 +148,7 @@ it('按分组健康名单顺序选组，选中账号后读取上游模型，按�
   await act(() => start.click())
   await settle()
   expect(targetRead()).toEqual(['context', 'models', 'context', 'start'])
-  expect(requests.find(r => r.op === 'start')?.params).toMatchObject({ targetId: 'first', groupId: 'z', model: 'remote-model' })
+  expect(requests.find(r => r.op === 'start')?.params).toMatchObject({ targetId: 'first', groupId: 'z', model: 'remote-model', conversation: false })
 })
 
 const chooseIn = async (label: string, value: string) => {

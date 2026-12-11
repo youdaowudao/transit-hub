@@ -10,13 +10,19 @@ const safe = (value: unknown) => { const text = typeof value === 'string' ? valu
 export const confirmedMissingConnectionIds = (statuses: ScopedCheckResult['confirmedStatuses'] = {}, changed?: ReadonlySet<string>) =>
   Object.keys(statuses).filter(id => statuses[id] === 'missing' && !changed?.has(id))
 export const missingCheckSummary = (count: number, dailyListUpdated = false) =>
-  `已核对 ${count} 条失效关联。${dailyListUpdated
-    ? '日常列表已更新，历史登记可在“查看已有对接”查阅。'
-    : '历史登记可在分组倍率的“查看已有对接”查阅。'}`
+  `已核对 ${count} 条失效关联。旧对接尚未清理完成，原记录不会用于日常调度。请稍后重新核对。${dailyListUpdated ? '日常列表已更新。' : ''}`
 
 export const accountInventorySummary = (result: ScopedCheckResult) => {
   const statuses = Object.values(result.confirmedStatuses)
-  return `本次确认 ${statuses.filter(v => v === 'active').length} 条对接的主站账号仍在、${confirmedMissingConnectionIds(result.confirmedStatuses).length} 条已删除；${result.unconfirmedConnectionIds.length + result.changedConnectionIds.length} 条未确认，${result.skippedConnectionIds.length} 条未检查。未删除任何记录，未修改成本倍率、账号名称、调度或上游 Key。`
+  const active = statuses.filter(v => v === 'active').length
+  const missing = confirmedMissingConnectionIds(result.confirmedStatuses).length
+  const unconfirmed = result.unconfirmedConnectionIds.length + result.changedConnectionIds.length
+  const skipped = result.skippedConnectionIds.length
+  if (result.cleanedConnectionIds === undefined || result.upstreamCleanupFailedCount === undefined) {
+    return `本次确认 ${active} 条对接的主站账号仍在、${missing} 条已删除；${unconfirmed} 条未确认，${skipped} 条未检查。未返回清理结果，请读取最新对接状态确认。`
+  }
+  const cleaned = result.cleanedConnectionIds.length
+  return `确认仍在 ${active} 条，已清理本地对接 ${cleaned} 条，${missing - cleaned} 条待下次继续，${unconfirmed} 条未确认，${skipped} 条不适用；上游 Key 清理异常 ${result.upstreamCleanupFailedCount} 条（见通知或本次详情）。不会删除仍存在的主站账号，也不修改它们的成本倍率和调度。`
 }
 
 /** The same explicit inventory operation is used on all three buttons; no polling. */
@@ -77,13 +83,15 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
       if (!current()) return
       if (read) {
         const confirmedMissing = confirmedMissingConnectionIds(result?.confirmedStatuses).length
-        if (confirmedMissing && !result?.storageUncertain) {
+        if (confirmedMissing && result?.cleanedConnectionIds === undefined && !result?.storageUncertain) {
           summary.value = `${missingCheckSummary(confirmedMissing)} ${summary.value}`
         }
       } else {
-        const reason = result?.confirmedConnectionIds.length && !result.storageUncertain
-          ? '账号状态已保存，但页面未能读取最新状态；请重新打开或点击刷新，未执行重新对接。'
-          : '页面未能读取最新对接状态，请重新打开并检查Hub连接；本次没有执行重新对接。'
+        const reason = result?.cleanedConnectionIds?.length && !result.storageUncertain
+          ? '本次清理结果已保存，但页面未取得最新资料，请刷新。'
+          : result?.confirmedConnectionIds.length && !result.storageUncertain
+            ? '账号状态已保存，但页面未能读取最新状态；请重新打开或点击刷新。'
+            : '页面未能读取最新对接状态，请重新打开并检查 Hub 连接；本次结果尚未确认。'
         error.value = [error.value, reason].filter(Boolean).join('；')
       }
     } finally {

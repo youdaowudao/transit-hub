@@ -594,7 +594,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	}
 	if len(knowledgeDefs) > 0 {
 		work = append(work, probeJob{run: func() error {
-			value, err := originalKnowledge(ctx, s, o, id, knowledgeDefs, snap.Questions, previousKnowledge, crossYear, previousCrossYear, g, snap.Settings.TimeoutSeconds, report.Model, snap.Retry, execute, itemResults, &resultMu, failStorage, notify)
+			value, err := originalKnowledge(ctx, s, o, id, knowledgeDefs, snap.Questions, previousKnowledge, crossYear, previousCrossYear, g, snap.Settings.TimeoutSeconds, snap.Settings.Concurrency, report.Model, snap.Retry, execute, itemResults, &resultMu, failStorage, notify)
 			if value != nil {
 				resultMu.Lock()
 				knowledgeSummary = value

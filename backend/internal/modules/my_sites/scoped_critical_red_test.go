@@ -22,7 +22,7 @@ func TestScopedConnectionCriticalHTTPPostgres(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			pool, repo := openMySitesCleanupPostgres(t)
 			ctx := context.Background()
-			_, err := pool.Exec(ctx, `CREATE TABLE upstream_sites(id text,user_id text,admin_account_id text,name text,base_url text); INSERT INTO upstream_sites VALUES('site-a','user-1','workspace-1','Site A','https://a.invalid'),('site-b','user-1','workspace-1','Site B','https://b.invalid'); CREATE TABLE group_rate_snapshots(id text,user_id text,admin_account_id text,site_id text,group_id text,group_name text,created_at timestamptz)`)
+			_, err := pool.Exec(ctx, `CREATE TABLE users(id text primary key,current_admin_account_id text); INSERT INTO users VALUES('user-1','workspace-1'); CREATE TABLE admin_accounts(user_id text,id text primary key,created_at timestamptz,platform text); INSERT INTO admin_accounts VALUES('user-1','workspace-1','2026-11-27T01:00:00Z','sub2api'); CREATE TABLE upstream_sites(id text,user_id text,admin_account_id text,name text,base_url text); INSERT INTO upstream_sites VALUES('site-a','user-1','workspace-1','Site A','https://a.invalid'),('site-b','user-1','workspace-1','Site B','https://b.invalid'); CREATE TABLE group_rate_snapshots(id text,user_id text,admin_account_id text,site_id text,group_id text,group_name text,created_at timestamptz)`)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,6 +68,8 @@ func TestScopedConnectionCriticalHTTPPostgres(t *testing.T) {
 			}
 			s := NewService(repo, upstream.NewPlatformService(upstream.NewHTTPClient(server.Client())), nil)
 			s.SetAdminAccountResolver(testAdminResolver{currentID: "workspace-1"})
+			runtime := &cleanupRuntimeRecorder{}
+			s.SetConnectionRuntimeCleaner(runtime)
 			mux := http.NewServeMux()
 			RegisterRoutes(mux, s)
 			checkMode := mode
@@ -126,8 +128,17 @@ func TestScopedConnectionCriticalHTTPPostgres(t *testing.T) {
 			if mode == "automatic" && (statuses["a"] != "active" || statuses["duplicate"] != "active" || statuses["missing"] != "missing") {
 				t.Fatal("automatic404 changed saved statuses")
 			}
-			if mode == "manual" && (statuses["a"] != "missing" || statuses["duplicate"] != "missing" || statuses["missing"] != "active") {
-				t.Fatal("strict complete inventory existence/absence was not applied")
+			if mode == "manual" {
+				// Confirmed deleted rows are now physically removed, using the
+				// same fresh per-ID + full-inventory proof. A listed account is retained.
+				_, hasA := statuses["a"]
+				_, hasDuplicate := statuses["duplicate"]
+				cleaned := v["cleanedConnectionIds"].([]any)
+				if hasA || hasDuplicate || statuses["missing"] != "active" || len(cleaned) != 2 || runtime.calls != 2 {
+					t.Fatal("confirmed missing scoped rows were not cleaned, or retained rows changed")
+				}
+			} else if len(v["cleanedConnectionIds"].([]any)) != 0 || runtime.calls != 0 {
+				t.Fatal("unconfirmed or automatic scope cleaned a row")
 			}
 			if mode == "manual-contradictory" {
 				if statuses["a"] != "active" || statuses["duplicate"] != "active" || statuses["missing"] != "missing" {

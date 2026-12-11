@@ -41,6 +41,19 @@ func validScopedAccountID(id string) bool {
 	n, err := strconv.ParseUint(id, 10, 64)
 	return err == nil && n > 0 && strconv.FormatUint(n, 10) == id
 }
+func fullAdminDeletionEvidence(session upstream.Session) bool {
+	return session.Platform == upstream.PlatformSub2API && strings.TrimSpace(session.AdminAPIKey) == "" && strings.TrimSpace(session.AccessToken) != ""
+}
+
+func scopedAccountNotFound(err error) bool {
+	var remote *upstream.RequestError
+	return errors.As(err, &remote) && remote.StatusCode == http.StatusNotFound
+}
+
+func restrictedAdminDeletionIssue() ScopedCheckIssue {
+	return ScopedCheckIssue{Step: "inventory", Detail: "本次使用的管理员 Key 无法确认能查看全部主站账号，没有确认这个账号已删除，原对接保留。", Next: "请到主站管理使用能够查看全部账号的管理员登录后重新核对", RetryAllowed: true}
+}
+
 func scopedApplicable(row ScopedConnectionSnapshot) bool {
 	return strings.TrimSpace(row.AdminAccountID) != "" && (row.AdminPlatform == "" || row.AdminPlatform == string(upstream.PlatformSub2API))
 }
@@ -51,7 +64,7 @@ func scopedConnectionIssue(row ScopedConnectionSnapshot, issue ScopedCheckIssue)
 	return issue
 }
 func newScopedCheckResult(workspace string, total int) ScopedCheckResult {
-	return ScopedCheckResult{WorkspaceAdminAccountID: workspace, Total: total, ConfirmedConnectionIDs: []string{}, UnconfirmedConnectionIDs: []string{}, SkippedConnectionIDs: []string{}, ChangedConnectionIDs: []string{}, ConfirmedStatuses: make(map[string]string), Issues: []ScopedCheckIssue{}}
+	return ScopedCheckResult{WorkspaceAdminAccountID: workspace, Total: total, ConfirmedConnectionIDs: []string{}, UnconfirmedConnectionIDs: []string{}, SkippedConnectionIDs: []string{}, ChangedConnectionIDs: []string{}, ConfirmedStatuses: make(map[string]string), Issues: []ScopedCheckIssue{}, CleanedConnectionIDs: []string{}}
 }
 func scopedRemoteCause(err error, session upstream.Session) (string, int) {
 	detail := "原因无法安全确认，请查看主站响应及Hub后端检查记录"
@@ -94,6 +107,47 @@ func scopedRemoteCause(err error, session upstream.Session) (string, int) {
 	}
 	return detail, status
 }
+
+type scopedAccountObservation struct {
+	found bool
+	err   error
+}
+
+// Keep the existing two-worker limit; only absent inventory candidates take this path.
+func (s *Service) observeScopedAccounts(batchCtx context.Context, session upstream.Session, accountOrder []string, itemLimit time.Duration) map[string]scopedAccountObservation {
+	observations := make(map[string]scopedAccountObservation, len(accountOrder))
+	var mu sync.Mutex
+	next := 0
+	var workers sync.WaitGroup
+	for worker := 0; worker < 2; worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for {
+				mu.Lock()
+				if batchCtx.Err() != nil || next >= len(accountOrder) {
+					mu.Unlock()
+					return
+				}
+				accountID := accountOrder[next]
+				next++
+				mu.Unlock()
+				if batchCtx.Err() != nil {
+					return
+				}
+				itemCtx, itemCancel := context.WithTimeout(batchCtx, itemLimit)
+				found, err := s.platformService.ReadSub2APIAdminAccountExistenceContext(itemCtx, session, accountID)
+				itemCancel()
+				mu.Lock()
+				observations[accountID] = scopedAccountObservation{found: found, err: err}
+				mu.Unlock()
+			}
+		}()
+	}
+	workers.Wait()
+	return observations
+}
+
 func (s *Service) CheckScopedRealConnections(ctx context.Context, userID string, req ScopedCheckRequest) (ScopedCheckResult, error) {
 	workspace, err := s.scopedWorkspace(ctx, userID, req.WorkspaceAdminAccountID)
 	if err != nil {
@@ -117,13 +171,13 @@ func (s *Service) CheckScopedRealConnections(ctx context.Context, userID string,
 
 func (s *Service) checkConnectionInventoryForWorkspace(ctx context.Context, scope workspacescope.Scope, current bool, siteID string) (ScopedCheckResult, error) {
 	// Bound local reads as well as the explicit remote and save budgets.
-	ctx, cancel := context.WithTimeout(ctx, 48*time.Second)
+	evidenceCtx, cancel := context.WithTimeout(ctx, 48*time.Second)
 	defer cancel()
 	repo, ok := s.connRepository.(InventoryConnectionStatusRepository)
 	if !ok {
 		return ScopedCheckResult{}, scopedReadFailure("主站账号核对入口", nil)
 	}
-	if err := repo.ValidateInventoryWorkspace(ctx, scope, current); err != nil {
+	if err := repo.ValidateInventoryWorkspace(evidenceCtx, scope, current); err != nil {
 		if errors.Is(err, workspacescope.ErrChanged) {
 			return ScopedCheckResult{}, scopedWorkspaceMismatch()
 		}
@@ -145,10 +199,14 @@ func (s *Service) checkConnectionInventoryForWorkspace(ctx context.Context, scop
 	s.inventoryInFlight[key] = true
 	s.inventoryMutex.Unlock()
 	defer func() { s.inventoryMutex.Lock(); delete(s.inventoryInFlight, key); s.inventoryMutex.Unlock() }()
-	return s.checkScopedForWorkspace(ctx, scope.UserID, scope.AdminAccountID, ScopedCheckRequest{Mode: "inventory", WorkspaceAdminAccountID: scope.AdminAccountID, WorkspaceWide: siteID == "", SiteID: siteID}, &scope, current)
+	return s.checkScopedForWorkspaceWithCleanup(evidenceCtx, ctx, scope.UserID, scope.AdminAccountID, ScopedCheckRequest{Mode: "inventory", WorkspaceAdminAccountID: scope.AdminAccountID, WorkspaceWide: siteID == "", SiteID: siteID}, &scope, current)
 }
 
 func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace string, req ScopedCheckRequest, inventoryScope *workspacescope.Scope, current bool) (ScopedCheckResult, error) {
+	return s.checkScopedForWorkspaceWithCleanup(ctx, ctx, userID, workspace, req, inventoryScope, current)
+}
+
+func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.Context, userID, workspace string, req ScopedCheckRequest, inventoryScope *workspacescope.Scope, current bool) (ScopedCheckResult, error) {
 	refs, err := normalizeScopedRefs(req.GroupRefs)
 	if err != nil {
 		return ScopedCheckResult{}, err
@@ -274,50 +332,41 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 			finish()
 			return result, nil
 		}
+		pendingMissing := make([]string, 0)
 		for _, accountID := range accountOrder {
-			status := ConnectionStatusMissing
 			if _, exists := ids[accountID]; exists {
-				status = ConnectionStatusActive
+				for _, row := range accounts[accountID] {
+					determined[row.ID] = ConnectionStatusActive
+				}
+			} else if fullAdminDeletionEvidence(session) {
+				pendingMissing = append(pendingMissing, accountID)
+			} else {
+				for _, row := range accounts[accountID] {
+					result.Issues = append(result.Issues, scopedConnectionIssue(row, restrictedAdminDeletionIssue()))
+				}
+			}
+		}
+		observations := s.observeScopedAccounts(batchCtx, session, pendingMissing, itemLimit)
+		for _, accountID := range pendingMissing {
+			observation, completed := observations[accountID]
+			if completed && scopedAccountNotFound(observation.err) {
+				for _, row := range accounts[accountID] {
+					determined[row.ID] = ConnectionStatusMissing
+				}
+				continue
+			}
+			detail, status := scopedRemoteCause(observation.err, session)
+			if completed && observation.found && observation.err == nil {
+				detail = "完整名单没有这个账号，但主站账号详情仍能读取，两个检查结果不一致"
+			} else if !completed {
+				detail, status = scopedRemoteCause(context.DeadlineExceeded, session)
 			}
 			for _, row := range accounts[accountID] {
-				determined[row.ID] = status
+				result.Issues = append(result.Issues, scopedConnectionIssue(row, ScopedCheckIssue{Step: "detail", Detail: "本次没有确认这个账号已删除，原对接保留。" + detail, Next: "请检查主站管理员登录和账号列表后重新核对", RetryAllowed: true, HTTPStatus: status}))
 			}
 		}
 	} else {
-		type observation struct {
-			found bool
-			err   error
-		}
-		observations := make(map[string]observation, len(accountOrder))
-		var mu sync.Mutex
-		next := 0
-		var workers sync.WaitGroup
-		for worker := 0; worker < 2; worker++ {
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				for {
-					mu.Lock()
-					if batchCtx.Err() != nil || next >= len(accountOrder) {
-						mu.Unlock()
-						return
-					}
-					accountID := accountOrder[next]
-					next++
-					mu.Unlock()
-					if batchCtx.Err() != nil {
-						return
-					}
-					itemCtx, itemCancel := context.WithTimeout(batchCtx, itemLimit)
-					found, err := s.platformService.ReadSub2APIAdminAccountExistenceContext(itemCtx, session, accountID)
-					itemCancel()
-					mu.Lock()
-					observations[accountID] = observation{found: found, err: err}
-					mu.Unlock()
-				}
-			}()
-		}
-		workers.Wait()
+		observations := s.observeScopedAccounts(batchCtx, session, accountOrder, itemLimit)
 		pendingMissing := make([]string, 0)
 		for _, accountID := range accountOrder {
 			observed, completed := observations[accountID]
@@ -352,11 +401,19 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 		}
 		if len(pendingMissing) > 0 {
 			ids, listErr := s.platformService.ListSub2APIAdminAccountIDsStrictContext(batchCtx, session)
+			if listErr == nil {
+				listErr = batchCtx.Err()
+			}
 			for _, accountID := range pendingMissing {
 				if listErr == nil {
 					status := ConnectionStatusMissing
 					if _, exists := ids[accountID]; exists {
 						status = ConnectionStatusActive
+					} else if !fullAdminDeletionEvidence(session) {
+						for _, row := range accounts[accountID] {
+							result.Issues = append(result.Issues, scopedConnectionIssue(row, restrictedAdminDeletionIssue()))
+						}
+						continue
 					}
 					for _, row := range accounts[accountID] {
 						determined[row.ID] = status
@@ -382,11 +439,31 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 	defer saveCancel()
 	var applied ScopedStatusApplyResult
 	var saveErr error
-	if inventoryScope != nil {
+	cleanupScope := inventoryScope
+	cleanupCurrent := current
+	var hasMissing bool
+	for _, status := range determined {
+		if status == ConnectionStatusMissing {
+			hasMissing = true
+			break
+		}
+	}
+	if cleanupRepo, capable := repo.(confirmedMissingRepository); hasMissing && capable {
+		if cleanupScope == nil {
+			var captured workspacescope.Scope
+			captured, saveErr = cleanupRepo.CaptureCleanupWorkspace(saveCtx, userID, workspace)
+			cleanupScope = &captured
+			cleanupCurrent = true
+		}
+		if saveErr == nil {
+			applied, saveErr = cleanupRepo.ApplyConfirmedMissingStatuses(saveCtx, *cleanupScope, cleanupCurrent, snapshots, determined, session)
+		}
+	} else if inventoryScope != nil {
 		applied, saveErr = repo.(InventoryConnectionStatusRepository).ApplyInventoryConnectionStatuses(saveCtx, *inventoryScope, current, snapshots, determined)
 	} else {
 		applied, saveErr = repo.ApplyScopedConnectionStatuses(saveCtx, snapshots, determined)
 	}
+	saveCancel()
 	for _, id := range applied.ChangedConnectionIDs {
 		categories[id] = "changed"
 		for _, row := range snapshots {
@@ -397,7 +474,7 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 		}
 	}
 	if saveErr != nil {
-		if inventoryScope != nil && errors.Is(saveErr, workspacescope.ErrChanged) {
+		if cleanupScope != nil && errors.Is(saveErr, workspacescope.ErrChanged) {
 			finish()
 			return result, scopedWorkspaceMismatch()
 		}
@@ -440,6 +517,9 @@ func (s *Service) checkScopedForWorkspace(ctx context.Context, userID, workspace
 			})
 		}
 		result.NewAPIGroupRegistration = s.NotifyNewAPIGroupRegistration(batchCtx, userID, workspace, session, bindings, groupInventory, nil)
+	}
+	if cleanupScope != nil && len(applied.ConfirmedMissingSnapshots) > 0 {
+		s.cleanupConfirmedMissingConnections(cleanupParent, *cleanupScope, cleanupCurrent, session, applied.ConfirmedMissingSnapshots, &result)
 	}
 	finish()
 	return result, nil

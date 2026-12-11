@@ -122,11 +122,16 @@ func TestAttentionCriticalLocalDefaultPreservesMappingPostgres(t *testing.T) {
 	}
 	s := NewService(repo, nil, nil)
 	s.SetAdminAccountResolver(testAdminResolver{currentID: "workspace-1"})
+	cleaner := &cleanupRuntimeRecorder{}
+	s.SetConnectionRuntimeCleaner(cleaner)
 	w := attentionCriticalRequest(s, "POST", "/api/my-sites/real-disconnect", `{"connectionId":"checked","mode":"unlink","expectedConnection":`+attentionCriticalExpected(*actual)+`}`)
 	if w.Code != 200 {
 		t.Fatalf("local unlink failed HTTP %d %s", w.Code, w.Body.String())
 	}
 	assertCleanupConnectionCount(t, pool, "checked", 0)
+	if cleaner.calls != 1 {
+		t.Fatalf("local unlink runtime cleanup calls=%d, want 1", cleaner.calls)
+	}
 	state, err := repo.Get(context.Background(), "user-1", "workspace-1")
 	if err != nil || len(state.Mappings[0].UpstreamTargets) != 1 {
 		t.Fatal("maintenance default deleted pricing mapping")

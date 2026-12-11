@@ -283,7 +283,7 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
  if(turns.length) v.conversation={...object(saved.conversation),rounds:turns.length,turns:turns.map((turn,index)=>({...turn,index:index+1,title:turn.title+(turn.run_id&&turn.run_id!=='initial'?' · 补测片段':'')}))} as any;
  v.sections=Array.from(new Set(items.map(item=>item.definition.kind.startsWith('fingerprint_')?'fingerprint':item.definition.kind)));
  if(!blocked && Object.keys(iq).length) v.iq={...iq,per_question:lines} as any;
- else if (!blocked && verified && (finite(summary.iqScore) || finite(summary.iqMax))) v.iq = view.verdict.iq;
+ else if (!blocked && verified && (finite(summary.iqScore) || finite(summary.iqMax))) v.iq = {...view.verdict.iq,per_question:lines} as any;
  for (const kind of ['fingerprint','injection','tools','web','cache','thinking','vision'] as const) {
   if (!v[kind] && view.verdict[kind]) (v as any)[kind] = view.verdict[kind];
  }

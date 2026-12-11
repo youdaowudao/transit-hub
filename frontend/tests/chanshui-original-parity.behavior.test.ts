@@ -3,7 +3,8 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { I18nProvider, useI18n } from '../../chanshui/web/lib/i18n'
-import { hubReportView } from '../../chanshui/web/lib/hub-report-view'
+import { hubReportView, reportVersion } from '../../chanshui/web/lib/hub-report-view'
+import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12, HUB_SCORING_VERSION_V13, HUB_SCORING_VERSION_V14 } from '../../chanshui/web/lib/report-view'
 import { restorationReport } from './fixtures/chanshui-report-restoration'
 import { HubProbeEvidence } from '../../chanshui/web/components/ProbeEvidence'
 import HubReportContent from '../../chanshui/web/components/HubReportContent'
@@ -119,6 +120,75 @@ it('原题用原版题目明细和用量模板，默认折叠且不被接入层�
     expect(fingerprintCard.querySelector(':scope > .question-list')).toBeNull()
   } finally { await React.act(async () => root.unmount()); node.remove() }
 })
+
+it.each([HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12, HUB_SCORING_VERSION_V13, HUB_SCORING_VERSION_V14])(
+  '%s 补测清除推理汇总时仍展示原题和旧回答，结束后恢复最新结果', async scoring_version => {
+    vi.stubGlobal('React', React); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
+    vi.stubGlobal('requestAnimationFrame', () => 0); vi.stubGlobal('cancelAnimationFrame', () => undefined)
+    const make = (id: string, answer: string, error = ''): HubItem => ({
+      itemId: id, sectionId: 'iq', status: error ? 'error' : 'done',
+      definition: { id, title: '原题 ' + id, kind: 'iq', enabled: true, order: 1, maxScore: 10, template: '', parameters: {}, judge: { type: 'legacy' } },
+      prompt: '题面 ' + id, expected: '结论', result: {
+        error, judgment: { status: error ? 'unknown' : 'known' },
+        evidence: { id, title: '原题 ' + id, prompt: '原题面 ' + id, expected: '结论', answer, error, earned: error ? 0 : 10, max: 10, metrics: {} },
+      },
+    })
+    const success = make('Q1', '已保存成功回答')
+    const old = make('Q3', '上次补测题回答', '上次验证失败原因')
+    const failed = make('Q8', '另一题已保存回答', '另一题具体失败原因')
+    const custom: HubItem = { ...make('custom:1', ''), result: { answer: '自定义题已保存回答', judgment: { status: 'known', earned: 10, max: 10 } } }
+    const retry = { id: 'b'.repeat(32), expectedRetryId: '', itemIds: ['Q3'], attemptsBefore: 3, acceptedAtMs: 1 }
+    const total = { score: null, complete: false, max: 100, parts: [{ key: 'iq', label: '推理表现', applicable: true, known: false, points: 0, max_points: 100, contribution: 0, coefficient: 100 }] }
+    // RetryReport removes verdict.iq and clears iqScore, not hub_items.result_json.
+    const pendingSummary = { iqMax: 40, iqScore: null, totalScore: null, total, verdict: { scoring_version, total } }
+    const node = document.createElement('div'); document.body.append(node); const root = createRoot(node)
+    const onRetry = vi.fn(), call = vi.fn(async () => { throw new Error('本测试不读取其他核查数据') })
+    const card = () => [...node.querySelectorAll('.result-card')].find(x => x.querySelector('h3')?.textContent === '推理表现')!
+    const fold = (id: string) => card().querySelector(`details[data-item-id="${id}"]`)!
+    const show = async (report: ReturnType<typeof restorationReport>, items: HubItem[]) => {
+      await React.act(async () => root.render(React.createElement(I18nProvider, { fixedLang: 'zh' },
+        React.createElement(HubReportContent, { report, items, complete: true, itemsReadVersion: reportVersion(report), call, onRetry, retryDisabled: !report.finishConfirmed, retryHold: false, readHold: false }))))
+    }
+    try {
+      for (const [status, executionPhase, selectedStatus] of [
+        ['queued', 'queued', 'queued'], ['running', 'running', 'running'], ['interrupted', 'ended', 'running'],
+      ] as const) {
+        const report = restorationReport({ status, executionPhase, finishConfirmed: executionPhase === 'ended', processExited: executionPhase === 'ended', retry, summary: pendingSummary })
+        const items = [success, { ...old, status: selectedStatus }, failed, custom]
+        if (status === 'queued') {
+          await show(report, items.slice(0, 3))
+          expect(card().querySelector('.metric-line strong')?.textContent).toBe('—')
+          expect(card().querySelectorAll('details.question[data-item-id]')).toHaveLength(3)
+        }
+        await show(report, items)
+        expect(card().querySelector('.metric-line strong')?.textContent).toBe('—')
+        expect(card().querySelectorAll('details.question[data-item-id]')).toHaveLength(4)
+        expect(fold('Q1').textContent).toContain('已保存成功回答')
+        expect(fold('Q1').textContent).toContain('10 / 10')
+        expect(fold('Q1').textContent).not.toContain('正在补测')
+        expect(fold('Q3').textContent).toContain('上次补测题回答')
+        expect(fold('Q3').textContent).toContain('下面保留的是上次回答。')
+        expect(fold('Q3').textContent?.includes('正在补测')).toBe(executionPhase !== 'ended')
+        expect(fold('Q8').textContent).toContain('另一题具体失败原因')
+        expect(fold('custom:1').textContent).toContain('自定义题已保存回答')
+        expect(hubReportView(report, items, true).verdict.iq?.per_question.map(x => x.id)).toEqual(['Q1', 'Q3', 'Q8'])
+      }
+      const newTotal = { ...total, score: 75 }
+      const summary = { ...pendingSummary, iqScore: 75, totalScore: 75, total: newTotal, verdict: { scoring_version, total: newTotal, iq: { score: 75, max: 100, paper_max: 40, complete: false, note: '最新判分' } } }
+      const report = restorationReport({ status: 'partial', executionPhase: 'ended', finishConfirmed: true, processExited: true, retry, summary })
+      await show(report, [success, make('Q3', '补测最新回答'), failed, custom])
+      expect(card().querySelectorAll('details.question[data-item-id]')).toHaveLength(4)
+      expect(fold('Q3').textContent).toContain('补测最新回答')
+      expect(fold('Q3').textContent).not.toMatch(/上次补测题回答|正在补测|上次验证失败原因/)
+      expect(hubReportView(report, [success, make('Q3', '补测最新回答'), failed, custom], true).verdict.iq?.score).toBe(75)
+      const button = [...fold('Q8').querySelectorAll('button')].find(x => x.textContent === '补测此项')!
+      expect(button.disabled).toBe(false)
+      await React.act(async () => button.click())
+      expect(onRetry).toHaveBeenCalledWith(['Q8'])
+    } finally { await React.act(async () => root.unmount()); node.remove() }
+  },
+)
 
 
 it('仅自定义人工题时仍能展开已有问答，不伪造原生IQ分数', async () => {

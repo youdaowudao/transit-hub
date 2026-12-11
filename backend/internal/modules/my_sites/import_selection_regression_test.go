@@ -46,10 +46,14 @@ func TestImportSelectionBindingBlocksImportAndNormalizesTarget(t *testing.T) {
 	remote := &c5RedTransport{platform: "openai"}
 	s, repo := c5RedService(t, remote)
 	entered, release := make(chan struct{}), make(chan struct{})
+	blocked := false
 	c5UseOverride(s, remote, func(r *http.Request) (*http.Response, error, bool) {
 		if r.Method == "GET" && r.URL.Path == "/api/v1/keys" {
-			close(entered)
-			<-release
+			if !blocked {
+				blocked = true
+				close(entered)
+				<-release
+			}
 			return c5SafeResponse(r, 200, map[string]any{"data": []any{}}), nil, true
 		}
 		return nil, nil, false

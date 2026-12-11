@@ -85,7 +85,7 @@ const fail = () => { h.ownGroups = async () => json({ message: '读取主站分�
 const attach = (ids: any = ['10'], names: any = ['旧名']) => { h.connections = [{ ...conn('101', '1', '分组甲'), ownGroupIds: ids, ownGroupNames: names }]; };
 describe('sales columns confirmed contract', () => {
     it.each(['none', 'pricing', 'missing'])('V1 blank columns for %s', async (mode) => { h.connections = mode === 'missing' ? [conn('101', '1', '分组甲', 'missing')] : []; h.rates[0].pricingMapped = mode === 'pricing'; const w = await open(); expect(cells(w).map(c => c.text())).toEqual(['', '']); if (mode === 'missing')
-        expect(row(w).text()).toContain('可重新对接'); });
+        expect(row(w).text()).toContain('旧对接待清理'); });
     it('V2 current name and multiplier', async () => { attach(); const w = await open(); expect(cells(w).map(c => c.text())).toEqual(['新名', '1.2x']); expect(cells(w)[0]!.text()).not.toContain('旧名'); });
     it('V3 deduplicates, sorts and aligns multiple groups', async () => { attach(['10', '11']); h.connections.push({ ...conn('102', '1', '分组甲'), ownGroupIds: ['11', '12'] }); groups([{ id: '10', name: '乙', multiplier: 1, status: '' }, { id: '11', name: '甲', multiplier: 2, status: '' }, { id: '12', name: '丙', multiplier: 3, status: '' }]); const w = await open(); expect(cells(w)[0]!.findAll('[data-own-group-line]').map(c => c.text())).toEqual(['甲', '乙', '丙'].sort((a, b) => a.localeCompare(b))); const order = cells(w)[0]!.findAll('[data-own-group-line]').map(c => c.text()); expect(cells(w)[1]!.findAll('[data-sales-line]').map(c => c.text())).toEqual(order.map(n => ({ 甲: '2x', 乙: '1x', 丙: '3x' })[n])); });
     it('V4 null rates and inactive suffixes', async () => { attach(['10', '11', '12']); groups([{ id: '10', name: 'A', multiplier: null, status: 'active' }, { id: '11', name: 'B', multiplier: .8, status: 'inactive' }, { id: '12', name: 'C', multiplier: null, status: 'inactive' }]); const w = await open(); expect(cells(w)[1]!.findAll('[data-sales-line]').map(c => c.text())).toEqual(['主站未返回倍率', '0.8x（已停用）', '主站未返回倍率（已停用）']); expect(cells(w)[1]!.text()).not.toContain('0x'); });
@@ -196,7 +196,7 @@ describe('sales columns confirmed contract', () => {
                 h.calls.push({ path, body: request });
                 const connection = { ...conn('101', '1', '分组甲'), id: 'c'.repeat(32), upstreamKeyId: '207', ownGroupIds: ['10'], ownGroupNames: ['弹窗分组'], provisioningMode: mode === 'bind' ? 'existing' : 'managed' };
                 h.connections = [connection];
-                return json({ workspaceAdminAccountId: h.currentAccount.value.id, configurationStatus: 'confirmed', connection, configuration: { observation: 'creation', adminAccountId: '101', name: '已创建账号', platform: 'openai', priority: 100, concurrency: 50, passthrough: false, poolMode: true, upstreamBillingProbeEnabled: true, ownGroups: [{ id: '10', name: '弹窗分组' }], modelState: 'synced', models: ['verified-model'] } });
+                return json({ workspaceAdminAccountId: h.currentAccount.value.id, configurationStatus: 'confirmed', connection, configuration: { observation: mode === 'bind' ? 'current' : 'creation', adminAccountId: '101', name: '已创建账号', platform: 'openai', priority: 100, concurrency: 50, passthrough: false, poolMode: true, upstreamBillingProbeEnabled: true, ownGroups: [{ id: '10', name: '弹窗分组' }], modelState: mode === 'bind' ? 'current_whitelist' : 'synced', models: ['verified-model'] } });
             }
             return original(input, init);
         }));
@@ -207,7 +207,8 @@ describe('sales columns confirmed contract', () => {
         if (mode === 'import')
             await dialog.findAll('label').find(l => l.text().includes('弹窗分组'))!.get('input[type="checkbox"]').setValue(true);
         else {
-            await dialog.findAll('button').find(b => b.text().includes('使用已有资源'))!.trigger('click');
+            await dialog.findAll('button').find(b => b.text().trim()==='使用已有 Key')!.trigger('click');
+            await dialog.findAll('button').find(b => b.text().trim()==='使用已有账号')!.trigger('click');
             await flushPromises();
             await dialog.get('input[type="radio"]').setValue(true);
             await dialog.get('#existing-admin-group').setValue('10');
@@ -217,7 +218,7 @@ describe('sales columns confirmed contract', () => {
         await dialog.get('form').trigger('submit');
         await flushPromises();
         expect(salesCalls()).toHaveLength(2);
-        expect(h.calls.filter(c => c.path.endsWith(mode === 'import' ? '/real-connect' : '/real-bind'))).toHaveLength(1);
+        expect(h.calls.filter(c => c.path.endsWith('/real-connect'))).toHaveLength(1);
         expect(row(w).text()).toContain('已对接');
         expect(profitCell(w).text()).toBe('16.67%');
     });

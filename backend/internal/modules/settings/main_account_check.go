@@ -32,6 +32,8 @@ type MainAccountCheckRecord struct {
 	Status                  string                                   `json:"status"`
 	ConfirmedActive         int                                      `json:"confirmedActive"`
 	ConfirmedMissing        int                                      `json:"confirmedMissing"`
+	Cleaned                 *int                                     `json:"cleaned,omitempty"`
+	UpstreamCleanupFailed   *int                                     `json:"upstreamCleanupFailed,omitempty"`
 	Unconfirmed             int                                      `json:"unconfirmed"`
 	Skipped                 int                                      `json:"skipped"`
 	Reason                  string                                   `json:"reason,omitempty"`

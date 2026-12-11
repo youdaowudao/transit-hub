@@ -99,6 +99,7 @@ beforeEach(() => {
     if (String(url).includes('/my-sites/own-group-rates')) return json({ workspaceAdminAccountId: new URL(String(url), 'http://local').searchParams.get('workspaceAdminAccountId'), groups: [] })
     if (url === '/api/my-sites/real-connect') {
       const request = JSON.parse(String(options.body))
+      if(request.adminResourceId) { harness.bindings.push(request); const result=success(request); return json({...result, connection: {...result.connection, provisioningMode:'existing', canDeleteRemote:false, ownGroupIds:['10']}, configuration:{...result.configuration, observation:'current',ownGroups:[{id:'10',name:'既有分组'}],modelState:'current_unrestricted',models:[]}}) }
       harness.requests.push(request)
       return harness.importResponse(request)
     }
@@ -223,9 +224,9 @@ describe('NewAPI model catalog in the automatic import dialog', () => {
     expect(dialog(wrapper).text()).toContain('上游识别')
     expect(dialog(wrapper).text()).not.toContain('上游标注')
     expect(dialog(wrapper).text()).not.toContain('最近一次同步没有完整确认该分组的模型目录')
-    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click')
+    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有账号'))!.trigger('click')
     await flushPromises()
-    await dialog(wrapper).findAll('button').find(button => button.text().includes('自动创建资源'))!.trigger('click')
+    await dialog(wrapper).findAll('button').find(button => button.text().includes('新建账号'))!.trigger('click')
     await flushPromises()
     expect(typeSelect(wrapper).element).toHaveProperty('value', expected)
     expect(harness.requests).toHaveLength(0)
@@ -233,15 +234,16 @@ describe('NewAPI model catalog in the automatic import dialog', () => {
 
   it('blocks confirmed empty automatic imports while an existing resource can still be bound', async () => {
     const wrapper = await openView('openai', { platform: 'newapi', modelAvailability: 'unavailable' })
-    expect(dialog(wrapper).text()).toContain('暂不能自动创建账号或 Key')
+    expect(dialog(wrapper).text()).toContain('暂不能新建主站账号')
     expect(dialog(wrapper).find('[data-import-platform-select]').exists()).toBe(false)
     expect(dialog(wrapper).text()).not.toContain('将创建的主站账号平台')
     expect(submitButton(wrapper).element).toHaveProperty('disabled', true)
     await submit(wrapper)
     expect(harness.requests).toHaveLength(0)
-    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有资源'))!.trigger('click')
+    await dialog(wrapper).findAll('button').find(button => button.text().includes('使用已有账号'))!.trigger('click')
     await flushPromises()
-    expect(dialog(wrapper).text()).toContain('暂不能自动创建账号或 Key')
+    expect(dialog(wrapper).text()).toContain('暂不能新建主站账号')
+    await dialog(wrapper).findAll('button').find(b=>b.text().trim()==='使用已有 Key')!.trigger('click'); await flushPromises()
     await dialog(wrapper).get('input[type="radio"][value="207"]').setValue(true)
     await dialog(wrapper).get('#existing-admin-group').setValue('10')
     await flushPromises()

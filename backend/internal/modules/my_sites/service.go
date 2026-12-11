@@ -100,6 +100,8 @@ type Service struct {
 	runtimeCleaner            ConnectionRuntimeCleaner
 	safeAdminDeletion         SafeAdminAccountDeletion
 	managedGroupChanger       ManagedAccountGroupChanger
+	managedCredentialChanger  ManagedAccountCredentialChanger
+	cleanupNoticeWriter       cleanupNoticeWriter
 	now                       func() time.Time
 	inventoryMutex            sync.Mutex
 	inventoryInFlight         map[[2]string]bool
@@ -109,6 +111,8 @@ type Service struct {
 	creationMutex             sync.Mutex
 	creationTargets           map[connectionCreationTarget]bool
 	creationOperations        map[connectionCreationOperation]bool
+	creationKeys              map[connectionKeyUse]bool
+	creationAdmins            map[connectionAdminUse]bool
 }
 
 type SafeAdminAccountDeletion interface {

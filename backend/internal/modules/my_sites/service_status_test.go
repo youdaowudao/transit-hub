@@ -528,10 +528,11 @@ func TestRealDisconnectAtomicRollbackOnDeleteFailure(t *testing.T) {
 	connRepo := &testConnRepo{stateRepo: repo, connection: &RealConnection{ID: "conn-1", UserID: "user-1", WorkspaceAdminAccountID: "admin-1", UpstreamSiteID: "site-a", UpstreamGroupName: "g1"}, deleteErr: errors.New("delete failed")}
 	service := &Service{repository: repo, connRepository: connRepo}
 	service.SetAdminAccountResolver(testAdminResolver{currentID: "admin-1"})
+	service.SetConnectionRuntimeCleaner(&cleanupRuntimeRecorder{})
 
 	err := service.RealDisconnect(context.Background(), "user-1", RealDisconnectRequest{ConnectionID: "conn-1", Mode: "unlink"})
-	if err == nil {
-		t.Fatal("expected delete error")
+	if err == nil || connRepo.deleteCalls != 1 {
+		t.Fatal("expected actual delete failure")
 	}
 	if connRepo.connection == nil {
 		t.Fatal("expected connection rollback to preserve row")

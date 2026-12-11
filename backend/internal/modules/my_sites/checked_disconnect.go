@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"sort"
 	"time"
+	"transithub/backend/internal/modules/upstream"
+	"transithub/backend/internal/shared/workspacescope"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -121,14 +123,17 @@ func (s *Service) disconnectExpectedConnection(ctx context.Context, userID strin
 	if !ok {
 		return checkedDisconnectFailure(&checkedDisconnectStorageError{Step: "确认本地解除入口", Cause: errors.New("checked local repository unavailable")})
 	}
+	expected := req.ExpectedConnection.connection(userID)
+	release, err := s.tryBeginConnectionCreation(userID, workspace, expected.UpstreamSiteID, expected.UpstreamGroupID, "")
+	if err != nil {
+		return &scopedRequestError{Status: http.StatusConflict, Message: "这条对接正在处理，尚未解除", Detail: "同一个上游分组正在导入或处理旧对接，本次没有修改任何资料", Next: "请等当前操作完成后重新打开对接"}
+	}
+	defer release()
 	removePricing := false
 	if req.RemovePricingMapping != nil {
 		removePricing = *req.RemovePricingMapping
 	}
 	beforeDelete := func(ctx context.Context, current RealConnection) error {
-		if current.Status != ConnectionStatusMissing {
-			return nil
-		}
 		if s.runtimeCleaner == nil {
 			return errors.New("local runtime cleanup unavailable")
 		}
@@ -136,7 +141,7 @@ func (s *Service) disconnectExpectedConnection(ctx context.Context, userID strin
 		defer cancel()
 		return s.runtimeCleaner.CleanupRealConnectionRuntime(cleanupCtx, userID, workspace, current.ID)
 	}
-	err = repository.DeleteRealConnectionWithPricingMappingChecked(ctx, req.ExpectedConnection.connection(userID), removePricing, beforeDelete)
+	err = repository.DeleteRealConnectionWithPricingMappingChecked(ctx, expected, removePricing, beforeDelete)
 	if err != nil {
 		var known *scopedRequestError
 		if errors.As(err, &known) {
@@ -221,10 +226,84 @@ func safeLocalStorageCause(err error) string {
 	return "本地读取或保存未能完成，具体原因无法安全确认，请核查Hub后端记录"
 }
 
+func needsLegacyDisconnectPlatform(conn RealConnection) bool {
+	return conn.AdminPlatform == "" && (conn.Status == "" || conn.Status == ConnectionStatusActive)
+}
+
+func needsDisconnectRuntimeCleanup(conn RealConnection, legacyPlatform upstream.Platform) bool {
+	if conn.Status == ConnectionStatusMissing {
+		return true
+	}
+	platform := upstream.Platform(conn.AdminPlatform)
+	if needsLegacyDisconnectPlatform(conn) {
+		platform = legacyPlatform
+	}
+	return platform == upstream.PlatformSub2API && (conn.Status == "" || conn.Status == ConnectionStatusActive)
+}
+
+// Legacy records predate the admin_platform column. Only read their stored
+// workspace platform, never verify or change remote credentials on unlink.
+func (s *Service) requiresDisconnectRuntimeCleanup(ctx context.Context, conn RealConnection) (bool, error) {
+	var legacyPlatform upstream.Platform
+	if needsLegacyDisconnectPlatform(conn) && s.repository != nil {
+		state, err := s.repository.Get(ctx, conn.UserID, conn.WorkspaceAdminAccountID)
+		if err != nil {
+			return false, err
+		}
+		if state != nil {
+			legacyPlatform = state.Session.Platform
+		}
+	}
+	return needsDisconnectRuntimeCleanup(conn, legacyPlatform), nil
+}
+
+// Only freshly confirmed missing rows may use this option, never a client
+// ExpectedConnection. The callback executes after identity locks and inside the
+// same transaction as local delete and a possible exception notice.
+type checkedMissingCleanup struct {
+	scope       workspacescope.Scope
+	current     bool
+	version     string
+	mainSession upstream.Session
+	parent      context.Context
+	beforeWrite func(context.Context, context.Context, pgx.Tx, RealConnection) error
+}
+
 func (r *Repository) DeleteRealConnectionWithPricingMappingChecked(ctx context.Context, expected RealConnection, removePricing bool, beforeDelete func(context.Context, RealConnection) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	tx, err := r.db.Begin(ctx)
+	return r.deleteRealConnectionChecked(ctx, expected, removePricing, beforeDelete, nil)
+}
+
+func (r *Repository) DeleteConfirmedMissingConnection(ctx context.Context, expected RealConnection, beforeDelete func(context.Context, RealConnection) error, cleanup checkedMissingCleanup) error {
+	if expected.Status != ConnectionStatusMissing || cleanup.version == "" || cleanup.scope.UserID != expected.UserID || cleanup.scope.AdminAccountID != expected.WorkspaceAdminAccountID || !fullAdminDeletionEvidence(cleanup.mainSession) {
+		return checkedConnectionChanged()
+	}
+	if cleanup.parent.Err() != nil {
+		return cleanup.parent.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 18*time.Second)
+	defer cancel()
+	return r.deleteRealConnectionChecked(ctx, expected, true, beforeDelete, &cleanup)
+}
+
+type versionedConnectionScanner struct {
+	row     pgx.Row
+	version *string
+}
+
+func (s versionedConnectionScanner) Scan(dest ...any) error {
+	return s.row.Scan(append(dest, s.version)...)
+}
+
+func (r *Repository) deleteRealConnectionChecked(ctx context.Context, expected RealConnection, removePricing bool, beforeDelete func(context.Context, RealConnection) error, cleanup *checkedMissingCleanup) error {
+	lockCtx := ctx
+	if cleanup != nil {
+		var cancel context.CancelFunc
+		lockCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	tx, err := r.db.Begin(lockCtx)
 	if err != nil {
 		return &checkedDisconnectStorageError{Step: "开始本地保存", Cause: err}
 	}
@@ -233,30 +312,71 @@ func (r *Repository) DeleteRealConnectionWithPricingMappingChecked(ctx context.C
 		defer rollbackCancel()
 		_ = tx.Rollback(rollbackCtx)
 	}()
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='2s'`); err != nil {
+	if _, err := tx.Exec(lockCtx, `SET LOCAL lock_timeout='2s'`); err != nil {
 		return &checkedDisconnectStorageError{Step: "设置本地锁等待时间", Cause: err}
 	}
-	var state *State
-	if removePricing && expected.PricingMappingEnabled {
-		state, err = scanState(tx.QueryRow(ctx, `SELECT user_id,admin_account_id,base_url,email,session,mappings,own_groups FROM my_site_states WHERE user_id=$1 AND admin_account_id=$2 FOR UPDATE`, expected.UserID, expected.WorkspaceAdminAccountID), r.box)
-		if err != nil {
-			return &checkedDisconnectStorageError{Step: "读取并锁定调价映射", Cause: err}
+	if cleanup != nil {
+		if err := workspacescope.Lock(lockCtx, tx, cleanup.scope, cleanup.current); err != nil {
+			return &checkedDisconnectStorageError{Step: "确认并锁定工作区", Cause: err}
 		}
 	}
-	current, err := scanRealConnection(tx.QueryRow(ctx, `SELECT id,user_id,workspace_admin_account_id,upstream_site_id,upstream_group_id,upstream_group_name,
- upstream_key_id,''::text,admin_account_id,admin_account_name,own_group_ids,own_group_names,group_type,provisioning_mode,status,
- upstream_platform,admin_platform,pricing_mapping_enabled,''::text,created_at FROM real_connections WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3 FOR UPDATE`, expected.ID, expected.UserID, expected.WorkspaceAdminAccountID), r.box)
+	var state *State
+	mappingStateRequired := cleanup != nil || removePricing && expected.PricingMappingEnabled
+	if mappingStateRequired || needsLegacyDisconnectPlatform(expected) {
+		state, err = scanState(tx.QueryRow(lockCtx, `SELECT user_id,admin_account_id,base_url,email,session,mappings,own_groups FROM my_site_states WHERE user_id=$1 AND admin_account_id=$2 FOR UPDATE`, expected.UserID, expected.WorkspaceAdminAccountID), r.box)
+		if err != nil {
+			step := "读取并锁定主站平台"
+			if mappingStateRequired {
+				step = "读取并锁定调价映射"
+			}
+			return &checkedDisconnectStorageError{Step: step, Cause: err}
+		}
+	}
+	if cleanup != nil && (state == nil || !reflect.DeepEqual(state.Session, cleanup.mainSession)) {
+		return checkedConnectionChanged()
+	}
+	const identityWhere = " FROM real_connections WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3 FOR UPDATE"
+	const identitySelect = `SELECT id,user_id,workspace_admin_account_id,upstream_site_id,upstream_group_id,upstream_group_name,
+ upstream_key_id,%s,admin_account_id,admin_account_name,own_group_ids,own_group_names,group_type,provisioning_mode,status,
+ upstream_platform,admin_platform,pricing_mapping_enabled,''::text,created_at%s`
+	var scanner realConnectionScanner
+	var version string
+	if cleanup != nil {
+		scanner = versionedConnectionScanner{row: tx.QueryRow(lockCtx, fmt.Sprintf(identitySelect, "upstream_key", ",xmin::text")+identityWhere, expected.ID, expected.UserID, expected.WorkspaceAdminAccountID), version: &version}
+	} else {
+		scanner = tx.QueryRow(lockCtx, fmt.Sprintf(identitySelect, "''::text", "")+identityWhere, expected.ID, expected.UserID, expected.WorkspaceAdminAccountID)
+	}
+	current, err := scanRealConnection(scanner, r.box)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return checkedConnectionChanged()
 	}
 	if err != nil {
 		return &checkedDisconnectStorageError{Step: "读取并锁定这条对接", Cause: err}
 	}
-	if !sameCheckedConnection(*current, expected) {
+	if !sameCheckedConnection(*current, expected) || (cleanup != nil && (version != cleanup.version || current.UpstreamKey != expected.UpstreamKey)) {
 		return checkedConnectionChanged()
 	}
+	if cleanup != nil {
+		if err := cleanup.parent.Err(); err != nil {
+			return err
+		}
+		if err := cleanup.beforeWrite(ctx, lockCtx, tx, *current); err != nil {
+			return &checkedDisconnectStorageError{Step: "保存上游清理异常或核查站点", Cause: err}
+		}
+	}
+	// After a remote request has completed, the local phase has its own
+	// five-second budget but never outlives the transaction's absolute deadline.
+	if cleanup != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
 	runtimeCleared := false
-	if current.Status == ConnectionStatusMissing {
+	var legacyPlatform upstream.Platform
+	if state != nil {
+		legacyPlatform = state.Session.Platform
+	}
+	if needsDisconnectRuntimeCleanup(*current, legacyPlatform) {
 		if beforeDelete == nil {
 			return &checkedDisconnectStorageError{Step: "清理旧运行记录", Cause: errors.New("runtime cleanup callback unavailable")}
 		}
@@ -268,7 +388,7 @@ func (r *Repository) DeleteRealConnectionWithPricingMappingChecked(ctx context.C
 	failure := func(step string, cause error) error {
 		return &checkedDisconnectStorageError{Step: step, Cause: cause, RuntimeCleared: runtimeCleared}
 	}
-	if state != nil {
+	if state != nil && removePricing && current.PricingMappingEnabled {
 		target := UpstreamGroupRef{SiteID: current.UpstreamSiteID, GroupName: current.UpstreamGroupName}
 		for _, oldName := range normalizedConnectionGroupNames(current.OwnGroupNames) {
 			var shared bool
@@ -276,7 +396,7 @@ func (r *Repository) DeleteRealConnectionWithPricingMappingChecked(ctx context.C
 				return failure("检查其他对接的调价引用", err)
 			}
 			if !shared {
-				removeMappingTargetForOwnGroups(state, []string{oldName}, target)
+				removeDisconnectedMappingTargetForOwnGroups(state, []string{oldName}, target, current.Status == ConnectionStatusMissing)
 			}
 		}
 		if err := updateStateInTx(ctx, tx, *state, r.box); err != nil {

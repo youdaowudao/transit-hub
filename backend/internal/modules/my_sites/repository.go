@@ -412,6 +412,32 @@ func removeMappingTargetForOwnGroups(state *State, ownGroupNames []string, targe
 	}
 }
 
+// A removed connection may be the last reference to its primary source.
+// Do not let the old primary become a valid source again after the row vanishes.
+// Keep the strategy and unrelated targets unchanged.
+func removeDisconnectedMappingTargetForOwnGroups(state *State, ownGroupNames []string, target UpstreamGroupRef, confirmedMissing bool) {
+	if state == nil {
+		return
+	}
+	removeMappingTargetForOwnGroups(state, ownGroupNames, target)
+	for i := range state.Mappings {
+		mapping := &state.Mappings[i]
+		if !containsString(ownGroupNames, mapping.OwnGroup) || mapping.PrimaryUpstreamSiteID != target.SiteID || mapping.PrimaryUpstreamGroupName != target.GroupName {
+			continue
+		}
+		mapping.PrimaryUpstreamSiteID = ""
+		mapping.PrimaryUpstreamGroupName = ""
+		if mapping.AutoPricingSource == "" || mapping.AutoPricingSource == "primary_upstream" {
+			if confirmedMissing && mapping.EnableAutoPricing {
+				// The original source was removed before a new price run. Preserve an
+				// accurate stop reason even if no previous missing-account run existed.
+				mapping.LastAutoPricingRun = &AutoPricingRunStatus{Status: "skipped", Reason: "main_account_missing", Trigger: "connection_cleanup", RanAt: time.Now()}
+			}
+			mapping.EnableAutoPricing = false
+		}
+	}
+}
+
 func containsString(values []string, target string) bool {
 	for _, value := range values {
 		if value == target {
@@ -744,7 +770,7 @@ func (r *Repository) DeleteRealConnectionWithPricingMapping(ctx context.Context,
 					return err
 				}
 				if !shared {
-					removeMappingTargetForOwnGroups(state, []string{oldName}, target)
+					removeDisconnectedMappingTargetForOwnGroups(state, []string{oldName}, target, conn.Status == ConnectionStatusMissing)
 				}
 			}
 			if err := updateStateInTx(ctx, tx, *state, r.box); err != nil {

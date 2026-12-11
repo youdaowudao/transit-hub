@@ -68,7 +68,7 @@ WITH source AS (
                 WHEN source_issue<>'' OR name_count>1 THEN 'source_unconfirmed'
                 ELSE 'group_not_found' END AS attention_reason,
         CASE WHEN source_issue<>'' THEN source_issue
-             WHEN group_found THEN '上次核对时主站账号已不存在。保留这条历史登记，可在这里查看或解除本地关联。'
+             WHEN group_found THEN '上次核对时主站账号已不存在。旧对接尚未清理完成，不用于日常调度；请稍后重新核对，也可仅解除本地关联。'
              WHEN name_count>1 THEN '网站保存的同名分组不唯一，无法确认这个对接对应哪一个分组'
              ELSE 'Hub保存的上游分组资料里未找到这个分组，不能据此确认上游删除。已有对接仍保留，你可以核对账号或解除本地对接' END AS attention_detail
  FROM compared

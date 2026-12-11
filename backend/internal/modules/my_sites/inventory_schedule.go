@@ -178,6 +178,8 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 			record.ConfirmedMissing++
 		}
 	}
+	cleaned, cleanupFailed := len(result.CleanedConnectionIDs), result.UpstreamCleanupFailedCount
+	record.Cleaned, record.UpstreamCleanupFailed = &cleaned, &cleanupFailed
 	record.Unconfirmed = len(result.UnconfirmedConnectionIDs) + len(result.ChangedConnectionIDs)
 	record.Skipped = len(result.SkippedConnectionIDs)
 	confirmed := record.ConfirmedActive + record.ConfirmedMissing
@@ -204,7 +206,7 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 		record.Status = "skipped"
 		record.Reason = "当前没有可核对的主站账号对接，本次未更新账号状态。"
 		record.Next = "无需额外操作；需要时手动核对。"
-	} else if record.Skipped > 0 {
+	} else if record.Skipped > 0 || cleaned < record.ConfirmedMissing || cleanupFailed > 0 {
 		record.Status = "partial"
 	}
 	// Only store a safe summary, not the per-account names/IDs, session or inventory.
@@ -216,10 +218,20 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 				break
 			}
 		}
-		if record.Reason == "" {
+		if record.Reason == "" && cleanupFailed > 0 {
+			record.Reason = "已清理部分本地失效对接，上游 Key 清理出现异常。"
+			record.Next = "请查看站内通知中的实际原因。"
+		} else if record.Reason == "" && cleaned < record.ConfirmedMissing {
+			record.Reason = "部分已确认的失效对接尚未清理完成。"
+			record.Next = "下次定时核对会继续处理，或现在手动核对。"
+		} else if record.Reason == "" {
 			record.Reason = "部分对接未能确认或不适用，仍保留原状态。"
 			record.Next = "请手动核对，查看具体账号及原因。"
 		}
+	}
+	if record.Status == "partial" && record.Reason == "" && cleaned < record.ConfirmedMissing {
+		record.Reason = "部分已确认的失效对接尚未清理完成。"
+		record.Next = "下次定时核对会继续处理，或现在手动核对。"
 	}
 	raw, _ := json.Marshal(record)
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -323,9 +335,15 @@ func (s *InventorySchedule) RecentMainAccountCheck(ctx context.Context, scope wo
 		if json.Unmarshal([]byte(raw), &record) != nil || record.ScheduledAt.IsZero() || record.StartedAt.IsZero() || record.StartedAt.Before(record.ScheduledAt) || businesstime.DateAt(record.ScheduledAt) != businesstime.DateAt(now.AddDate(0, 0, -i/4)) || record.ConfirmedActive < 0 || record.ConfirmedMissing < 0 || record.Unconfirmed < 0 || record.Skipped < 0 {
 			return nil, errors.New("invalid record")
 		}
+		if (record.Cleaned == nil) != (record.UpstreamCleanupFailed == nil) ||
+			(record.Cleaned != nil && (*record.Cleaned < 0 || *record.Cleaned > record.ConfirmedMissing ||
+				*record.UpstreamCleanupFailed < 0 || *record.UpstreamCleanupFailed > *record.Cleaned ||
+				record.Status == "success" && (*record.Cleaned != record.ConfirmedMissing || *record.UpstreamCleanupFailed != 0))) {
+			return nil, errors.New("invalid cleanup record")
+		}
 		switch record.Status {
 		case "running":
-			if now.Sub(record.StartedAt) > 60*time.Second {
+			if now.Sub(record.StartedAt) > 150*time.Second {
 				record.Status = "unknown"
 				record.Reason = "上次核对结果尚未确认，请手动核对，不会自动重跑。"
 				record.Next = "请手动核对。"

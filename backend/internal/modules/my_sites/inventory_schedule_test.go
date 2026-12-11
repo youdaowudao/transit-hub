@@ -77,7 +77,7 @@ func TestInventoryScheduleDueAndDedup(t *testing.T) {
 		}
 		called = append(called, scope.AdminAccountID)
 		now = now.Add(35 * time.Second)
-		return ScopedCheckResult{ConfirmedStatuses: map[string]string{"x": "missing"}}, nil
+		return ScopedCheckResult{ConfirmedStatuses: map[string]string{"x": "missing"}, CleanedConnectionIDs: []string{"x"}}, nil
 	}}
 	scheduler.collect(t.Context(), now.Add(-time.Minute))
 	if len(scheduler.queue) != 0 {
@@ -112,7 +112,7 @@ func TestInventoryScheduleDueAndDedup(t *testing.T) {
 		t.Fatal("same day slot repeated")
 	}
 	recent, err := scheduler.RecentMainAccountCheck(t.Context(), cfg.items[0].Scope)
-	if err != nil || recent == nil || recent.Status != "success" || recent.ConfirmedMissing != 1 {
+	if err != nil || recent == nil || recent.Status != "success" || recent.ConfirmedMissing != 1 || recent.Cleaned == nil || *recent.Cleaned != 1 || *recent.UpstreamCleanupFailed != 0 {
 		t.Fatalf("result not visible: %+v %v", recent, err)
 	}
 	markers.fail = true
@@ -324,5 +324,26 @@ func TestInventoryScheduleRedisMarker(t *testing.T) {
 	}
 	if err := store.complete(ctx, key, original, final); err == nil {
 		t.Fatal("terminal update recreated removed marker")
+	}
+}
+
+func TestInventoryScheduleCleanupCountsAndPending(t *testing.T) {
+	now := time.Date(2026, 11, 27, 9, 0, 0, 0, businesstime.Location())
+	scope := workspacescope.Scope{UserID: "u", AdminAccountID: "w", CreatedAt: "2026-10-01T00:00:00Z"}
+	cfg := &scheduleConfigFake{items: []settings.MainAccountCheckWorkspace{{Scope: scope, Config: settings.MainAccountCheckConfig{Enabled: true, Times: []string{"09:00", "13:00", "18:00", "22:00"}}}}}
+	markers := &scheduleMarkersFake{values: map[string]string{}}
+	s := &InventorySchedule{configs: cfg, markers: markers, now: func() time.Time { return now }, wake: make(chan struct{}, 1), check: func(context.Context, workspacescope.Scope, bool, string) (ScopedCheckResult, error) {
+		return ScopedCheckResult{ConfirmedStatuses: map[string]string{"active": "active", "deleted": "missing", "pending": "missing"},
+			CleanedConnectionIDs: []string{"deleted"}, UpstreamCleanupFailedCount: 1}, nil
+	}}
+	s.collect(t.Context(), now)
+	job, ok := s.pop()
+	if !ok {
+		t.Fatal("expected scheduled job")
+	}
+	s.run(t.Context(), job)
+	rec, err := s.RecentMainAccountCheck(t.Context(), scope)
+	if err != nil || rec == nil || rec.Status != "partial" || rec.ConfirmedActive != 1 || rec.ConfirmedMissing != 2 || rec.Cleaned == nil || *rec.Cleaned != 1 || rec.UpstreamCleanupFailed == nil || *rec.UpstreamCleanupFailed != 1 {
+		t.Fatalf("incorrect cleanup summary: %+v err=%v", rec, err)
 	}
 }

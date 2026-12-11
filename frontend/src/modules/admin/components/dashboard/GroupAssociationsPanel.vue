@@ -895,12 +895,17 @@ const runStatusKey = (status: string | undefined): string => {
 const runTriggerLabel = (trigger: string | undefined): string => {
   if (trigger === 'manual') return t('admin.groupAssociations.lastRun.triggerManual')
   if (trigger === 'after_sync') return t('admin.groupAssociations.lastRun.triggerAfterSync')
+  if (trigger === 'connection_cleanup') return t('admin.groupAssociations.lastRun.triggerConnectionCleanup')
   return t('admin.groupAssociations.lastRun.triggerUnknown')
 }
 
 const runReasonLabel = (run: AutoPricingRunResult | null | undefined): string => {
   if (!run?.reason) return t('admin.groupAssociations.lastRun.reasonUnknown')
-  const key = `admin.groupAssociations.lastRun.reasons.${run.reason}`
+  const mapping = selectedMapping.value
+  const primaryRemoved = run.reason === 'main_account_missing' && run.trigger === 'connection_cleanup' && mapping?.enableAutoPricing === false &&
+    mapping.autoPricingSource === 'primary_upstream' && !mapping.upstreamTargets.some(target =>
+      target.siteId === mapping.primaryUpstreamSiteId && target.groupName === mapping.primaryUpstreamGroupName)
+  const key = `admin.groupAssociations.lastRun.reasons.${primaryRemoved ? 'primary_connection_cleaned' : run.reason}`
   const translated = t(key)
   return translated === key ? t('admin.groupAssociations.lastRun.reasonUnknown') : translated
 }

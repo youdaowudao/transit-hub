@@ -148,7 +148,7 @@ func (s *Service) mainGroupsConnection(ctx context.Context, user, id, workspace 
 	if conn == nil {
 		return RealConnection{}, upstream.Session{}, mainGroupsChanged()
 	}
-	if conn.ProvisioningMode != ProvisioningModeManaged || conn.AdminPlatform != string(upstream.PlatformSub2API) || strings.TrimSpace(conn.AdminAccountID) == "" || (conn.Status != "" && conn.Status != ConnectionStatusActive) {
+	if (conn.ProvisioningMode != ProvisioningModeManaged && conn.ProvisioningMode != ProvisioningModeManagedAccount) || conn.AdminPlatform != string(upstream.PlatformSub2API) || strings.TrimSpace(conn.AdminAccountID) == "" || (conn.Status != "" && conn.Status != ConnectionStatusActive) {
 		return RealConnection{}, upstream.Session{}, mainGroupsUnsupported()
 	}
 	all, err := s.ListRealConnectionsForWorkspace(ctx, user, workspace)

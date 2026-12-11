@@ -142,7 +142,7 @@ describe('scoped group rates additional interaction evidence', () => {
     expect(row(w).text()).not.toMatch(/取消对接|清理本地失效对接/)
     expect(w.text()).toContain('关联资料在检查期间发生变化')
     h.check = async () => json(result([]))
-    await button(row(w), '重新对接').trigger('click'); await flushPromises()
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
     expect(checks().map(check => check.body.mode)).toEqual(['automatic', 'manual'])
     expect(w.find('[role="dialog"]').exists()).toBe(false)
   })
@@ -155,7 +155,50 @@ describe('scoped group rates additional interaction evidence', () => {
     expect(w.text()).not.toContain('已核对 1 条失效关联')
     expect(h.calls.filter(c => c.path.includes('/needs-attention'))).toHaveLength(records)
   })
-  it('requires another account check before reconnecting a row restored in the daily list', async () => {
+  it('shows the new manual summary without rereading attention for a healthy connection', async () => {
+    const w = await open()
+    const reads = h.calls.filter(c => c.path.includes('/needs-attention')).length
+    h.check = async () => json({ ...result(), cleanedConnectionIds: [], upstreamCleanupFailedCount: 0 })
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
+    expect(w.text()).toContain('确认仍在 1 条，已清理本地对接 0 条，0 条待下次继续')
+    expect(h.calls.filter(c => c.path.includes('/needs-attention'))).toHaveLength(reads)
+  })
+  it.each([false, true])('keeps the committed manual cleanup summary when attention reread fails=%s', async fail => {
+    const w = await open()
+    const reads = h.calls.filter(c => c.path.includes('/needs-attention')).length
+    const originalFetch = fetch
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (fail && String(input).includes('/needs-attention')) {
+        h.calls.push({ path: String(input), body: null })
+        return Promise.resolve(json({ message: '清理后的待处理列表读取失败' }, 503))
+      }
+      return originalFetch(input, init)
+    }))
+    h.check = async () => {
+      h.connections = [{ ...h.connections[0], status: 'missing' }]
+      const saved = { ...result(), cleanedConnectionIds: ['101'], upstreamCleanupFailedCount: 1 }
+      h.connections = []
+      return json(saved)
+    }
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
+    expect(w.text()).toContain('确认仍在 0 条，已清理本地对接 1 条，0 条待下次继续')
+    expect(w.text()).toContain('上游 Key 清理异常 1 条')
+    expect(h.calls.filter(c => c.path.includes('/needs-attention'))).toHaveLength(reads + 1)
+    if (fail) expect(w.text()).toContain('清理后的待处理列表读取失败')
+    else expect(w.text()).not.toContain('已有对接暂时无法读取')
+  })
+  it('keeps the pending cleanup summary and refreshes attention when no row has been deleted yet', async () => {
+    const w = await open()
+    const reads = h.calls.filter(c => c.path.includes('/needs-attention')).length
+    h.check = async () => {
+      h.connections = [{ ...h.connections[0], status: 'missing', canDeleteRemote: false }]
+      return json({ ...result(), cleanedConnectionIds: [], upstreamCleanupFailedCount: 0 })
+    }
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
+    expect(w.text()).toContain('已清理本地对接 0 条，1 条待下次继续')
+    expect(h.calls.filter(c => c.path.includes('/needs-attention'))).toHaveLength(reads + 1)
+  })
+  it('requires another account check before enabling actions on a row restored in the daily list', async () => {
     const active = h.connections[0]
     const w = await open()
     const response = deferred<Response>()
@@ -167,8 +210,8 @@ describe('scoped group rates additional interaction evidence', () => {
       return json(result())
     }
     await button(w, '刷新数据').trigger('click'); await flushPromises()
-    const reconnect = button(row(w), '重新对接')
-    expect(reconnect.element).toHaveProperty('disabled', true)
+    expect(button(row(w), '配置对接')).toBeUndefined()
+    expect(button(row(w), '重新对接')).toBeUndefined()
     response.resolve(json({ workspaceAdminAccountId: 'ws-scoped', page: 1, pageSize: 30, total: 1, totalPages: 1, items: [
       { connection: active, reason: 'group_not_found', detail: '当地目录没有分组', lastSyncedAt: null },
     ] }))
@@ -180,10 +223,11 @@ describe('scoped group rates additional interaction evidence', () => {
       h.connections = [active]
       return json(result())
     }
-    await button(row(w), '重新对接').trigger('click'); await flushPromises()
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
     expect(checks().map(check => check.body.mode)).toEqual(['automatic', 'manual', 'manual'])
     expect(w.find('[role="dialog"]').exists()).toBe(false)
-    expect(w.text()).toContain('主站账号仍存在，本次没有新建账号')
+    expect(row(w).text()).toContain('已对接')
+    expect(button(row(w), '配置对接')).toBeUndefined()
   })
   it('does not reuse the missing confirmation after a failed daily read and a successful retry', async () => {
     const active = h.connections[0]
@@ -208,7 +252,7 @@ describe('scoped group rates additional interaction evidence', () => {
     expect(w.text()).not.toContain('本次确认1条账号对接记录')
     expect(w.text()).not.toContain('已核对 1 条失效关联')
     await button(w, '重试读取已有对接').trigger('click'); await flushPromises()
-    expect(button(row(w), '重新对接').element).toHaveProperty('disabled', true)
+    expect(button(row(w), '配置对接')).toBeUndefined()
     readback.resolve(json({ workspaceAdminAccountId: 'ws-scoped', page: 1, pageSize: 30, total: 1, totalPages: 1, items: [
       { connection: active, reason: 'group_not_found', detail: '本次读回了恢复的记录', lastSyncedAt: null },
     ] }))
@@ -220,7 +264,7 @@ describe('scoped group rates additional interaction evidence', () => {
       h.connections = [active]
       return json(result())
     }
-    await button(row(w), '重新对接').trigger('click'); await flushPromises()
+    await button(w, '刷新数据').trigger('click'); await flushPromises()
     expect(checks().map(check => check.body.mode)).toEqual(['automatic', 'manual', 'manual'])
     expect(w.find('[role="dialog"]').exists()).toBe(false)
   })
@@ -275,7 +319,7 @@ describe('Review1 scoped regression from actual page entrances', () => {
     const operation = row(w).findAll('button').find(b => b.text().includes('取消对接'))
     if (field === 'status') {
       expect(operation).toBeUndefined()
-      expect(button(row(w), '重新对接').exists()).toBe(true)
+      expect(button(row(w), '配置对接')).toBeUndefined()
     } else {
       expect(operation!.element).toHaveProperty('disabled', true)
     }
@@ -300,7 +344,7 @@ describe('Review1 scoped regression from actual page entrances', () => {
     h.check = async () => json(result([]))
     const w = await open()
     expect(row(w).text()).not.toMatch(/取消对接|清理本地失效对接/)
-    expect(button(row(w), '重新对接').exists()).toBe(true)
+    expect(button(row(w), '配置对接')).toBeUndefined()
     const original = fetch
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/group-rates?') ? json({ message: '范围乙倍率暂时无法读取', detail: '数据库读取中断，未取得新范围资料', next: '请查看Hub后端倍率读取记录' }, 500) : original(input, init)))
     h.route.query = { siteId: 'site-b' }; await flushPromises()

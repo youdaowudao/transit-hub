@@ -42,6 +42,8 @@ func TestInventoryCheckFullListOnce(t *testing.T) {
 			return scopedResponse(`{"code":0,"data":{"role":"admin"}}`, 200), nil
 		case "/api/v1/admin/accounts":
 			return scopedResponse(`{"code":0,"data":{"items":[{"id":102}],"total":1}}`, 200), nil
+		case "/api/v1/admin/accounts/101":
+			return scopedResponse(`{"code":404,"message":"not found"}`, 404), nil
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			return scopedResponse(`{}`, 500), nil
@@ -53,7 +55,7 @@ func TestInventoryCheckFullListOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := svc.CheckScopedRealConnections(t.Context(), "u", req)
-	if err != nil || calls != 2 || repo.writes != 1 || len(result.ConfirmedStatuses) != 3 || result.ConfirmedStatuses["deleted"] != "missing" || result.ConfirmedStatuses["restored"] != "active" || result.ConfirmedStatuses["duplicate"] != "active" {
+	if err != nil || calls != 3 || repo.writes != 1 || len(result.ConfirmedStatuses) != 3 || result.ConfirmedStatuses["deleted"] != "missing" || result.ConfirmedStatuses["restored"] != "active" || result.ConfirmedStatuses["duplicate"] != "active" {
 		t.Fatalf("inventory must confirm one full list and save accurate statuses: calls=%d writes=%d result=%+v err=%v", calls, repo.writes, result, err)
 	}
 }
@@ -82,6 +84,9 @@ func TestInventoryCheckRejectedAndEmptyList(t *testing.T) {
 				if r.URL.Path == "/api/v1/auth/me" {
 					return scopedResponse(`{"code":0,"data":{"role":"admin"}}`, 200), nil
 				}
+				if r.URL.Path == "/api/v1/admin/accounts/101" && caseName == "empty" {
+					return scopedResponse(`{"code":404,"message":"not found"}`, 404), nil
+				}
 				if r.URL.Path != "/api/v1/admin/accounts" {
 					t.Errorf("unexpected request %s", r.URL.Path)
 				}
@@ -95,7 +100,7 @@ func TestInventoryCheckRejectedAndEmptyList(t *testing.T) {
 			result, err := svc.CheckScopedRealConnections(t.Context(), "u", req)
 			switch caseName {
 			case "empty":
-				if err != nil || repo.writes != 1 || result.ConfirmedStatuses["a"] != "missing" || calls != 2 || repo.scope.WorkspaceWide || repo.scope.SiteID != "site" {
+				if err != nil || repo.writes != 1 || result.ConfirmedStatuses["a"] != "missing" || calls != 3 || repo.scope.WorkspaceWide || repo.scope.SiteID != "site" {
 					t.Fatalf("complete empty inventory: %+v %v", result, err)
 				}
 			case "incomplete":
@@ -179,6 +184,9 @@ func TestInventoryCheckConcurrentBusy(t *testing.T) {
 			close(started)
 			<-release
 			return scopedResponse(`{"code":0,"data":{"role":"admin"}}`, 200), nil
+		}
+		if r.URL.Path == "/api/v1/admin/accounts/101" {
+			return scopedResponse(`{"code":404,"message":"not found"}`, 404), nil
 		}
 		return scopedResponse(`{"code":0,"data":{"items":[],"total":0}}`, 200), nil
 	})

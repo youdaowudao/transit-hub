@@ -145,11 +145,14 @@ func importValidationFailure(err error) error {
 
 // The request resolves its workspace exactly once. Successful replays precede
 // all mutable cached group and form validation.
-func (s *Service) realConnectManaged(ctx context.Context, userID string, req RealConnectRequest) (response RealConnectResponse, resultErr error) {
+func (s *Service) realConnectManaged(ctx context.Context, userID string, req RealConnectRequest) (RealConnectResponse, error) {
 	workspace, err := s.currentAdminAccountID(ctx, userID)
 	if err != nil {
 		return RealConnectResponse{}, importPreflightFailure(err)
 	}
+	return s.realConnectManagedForWorkspace(ctx, userID, workspace, req)
+}
+func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, workspace string, req RealConnectRequest) (response RealConnectResponse, resultErr error) {
 	if strings.TrimSpace(workspace) == "" {
 		return RealConnectResponse{}, importPreflightFailure(requestError("admin.adminAccounts.errors.noCurrentAccount"))
 	}
@@ -179,8 +182,9 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 		}
 		return RealConnectResponse{}, failure
 	}
+	req.normalizeReuse()
 	if state.Session.Platform != upstream.PlatformSub2API {
-		if req.AccountSettings != nil {
+		if req.AccountSettings != nil || req.reusesKey() || req.AdminGroupID != "" || req.reusesAccount() || req.ReplaceAdminCredential {
 			return RealConnectResponse{}, importValidationFailure(requestError(ErrorImportSettingsUnsupported))
 		}
 		response, err := s.realConnectLegacy(ctx, userID, req, workspace, state)
@@ -197,6 +201,10 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if req.UpstreamGroupID == "" {
 		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "所选上游分组缺少编号，请刷新上游分组并重新选择"))
 	}
+	if (req.AdminGroupID == "") != (req.AdminResourceID == "") || (req.reusesAccount() && (len(req.OwnGroupIDs) > 0 || req.AccountSettings != nil)) || (!req.reusesAccount() && req.ReplaceAdminCredential) {
+		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "已有主站账号必须选择分组和账号，不能同时提交新建账号设置；请重新检查导入选项"))
+	}
+
 	operationID, err := normalizeOperationID(req.OperationID)
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "本次操作编号长度超过 128 字节，请关闭并重新打开导入窗口"))
@@ -211,7 +219,7 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 		return RealConnectResponse{}, importFailure(ErrorImportPersistencePending, "persistence", "local", "pending", http.StatusConflict, err)
 	}
 	if existing != nil {
-		if existing.UserID != userID || existing.WorkspaceAdminAccountID != workspace || existing.UpstreamSiteID != req.UpstreamSiteID || existing.UpstreamGroupID != req.UpstreamGroupID {
+		if existing.UserID != userID || existing.WorkspaceAdminAccountID != workspace || existing.UpstreamSiteID != req.UpstreamSiteID || existing.UpstreamGroupID != req.UpstreamGroupID || (existing.ProvisioningMode != req.provisioningMode() && !(existing.ProvisioningMode == "" && req.provisioningMode() == ProvisioningModeManaged)) || existing.Status == ConnectionStatusMissing || (req.reusesKey() && existing.UpstreamKeyID != req.UpstreamKeyID) || (req.reusesAccount() && existing.AdminAccountID != req.AdminResourceID) {
 			failure := importFailure(ErrorRequest, "validation", "local", "retained", http.StatusConflict, nil)
 			return RealConnectResponse{}, failure
 		}
@@ -221,13 +229,25 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(err)
 	}
+	sourceBaseURL, sourcePlatform := connectionCtx.upstreamSite.BaseURL, connectionCtx.upstreamSite.Platform
+	sourceImportURL := connectionCtx.upstreamSite.ImportBaseURL()
+	if req.reusesAccount() {
+		if err := s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
+			return RealConnectResponse{}, importValidationFailure(err)
+		}
+		connID, resourceName, err := s.importConnectionIdentity(connectionCtx)
+		if err != nil {
+			return RealConnectResponse{}, err
+		}
+		if req.reusesKey() {
+			resourceName = ""
+		}
+		return s.connectReusedAccount(ctx, userID, workspace, connectionCtx, req, operationID, connID, resourceName, sourceImportURL)
+	}
 	settings, err := normalizeImportAccountSettings(req.AccountSettings, connectionCtx.groupType)
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(err)
 	}
-	sourceBaseURL, sourcePlatform := connectionCtx.upstreamSite.BaseURL, connectionCtx.upstreamSite.Platform
-	// 主站账号调模型用上游站点的 API 地址；未填写时沿用网站地址。
-	sourceImportURL := connectionCtx.upstreamSite.ImportBaseURL()
 	ids, names, err := s.resolveImportAdminGroups(ctx, state, req.OwnGroupIDs, connectionCtx.groupType)
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(err)
@@ -236,35 +256,32 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(requestError(ErrorRequest))
 	}
-	if err = s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName); err != nil {
+	if err = s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
 		return RealConnectResponse{}, importValidationFailure(err)
 	}
-	connID, err := randomConnID()
+	connID, resourceName, err := s.importConnectionIdentity(connectionCtx)
 	if err != nil {
-		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorUnknown, "Hub 生成本次关联编号失败，本次未创建账号或 Key；请查看 Hub 后端记录并重试"))
+		return RealConnectResponse{}, err
 	}
-	clock := s.now
-	if clock == nil {
-		clock = time.Now
+	if req.reusesKey() {
+		resourceName = ""
 	}
-	resourceName := fmt.Sprintf("%s%s-%s-%s", randomKeyPrefix(), clock().In(businesstime.Location()).Format("0102"), connectionCtx.upstreamSite.Name, connectionCtx.groupName)
-	resourceName = buildImportCredentialName(connectionCtx.upstreamSession.Platform, resourceName, connID)
-	credentialSession, credentialOptions := connectionCtx.importCredentialSession()
-	credential, err := s.platformService.CreateImportUpstreamCredentialContext(ctx, credentialSession, resourceName, req.UpstreamGroupID, credentialOptions)
-	if err != nil {
-		failure := importFailure(ErrorImportUpstreamKeyFailed, "upstream_key", "upstream", "pending", http.StatusBadGateway, err)
-		failure.UpstreamKeyID, failure.UpstreamResourceName = credential.ID, resourceName
-		switch credential.Outcome {
-		case upstream.ImportCredentialNotSent, upstream.ImportCredentialRejected:
-			if credential.ID == "" {
-				failure.Cleanup, failure.RetryAllowed, failure.StatusCode = "not_needed", true, http.StatusBadGateway
-			}
-		case upstream.ImportCredentialKnownID:
-			s.cleanupImportKey(ctx, connectionCtx, credential.ID, failure)
-		case upstream.ImportCredentialUnknownID:
-			failure.Cleanup = "retained"
+	var credential upstream.ImportCredential
+	if req.reusesKey() {
+		var releaseKey func()
+		credential, releaseKey, err = s.lockReusableImportKey(ctx, userID, connectionCtx, req)
+		if err != nil {
+			return RealConnectResponse{}, reusableSelectionFailure(err, "upstream", "本次未创建或修改资源；请到上游 Key 管理核对所选编号、分组或登录权限，然后刷新重新选择")
 		}
-		return RealConnectResponse{}, failure
+		defer releaseKey()
+		if err = s.verifyReuseSource(ctx, userID, workspace, connectionCtx, req, sourceImportURL); err != nil {
+			return RealConnectResponse{}, importValidationFailure(err)
+		}
+	} else {
+		credential, err = s.createManagedImportCredential(ctx, connectionCtx, resourceName, req.UpstreamGroupID)
+		if err != nil {
+			return RealConnectResponse{}, err
+		}
 	}
 	modelResult := importModelResult{}
 	defer func() {
@@ -276,7 +293,7 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	stopBeforeCreate := func(cause error) *ImportFailure {
 		failure := importFailure(ErrorImportModelSyncFailed, "model_sync", "main", "pending", http.StatusBadGateway, cause)
 		failure.UpstreamKeyID, failure.UpstreamResourceName = credential.ID, resourceName
-		s.cleanupImportKey(ctx, connectionCtx, credential.ID, failure)
+		s.cleanupCreatedKeyOnly(ctx, connectionCtx, req, credential.ID, failure)
 		return failure
 	}
 	if err = ctx.Err(); err != nil {
@@ -301,7 +318,7 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if err != nil {
 		failure := importFailure(ErrorImportModelSyncFailed, "model_sync", "main", "pending", http.StatusBadGateway, err)
 		failure.UpstreamKeyID, failure.UpstreamResourceName = credential.ID, resourceName
-		s.cleanupImportKey(ctx, connectionCtx, credential.ID, failure)
+		s.cleanupCreatedKeyOnly(ctx, connectionCtx, req, credential.ID, failure)
 		return RealConnectResponse{}, failure
 	}
 	if err = ctx.Err(); err != nil {
@@ -313,13 +330,18 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if registerGroup {
 		payload["upstream_newapi_group"] = req.UpstreamGroupID
 	}
+	if req.reusesKey() {
+		if err = s.verifyReuseSource(ctx, userID, workspace, connectionCtx, req, sourceImportURL); err != nil {
+			return RealConnectResponse{}, stopBeforeCreate(err)
+		}
+	}
 	accountID, err := s.platformService.CreateSub2APIImportAccountContext(ctx, state.Session, payload)
 	if err != nil {
 		failure := importFailure(ErrorImportAccountCreateFailed, "account_create", "main", "pending", http.StatusBadGateway, err)
 		failure.AdminResourceID, failure.UpstreamKeyID, failure.UpstreamResourceName = accountID, credential.ID, resourceName
 		outcome := upstream.RemoteMutationOutcome(err)
 		if accountID == "" && (outcome == upstream.MutationNotSent || outcome == upstream.MutationConfirmedRejected) {
-			s.cleanupImportKey(ctx, connectionCtx, credential.ID, failure)
+			s.cleanupCreatedKeyOnly(ctx, connectionCtx, req, credential.ID, failure)
 		} else {
 			failure.Message = "admin.mySites.errors.accountCreationPendingVerification"
 			failure.Cause = &ManagedResourcePendingError{MessageKey: failure.Message, AdminResourceID: accountID, UpstreamKeyID: credential.ID, Cause: err}
@@ -347,10 +369,10 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	if err != nil {
 		failure := importFailure(ErrorImportConfigurationMismatch, "configuration_check", "main", "retained", http.StatusBadGateway, err)
 		failure.AdminResourceID, failure.UpstreamKeyID, failure.UpstreamResourceName = accountID, credential.ID, resourceName
-		s.compensateImport(ctx, userID, connectionCtx, accountID, credential.ID, failure)
+		s.compensateCreatedAccount(ctx, userID, connectionCtx, req, accountID, credential.ID, failure)
 		return RealConnectResponse{}, failure
 	}
-	conn := RealConnection{ID: connID, UserID: userID, WorkspaceAdminAccountID: workspace, UpstreamSiteID: req.UpstreamSiteID, UpstreamGroupID: req.UpstreamGroupID, UpstreamGroupName: connectionCtx.groupName, UpstreamKeyID: credential.ID, UpstreamKey: credential.Key, AdminAccountID: accountID, AdminAccountName: observed.Name, OwnGroupIDs: ids, OwnGroupNames: names, GroupType: connectionCtx.groupType, ProvisioningMode: ProvisioningModeManaged, Status: ConnectionStatusActive, UpstreamPlatform: string(connectionCtx.upstreamSession.Platform), AdminPlatform: string(state.Session.Platform), PricingMappingEnabled: addToPricingMapping(req.AddToPricingMapping), OperationID: operationID, CanDeleteRemote: true, CreatedAt: time.Now().Format(time.RFC3339)}
+	conn := RealConnection{ID: connID, UserID: userID, WorkspaceAdminAccountID: workspace, UpstreamSiteID: req.UpstreamSiteID, UpstreamGroupID: req.UpstreamGroupID, UpstreamGroupName: connectionCtx.groupName, UpstreamKeyID: credential.ID, UpstreamKey: credential.Key, AdminAccountID: accountID, AdminAccountName: observed.Name, OwnGroupIDs: ids, OwnGroupNames: names, GroupType: connectionCtx.groupType, ProvisioningMode: req.provisioningMode(), Status: ConnectionStatusActive, UpstreamPlatform: string(connectionCtx.upstreamSession.Platform), AdminPlatform: string(state.Session.Platform), PricingMappingEnabled: addToPricingMapping(req.AddToPricingMapping), OperationID: operationID, CanDeleteRemote: !req.reusesKey(), CreatedAt: time.Now().Format(time.RFC3339)}
 	currentSite, sourceErr := s.upstreamLookup.GetSite(ctx, req.UpstreamSiteID)
 	sourceDetail := ""
 	if sourceErr != nil {
@@ -358,6 +380,9 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 	}
 	if sourceErr == nil && (currentSite == nil || currentSite.Session == nil || currentSite.UserID != userID || currentSite.AdminAccountID != workspace || currentSite.BaseURL != sourceBaseURL || currentSite.ImportBaseURL() != sourceImportURL || currentSite.Platform != sourcePlatform || currentSite.Session.Platform != connectionCtx.upstreamSession.Platform || currentSite.Session.BaseURL != connectionCtx.upstreamSession.BaseURL) {
 		sourceErr = importInvalid(ErrorRequest, "上游站点、登录来源或所属工作区已变化，账号和 Key 保留，关联未保存；请刷新上游站点并核对已有资源")
+	}
+	if sourceErr == nil && req.reusesKey() {
+		sourceErr = s.verifyReuseSource(ctx, userID, workspace, connectionCtx, req, sourceImportURL)
 	}
 	var currentGroup upstream.GroupInfo
 	if sourceErr == nil {
@@ -383,7 +408,7 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 		if connectionCommitOutcome(err) == CommitConfirmedNotCommitted {
 			failure.Message = ErrorImportPersistenceFailed
 			failure.Diagnostics[0] = newImportDiagnostic("persistence", "local", ErrorImportPersistenceFailed, err, "Hub 已确认本次关联未保存；请按下方清理结果处理账号和 Key，并查看 Hub 后端保存记录")
-			s.compensateImport(ctx, userID, connectionCtx, accountID, credential.ID, failure)
+			s.compensateCreatedAccount(ctx, userID, connectionCtx, req, accountID, credential.ID, failure)
 		}
 		return RealConnectResponse{}, failure
 	}
@@ -401,6 +426,19 @@ func (s *Service) realConnectManaged(ctx context.Context, userID string, req Rea
 			"账号和 Key 已对接，但主站没有确认上游分组登记："+reason+"；请在分组健康刷新后核对主站账号。不要重复创建账号。"))
 	}
 	return response, nil
+}
+
+func (s *Service) importConnectionIdentity(connectionCtx connectionContext) (string, string, error) {
+	connID, err := randomConnID()
+	if err != nil {
+		return "", "", importValidationFailure(importInvalid(ErrorUnknown, "Hub 生成本次关联编号失败，本次未创建账号或 Key；请查看 Hub 后端记录并重试"))
+	}
+	clock := s.now
+	if clock == nil {
+		clock = time.Now
+	}
+	resourceName := fmt.Sprintf("%s%s-%s-%s", randomKeyPrefix(), clock().In(businesstime.Location()).Format("0102"), connectionCtx.upstreamSite.Name, connectionCtx.groupName)
+	return connID, buildImportCredentialName(connectionCtx.upstreamSession.Platform, resourceName, connID), nil
 }
 
 func (s *Service) prepareImportConnectionContext(ctx context.Context, userID, workspace string, state *State, req RealConnectRequest) (connectionContext, error) {
@@ -421,28 +459,36 @@ func (s *Service) prepareImportConnectionContext(ctx context.Context, userID, wo
 	if err != nil {
 		return connectionContext{}, err
 	}
-	if site.Platform == upstream.PlatformNewAPI && site.Session.Platform == upstream.PlatformNewAPI &&
+	if !req.reusesAccount() && site.Platform == upstream.PlatformNewAPI && site.Session.Platform == upstream.PlatformNewAPI &&
 		group.ModelAvailability == modelcatalog.Unavailable && !strings.EqualFold(group.Name, "auto") {
 		return connectionContext{}, importInvalid(ErrorRequest, "上次完整目录没有列出所选分组的模型，本次未创建账号或 Key。请同步上游站点并确认目录已列出模型，再刷新倍率页并重新打开导入窗口。已有对接未修改。")
 	}
-	connectionCtx := connectionContext{adminAccountID: workspace, state: state, upstreamSite: site, upstreamSession: *site.Session, groupName: group.Name}
+	frozenSite := *site
+	connectionCtx := connectionContext{adminAccountID: workspace, state: state, upstreamSite: &frozenSite, upstreamSession: *site.Session, groupName: group.Name}
 	credentialSession, options := connectionCtx.importCredentialSession()
-	if options.DisableRedirects && site.ImportBaseURL() != connectionCtx.upstreamSession.BaseURL {
-		apiURL, err := url.Parse(credentialSession.BaseURL)
-		if err != nil || apiURL.Scheme != "https" || apiURL.Host == "" {
-			return connectionContext{}, importInvalid(ErrorRequest, "用于创建上游 Key 的 API 地址与网站地址不同，必须使用 HTTPS。本次未创建账号或 Key；请核对同一上游的 HTTPS API 地址后重试。")
-		}
+	if err := validateImportAPIAddress(connectionCtx, credentialSession, options); err != nil {
+		return connectionContext{}, err
 	}
 	upstreamPlatform, multiplier := resolveGroupInfo([]upstream.GroupInfo{group}, req.UpstreamGroupID)
 	platform := strings.ToLower(strings.TrimSpace(req.GroupType))
 	if platform == "" {
 		platform = upstreamPlatform
 	}
-	if platform == "" {
+	if platform == "" && !req.reusesAccount() {
 		return connectionContext{}, importInvalid(ErrorImportGroupTypeMismatch, "上游分组尚未分类，请手动选择要创建的主站账号平台")
 	}
 	connectionCtx.groupType, connectionCtx.multiplierLabel = platform, multiplier
 	return connectionCtx, nil
+}
+
+func validateImportAPIAddress(c connectionContext, session upstream.Session, options upstream.ImportCredentialOptions) error {
+	if options.DisableRedirects && c.upstreamSite.ImportBaseURL() != c.upstreamSession.BaseURL {
+		apiURL, err := url.Parse(session.BaseURL)
+		if err != nil || apiURL.Scheme != "https" || apiURL.Host == "" {
+			return importInvalid(ErrorRequest, "用于创建上游 Key 的 API 地址与网站地址不同，必须使用 HTTPS。本次未创建账号或 Key；请核对同一上游的 HTTPS API 地址后重试。")
+		}
+	}
+	return nil
 }
 
 func resolveImportSourceGroup(site *upstream.Site, id string) (upstream.GroupInfo, error) {
@@ -718,7 +764,7 @@ func (s *Service) persistImportedConnection(ctx context.Context, conn RealConnec
 		return err
 	}
 	stored, checkErr := s.connRepository.GetRealConnection(checkCtx, conn.ID, conn.UserID, conn.WorkspaceAdminAccountID)
-	if checkErr == nil && stored != nil && stored.UserID == conn.UserID && stored.WorkspaceAdminAccountID == conn.WorkspaceAdminAccountID && stored.ID == conn.ID && (conn.OperationID == "" || stored.OperationID == conn.OperationID) && stored.UpstreamSiteID == conn.UpstreamSiteID && stored.UpstreamGroupID == conn.UpstreamGroupID && stored.AdminAccountID == conn.AdminAccountID && stored.UpstreamKeyID == conn.UpstreamKeyID && equalImportIDSets(stored.OwnGroupIDs, conn.OwnGroupIDs) && stored.PricingMappingEnabled == conn.PricingMappingEnabled && stored.Status == ConnectionStatusActive {
+	if checkErr == nil && stored != nil && stored.UserID == conn.UserID && stored.WorkspaceAdminAccountID == conn.WorkspaceAdminAccountID && stored.ID == conn.ID && (conn.OperationID == "" || stored.OperationID == conn.OperationID) && stored.UpstreamSiteID == conn.UpstreamSiteID && stored.UpstreamGroupID == conn.UpstreamGroupID && stored.AdminAccountID == conn.AdminAccountID && stored.UpstreamKeyID == conn.UpstreamKeyID && equalImportIDSets(stored.OwnGroupIDs, conn.OwnGroupIDs) && stored.PricingMappingEnabled == conn.PricingMappingEnabled && stored.ProvisioningMode == conn.ProvisioningMode && stored.Status == ConnectionStatusActive {
 		return nil
 	}
 	return err

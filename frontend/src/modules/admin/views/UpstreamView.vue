@@ -371,9 +371,6 @@ const isGroupsModalOpen = ref(false)
 const selectedGroupSiteId = ref<string | null>(null)
 const selectedSiteForGroups = computed(() => upstreamSites.value.find(site => site.id === selectedGroupSiteId.value) ?? null)
 const isNewAPICatalog = computed(() => selectedSiteForGroups.value?.platform === 'newapi')
-const catalogImportBlocked = (group: UpstreamGroupInfo): boolean => (
-  isNewAPICatalog.value && isSub2APIMain.value && readGroupCatalogMetadata(group).modelAvailability === 'unavailable'
-)
 const groupSiteDeletedMessage = ref('')
 const groupSnapshotError = ref('')
 const groupDisplayNow = ref(Date.now())
@@ -474,9 +471,9 @@ const groupMultiplierClasses = (state: GroupCardState): string => {
   return 'border-border/70 bg-surface-elevated/90 text-foreground'
 }
 
-const groupStatusLabel = (state: GroupCardState, importBlocked: boolean): string => {
+const groupStatusLabel = (state: GroupCardState): string => {
   if (state === 'unconnected') return ''
-  if (state === 'missing') return importBlocked ? '可查看已有对接' : '可重新对接'
+  if (state === 'missing') return '旧对接待清理'
   if (state === 'uncertain') return '暂时无法定位主站账号'
   return t(state === 'scheduled' ? 'admin.upstream.fields.groupScheduling' : 'admin.upstream.fields.groupNotScheduling')
 }
@@ -496,7 +493,7 @@ const readNavigationConnections = async (owner: () => boolean = () => true): Pro
     if (current()) {
       navigationConnectionsReady.value = false
       const message = err instanceof Error ? err.message : ''
-      navigationError.value = `读取最新账号对接失败：${safeScopedErrorText(te(message) ? t(message) : message) || '原因无法确认'}；请重新打开或点击核对，未执行重新对接。`
+      navigationError.value = `读取最新账号对接失败：${safeScopedErrorText(te(message) ? t(message) : message) || '原因无法确认'}；请重新打开或点击核对。`
       if (!isSub2APIMain.value) realConnections.value = []
     }
     return false
@@ -1431,10 +1428,11 @@ onBeforeUnmount(() => {
                       class="rounded-md border px-1.5 py-0.5 font-semibold leading-tight"
                       :class="[groupStatusClasses(groupCardState(selectedGroupSiteId ?? '', group)), ['missing', 'uncertain'].includes(groupCardState(selectedGroupSiteId ?? '', group)) ? 'max-w-full whitespace-normal break-words text-sm' : 'shrink-0 text-[17px]']"
                     >
-                      {{ groupStatusLabel(groupCardState(selectedGroupSiteId ?? '', group), catalogImportBlocked(group)) }}
+                      {{ groupStatusLabel(groupCardState(selectedGroupSiteId ?? '', group)) }}
                     </span>
                   </span>
-                  <span v-if="groupCardState(selectedGroupSiteId ?? '', group) === 'missing'" class="mt-1 text-xs leading-5 text-muted-foreground">{{ catalogImportBlocked(group) ? t('admin.groupCatalog.missingAccountNavigation') : '点击到分组倍率重新对接，不需要先清理旧记录。' }}</span>
+                  <span v-if="groupCardState(selectedGroupSiteId ?? '', group) === 'missing'" class="mt-1 text-xs leading-5 text-muted-foreground">旧对接尚未清理完成，原记录不会用于日常调度。请稍后重新核对。</span>
+                  <span v-else-if="groupCardState(selectedGroupSiteId ?? '', group) === 'unconnected'" class="mt-1 text-xs leading-5 text-muted-foreground">点击到分组倍率配置对接，选择新建或使用已有资源。</span>
                   <span v-else-if="groupCardState(selectedGroupSiteId ?? '', group) === 'uncertain'" class="mt-1 text-xs leading-5 text-muted-foreground">请核对本站主站账号，或到分组倍率查看对接。未确认删除。</span>
                   <template v-if="isNewAPICatalog">
                     <span v-if="section.key === 'multiple'" class="mt-1 max-w-full break-words text-xs text-muted-foreground">{{ groupCatalogCategorySummary(readGroupCatalogMetadata(group)) }}</span>

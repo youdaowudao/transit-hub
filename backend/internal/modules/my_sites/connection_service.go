@@ -108,7 +108,7 @@ func (s *Service) idempotentConnection(ctx context.Context, userID, adminAccount
 	return repo.GetRealConnectionByOperationID(ctx, userID, adminAccountID, operationID)
 }
 
-func (s *Service) rejectDuplicateTarget(ctx context.Context, userID, adminAccountID, siteID, groupID, groupName string) error {
+func (s *Service) rejectDuplicateTarget(ctx context.Context, userID, adminAccountID, siteID, groupID, groupName string, strict ...bool) error {
 	if s.connRepository == nil {
 		return nil
 	}
@@ -117,10 +117,13 @@ func (s *Service) rejectDuplicateTarget(ctx context.Context, userID, adminAccoun
 		return err
 	}
 	for _, conn := range connections {
-		if conn.UpstreamSiteID != siteID || conn.Status != "" && conn.Status != ConnectionStatusActive {
+		if conn.UpstreamSiteID != siteID || (len(strict) == 0 || !strict[0]) && conn.Status != "" && conn.Status != ConnectionStatusActive {
 			continue
 		}
-		if conn.UpstreamGroupID == groupID || (conn.UpstreamGroupID == "" && groupID == "" && conn.UpstreamGroupName == groupName) {
+		if conn.UpstreamGroupID == groupID || (conn.UpstreamGroupID == "" && conn.UpstreamGroupName == groupName && (groupID == "" || len(strict) > 0 && strict[0])) {
+			if len(strict) > 0 && strict[0] && conn.Status != "" && conn.Status != ConnectionStatusActive {
+				return importInvalid(ErrorConnectionExists, "这个分组仍有未解除的旧对接，本次未创建或修改资源；请先核对主站账号是否确已删除，或仅解除已确认不用的本地对接")
+			}
 			return requestError(ErrorConnectionExists)
 		}
 	}
@@ -366,13 +369,40 @@ func (s *Service) ListUpstreamCredentials(ctx context.Context, userID, siteID, g
 	if err != nil {
 		return nil, err
 	}
-	_, keys, err := s.listOwnedUpstreamKeys(ctx, userID, adminAccountID, siteID)
+	var keys []upstream.Sub2APIKeyItem
+	mainSession, available, err := s.StoredSession(ctx, userID, adminAccountID)
+	if err != nil {
+		return nil, err
+	}
+	if available && mainSession.Platform == upstream.PlatformSub2API {
+		site, readErr := s.upstreamLookup.GetSite(ctx, strings.TrimSpace(siteID))
+		if readErr != nil || site == nil || site.Session == nil || site.UserID != userID || site.AdminAccountID != adminAccountID {
+			return nil, requestError(ErrorRequest)
+		}
+		actualGroup, readErr := resolveImportSourceGroup(site, strings.TrimSpace(groupID))
+		if readErr != nil {
+			return nil, importValidationFailure(readErr)
+		}
+		groupName = actualGroup.Name
+		c := connectionContext{upstreamSite: site, upstreamSession: *site.Session}
+		session, options := c.importCredentialSession()
+		if err := validateImportAPIAddress(c, session, options); err != nil {
+			return nil, importValidationFailure(err)
+		}
+		keys, err = s.platformService.ListImportUpstreamCredentialsContext(ctx, session, options)
+	} else {
+		_, keys, err = s.listOwnedUpstreamKeys(ctx, userID, adminAccountID, siteID)
+	}
 	if err != nil {
 		return nil, err
 	}
 	result := make([]UpstreamCredentialOption, 0, len(keys))
 	for _, key := range keys {
-		if !credentialMatchesGroup(key, groupID, groupName) {
+		if available && mainSession.Platform == upstream.PlatformSub2API {
+			if key.GroupID != strings.TrimSpace(groupID) {
+				continue
+			}
+		} else if !credentialMatchesGroup(key, groupID, groupName) {
 			continue
 		}
 		result = append(result, UpstreamCredentialOption{
@@ -503,33 +533,65 @@ func (s *Service) realBindExisting(ctx context.Context, userID string, req RealB
 	if strings.TrimSpace(req.UpstreamSiteID) == "" || strings.TrimSpace(req.UpstreamGroupID) == "" || strings.TrimSpace(req.UpstreamKeyID) == "" {
 		return RealConnectResponse{}, requestError(ErrorRequest)
 	}
+	legacyRequest := strings.TrimSpace(req.AdminGroupID) == "" && strings.TrimSpace(req.AdminResourceID) == ""
+	var selectedWorkspace string
+	if !legacyRequest {
+		if strings.TrimSpace(req.AdminGroupID) == "" || strings.TrimSpace(req.AdminResourceID) == "" {
+			return RealConnectResponse{}, requestError(ErrorRequest)
+		}
+		workspace, err := s.currentAdminAccountID(ctx, userID)
+		if err != nil {
+			return RealConnectResponse{}, err
+		}
+		selectedWorkspace = workspace
+		session, available, err := s.StoredSession(ctx, userID, workspace)
+		if err != nil {
+			return RealConnectResponse{}, err
+		}
+		if !available {
+			return RealConnectResponse{}, requestError(ErrorAuthRequired)
+		}
+		if session.Platform == upstream.PlatformSub2API {
+			return s.realConnectManagedForWorkspace(ctx, userID, workspace, RealConnectRequest{UpstreamSiteID: req.UpstreamSiteID, UpstreamGroupID: req.UpstreamGroupID, UpstreamGroupName: req.UpstreamGroupName, UpstreamKeyID: req.UpstreamKeyID, AdminGroupID: req.AdminGroupID, AdminResourceID: req.AdminResourceID, GroupType: req.GroupType, AddToPricingMapping: req.AddToPricingMapping, OperationID: req.OperationID})
+		}
+	}
 	operationID, err := normalizeOperationID(req.OperationID)
 	if err != nil {
 		return RealConnectResponse{}, err
 	}
-	connectionCtx, err := s.prepareConnectionContext(ctx, userID, req.UpstreamSiteID, req.UpstreamGroupID, req.UpstreamGroupName, req.GroupType, false)
+	var connectionCtx connectionContext
+	if selectedWorkspace != "" {
+		state, stateErr := s.authenticatedState(ctx, userID, selectedWorkspace)
+		if stateErr != nil {
+			return RealConnectResponse{}, stateErr
+		}
+		// Never let a changed login fall through the weaker legacy binding path.
+		if state.Session.Platform == upstream.PlatformSub2API {
+			return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "主站登录平台已变化，本次未绑定资源，请重新打开导入窗口"))
+		}
+		connectionCtx, err = s.prepareConnectionContextWithState(ctx, userID, selectedWorkspace, state, req.UpstreamSiteID, req.UpstreamGroupID, req.UpstreamGroupName, req.GroupType, false)
+	} else {
+		connectionCtx, err = s.prepareConnectionContext(ctx, userID, req.UpstreamSiteID, req.UpstreamGroupID, req.UpstreamGroupName, req.GroupType, false)
+	}
 	if err != nil {
 		return RealConnectResponse{}, err
 	}
-	if connectionCtx.state.Session.Platform == upstream.PlatformSub2API {
-		req.UpstreamSiteID = strings.TrimSpace(req.UpstreamSiteID)
-		req.UpstreamGroupID = strings.TrimSpace(req.UpstreamGroupID)
-		release, err := s.tryBeginConnectionCreation(userID, connectionCtx.adminAccountID, req.UpstreamSiteID, req.UpstreamGroupID, operationID)
-		if err != nil {
-			return RealConnectResponse{}, err
-		}
-		defer release()
+	req.UpstreamSiteID = strings.TrimSpace(req.UpstreamSiteID)
+	req.UpstreamGroupID = strings.TrimSpace(req.UpstreamGroupID)
+	release, err := s.tryBeginConnectionCreation(userID, connectionCtx.adminAccountID, req.UpstreamSiteID, req.UpstreamGroupID, operationID)
+	if err != nil {
+		return RealConnectResponse{}, err
 	}
+	defer release()
 	if existing, err := s.idempotentConnection(ctx, userID, connectionCtx.adminAccountID, operationID); err != nil {
 		return RealConnectResponse{}, err
 	} else if existing != nil {
 		return RealConnectResponse{Connection: publicRealConnection(*existing)}, nil
 	}
-	if err := s.rejectDuplicateTarget(ctx, userID, connectionCtx.adminAccountID, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName); err != nil {
+	if err := s.rejectDuplicateTarget(ctx, userID, connectionCtx.adminAccountID, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, connectionCtx.state.Session.Platform == upstream.PlatformSub2API); err != nil {
 		return RealConnectResponse{}, err
 	}
 
-	legacyRequest := strings.TrimSpace(req.AdminGroupID) == "" && strings.TrimSpace(req.AdminResourceID) == ""
 	if !legacyRequest && (strings.TrimSpace(req.AdminGroupID) == "" || strings.TrimSpace(req.AdminResourceID) == "") {
 		return RealConnectResponse{}, requestError(ErrorRequest)
 	}
@@ -540,6 +602,23 @@ func (s *Service) realBindExisting(ctx context.Context, userID string, req RealB
 	key, err := s.resolveExistingCredential(connectionCtx.upstreamSite, keys, req.UpstreamKeyID, req.UpstreamGroupID, connectionCtx.groupName, legacyRequest, req.UpstreamKey)
 	if err != nil {
 		return RealConnectResponse{}, err
+	}
+
+	releaseKey, err := s.tryBeginConnectionKeyUse(userID, key)
+	if err != nil {
+		return RealConnectResponse{}, err
+	}
+	defer releaseKey()
+	_, keys, err = s.listOwnedUpstreamKeys(ctx, userID, connectionCtx.adminAccountID, req.UpstreamSiteID)
+	if err != nil {
+		return RealConnectResponse{}, err
+	}
+	liveKey, err := s.resolveExistingCredential(connectionCtx.upstreamSite, keys, req.UpstreamKeyID, req.UpstreamGroupID, connectionCtx.groupName, legacyRequest, req.UpstreamKey)
+	if err != nil {
+		return RealConnectResponse{}, err
+	}
+	if liveKey != key {
+		return RealConnectResponse{}, requestError(ErrorRequest)
 	}
 
 	mode := ProvisioningModeExisting
@@ -603,7 +682,36 @@ func (s *Service) realDisconnectConnection(ctx context.Context, userID string, r
 	if conn == nil {
 		return requestError(ErrorRequest)
 	}
-
+	releaseTarget, err := s.tryBeginConnectionCreation(userID, adminAccountID, conn.UpstreamSiteID, conn.UpstreamGroupID, "")
+	if err != nil {
+		return err
+	}
+	defer releaseTarget()
+	if req.Mode == "full" {
+		if conn.UpstreamKey != "" {
+			releaseKey, err := s.tryBeginConnectionKeyUse(userID, conn.UpstreamKey)
+			if err != nil {
+				return err
+			}
+			defer releaseKey()
+		}
+		if conn.AdminAccountID != "" {
+			releaseAdmin, err := s.tryBeginConnectionAdminUse(userID, adminAccountID, conn.AdminAccountID)
+			if err != nil {
+				return err
+			}
+			defer releaseAdmin()
+		}
+	}
+	latest, err := s.connRepository.GetRealConnection(ctx, req.ConnectionID, userID, adminAccountID)
+	if err != nil {
+		return err
+	}
+	current, currentErr := s.currentAdminAccountID(ctx, userID)
+	if currentErr != nil || current != adminAccountID || latest == nil || !sameCheckedConnection(*latest, *conn) || latest.UpstreamKey != conn.UpstreamKey {
+		return checkedConnectionChanged()
+	}
+	conn = latest
 	if req.Mode == "full" {
 		if conn.Status == ConnectionStatusMissing {
 			return requestError(ErrorManagedDeleteOnly)
@@ -640,12 +748,18 @@ func (s *Service) realDisconnectConnection(ctx context.Context, userID string, r
 	if req.RemovePricingMapping != nil {
 		removePricing = *req.RemovePricingMapping
 	}
-	if conn.Status == ConnectionStatusMissing {
-		if s.runtimeCleaner == nil {
-			return requestError(ErrorRequest)
-		}
-		if err := s.runtimeCleaner.CleanupRealConnectionRuntime(ctx, userID, adminAccountID, conn.ID); err != nil {
+	if req.Mode == "unlink" {
+		required, err := s.requiresDisconnectRuntimeCleanup(ctx, *conn)
+		if err != nil {
 			return err
+		}
+		if required {
+			if s.runtimeCleaner == nil {
+				return requestError(ErrorRequest)
+			}
+			if err := s.runtimeCleaner.CleanupRealConnectionRuntime(ctx, userID, adminAccountID, conn.ID); err != nil {
+				return err
+			}
 		}
 	}
 	if repository, ok := s.connRepository.(ScopedRealDisconnectRepository); ok {

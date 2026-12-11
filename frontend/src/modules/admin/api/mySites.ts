@@ -320,6 +320,11 @@ const parseImportSuccess = (payload: unknown, request: RealConnectRequest, works
     typeof source.status !== 'string' || !['active', 'missing'].includes(source.status) || !Array.isArray(source.ownGroupIds) ||
     !source.ownGroupIds.every(positiveResourceId) || new Set(source.ownGroupIds).size !== source.ownGroupIds.length ||
     !safeText(source.adminAccountName) || !safeText(source.createdAt)) throw pendingImportError()
+  if (request.upstreamKeyId || request.adminResourceId) {
+    const expectedMode = request.upstreamKeyId ? (request.adminResourceId ? 'existing' : 'managed_account') : 'managed_key'
+    if (source.provisioningMode !== expectedMode || (request.upstreamKeyId && source.upstreamKeyId !== request.upstreamKeyId) ||
+      (request.adminResourceId && source.adminAccountId !== request.adminResourceId) || source.status !== 'active') throw pendingImportError()
+  }
   const connection: RealConnection = {
     id: source.id, upstreamSiteId: request.upstreamSiteId, upstreamGroupId: request.upstreamGroupId,
     upstreamGroupName: source.upstreamGroupName, upstreamKeyId: source.upstreamKeyId,
@@ -410,7 +415,7 @@ export const saveMySiteMappings = async (mappings: MySiteMapping[]): Promise<MyS
 )
 
 export const realConnect = async (req: RealConnectRequest, workspaceAdminAccountId = ''): Promise<RealConnectResponse> => (
-  req.accountSettings ? requestImportJson(req, workspaceAdminAccountId) : requestJson<RealConnectResponse>('/my-sites/real-connect', {
+  req.accountSettings || workspaceAdminAccountId ? requestImportJson(req, workspaceAdminAccountId) : requestJson<RealConnectResponse>('/my-sites/real-connect', {
     method: 'POST',
     body: JSON.stringify(req),
   })
@@ -562,6 +567,13 @@ const parseScopedCheckResult = (value: unknown, workspace: string): import('../t
   if (seen.size !== value.total) return undefined
   const confirmed = value.confirmedConnectionIds as string[]
   if (Object.keys(value.confirmedStatuses).length !== confirmed.length || !confirmed.every(id => value.confirmedStatuses && isObject(value.confirmedStatuses) && ['active', 'missing'].includes(String(value.confirmedStatuses[id]))) || (value.storageUncertain && confirmed.length !== 0)) return undefined
+  let cleanupInfo: Pick<import('../types/mySites').ScopedCheckResult, 'cleanedConnectionIds' | 'upstreamCleanupFailedCount'> = {}
+  if (Object.prototype.hasOwnProperty.call(value, 'cleanedConnectionIds') || Object.prototype.hasOwnProperty.call(value, 'upstreamCleanupFailedCount')) {
+    if (!Array.isArray(value.cleanedConnectionIds) || new Set(value.cleanedConnectionIds).size !== value.cleanedConnectionIds.length ||
+      !value.cleanedConnectionIds.every(id => scopedIdentityText(id) && confirmed.includes(id) && (value.confirmedStatuses as Record<string, unknown>)[id] === 'missing') ||
+      !integerInRange(value.upstreamCleanupFailedCount, 0, value.cleanedConnectionIds.length)) return undefined
+    cleanupInfo = { cleanedConnectionIds: [...value.cleanedConnectionIds], upstreamCleanupFailedCount: Number(value.upstreamCleanupFailedCount) }
+  }
   const issues: import('../types/mySites').ScopedCheckIssue[] = []
   for (const issue of value.issues) {
     if (!isObject(issue) || !scopedIdentityText(issue.step) || typeof issue.detail !== 'string' || typeof issue.next !== 'string' || typeof issue.retryAllowed !== 'boolean' || (issue.connectionId !== undefined && (!scopedIdentityText(issue.connectionId) || !seen.has(issue.connectionId))) || (issue.accountId !== undefined && !scopedIdentityText(issue.accountId)) || (issue.httpStatus !== undefined && !integerInRange(issue.httpStatus, 100, 599))) return undefined
@@ -570,7 +582,7 @@ const parseScopedCheckResult = (value: unknown, workspace: string): import('../t
     issues.push({ step: issue.step, detail: scopedSafeText(issue.detail), next: scopedSafeText(issue.next), retryAllowed: issue.retryAllowed,
       ...(typeof issue.connectionId === 'string' ? { connectionId: issue.connectionId } : {}), ...(typeof issue.accountId === 'string' ? { accountId: issue.accountId } : {}), ...(hasAccountName ? { accountName: scopedAccountNameText(issue.accountName) } : {}), ...(typeof issue.httpStatus === 'number' ? { httpStatus: issue.httpStatus } : {}) })
   }
-  return { workspaceAdminAccountId: workspace, total: Number(value.total), confirmedConnectionIds: [...confirmed], unconfirmedConnectionIds: [...value.unconfirmedConnectionIds as string[]], skippedConnectionIds: [...value.skippedConnectionIds as string[]], changedConnectionIds: [...value.changedConnectionIds as string[]], confirmedStatuses: Object.fromEntries(confirmed.map(id => [id, (value.confirmedStatuses as Record<string, 'active' | 'missing'>)[id]])), issues, storageUncertain: value.storageUncertain, ...(value.newAPIGroupRegistration !== undefined ? { newAPIGroupRegistration: parseNewAPIGroupRegistration(value.newAPIGroupRegistration) } : {}) }
+  return { workspaceAdminAccountId: workspace, total: Number(value.total), confirmedConnectionIds: [...confirmed], unconfirmedConnectionIds: [...value.unconfirmedConnectionIds as string[]], skippedConnectionIds: [...value.skippedConnectionIds as string[]], changedConnectionIds: [...value.changedConnectionIds as string[]], confirmedStatuses: Object.fromEntries(confirmed.map(id => [id, (value.confirmedStatuses as Record<string, 'active' | 'missing'>)[id]])), issues, storageUncertain: value.storageUncertain, ...cleanupInfo, ...(value.newAPIGroupRegistration !== undefined ? { newAPIGroupRegistration: parseNewAPIGroupRegistration(value.newAPIGroupRegistration) } : {}) }
 }
 export const checkScopedRealConnections = async (request: import('../types/mySites').ScopedCheckRequest, signal?: AbortSignal): Promise<import('../types/mySites').ScopedCheckResult> => {
   let response: Response

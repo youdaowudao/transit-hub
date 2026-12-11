@@ -156,6 +156,7 @@ export interface MainAccountCheckRecord {
   scheduledAt: string; startedAt: string; finishedAt?: string
   status: 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'unknown'
   confirmedActive: number; confirmedMissing: number; unconfirmed: number; skipped: number
+  cleaned?: number; upstreamCleanupFailed?: number
   reason?: string; next?: string
 }
 export interface MainAccountCheckSettings extends MainAccountCheckScope {

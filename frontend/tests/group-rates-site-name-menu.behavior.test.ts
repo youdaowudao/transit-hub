@@ -106,7 +106,7 @@ describe('new site menu RED', () => {
   expect(menu()).toBeNull(); expect(h.calls.slice(n).map(c=>c.path)).toEqual([expect.stringContaining('/real-connections/list-scoped')])
  })
  it('blocks an open page from navigating with a locally stale active connection after scheduled deletion marking', async () => {
-  const w=await open();await openMenu(w);h.connections=h.connections.map(c=>({...c,status:'missing'}));await pick('去分组健康：甲组');expect(h.push).not.toHaveBeenCalled();expect(w.text()).not.toContain('主站账号已删除');expect(w.text()).toContain('可重新对接')
+  const w=await open();await openMenu(w);h.connections=h.connections.map(c=>({...c,status:'missing'}));await pick('去分组健康：甲组');expect(h.push).not.toHaveBeenCalled();expect(w.text()).not.toContain('主站账号已删除');expect(w.text()).toContain('旧对接待清理')
  })
  it('F2 keeps the existing page transition working when navigating away', async () => {
   const showRates=ref(true)
@@ -140,8 +140,8 @@ describe('new site menu RED', () => {
  })
  it.each([
   ['H1','对接资料还没读到，请点‘刷新数据’后再试。'],
-  ['H2','当前没有在用的对接。需要时可点右侧“重新对接”，尚未确认时会先核对。'],
-  ['H2a','当前没有可查看的主站账号。历史登记可在“查看已有对接”查阅。'],
+  ['H2','旧对接尚未清理完成，原记录不会用于日常调度。请稍后重新核对。'],
+  ['H2a','旧对接尚未清理完成，原记录不会用于日常调度。请稍后重新核对。'],
   ['H3','这个上游分组还没对接主站账号，分组健康里没有它；需要时点右侧‘配置对接’。'],
   ['H3a','这个上游分组已删除，也没有对接主站账号，分组健康里没有可查看的内容。'],
   ['H4','对接记录里没有主站分组，无法定位；可点右侧‘修改主站分组’补上。'],

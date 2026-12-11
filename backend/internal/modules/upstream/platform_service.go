@@ -2102,7 +2102,7 @@ func (s *PlatformService) ListSub2APIKeysUntilContext(ctx context.Context, sessi
 	return s.listSub2APIKeysContext(ctx, session, stringSet(keyIDs))
 }
 
-func (s *PlatformService) listSub2APIKeysContext(ctx context.Context, session Session, remaining map[string]struct{}) ([]Sub2APIKeyItem, error) {
+func (s *PlatformService) listSub2APIKeysContext(ctx context.Context, session Session, remaining map[string]struct{}, importOptions ...ImportCredentialOptions) ([]Sub2APIKeyItem, error) {
 	if session.Platform != PlatformSub2API || strings.TrimSpace(session.AccessToken) == "" {
 		return nil, newRequestError(ErrorAuth, PlatformSub2API)
 	}
@@ -2117,7 +2117,7 @@ func (s *PlatformService) listSub2APIKeysContext(ctx context.Context, session Se
 	for page := 1; page <= maxPages; page++ {
 		response, err := s.httpClient.requestJSONWithContext(ctx,
 			session.BaseURL+"/api/v1/keys?page="+strconv.Itoa(page)+"&page_size=100&sort_by=created_at&sort_order=desc",
-			requestOptions{AccessToken: session.AccessToken, TokenType: session.TokenType},
+			requestOptions{AccessToken: session.AccessToken, TokenType: session.TokenType, NoRedirect: len(importOptions) > 0 && importOptions[0].DisableRedirects},
 		)
 		if err != nil {
 			return nil, err
@@ -2138,6 +2138,17 @@ func (s *PlatformService) listSub2APIKeysContext(ctx context.Context, session Se
 				continue
 			}
 			key := sub2APIKeyItemFromRecord(record)
+			if len(importOptions) > 0 {
+				id, valid := strictSub2APIInventoryID(record["id"])
+				if !valid {
+					continue
+				}
+				key.ID = id
+				key.GroupID = ""
+				if gid, ok := strictSub2APIInventoryID(record["group_id"]); ok {
+					key.GroupID = gid
+				}
+			}
 			if remaining != nil {
 				if _, needed := remaining[key.ID]; needed {
 					keys = append(keys, key)
@@ -3056,7 +3067,7 @@ func (s *PlatformService) ListNewAPITokensUntilContext(ctx context.Context, sess
 	return s.listNewAPITokensContext(ctx, session, stringSet(tokenIDs))
 }
 
-func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session Session, remaining map[string]struct{}) ([]Sub2APIKeyItem, error) {
+func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session Session, remaining map[string]struct{}, importOptions ...ImportCredentialOptions) ([]Sub2APIKeyItem, error) {
 	if session.Platform != PlatformNewAPI {
 		return nil, newRequestError(ErrorAuth, PlatformNewAPI)
 	}
@@ -3067,7 +3078,7 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 	const maxPages = 1000
 	authOptions := requestOptions{
 		Cookie: session.Cookie, UserID: session.UserID,
-		AccessToken: session.AccessToken, TokenType: session.TokenType,
+		AccessToken: session.AccessToken, TokenType: session.TokenType, NoRedirect: len(importOptions) > 0 && importOptions[0].DisableRedirects,
 	}
 	var observation *newAPITokenGroupObservation
 	if remaining != nil {
@@ -3101,6 +3112,13 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 				continue
 			}
 			token := Sub2APIKeyItem{ID: groupID2(record), Name: safeString(record, "name")}
+			if len(importOptions) > 0 {
+				id, valid := strictSub2APIInventoryID(record["id"])
+				if !valid {
+					continue
+				}
+				token.ID = id
+			}
 			if k := firstString(record, []string{"key"}); k != nil {
 				token.Key = *k
 			}
@@ -3544,7 +3562,17 @@ func (s *PlatformService) UpdateSub2APIAdminAccountGroupsContext(ctx context.Con
 	return s.bulkUpdateSub2APIAdminAccountFieldsContext(ctx, session, accountID, sub2APIAdminAccountBulkUpdate{GroupIDs: &ids}, true)
 }
 
-func (s *PlatformService) bulkUpdateSub2APIAdminAccountFieldsContext(ctx context.Context, session Session, accountID string, payload sub2APIAdminAccountBulkUpdate, includeGroupFailure bool) error {
+// UpdateSub2APIAdminAccountCredentialContext updates only the explicitly chosen
+// two credential fields. Do not fall back to a whole-object write.
+func (s *PlatformService) UpdateSub2APIAdminAccountCredentialContext(ctx context.Context, session Session, accountID, baseURL, key string, originalSecrets ...string) error {
+	if _, ok := strictSub2APIInventoryID(accountID); !ok || strings.TrimSpace(baseURL) == "" || !CompleteImportCredential(key) {
+		return localMutationError(ErrorInvalidFields)
+	}
+	secrets := append([]string{key}, originalSecrets...)
+	return s.bulkUpdateSub2APIAdminAccountFieldsContext(ctx, session, accountID, sub2APIAdminAccountBulkUpdate{Credentials: map[string]any{"base_url": baseURL, "api_key": key}}, false, secrets...)
+}
+
+func (s *PlatformService) bulkUpdateSub2APIAdminAccountFieldsContext(ctx context.Context, session Session, accountID string, payload sub2APIAdminAccountBulkUpdate, includeGroupFailure bool, credentialRedactions ...string) error {
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return localMutationError(ErrorAuth)
 	}
@@ -3555,6 +3583,14 @@ func (s *PlatformService) bulkUpdateSub2APIAdminAccountFieldsContext(ctx context
 	payload.AccountIDs = []int64{parsedAccountID}
 	options := adminAuthOptions(session)
 	options.Method, options.Body = http.MethodPost, payload
+	_, credentialWrite := payload.Credentials["api_key"]
+	if credentialWrite {
+		options.ImportDiagnostics = true
+		options.NoRedirect = true
+		for _, value := range credentialRedactions {
+			options.errorRedactions = append(options.errorRedactions, secretVariants(value)...)
+		}
+	}
 	response, err := s.httpClient.requestJSONWithContext(ctx, session.BaseURL+"/api/v1/admin/accounts/bulk-update", options)
 	if err != nil {
 		err = classifySub2APIMutationError(err, "bulk-update")
@@ -3584,9 +3620,12 @@ func (s *PlatformService) bulkUpdateSub2APIAdminAccountFieldsContext(ctx context
 	if !validID || resultID != strconv.FormatInt(parsedAccountID, 10) || !known || !success || !sub2APIBulkSummaryConsistent(data, resultID) {
 		// A failed entry can follow writes to other fields, so it is uncertain.
 		failure := newRequestError(ErrorInvalidResponse, PlatformSub2API)
-		if includeGroupFailure && validID && resultID == strconv.FormatInt(parsedAccountID, 10) && known && !success {
+		if (includeGroupFailure || credentialWrite) && validID && resultID == strconv.FormatInt(parsedAccountID, 10) && known && !success {
 			if message, ok := result["error"].(string); ok {
 				message = ImportDiagnosticHint(message)
+				if credentialWrite {
+					message = safeRequestMessage(message, options)
+				}
 				for _, secret := range []string{session.AccessToken, session.RefreshToken, session.Cookie, session.AdminAPIKey} {
 					if secret != "" {
 						message = strings.ReplaceAll(message, secret, "[已遮盖]")

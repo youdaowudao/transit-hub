@@ -1,6 +1,7 @@
 package my_sites
 
 import (
+	"crypto/sha256"
 	"net/http"
 	"sync"
 )
@@ -39,5 +40,46 @@ func (s *Service) tryBeginConnectionCreation(user, workspace, site, group, opera
 			}
 			s.creationMutex.Unlock()
 		})
+	}, nil
+}
+
+// The full credential is never persisted or used as a log/operation identifier.
+type connectionKeyUse struct {
+	user   string
+	digest [32]byte
+}
+type connectionAdminUse struct{ user, workspace, accountID string }
+
+func (s *Service) tryBeginConnectionKeyUse(user, key string) (func(), error) {
+	identity := connectionKeyUse{user: user, digest: sha256.Sum256([]byte(key))}
+	s.creationMutex.Lock()
+	defer s.creationMutex.Unlock()
+	if s.creationKeys[identity] {
+		return nil, importFailure(ErrorImportInProgress, "validation", "local", "pending", http.StatusConflict, nil)
+	}
+	if s.creationKeys == nil {
+		s.creationKeys = make(map[connectionKeyUse]bool)
+	}
+	s.creationKeys[identity] = true
+	var once sync.Once
+	return func() {
+		once.Do(func() { s.creationMutex.Lock(); defer s.creationMutex.Unlock(); delete(s.creationKeys, identity) })
+	}, nil
+}
+
+func (s *Service) tryBeginConnectionAdminUse(user, workspace, accountID string) (func(), error) {
+	identity := connectionAdminUse{user, workspace, accountID}
+	s.creationMutex.Lock()
+	defer s.creationMutex.Unlock()
+	if s.creationAdmins[identity] {
+		return nil, importFailure(ErrorImportInProgress, "validation", "local", "pending", http.StatusConflict, nil)
+	}
+	if s.creationAdmins == nil {
+		s.creationAdmins = make(map[connectionAdminUse]bool)
+	}
+	s.creationAdmins[identity] = true
+	var once sync.Once
+	return func() {
+		once.Do(func() { s.creationMutex.Lock(); defer s.creationMutex.Unlock(); delete(s.creationAdmins, identity) })
 	}, nil
 }

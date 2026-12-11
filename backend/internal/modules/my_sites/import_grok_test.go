@@ -329,24 +329,31 @@ func TestGrokExistingBindingAndDisconnectPreserveOwnership(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			remote := &c5RedTransport{platform: source, mainPlatform: "grok"}
 			service, repo := c5RedService(t, remote)
+			cleaner := &cleanupRuntimeRecorder{}
+			service.SetConnectionRuntimeCleaner(cleaner)
+
 			c5UseOverride(service, remote, func(r *http.Request) (*http.Response, error, bool) {
 				if r.Method != http.MethodGet {
 					return nil, nil, false
 				}
 				switch r.URL.Path {
-				case "/api/v1/keys":
-					return c5SafeResponse(r, 200, map[string]any{"data": []map[string]any{{"id": 11, "key": "synthetic-existing", "group_id": 70, "name": "existing-key", "status": "active"}}}), nil, true
+				case "/api/v1/keys/11":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"id": 11, "key": "synthetic-existing", "group_id": 70, "name": "existing-key", "status": "active"}}), nil, true
+				case "/api/v1/admin/accounts/22":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"id": 22, "name": "existing-grok", "platform": "grok", "type": "apikey", "priority": 100, "concurrency": 50, "group_ids": []int{7, 8}, "credentials": map[string]any{"pool_mode": false}}}), nil, true
+				case "/api/v1/admin/accounts/data":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"accounts": []map[string]any{{"name": "existing-grok", "platform": "grok", "type": "apikey", "credentials": map[string]any{"api_key": "synthetic-existing", "base_url": "https://c5-source.invalid"}}}}}), nil, true
 				case "/api/v1/admin/accounts":
 					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{{"id": 22, "name": "existing-grok", "platform": "grok", "type": "apikey", "status": "active", "group_ids": []int{7, 8}}}, "total": 1, "page": 1, "page_size": 100}}), nil, true
 				}
 				return nil, nil, false
 			})
 			disabled := false
-			result, err := service.RealBind(t.Context(), "user-1", RealBindRequest{UpstreamSiteID: "site-1", UpstreamGroupID: "70", UpstreamGroupName: "upstream-only", UpstreamKeyID: "11", AdminGroupID: "7", AdminResourceID: "22", OperationID: "existing-grok", AddToPricingMapping: &disabled})
+			result, err := service.RealBind(t.Context(), "user-1", RealBindRequest{UpstreamSiteID: "site-1", UpstreamGroupID: "70", UpstreamGroupName: "upstream-only", UpstreamKeyID: "11", AdminGroupID: "7", AdminResourceID: "22", GroupType: "grok", OperationID: "existing-grok", AddToPricingMapping: &disabled})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if repo.connection == nil || repo.connection.GroupType != source || repo.connection.ProvisioningMode != ProvisioningModeExisting || result.Connection.CanDeleteRemote || !reflect.DeepEqual(repo.connection.OwnGroupIDs, []string{"7", "8"}) || repo.connection.AdminAccountName != "existing-grok" {
+			if repo.connection == nil || repo.connection.GroupType != "grok" || repo.connection.ProvisioningMode != ProvisioningModeExisting || result.Connection.CanDeleteRemote || !reflect.DeepEqual(repo.connection.OwnGroupIDs, []string{"7", "8"}) || repo.connection.AdminAccountName != "existing-grok" {
 				t.Fatal("binding changed original source semantics or resource ownership")
 			}
 			if err := service.RealDisconnect(t.Context(), "user-1", RealDisconnectRequest{ConnectionID: result.Connection.ID, Mode: "full"}); !errors.Is(err, requestError(ErrorManagedDeleteOnly)) {
@@ -358,7 +365,7 @@ func TestGrokExistingBindingAndDisconnectPreserveOwnership(t *testing.T) {
 			if err := service.RealDisconnect(t.Context(), "user-1", RealDisconnectRequest{ConnectionID: result.Connection.ID, Mode: "unlink"}); err != nil {
 				t.Fatal(err)
 			}
-			if repo.connection != nil || remote.keyCreates != 0 || remote.previews != 0 || remote.accountCreates != 0 || remote.keyDeletes != 0 || remote.protectedDeletes != 0 || repo.deleteCalls != 1 {
+			if cleaner.calls != 1 || repo.connection != nil || remote.keyCreates != 0 || remote.previews != 0 || remote.accountCreates != 0 || remote.keyDeletes != 0 || remote.protectedDeletes != 0 || repo.deleteCalls != 1 {
 				t.Fatal("binding or unlink mutated remotely owned resources")
 			}
 		})
@@ -370,6 +377,8 @@ func TestGrokManagedDisconnectRespectsProtectedDeletion(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			remote := &c5RedTransport{platform: "grok", mainPlatform: "grok"}
 			service, repo := c5RedService(t, remote)
+			cleaner := &cleanupRuntimeRecorder{}
+			service.SetConnectionRuntimeCleaner(cleaner)
 			result, err := service.RealConnect(t.Context(), "user-1", grokRequest(t))
 			if err != nil {
 				t.Fatal(err)
@@ -408,7 +417,7 @@ func TestGrokManagedDisconnectRespectsProtectedDeletion(t *testing.T) {
 			if mode == "full" {
 				expected = 1
 			}
-			if remote.protectedDeletes != expected || remote.keyDeletes != expected {
+			if remote.protectedDeletes != expected || remote.keyDeletes != expected || (mode == "unlink" && cleaner.calls != 1) {
 				t.Fatal("Grok disconnect changed deletion sequence")
 			}
 		})

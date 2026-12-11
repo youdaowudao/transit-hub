@@ -2,6 +2,7 @@
 import {useI18n} from '../lib/i18n';
 import {hubV14UsageText, isHubV14} from '../lib/report-view';
 import type {UsageSummary} from '../lib/api';
+import type {HubSettings} from '../lib/hub-types';
 export function estimateHubUsage(sections:string[],model:string,conversation:boolean,iqCount=10){
  let min=0,max=0;const has=(key:string)=>sections.includes(key),claude=model.toLowerCase().includes('claude');
  if(has('iq')){min+=iqCount*1;max+=iqCount*3;if(conversation){min+=iqCount*2.5;max+=iqCount*4.5}}
@@ -15,6 +16,22 @@ export function estimateHubUsage(sections:string[],model:string,conversation:boo
 export function HubEstimate({sections,model='',models,conversation,iqCount}:{sections:string[];model?:string;models?:string[];conversation:boolean;iqCount?:number}){
  const {t:tr}=useI18n();const list=models??[model];let low=0,high=0;for(const name of list){const e=estimateHubUsage(sections,name,conversation,iqCount??1),upper=estimateHubUsage(sections,name,conversation,iqCount??32);low+=e.min;high+=upper.max}
  return <p className="hub-note">{tr('预计用量')} ≈ {low.toFixed(0)}–{high.toFixed(0)}k token{iqCount===undefined&&sections.includes('iq')?tr('（题库题数尚未读到，暂按1～32道给出范围）'):''}。{tr('预计用量仅供参考；实测只合计上游已返回的用量，缺失部分无法确认，不代表实际账单金额。')}</p>
+}
+export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
+ const {t:tr}=useI18n();
+ return <details className="fold hub-card">
+   <summary>{tr('检测怎么执行与等待')}</summary>
+   <p className="muted">{tr('这里说明检测的执行方式，不会开始检测或修改主站。需要调整并发可在上方修改并保存，其他运行限制在右上角「设置与全部题目」中修改。')}</p>
+   <p className="hub-note">{settings
+     ?tr('当前已保存：上游并发 {N}，单请求超时 {S} 秒，任务总时长 {T} 秒，检测任务内存 {M} MiB，普通推理输出预算 {O} Token，总请求尝试上限 {A}，失败重试设置 {R}。未保存的修改尚未生效。',{N:settings.concurrency,S:settings.timeoutSeconds,T:settings.totalTimeoutSeconds,M:settings.memoryLimitMiB,O:settings.maxOutputTokens,A:settings.maxAttempts===0?tr('不限'):settings.maxAttempts,R:settings.retries})
+     :tr('尚未读到已保存的运行设置，请先重试读取；下方是执行规则，不代表当前实际数值。')}</p>
+   <p className="muted">{tr('并发是同一份报告同时发送的上游请求上限（可设1～100，新工作区默认50），包含缓存、专项及补试等请求；有多少独立请求需要执行就发多少，不能保证一直达到上限。批量仍按顺序一次处理一份报告。')}</p>
+   <p className="muted">{tr('默认普通推理题分别并行；完整多轮打开后，后一题必须等前一题回答。固定型号知识题并行；根据前一题答案继续选题的知识检测、自选或自定义知识题沿原顺序执行。')}</p>
+   <p className="muted">{tr('缓存默认选中：普通模式独立连续六轮，可与其他检查同时进行；首次完整多轮且本次有实际适用推理题时复用该会话，等会话完成；没有适用推理会话或补测缓存时仍独立六轮。Token 用量对比为连续三轮；模型数字指纹每批最多三个样本，按原结果决定是否继续。')}</p>
+   <p className="muted">{tr('Claude 协议检查内部最多同时处理四项，深度体检内部最多同时处理三项，其他模型按适用性跳过。部分检查需先取得相应回答、协议结果或缓存证据；这些内部限制不等于实际同时发送的 HTTP 请求数，不是页面可调设置。')}</p>
+   <p className="muted">{tr('首次混合检测中，符合原预检条件的项目（包括适用的独立推理题）共同等待一次预检，不因关闭多轮而跳过。总请求尝试次数不限时按依赖就绪执行；有限时仍按原阶段执行，同阶段请求先到先取得剩余次数。本次发送次数用完后，未完成项可在报告结束后补测。')}</p>
+   <p className="muted">{tr('运行中与已排队的新报告使用受理时保存的设置，不受后来编辑影响。补测保留原报告题目、对话选择和接口模式，其他运行设置使用补测受理时已保存的值。新版普通报告每个逻辑请求最多补试一次（重试设为0则不补试）；上游可恢复限流间隔30秒，可能增加用量与耗时。超时或达到内存限制可能中止，已保存回答保留。')}</p>
+ </details>;
 }
 export function HubUsage({usage,v14=false}:{usage:Partial<UsageSummary>;v14?:boolean}){
  const {t:tr}=useI18n();

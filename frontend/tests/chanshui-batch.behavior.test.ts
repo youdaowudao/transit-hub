@@ -92,13 +92,14 @@ let oldReport: ReturnType<typeof restorationReport> | null = null
 let runtimeOverride: any = null
 let holdCancel = false, releaseCancel: (()=>void) | undefined
 let rejectedBatchMembers = ''
+let settingsUnavailable = false
 beforeEach(() => {
   vi.stubGlobal('React', React); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('requestAnimationFrame', () => 0); vi.stubGlobal('cancelAnimationFrame', () => undefined)
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); calls = []; sent = []; generation = 1; hideBeforeGuard = false; success = false; created = null; reportSaved = null; oldReport=null; queryPages = false; historyPaged=false; runtimeOverride = null; holdCancel = false; releaseCancel = undefined
-  rejectedBatchMembers = ''
+  rejectedBatchMembers = ''; settingsUnavailable = false
 })
 afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function boot(lang?: Lang) {
@@ -145,6 +146,7 @@ async function boot(lang?: Lang) {
     if (m.op === 'report' && reportSaved) {respond(reportSaved);return}
     if (m.op === 'items') { respond({items:restorationItems(1).map(i=>({...i,status:'error',result:{...i.result,error:'隔离失败'}}))}); return }
     if (m.op === 'questions' && queryPages) { respond(m.params.cursor ? {items:[{id:'q2',title:'后页题目',kind:'iq',enabled:true,revision:1,order:2}]} : {items:[{id:'q1',title:'首页题目',kind:'iq',enabled:true,revision:1,order:1}],nextCursor:'q2'}); return }
+    if (m.op === 'settings' && settingsUnavailable) {reject({status:503,message:'隔离设置读取失败'});return;}
     if (m.op === 'save-settings') { expect(m.params.revision).toBe(persistedSettings.revision); persistedSettings = {...m.params,revision:persistedSettings.revision+1}; respond(persistedSettings);return; }
     const context = { workspaceId: catalog.workspaceId, targetId: m.params.targetId, groupId: m.params.groupId, baseURL: 'https://fixture.invalid', protocol: 'chat' }
     const values: Record<string, unknown> = { runtime: runtimeOverride ?? created?.runtime ?? { enabled: true, available: true, active: null }, settings: persistedSettings, reports: { items: oldReport ? [oldReport] : [], ...(historyPaged && m.params.scope==='archive' && {nextCursor:'next'}) }, batches: { items: created ? [created] : [], ...(historyPaged && m.params.scope==='archive' && {nextCursor:'next'}) }, context: { ...context, canRun: true, expectedContext: context }, models: { models: ['Model-X', 'model-y'] }, questions: { items: [] }, 'reference-info': {} }
@@ -171,13 +173,55 @@ it('批量组合确认前只读取选中账号，单问仍可进入；未知受�
   expect(container.textContent).toContain('单问单答')
   await click('开始本批检测'); expect(sent).toHaveLength(1)
   const frozen = sent[0]
-  expect(frozen).toMatchObject({ settingsRevision: 3, tasks: [{ targetId: 'a', groupId: 'g', model: 'Model-X' }, { targetId: 'b', groupId: 'g', model: 'model-y' }] })
+  expect(frozen).toMatchObject({ conversation: false, settingsRevision: 3, tasks: [{ targetId: 'a', groupId: 'g', model: 'Model-X' }, { targetId: 'b', groupId: 'g', model: 'model-y' }] })
   expect(frozen.batchId).toMatch(/^[0-9a-f]{32}$/)
   expect(new Set(frozen.tasks.map((t: any) => t.reportId)).size).toBe(2)
   await click('查询本批受理结果'); expect(sent).toHaveLength(1)
   expect(container.textContent).toContain(frozen.batchId)
   await click('用原编号重试受理'); expect(sent).toEqual([frozen, frozen])
   expect(calls.filter(c => c.op === 'context')).toHaveLength(2)
+})
+it('新建单次和批量共享底部执行说明，默认独立并行，显示已保存而不是草稿值',async()=>{
+  await boot()
+  const hint=()=>[...container.querySelectorAll('details')].find(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')!
+  const mode=()=>[...container.querySelectorAll('label')].find(l=>l.textContent?.includes('完整多轮对话（可选）'))?.querySelector<HTMLInputElement>('input')!
+  expect(mode()?.checked).toBe(false)
+  expect(hint()?.open).toBe(false)
+  expect(hint().textContent).toContain('当前已保存：上游并发 32')
+  expect(hint().textContent).toContain('没有适用推理会话或补测缓存时仍独立六轮')
+  expect(hint().textContent).toContain('深度体检内部最多同时处理三项')
+  const before=calls.length
+  await act(()=>{hint().querySelector('summary')!.click()})
+  expect(hint().open).toBe(true)
+  expect(calls.length).toBe(before)
+  const input=container.querySelector<HTMLInputElement>('#hub-start-concurrency')!
+  await act(()=>{Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')!.set!.call(input,'100');input.dispatchEvent(new Event('input',{bubbles:true}));});await settle()
+  expect(hint().textContent).toContain('当前已保存：上游并发 32')
+  expect(hint().textContent).not.toContain('当前已保存：上游并发 100')
+  await click('保存并发')
+  expect(hint().textContent).toContain('当前已保存：上游并发 100')
+  await click('批量检测')
+  expect(container.querySelectorAll('details').length).toBeGreaterThan(0)
+  expect([...container.querySelectorAll('details')].filter(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')).toHaveLength(1)
+  expect(mode()?.checked).toBe(false)
+  await check('完整多轮对话（可选）')
+  expect(mode()?.checked).toBe(true)
+  await choose('批量分组','g'); await check('账号甲 #a')
+  await check('Model-X',container.querySelector('[data-batch-account]')!)
+  await click('核对检测清单'); await click('开始本批检测')
+  expect(sent[0]).toMatchObject({conversation:true})
+})
+it('新建页执行说明在已保存设置读取失败时不猜测当前值',async()=>{
+  settingsUnavailable=true
+  await boot()
+  const hint=[...container.querySelectorAll('details')].find(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')!
+  expect(hint.textContent).toContain('尚未读到已保存的运行设置')
+  expect(hint.textContent).not.toContain('当前已保存：上游并发')
+  expect(calls.filter(c=>c.op==='save-settings')).toHaveLength(0)
+  settingsUnavailable=false
+  await click('重试读取设置')
+  expect(hint.textContent).toContain('当前已保存：上游并发 32')
+  expect(hint.textContent).not.toContain('尚未读到已保存的运行设置')
 })
 it('已保存的并发改变后旧批次清单必须重新核对，受理未知时不能修改并发',async()=>{
  await boot();await selectBatch();
@@ -242,6 +286,7 @@ it('成功受理进入同主区批次，结果总览不读逐题；筛选返回�
   oldReport={...restorationReport(),reportId:'f'.repeat(32),accountName:'隔离旧单次报告',createdAtMs:Date.now()};
   await boot(); success = true; await selectBatch(); await click('开始本批检测');
   expect(container.textContent).toContain('已结束1/2，尚余1份'); expect(calls.filter(c=>c.op==='items')).toHaveLength(0);
+  expect(container.textContent).not.toContain('检测怎么执行与等待');
   expect(container.querySelectorAll('[data-batch-id]')).toHaveLength(1);
   expect(calls.filter(c=>c.op==='reports').every(c=>c.params.reportType==='single')).toBe(true);
   await click('检测结果'); expect(container.textContent).toContain('数字/行为指纹'); expect(container.textContent).toContain('1/2（计入总分 5）');
@@ -249,6 +294,7 @@ it('成功受理进入同主区批次，结果总览不读逐题；筛选返回�
   await setInput(container.querySelector<HTMLInputElement>('input[name=model]')!, 'Model-X'); await click('应用筛选');
   expect(container.querySelectorAll('[data-batch-report-id]')).toHaveLength(1); expect(container.textContent).toContain('已结束1/2，尚余1份');
   const scroll=vi.spyOn(window,'scrollTo').mockImplementation(()=>{}); vi.stubGlobal('scrollY',220); await click('查看报告');
+  expect(container.textContent).not.toContain('检测怎么执行与等待');
   expect(container.querySelector<HTMLInputElement>('#hub-report-id')?.value).toBe(''); expect(container.querySelector<HTMLInputElement>('#hub-report-id')?.closest('details')?.open).toBe(false);
   expect(container.textContent).toContain('请先等本批首次执行结束'); expect([...container.querySelectorAll('button')].find(b=>b.textContent?.startsWith('补测失败项'))?.disabled).toBe(true);
   vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback)=>{fn(0); return 0}); await click('返回批次'); expect(container.querySelector<HTMLInputElement>('input[name=model]')?.value).toBe('Model-X'); expect(scroll).toHaveBeenCalledWith(0,220);
@@ -433,7 +479,7 @@ it('shows localized batch confirmation and recovery actions and localized authen
 
 it('has translations for core batch and API guidance in all six supported languages', () => {
   const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
-    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数',
+    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数', '检测怎么执行与等待', '完整多轮对话（可选）',
     '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。']
   for (const key of keys) {
     const labels = (['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const).map(lang => translate(lang, key))

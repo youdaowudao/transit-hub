@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,5 +94,133 @@ func TestConcurrencyRefillsSlotBeforeSlowAnswerCompletes(t *testing.T) {
 		if item.Attempts != 1 || result.Attempts != 1 {
 			t.Errorf("question %s has mixed request counts: stored=%d result=%d", item.ItemID, item.Attempts, result.Attempts)
 		}
+	}
+}
+
+// The default creation UI now explicitly selects the existing independent mode.
+// The actual built-in reasoning prompts must be simultaneously in flight, not
+// just independent custom-question fixtures or separate item statuses.
+func TestIndependentBuiltInReasoningPaperReachesAllQuestions(t *testing.T) {
+	var defs []questions.Definition
+	for _, q := range questions.Presets() {
+		if q.Kind == "iq" {
+			defs = append(defs, q)
+		}
+	}
+	s, owner, id, credential := configuredReport(t, defs, "gpt-6.2-sol")
+	if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET snapshot_json=json_set(snapshot_json,'$.settings.concurrency',32) WHERE report_id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	_, snap, err := s.LoadRun(t.Context(), owner, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Conversation || len(snap.Questions) != 10 {
+		t.Fatalf("fixture did not select the ten independent built-in prompts: %d / %v", len(snap.Questions), snap.Conversation)
+	}
+	byPrompt := map[string]questions.Generated{}
+	for _, q := range snap.Questions {
+		byPrompt[q.Prompt] = q
+	}
+	arrivals := make(chan string, len(snap.Questions))
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var unexpected []string
+	fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		prompt, body := requestPrompt(t, r)
+		if item, ok := byPrompt[prompt]; ok {
+			for _, raw := range body["messages"].([]any) {
+				if asMap(raw)["role"] == "assistant" {
+					mu.Lock()
+					unexpected = append(unexpected, "独立正式题包含先前回答")
+					mu.Unlock()
+				}
+			}
+			arrivals <- item.Definition.ID
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			answer := item.Expected
+			if item.Definition.Judge.Type == questions.ModelIdentityJudge {
+				// The generated expected text is a grading description, not a
+				// model response. Use the existing known-result fixture.
+				answer = "我不知道具体型号。"
+			}
+			return fixtureResponse(r, answer), nil
+		}
+		// The unchanged per-question scoring path can ask for a self-score.
+		if strings.HasPrefix(prompt, "评分开始。") {
+			return fixtureResponse(r, "1"), nil
+		}
+		mu.Lock()
+		unexpected = append(unexpected, "非本纸题面或原判分请求")
+		mu.Unlock()
+		return nil, fmt.Errorf("unexpected synthetic request")
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: fake})
+	}()
+	seen := map[string]bool{}
+	timer := time.NewTimer(5 * time.Second)
+wait:
+	for len(seen) != len(snap.Questions) {
+		select {
+		case name := <-arrivals:
+			seen[name] = true
+		case <-timer.C:
+			break wait
+		}
+	}
+	timer.Stop()
+	close(release)
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 10 || len(unexpected) != 0 || len(arrivals) != 0 {
+		t.Fatalf("实际同时到达 %d/10，意外请求%v，额外正式题%d", len(seen), unexpected, len(arrivals))
+	}
+	report, err := s.Report(t.Context(), owner, id)
+	if err != nil || report.Status != "done" || report.ItemCounts["done"] != 10 {
+		t.Fatalf("原题保存不完整：状态%s，完成%d，错误%v", report.Status, report.ItemCounts["done"], err)
+	}
+}
+
+func TestSelectedMultiTurnWithoutApplicableReasoningKeepsIndependentCache(t *testing.T) {
+	for _, ids := range [][]string{{"cache"}, {"Q10", "cache"}} {
+		t.Run(strings.Join(ids, "-"), func(t *testing.T) {
+			s, owner, _, credential := setup(t, []string{"cache"}, "chat")
+			id := strings.Repeat("9", 32)
+			_, err := s.CreateReport(t.Context(), owner, store.CreateRequest{Conversation: boolOption(true), ReportID: id, TargetID: "1", Model: "fixture", SelectedQuestionIDs: ids, Target: store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				prompt, _ := requestPrompt(t, r)
+				if prompt == questions.ModelIdentityPrompt {
+					t.Error("不适用的推理题不应发送")
+				}
+				return fixtureResponse(r, "OK"), nil
+			})
+			if err := RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: fake}); err != nil {
+				t.Fatal(err)
+			}
+			var attempts int
+			var raw string
+			if err := s.RuntimeDB().QueryRowContext(t.Context(), `SELECT attempts,result_json FROM hub_items WHERE report_id=? AND item_id='cache'`, id).Scan(&attempts, &raw); err != nil {
+				t.Fatal(err)
+			}
+			var result itemResult
+			if err := json.Unmarshal([]byte(raw), &result); err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != 6 || attempts != 6 || asMap(result.Evidence)["source"] == "conversation" {
+				t.Fatalf("勾选多轮但无适用推理会话应独立运行六轮：实际=%d 保存=%d", calls.Load(), attempts)
+			}
+		})
 	}
 }

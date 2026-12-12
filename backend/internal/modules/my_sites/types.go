@@ -11,6 +11,8 @@ const (
 	ErrorAdminOnly                    = "admin.mySites.errors.adminOnly"
 	ErrorRequest                      = "admin.mySites.errors.request"
 	ErrorUnknown                      = "admin.mySites.errors.unknown"
+	ErrorMappingConflict              = "admin.mySites.errors.mappingConflict"
+	ErrorPricingRecordFailed          = "admin.mySites.errors.pricingRecordFailed"
 	ErrorInvalidAutoPricingConf       = "admin.mySites.errors.invalidAutoPricingConfig"
 	ErrorConnectionExists             = "admin.mySites.errors.connectionExists"
 	ErrorImportInProgress             = "admin.mySites.errors.importInProgress"
@@ -124,6 +126,7 @@ type StatusResponse struct {
 
 // MappingOptionsResponse mapping-options 接口的响应体。
 type MappingOptionsResponse struct {
+	StoredOwnGroupNames    []string                `json:"storedOwnGroupNames,omitzero"`
 	OwnGroups              []MappingOwnGroupOption `json:"ownGroups"`
 	Mappings               []GroupMapping          `json:"mappings"`
 	StaleOwnGroups         []string                `json:"staleOwnGroups,omitempty"`

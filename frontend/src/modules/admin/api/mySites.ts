@@ -142,6 +142,9 @@ const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<
     }
 
     const error = new Error(payload.message ?? payload.error ?? 'admin.mySites.errors.request')
+    if (path.startsWith('/my-sites/mapping') || path === '/my-sites/auto-pricing/run') {
+      Object.assign(error, { detail: safeScopedErrorText(payload.detail), next: safeScopedErrorText(payload.next) })
+    }
     if (['admin.mySites.errors.resourcesPendingVerification', 'admin.mySites.errors.accountCreationPendingVerification', 'admin.mySites.errors.compensationPendingVerification', 'admin.mySites.errors.upstreamKeyCleanupPendingVerification'].includes(error.message)) {
       Object.assign(error, {
         reason: typeof payload.reason === 'string' ? payload.reason : undefined,
@@ -403,8 +406,8 @@ const requestImportJson = async (req: RealConnectRequest, workspaceAdminAccountI
   return parseImportSuccess(payload, req, workspaceAdminAccountId)
 }
 
-export const getMySiteMappingOptions = async (): Promise<MySiteMappingOptionsResponse> => (
-  normalizeMappingOptions(await requestJson<MySiteMappingOptionsResponse>('/my-sites/mapping-options'))
+export const getMySiteMappingOptions = async (options?: { exactNames: boolean }): Promise<MySiteMappingOptionsResponse> => (
+  normalizeMappingOptions(await requestJson<MySiteMappingOptionsResponse>(options?.exactNames ? '/my-sites/mapping-options?exactNames=1' : '/my-sites/mapping-options'))
 )
 
 export const saveMySiteMappings = async (mappings: MySiteMapping[]): Promise<MySiteStatus> => (
@@ -520,31 +523,17 @@ export const runAutoPricing = async (req: RunAutoPricingRequest): Promise<RunAut
   }
 }
 
-// New backends update one mapping atomically. A generic method-not-supported
-// response falls back to the legacy full-array PUT so rolling deployments remain usable.
-export const saveMySiteMapping = async (mapping: MySiteMapping, currentMappings: MySiteMapping[]): Promise<MySiteStatus> => {
-  try {
-    return normalizeStatus(await requestJson<MySiteStatus>('/my-sites/mappings', {
-      method: 'PATCH',
-      body: JSON.stringify({ mapping: toMappingRequest(mapping) }),
-    }))
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== 'admin.mySites.errors.request') throw error
-    const nextMappings = currentMappings.some(item => item.ownGroup === mapping.ownGroup)
-      ? currentMappings.map(item => item.ownGroup === mapping.ownGroup ? mapping : item)
-      : [...currentMappings, mapping]
-    return saveMySiteMappings(nextMappings)
-  }
-}
+// A failed single-row write must never replace the whole table, including temporary sources.
+export const saveMySiteMapping = async (mapping: MySiteMapping): Promise<MySiteStatus> => (
+  normalizeStatus(await requestJson<MySiteStatus>('/my-sites/mappings', {
+    method: 'PATCH',
+    body: JSON.stringify({ mapping: toMappingRequest(mapping) }),
+  }))
+)
 
-export const removeMySiteMapping = async (ownGroup: string, currentMappings: MySiteMapping[]): Promise<MySiteStatus> => {
-  try {
-    return normalizeStatus(await requestJson<MySiteStatus>(`/my-sites/mappings/${encodeURIComponent(ownGroup)}`, { method: 'DELETE' }))
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== 'admin.mySites.errors.request') throw error
-    return saveMySiteMappings(currentMappings.filter(item => item.ownGroup !== ownGroup))
-  }
-}
+export const removeMySiteMapping = async (ownGroup: string): Promise<MySiteStatus> => (
+  normalizeStatus(await requestJson<MySiteStatus>(`/my-sites/mappings/${encodeURIComponent(ownGroup)}`, { method: 'DELETE' }))
+)
 
 export class ScopedCheckApiError extends Error {
   constructor(message: string, readonly detail = '', readonly next = '', readonly result?: import('../types/mySites').ScopedCheckResult) {

@@ -61,6 +61,7 @@ ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS platform text NOT NULL DEFAU
 CREATE TABLE IF NOT EXISTS real_connections (
  id text PRIMARY KEY, user_id text NOT NULL, workspace_admin_account_id text NOT NULL,
  upstream_site_id text NOT NULL, admin_account_id text NOT NULL, admin_account_name text NOT NULL,
+ upstream_group_id text NOT NULL DEFAULT '', upstream_group_name text NOT NULL DEFAULT '',
  upstream_key_id text NOT NULL, status text NOT NULL DEFAULT 'active', admin_platform text NOT NULL DEFAULT 'sub2api'
 );`); err != nil {
 		t.Fatal("isolated site notification dependencies failed")

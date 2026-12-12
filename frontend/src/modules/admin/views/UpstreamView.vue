@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Search, Plus, CheckCircle2, XCircle, X, Loader2, AlertCircle, Trash2, Edit2, LayoutGrid, List, RefreshCw, Settings2, ArrowUpDown, ChevronDown, ChevronUp } from 'lucide-vue-next'
+import { Percent, Search, Plus, CheckCircle2, XCircle, X, Loader2, AlertCircle, Trash2, Edit2, LayoutGrid, List, RefreshCw, Settings2, ArrowUpDown, ChevronDown, ChevronUp } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -12,6 +12,9 @@ import { useUpstreamSites } from '../composables/useUpstreamSites'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
 import { inventoryGroupRegistrationHelp, healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
+import GroupMarginPopover from '../components/upstream/GroupMarginPopover.vue'
+import { useGroupMarginToday } from '../composables/useGroupMarginToday'
+import { buildMarginPreview, type GroupCardState } from '../utils/groupMargin'
 import SiteSettingsModal from '../components/upstream/SiteSettingsModal.vue'
 import type { UpstreamFailure, UpstreamGroupInfo, UpstreamMetricValue, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
 import type { AdminGroupHealth } from '../types/connectionHealth'
@@ -385,9 +388,9 @@ let groupReadFailures = 0
 const realConnections = ref<RealConnection[]>([])
 const adminGroupHealth = ref<AdminGroupHealth[]>([])
 
-type GroupCardState = 'unconnected' | 'unscheduled' | 'scheduled' | 'missing' | 'uncertain'
 const navigationConnectionsReady = ref(false)
 const navigationHealthReady = ref(false)
+const navigationHealthError = ref('')
 const navigationError = ref('')
 const navigationClickBusy = ref(false)
 let navConnectionSeq = 0
@@ -493,7 +496,7 @@ const readNavigationConnections = async (owner: () => boolean = () => true): Pro
     if (current()) {
       navigationConnectionsReady.value = false
       const message = err instanceof Error ? err.message : ''
-      navigationError.value = `读取最新账号对接失败：${safeScopedErrorText(te(message) ? t(message) : message) || '原因无法确认'}；请重新打开或点击核对。`
+      navigationError.value = `读取最新账号对接失败：${safeScopedErrorText(te(message) ? t(message) : /^admin\./.test(message) ? '' : message) || '原因无法确认'}；请重新打开或点击核对。`
       if (!isSub2APIMain.value) realConnections.value = []
     }
     return false
@@ -502,14 +505,21 @@ const readNavigationConnections = async (owner: () => boolean = () => true): Pro
 const loadGroupNavigationData = async () => {
   const expectedWorkspace = workspaceId.value, seq = ++navHealthSeq
   navigationHealthReady.value = false
+  navigationHealthError.value = ''
+  if (isSub2APIMain.value) navigationConnectionsReady.value = false
   await Promise.all([readNavigationConnections(), (async () => {
     try {
       const result = await getConnectionHealthAdminGroups()
       if (seq !== navHealthSeq || expectedWorkspace !== workspaceId.value) return
       if (!Array.isArray(result)) throw new Error('分组列表格式不完整')
       adminGroupHealth.value = result; navigationHealthReady.value = true
-    } catch {
-      if (seq === navHealthSeq && expectedWorkspace === workspaceId.value) { navigationHealthReady.value = false; adminGroupHealth.value = [] }
+    } catch (caught) {
+      if (seq !== navHealthSeq || expectedWorkspace !== workspaceId.value) return
+      navigationHealthReady.value = false
+      adminGroupHealth.value = []
+      const message = caught instanceof Error ? caught.message : ''
+      const detail = te(message) ? t(message) : /^admin\./.test(message) ? '' : message
+      navigationHealthError.value = safeScopedErrorText(detail) || '原因尚未确认'
     }
   })()])
 }
@@ -592,12 +602,60 @@ const convertedMultiplierDisplay = (site: UpstreamSite, group: UpstreamGroupInfo
   return formatMultiplier(group.multiplier * site.rechargeRate)
 }
 
-const multiplierFormula = (site: UpstreamSite, group: UpstreamGroupInfo): string => (
-  t('admin.upstream.fields.multiplierFormula', {
-    upstream: group.multiplier === null ? group.multiplierDisplay : formatMultiplier(group.multiplier),
-    recharge: Number(site.rechargeRate.toFixed(4)).toString(),
-  })
-)
+const marginActive = computed(() => isSub2APIMain.value && isGroupsModalOpen.value && groupsPageActive.value)
+const { today, pending: marginPending, error: marginError, selectLatest, read: readMargin } = useGroupMarginToday(workspaceId, marginActive, groupDisplayNow)
+const marginTarget = shallowRef<{ anchor: HTMLElement; key: string }>()
+const marginPreview = computed(() => {
+  const site = selectedSiteForGroups.value
+  const target = marginTarget.value
+  if (!target || !site || !marginActive.value) return
+  const group = displayedGroups.value.find(item => (item.id || item.name) === target.key)
+  if (!group) return
+  const connections = connectionsForGroup(site.id, group)
+  const connected = connectedAdminGroups(connections)
+  const incomplete = connections.some(c => !isOperationalConnection(c) || !connected.some(g => g.accounts.some(a => a.id === c.adminAccountId)))
+  return buildMarginPreview(site, group, groupCardState(site.id, group), adminGroupHealth.value,
+    navigationHealthReady.value, connected, incomplete, today.value?.margins, navigationHealthError.value)
+})
+let marginCloseTimer: ReturnType<typeof setTimeout> | undefined
+const keepMargin = () => clearTimeout(marginCloseTimer)
+const closeMargin = () => {
+  keepMargin()
+  marginTarget.value = undefined
+}
+const leaveMargin = () => {
+  if (!marginTarget.value) return
+  keepMargin()
+  marginCloseTimer = setTimeout(closeMargin, 180)
+}
+const showMargin = (event: Event, group: UpstreamGroupInfo) => {
+  if (!marginActive.value) return
+  keepMargin()
+  if (singaporeDay(groupDisplayNow.value) !== singaporeDay(Date.now())) groupDisplayNow.value = Date.now()
+  selectLatest()
+  marginTarget.value = { anchor: event.currentTarget as HTMLElement, key: group.id || group.name }
+}
+const focusMargin = (event: Event, group: UpstreamGroupInfo) => {
+  if (!marginActive.value) return
+  event.preventDefault()
+  showMargin(event, group)
+  void nextTick(() => document.getElementById('group-margin')?.focus({ preventScroll: true }))
+}
+const onGroupsEscape = (event: KeyboardEvent) => {
+  if (event.key !== 'Escape') return
+  event.stopPropagation()
+  if (marginTarget.value) {
+    if (document.activeElement?.id === 'group-margin') marginTarget.value.anchor.focus({ preventScroll: true })
+    closeMargin()
+  } else closeGroupsModal()
+}
+watch(marginActive, enabled => {
+  if (enabled) document.addEventListener('keydown', onGroupsEscape, true)
+  else {
+    closeMargin()
+    document.removeEventListener('keydown', onGroupsEscape, true)
+  }
+}, { flush: 'sync' })
 
 const openGroupDestination = async (group: UpstreamGroupInfo) => {
   const site = selectedSiteForGroups.value
@@ -874,6 +932,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   navConnectionSeq++; navHealthSeq++
+  closeMargin()
+  document.removeEventListener('keydown', onGroupsEscape, true)
   stopGroupSnapshotRead()
   document.removeEventListener('visibilitychange', onGroupsVisibilityChanged)
   stopCountdown()
@@ -1382,7 +1442,17 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="min-h-0 flex-1 space-y-6 overflow-y-auto p-6 overscroll-contain">
- <div v-if="isSub2APIMain" class="space-y-2 text-xs text-muted-foreground">
+            <div v-if="isSub2APIMain" class="space-y-2 text-xs text-muted-foreground">
+              <div class="space-y-2 rounded-lg bg-surface px-3 py-2 text-sm">
+                <p>悬停分组看毛利。读取今日毛利会一次读取所有组，供这里的卡片共用，不修改主站。</p>
+                <p class="text-xs">键盘聚焦后按 ↓ 可进入气泡滚动，按 Esc 收起。触屏请点分组旁的百分号。</p>
+                <p v-if="today" role="status">今日数据截至 {{ today.time }}，包含各销售组所有来源。</p>
+                <div v-else class="flex flex-wrap items-center gap-2">
+                  <span role="status">{{ marginPending ? '正在读取全部销售组…' : '今日尚未读取' }}</span>
+                  <Button variant="secondary" size="sm" :disabled="!!marginPending" @click="readMargin">读取今日毛利</Button>
+                </div>
+                <p v-if="marginError" role="alert" class="break-words text-warning">读取{{ selectedSiteForGroups?.name }}今日毛利失败，{{ marginError }}。仍可看预估，请重试读取。</p>
+              </div>
               <Button variant="secondary" size="sm" data-testid="check-site-main-accounts" :disabled="inventoryBusy || navigationClickBusy || !currentAccount?.createdAt" @click="checkSiteMainAccounts">核对本站主站账号</Button>
               <p>仅核对这个上游站点关联的账号。{{ inventoryGroupRegistrationHelp }}</p>
               <p>对接状态按最近读取结果显示。主站刚有改动，请点击核对；本地定时核对结果在重新打开后显示。</p>
@@ -1412,12 +1482,15 @@ onBeforeUnmount(() => {
                 {{ section.title }}
               </h4>
               <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
+                <div v-for="group in section.groups" :key="group.id || group.name" class="relative flex min-w-0">
                 <button
-                  v-for="group in section.groups"
-                  :key="group.id || group.name"
                   :style="GROUP_CARD_SIZE_STYLE"
-                  class="group flex flex-col items-center justify-center rounded-xl border text-center transition-colors"
+                  class="group flex w-full flex-col items-center justify-center rounded-xl border text-center transition-colors"
                   :class="groupCardClasses(selectedGroupSiteId ?? '', group)"
+                  :aria-describedby="marginTarget?.key === (group.id || group.name) ? 'group-margin' : undefined"
+                  @mouseenter="showMargin($event, group)" @mouseleave="leaveMargin"
+                  @focus="showMargin($event, group)" @blur="leaveMargin"
+                  @keydown.down="focusMargin($event, group)"
                   @click="openGroupDestination(group)"
                   :disabled="navigationClickBusy || inventoryBusy"
                 >
@@ -1443,9 +1516,7 @@ onBeforeUnmount(() => {
                     class="mt-3 rounded-md border px-3 py-2 text-center"
                     :class="groupMultiplierClasses(groupCardState(selectedGroupSiteId ?? '', group))"
                   >
-                    <Tooltip :text="multiplierFormula(selectedSiteForGroups, group)" wide>
-                      <span class="block text-[22px] font-semibold leading-tight">{{ convertedMultiplierDisplay(selectedSiteForGroups, group) }}</span>
-                    </Tooltip>
+                    <span class="block text-[22px] font-semibold leading-tight">{{ convertedMultiplierDisplay(selectedSiteForGroups, group) }}</span>
                   </span>
                   <template v-if="group.hasDedicatedMultiplier">
                     <Tooltip :text="t('admin.upstream.fields.dedicatedMultiplierTooltip')" wide>
@@ -1465,6 +1536,14 @@ onBeforeUnmount(() => {
                   <span v-if="!sharedGroupCostTimeLabel && groupCostTimeLabel(group)" class="mt-1 text-xs text-muted-foreground">{{ groupCostTimeLabel(group) }}</span>
                   <span v-if="groupCostReasonDisplay(group) && !sharedGroupCostReasons.includes(groupCostReasonDisplay(group))" class="mt-2 text-xs leading-relaxed text-muted-foreground">{{ groupCostReasonDisplay(group) }}</span>
                 </button>
+                <button
+                  v-if="isSub2APIMain" type="button" :aria-label="'看毛利 · ' + group.name"
+                  class="absolute -right-1 -top-2 hidden size-8 items-center justify-center rounded-full border border-border bg-card text-primary shadow-sm [@media(any-pointer:coarse)]:flex"
+                  @click="showMargin($event, group)" @blur="leaveMargin"
+                >
+                  <Percent class="size-4" />
+                </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1473,6 +1552,11 @@ onBeforeUnmount(() => {
             <Button variant="ghost" @click="closeGroupsModal">{{ t('admin.upstream.fields.closeGroupsModal') }}</Button>
           </div>
         </div>
+        <GroupMarginPopover
+          v-if="marginTarget && marginPreview" :anchor="marginTarget.anchor" :preview="marginPreview"
+          :time="today?.time" :has-issues="today?.hasIssues"
+          @enter="keepMargin" @leave="leaveMargin" @close="closeMargin"
+        />
       </div>
     </Teleport>
 

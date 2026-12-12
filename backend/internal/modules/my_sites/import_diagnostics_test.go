@@ -112,12 +112,12 @@ func (r *importObservedRepo) Get(ctx context.Context, user, workspace string) (*
 	}
 	return r.testStateRepo.Get(ctx, user, workspace)
 }
-func (r *importObservedRepo) Save(ctx context.Context, state State) error {
-	*r.trace = append(*r.trace, "save")
+func (r *importObservedRepo) MutateState(ctx context.Context, user, workspace string, mutate StateMutation) (*State, error) {
+	*r.trace = append(*r.trace, "merge_session")
 	if ctx != r.ctx {
-		return errors.New("repository context changed")
+		return nil, errors.New("repository context changed")
 	}
-	return r.testStateRepo.Save(ctx, state)
+	return r.testStateRepo.MutateState(ctx, user, workspace, mutate)
 }
 
 func TestImportSessionFailureObserverRetainsCauseWithoutChangingLegacySequence(t *testing.T) {
@@ -133,7 +133,7 @@ func TestImportSessionFailureObserverRetainsCauseWithoutChangingLegacySequence(t
 		{"refresh-sql", ErrorImportSessionRefreshFailed, "main", 500, []string{"get", "refresh"}},
 		{"verify-network", ErrorImportAdminVerificationFailed, "main", 0, []string{"get", "verify"}},
 		{"verify-403", ErrorImportAdminVerificationFailed, "main", 403, []string{"get", "verify"}},
-		{"save", ErrorImportSessionSaveFailed, "local", 0, []string{"get", "refresh", "save"}},
+		{"save", ErrorImportSessionSaveFailed, "local", 0, []string{"get", "refresh", "merge_session"}},
 	}
 	for _, sample := range cases {
 		t.Run(sample.mode, func(t *testing.T) {
@@ -157,7 +157,7 @@ func TestImportSessionFailureObserverRetainsCauseWithoutChangingLegacySequence(t
 					repo.state.Session.ExpiresAt = nil
 				}
 				if sample.mode == "save" {
-					repo.saveErr = errors.New("private SQL password connection detail")
+					repo.mutateErr = errors.New("private SQL password connection detail")
 				}
 				s.repository = repo
 				c5UseOverride(s, remote, func(r *http.Request) (*http.Response, error, bool) {

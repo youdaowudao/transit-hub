@@ -242,3 +242,36 @@ describe('summary evidence from the same read', () => {
     }
   })
 })
+
+describe('涨跌报表接口', () => {
+  const schedule = { enabled: true, start: '09:00', end: '24:00', intervalHours: 4, shownThrough: null }
+  it('decodes summary and preference schedules without replacing legacy notification fields', async () => {
+    for (const rateSchedule of [schedule, { ...schedule, end: '09:00' }]) {
+      respond({ ...summary(), rateSchedule, updatedAt: null })
+      const result = await getNotificationSummary({ workspaceAdminAccountId, displayedIds: [] })
+      expect(result.active.critical.totalCount).toBe(1)
+      expect(result.rateSchedule).toEqual(rateSchedule === schedule ? schedule : null)
+      const prefs = await getNotificationPreferences(workspaceAdminAccountId)
+      expect(prefs.intervalSeconds).toBe(300)
+      expect(prefs.rateSchedule).toEqual(rateSchedule === schedule ? schedule : null)
+    }
+    const display = { id: 'notice-a', subjectActive: true, subjectInactiveMessage: '', readAt: null, reminderCompletedAt: null }
+    const fetch = respond({ ...summary(), rateSchedule: schedule, displayedStates: [display] })
+    expect((await getNotificationSummary({ workspaceAdminAccountId, displayedIds: ['notice-a'] })).rateSchedule).toEqual(schedule)
+    expect(fetch.mock.calls[0]?.[1]?.method).toBe('POST')
+  })
+  it('rejects foreign settings, wrong dates, future slots and progress that predates the request', async () => {
+    const { getRateReports, saveRateShown, saveRateSettings } = await import('@/modules/admin/api/notifications')
+    const signal = new AbortController().signal
+    const base = { workspaceAdminAccountId, date: '2030-01-01', serverTime: when, rateSchedule: schedule, slots: [], items: [] }
+    respond({ ...base, workspaceAdminAccountId: 'foreign' })
+    await expect(getRateReports(workspaceAdminAccountId, undefined, signal)).rejects.toThrow()
+    await expect(saveRateSettings(workspaceAdminAccountId, schedule, signal)).rejects.toThrow()
+    respond(base)
+    await expect(getRateReports(workspaceAdminAccountId, '2029-12-31', signal)).rejects.toThrow()
+    respond({ ...base, slots: [{ from: when, until: '2030-01-01T09:00:00+08:00' }] })
+    await expect(getRateReports(workspaceAdminAccountId, undefined, signal)).rejects.toThrow()
+    respond({ workspaceAdminAccountId, shownThrough: '2029-12-31T09:00:00+08:00' })
+    await expect(saveRateShown(workspaceAdminAccountId, when, signal)).rejects.toThrow()
+  })
+})

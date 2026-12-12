@@ -146,6 +146,9 @@ func TestRateNoticePeekKeyAssignmentsConservativelyHandlesIncompleteDeletedAndCo
 			sample.mutate(entry)
 			got := service.PeekKeyAssignments("user", "workspace", "site", upstream.PlatformSub2API, bindings)
 			rateNoticePeekAssertUnknown(t, got, "key-1")
+			if got["key-1"].Deleted != (sample.name == "deleted-key") {
+				t.Fatal("only a confirmed deletion may block registration fallback")
+			}
 			if sample.name == "deleted-key" && !strings.Contains(got["key-1"].Reason, "删除") {
 				t.Fatal("deleted key must explicitly explain deletion")
 			}
@@ -157,8 +160,9 @@ func TestRateNoticePeekKeyAssignmentsConservativelyHandlesIncompleteDeletedAndCo
 	entry.site.groups = append(entry.site.groups, upstream.GroupInfo{ID: "group-2", Name: "乙组"})
 	bindings = append(bindings, upstream.RateNoticeBinding{AccountID: "account-1", KeyID: "key-2", AdminPlatform: "sub2api"})
 	got := service.PeekKeyAssignments("user", "workspace", "site", upstream.PlatformSub2API, bindings)
-	rateNoticePeekAssertUnknown(t, got, "key-1")
-	rateNoticePeekAssertUnknown(t, got, "key-2")
+	if !got["key-1"].Confirmed || got["key-1"].GroupID != "group-1" || !got["key-2"].Confirmed || got["key-2"].GroupID != "group-2" {
+		t.Fatal("two independent key assignments on one account must both survive")
+	}
 }
 
 func TestRateNoticePeekKeyAssignmentsCopiesSafeResultAndUsesCurrentBindingSet(t *testing.T) {

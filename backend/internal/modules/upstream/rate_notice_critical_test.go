@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS group_rate_snapshots(user_id text NOT NULL,admin_acco
 CREATE TABLE IF NOT EXISTS real_connections (
  id text PRIMARY KEY, user_id text NOT NULL, workspace_admin_account_id text NOT NULL,
  upstream_site_id text NOT NULL, admin_account_id text NOT NULL, admin_account_name text NOT NULL,
+ upstream_group_id text NOT NULL DEFAULT '', upstream_group_name text NOT NULL DEFAULT '',
  upstream_key_id text NOT NULL, status text NOT NULL DEFAULT 'active', admin_platform text NOT NULL DEFAULT 'sub2api'
 );
 CREATE TABLE IF NOT EXISTS site_notifications (
@@ -238,20 +239,23 @@ func TestRateNoticeCriticalCreateRestartAndSiteDeletePostgres(t *testing.T) {
 
 func TestRateNoticeCriticalUnknownRegisteredAndMissingClassificationPostgres(t *testing.T) {
 	for _, tc := range []struct {
-		name, account, status string
-		level                 int
+		name, account, status, groupID, groupName string
+		level                                     int
 	}{
-		{"已登记但归属未知", "7", "active", 4},
-		{"旧空状态保守保留", "7", "", 4},
-		{"完整检查确认missing", "7", "missing", 1},
-		{"登记字段无法证明接入", "", "active", 3},
+		{"已登记但归属未知", "7", "active", "", "", 1},
+		{"旧空状态缺分组", "7", "", "", "", 1},
+		{"旧空状态登记命中", "7", "", "1", "", 4},
+		{"按登记名称命中", "7", "active", "", "a", 4},
+		{"同名异编号", "7", "active", "2", "a", 1},
+		{"完整检查确认missing", "7", "missing", "1", "a", 1},
+		{"登记字段无法证明接入", "", "active", "1", "a", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := rateNoticeCriticalPool(t)
 			sample := &rateNoticeCriticalSample{rate: 1, status: 200, name: "a"}
 			svc, _ := rateNoticeCriticalService(t, pool, sample)
 			rateNoticeCriticalSync(t, svc)
-			if _, err := pool.Exec(t.Context(), `INSERT INTO real_connections(id,user_id,workspace_admin_account_id,upstream_site_id,admin_account_id,admin_account_name,upstream_key_id,status) VALUES('fixture','user','workspace','site',$1,'已登记账号','key-1',$2)`, tc.account, tc.status); err != nil {
+			if _, err := pool.Exec(t.Context(), `INSERT INTO real_connections(id,user_id,workspace_admin_account_id,upstream_site_id,admin_account_id,admin_account_name,upstream_key_id,status,upstream_group_id,upstream_group_name) VALUES('fixture','user','workspace','site',$1,'已登记账号','key-1',$2,$3,$4),('other','user','workspace','other-site','7','其他站账号','key-2','active','1','a')`, tc.account, tc.status, tc.groupID, tc.groupName); err != nil {
 				t.Fatal("分类夹具创建失败")
 			}
 			sample.rate = 2
@@ -550,10 +554,11 @@ func TestRateNoticeCriticalCurrentAssignmentWinsOverHistoricalConnectionGroupPos
 		name       string
 		assignment RateNoticeKeyAssignment
 		level      int
+		matched    string
 	}{
-		{"当前匹配", RateNoticeKeyAssignment{Confirmed: true, GroupID: "1", GroupName: "a", ConfirmedAt: time.Now()}, 4},
-		{"当前已知其他组", RateNoticeKeyAssignment{Confirmed: true, GroupID: "2", GroupName: "其他组", ConfirmedAt: time.Now()}, 1},
-		{"已删Key未解绑", RateNoticeKeyAssignment{Reason: "关联Key已确认删除且仍保留原关联，请核查并解绑"}, 4},
+		{"当前匹配", RateNoticeKeyAssignment{Confirmed: true, GroupID: "1", GroupName: "a", ConfirmedAt: time.Now()}, 4, "1"},
+		{"当前已知其他组", RateNoticeKeyAssignment{Confirmed: true, GroupID: "2", GroupName: "其他组", ConfirmedAt: time.Now()}, 1, "0"},
+		{"已删Key未解绑", RateNoticeKeyAssignment{Deleted: true, Reason: "关联Key已确认删除且仍保留原关联，请核查并解绑"}, 1, "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := rateNoticeCriticalPool(t)
@@ -561,7 +566,7 @@ func TestRateNoticeCriticalCurrentAssignmentWinsOverHistoricalConnectionGroupPos
 			svc, _ := rateNoticeCriticalService(t, pool, sample)
 			reader := &rateNoticeCriticalAssignments{value: tc.assignment}
 			svc.repository.(*Repository).SetRateNoticeKeyAssignmentReader(reader)
-			if _, err := pool.Exec(t.Context(), `INSERT INTO real_connections(id,user_id,workspace_admin_account_id,upstream_site_id,admin_account_id,admin_account_name,upstream_key_id,status) VALUES('f1','user','workspace','site','7','同一登记账号','key-1','active'),('f2','user','workspace','site','7','同一登记账号','key-1','')`); err != nil {
+			if _, err := pool.Exec(t.Context(), `INSERT INTO real_connections(id,user_id,workspace_admin_account_id,upstream_site_id,admin_account_id,admin_account_name,upstream_key_id,status,upstream_group_id) VALUES('f1','user','workspace','site','7','同一登记账号','key-1','active','1'),('f2','user','workspace','site','7','同一登记账号','key-1','','1')`); err != nil {
 				t.Fatal("当前归属夹具失败")
 			}
 			rateNoticeCriticalSync(t, svc)
@@ -576,8 +581,8 @@ func TestRateNoticeCriticalCurrentAssignmentWinsOverHistoricalConnectionGroupPos
 				t.Fatal("当前Key归属分类未应用")
 			}
 			var count string
-			if err := pool.QueryRow(t.Context(), `SELECT detail->>'value' FROM site_notifications, jsonb_array_elements(content->'details') detail WHERE detail->>'label'='已登记主站账号数量'`).Scan(&count); err != nil || count != "1" {
-				t.Fatal("登记主站账号未去重")
+			if err := pool.QueryRow(t.Context(), `SELECT detail->>'value' FROM site_notifications, jsonb_array_elements(content->'details') detail WHERE detail->>'label'='已登记主站账号数量'`).Scan(&count); err != nil || count != tc.matched {
+				t.Fatal("命中主站账号未按账号去重，或误计未命中项")
 			}
 			rateNoticeCriticalSync(t, svc)
 			if reader.calls != 1 {
@@ -645,7 +650,7 @@ func TestRateNoticeCriticalComparisonAndBindingErrorsRetainKnownCausePostgres(t 
 			if permission {
 				// 本机测试用户可能为superuser，REVOKE不能模拟实际拒绝。
 				// 隔离视图在原SELECT位置抛出真实42501，无需修改数据库角色。
-				if _, err := pool.Exec(t.Context(), `CREATE FUNCTION blocked_bindings_fixture() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '42501' USING MESSAGE='fixture-raw-secret-do-not-display',DETAIL='password=fixture-raw-secret-do-not-display'; END $$; ALTER TABLE real_connections RENAME TO real_connections_fixture; CREATE VIEW real_connections AS SELECT 'fixture'::text AS id,'user'::text AS user_id,'workspace'::text AS workspace_admin_account_id,'site'::text AS upstream_site_id,'7'::text AS admin_account_id,'登记夹具'::text AS admin_account_name,'key-1'::text AS upstream_key_id,blocked_bindings_fixture() AS status,'sub2api'::text AS admin_platform`); err != nil {
+				if _, err := pool.Exec(t.Context(), `CREATE FUNCTION blocked_bindings_fixture() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '42501' USING MESSAGE='fixture-raw-secret-do-not-display',DETAIL='password=fixture-raw-secret-do-not-display'; END $$; ALTER TABLE real_connections RENAME TO real_connections_fixture; CREATE VIEW real_connections AS SELECT 'fixture'::text AS id,'user'::text AS user_id,'workspace'::text AS workspace_admin_account_id,'site'::text AS upstream_site_id,'7'::text AS admin_account_id,'登记夹具'::text AS admin_account_name,'key-1'::text AS upstream_key_id,'1'::text AS upstream_group_id,'a'::text AS upstream_group_name,blocked_bindings_fixture() AS status,'sub2api'::text AS admin_platform`); err != nil {
 					t.Fatal("隔离登记读取权限夹具失败")
 				}
 			} else if _, err := pool.Exec(t.Context(), `ALTER TABLE upstream_rate_notice_baselines RENAME TO rate_notice_baselines_fixture`); err != nil {

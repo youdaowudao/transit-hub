@@ -166,6 +166,7 @@ func (s *Service) Summary(ctx context.Context, user, workspace string, query Sum
 		result.PreferenceWarning = &Warning{Message: "消息已读取，但检查间隔暂时无法确认", Detail: SafeStorageCause(err) + "；已取得的消息和数量仍然有效", Next: "请沿用这个工作区最近确认的间隔；没有已确认值时临时每5分钟检查一次，稍后重试读取设置"}
 	} else {
 		result.IntervalSeconds = &preference.IntervalSeconds
+		result.RateSchedule = preference.RateSchedule
 	}
 	result.SamplingState = s.repository.loadSamplingState(ctx, user, workspace)
 	return result, nil

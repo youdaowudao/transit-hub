@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"transithub/backend/internal/shared/authctx"
 	"transithub/backend/internal/shared/httpjson"
@@ -25,6 +26,9 @@ func RegisterRoutes(mux *http.ServeMux, service *Service) {
 	mux.HandleFunc("GET /api/notifications/signup-risk-preferences", h.signupRiskPreferences)
 	mux.HandleFunc("PUT /api/notifications/signup-risk-preferences", h.saveSignupRiskPreferences)
 	mux.HandleFunc("POST /api/notifications/progress", h.progress)
+	mux.HandleFunc("GET /api/notifications/rate-reports", h.rateReports)
+	mux.HandleFunc("PUT /api/notifications/rate-report-settings", h.saveRateSettings)
+	mux.HandleFunc("PUT /api/notifications/rate-report-shown", h.saveRateShown)
 	mux.HandleFunc("GET /api/notifications/{id}", h.detail)
 }
 
@@ -119,6 +123,8 @@ func decodeRequestIntent(w http.ResponseWriter, r *http.Request, target any, wor
 		switch typeError.Field {
 		case "displayedIds":
 			reason = "已显示的消息编号必须是一组纯文字编号；本次没有改变任何消息"
+		case "intervalHours":
+			reason = "报表间隔必须是1至24的整数小时，不能填写小数或文字，原设置没有改变"
 		case "intervalMinutes":
 			reason = "检查间隔必须使用1到60的整数分钟，小数、文字和其他类型无法保存；原有间隔没有改变"
 		case "ids":
@@ -269,6 +275,73 @@ func (h *Handler) savePreferences(w http.ResponseWriter, r *http.Request) {
 	result, err := h.service.SavePreferences(r.Context(), user, workspace, body.IntervalMinutes)
 	if err != nil {
 		writeRequestError(w, workspace, err)
+		return
+	}
+	httpjson.Write(w, http.StatusOK, result)
+}
+
+func (h *Handler) saveRateSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Workspace     string `json:"workspaceAdminAccountId"`
+		Enabled       *bool  `json:"enabled"`
+		Start         string `json:"start"`
+		End           string `json:"end"`
+		IntervalHours int    `json:"intervalHours"`
+	}
+	if !decodeRequest(w, r, &body, func() string { return body.Workspace }) {
+		return
+	}
+	user, ws, ok := requestScope(w, r, body.Workspace)
+	if !ok {
+		return
+	}
+	start, end, valid := (RateSchedule{Start: body.Start, End: body.End, IntervalHours: body.IntervalHours}).minutes()
+	if body.Enabled == nil || !valid {
+		writeRequestError(w, ws, invalidRequest(ws, "涨跌报表时间没有保存。请选择是否开启，开始时间为00:00至23:59，结束时间要晚于开始且不晚于24:00，不跨日，间隔为1至24的整数小时"))
+		return
+	}
+	result, err := h.service.saveRateSettings(r.Context(), user, ws, *body.Enabled, start, end, body.IntervalHours)
+	if err != nil {
+		writeRequestError(w, ws, err)
+		return
+	}
+	httpjson.Write(w, http.StatusOK, result)
+}
+
+func (h *Handler) saveRateShown(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Workspace string `json:"workspaceAdminAccountId"`
+		Until     string `json:"until"`
+	}
+	if !decodeRequest(w, r, &body, func() string { return body.Workspace }) {
+		return
+	}
+	user, ws, ok := requestScope(w, r, body.Workspace)
+	if !ok {
+		return
+	}
+	until, err := time.Parse(time.RFC3339Nano, body.Until)
+	if err != nil || until.IsZero() || until.Second() != 0 || until.Nanosecond() != 0 {
+		writeRequestError(w, ws, invalidRequest(ws, "无法识别涨跌报表的截止时刻，未记录展示进度，请重新读取报表后重试"))
+		return
+	}
+	shown, err := h.service.saveRateShown(r.Context(), user, ws, until)
+	if err != nil {
+		writeRequestError(w, ws, err)
+		return
+	}
+	httpjson.Write(w, http.StatusOK, map[string]any{"workspaceAdminAccountId": ws, "shownThrough": shown})
+}
+
+func (h *Handler) rateReports(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	user, ws, ok := requestScope(w, r, query.Get("workspaceAdminAccountId"))
+	if !ok {
+		return
+	}
+	result, err := h.service.rateReports(r.Context(), user, ws, query.Get("date"), query.Has("date"))
+	if err != nil {
+		writeRequestError(w, ws, err)
 		return
 	}
 	httpjson.Write(w, http.StatusOK, result)

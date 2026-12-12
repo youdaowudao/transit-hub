@@ -177,6 +177,10 @@ func (s *Service) SetConnectionRuntimeCleaner(cleaner ConnectionRuntimeCleaner) 
 // 该查询保持只读：已失效的自有分组和上游目标通过附加字段返回，由用户确认后再修改，
 // 避免远端接口偶发返回不完整数据时，仅仅打开页面就永久删除映射和自动调价配置。
 func (s *Service) MappingOptions(ctx context.Context, userID string) (MappingOptionsResponse, error) {
+	return s.mappingOptions(ctx, userID, false)
+}
+
+func (s *Service) mappingOptions(ctx context.Context, userID string, exactNames bool) (MappingOptionsResponse, error) {
 	adminAccountID, err := s.currentAdminAccountID(ctx, userID)
 	if err != nil {
 		return MappingOptionsResponse{}, err
@@ -189,12 +193,28 @@ func (s *Service) MappingOptions(ctx context.Context, userID string) (MappingOpt
 	if err != nil {
 		return MappingOptionsResponse{}, err
 	}
+	exactNames = exactNames && state.Session.Platform == upstream.PlatformSub2API
+	optionName := func(name string) string {
+		if exactNames && strings.TrimSpace(name) != "" {
+			return name
+		}
+		return strings.TrimSpace(name)
+	}
+	var storedNames []string
+	if exactNames {
+		// 真实对接可能临时补出映射。仅已保存的原名允许作为清理目标。
+		storedNames = make([]string, len(state.Mappings))
+		for i, mapping := range state.Mappings {
+			storedNames[i] = mapping.OwnGroup
+		}
+	}
+
 	// 构造最新自有分组视图。State.OwnGroups 是旧版本留下的缓存字段，本查询不再写回它；
 	// 自动调价执行时始终以远端 FetchAdminAllGroups 返回的数据为准。
 	freshOwnGroups := make([]GroupOption, 0, len(adminGroups))
 	idToName := make(map[string]string, len(adminGroups))
 	for _, g := range adminGroups {
-		name := strings.TrimSpace(g.Name)
+		name := optionName(g.Name)
 		if name != "" {
 			idToName[g.ID] = name
 		}
@@ -206,8 +226,8 @@ func (s *Service) MappingOptions(ctx context.Context, userID string) (MappingOpt
 	}
 	freshGroupSet := make(map[string]struct{}, len(freshOwnGroups))
 	for _, g := range freshOwnGroups {
-		if name := strings.TrimSpace(g.Name); name != "" {
-			freshGroupSet[name] = struct{}{}
+		if g.Name != "" {
+			freshGroupSet[g.Name] = struct{}{}
 		}
 	}
 
@@ -233,7 +253,7 @@ func (s *Service) MappingOptions(ctx context.Context, userID string) (MappingOpt
 	staleOwnGroups := make([]string, 0)
 	staleOwnSeen := make(map[string]struct{})
 	for _, mapping := range viewState.Mappings {
-		ownGroup := strings.TrimSpace(mapping.OwnGroup)
+		ownGroup := optionName(mapping.OwnGroup)
 		if _, exists := freshGroupSet[ownGroup]; exists || ownGroup == "" {
 			continue
 		}
@@ -270,7 +290,7 @@ func (s *Service) MappingOptions(ctx context.Context, userID string) (MappingOpt
 
 	groups := make([]MappingOwnGroupOption, 0, len(adminGroups))
 	for _, g := range adminGroups {
-		name := strings.TrimSpace(g.Name)
+		name := optionName(g.Name)
 		if name != "" {
 			multiplier := 0.0
 			if g.Multiplier != nil {
@@ -299,6 +319,7 @@ func (s *Service) MappingOptions(ctx context.Context, userID string) (MappingOpt
 		return MappingOptionsResponse{}, err
 	}
 	return MappingOptionsResponse{
+		StoredOwnGroupNames:    storedNames,
 		OwnGroups:              groups,
 		Mappings:               projectedMappings,
 		StaleOwnGroups:         staleOwnGroups,
@@ -322,9 +343,21 @@ func (s *Service) SaveMappings(ctx context.Context, userID string, mappings []Ma
 	if err != nil {
 		return StatusResponse{}, err
 	}
+	exactNames := state.Session.Platform == upstream.PlatformSub2API
+	var inputNames map[string]string
+	if exactNames {
+		inputNames = make(map[string]string, len(mappings))
+		for _, mapping := range mappings {
+			key := normalizedOwnGroupKey(mapping.OwnGroup)
+			if _, duplicate := inputNames[key]; duplicate {
+				return StatusResponse{}, mappingConflict("提交的名称重复或只有大小写、首尾空格不同，整批配置未保存")
+			}
+			inputNames[key] = mapping.OwnGroup
+		}
+	}
 	next := make([]GroupMapping, 0, len(mappings))
 	for _, mapping := range mappings {
-		groupMapping, include, normalizeErr := normalizeMappingRequest(mapping)
+		groupMapping, include, normalizeErr := normalizeMappingRequest(mapping, exactNames)
 		if normalizeErr != nil {
 			return StatusResponse{}, normalizeErr
 		}
@@ -338,6 +371,17 @@ func (s *Service) SaveMappings(ctx context.Context, userID string, mappings []Ma
 		next = append(next, groupMapping)
 	}
 	state, err = s.mutateState(ctx, userID, adminAccountID, func(latest *State) error {
+		if exactNames {
+			seen := make(map[string]bool, len(latest.Mappings))
+			for _, mapping := range latest.Mappings {
+				key := normalizedOwnGroupKey(mapping.OwnGroup)
+				name, submitted := inputNames[key]
+				if seen[key] || submitted && name != mapping.OwnGroup {
+					return mappingConflict("已保存的配置有重名，或与提交的原名不一致，整批配置未保存")
+				}
+				seen[key] = true
+			}
+		}
 		merged := make([]GroupMapping, len(next))
 		for i := range next {
 			merged[i] = cloneGroupMappingValue(next[i])
@@ -366,10 +410,12 @@ func (s *Service) SaveMapping(ctx context.Context, userID string, mapping Mappin
 	if err != nil {
 		return StatusResponse{}, err
 	}
-	if _, err = s.authenticatedState(ctx, userID, adminAccountID); err != nil {
+	state, err := s.authenticatedState(ctx, userID, adminAccountID)
+	if err != nil {
 		return StatusResponse{}, err
 	}
-	next, include, err := normalizeMappingRequest(mapping)
+	exactNames := state.Session.Platform == upstream.PlatformSub2API
+	next, include, err := normalizeMappingRequest(mapping, exactNames)
 	if err != nil {
 		return StatusResponse{}, err
 	}
@@ -381,8 +427,11 @@ func (s *Service) SaveMapping(ctx context.Context, userID string, mapping Mappin
 	if err != nil {
 		return StatusResponse{}, err
 	}
-	state, err := s.mutateState(ctx, userID, adminAccountID, func(latest *State) error {
-		index := findMappingIndexByOwnGroup(latest.Mappings, next.OwnGroup)
+	state, err = s.mutateState(ctx, userID, adminAccountID, func(latest *State) error {
+		index, resolveErr := resolveMapping(latest.Mappings, next.OwnGroup, exactNames)
+		if resolveErr != nil {
+			return resolveErr
+		}
 		if index >= 0 {
 			if latest.Mappings[index].LastAutoPricingRun != nil {
 				next.LastAutoPricingRun = latest.Mappings[index].LastAutoPricingRun
@@ -406,11 +455,10 @@ func (s *Service) SaveMapping(ctx context.Context, userID string, mapping Mappin
 	return StatusResponse{Authenticated: true, BaseURL: state.BaseURL, Email: state.Email, Mappings: projected}, nil
 }
 
-// RemoveMapping removes one mapping by normalized own-group name while retaining
+// RemoveMapping removes one mapping by its original Sub2API name while retaining
 // every other mapping and its latest server-owned auto-pricing run state.
 func (s *Service) RemoveMapping(ctx context.Context, userID string, ownGroup string) (StatusResponse, error) {
-	ownGroup = strings.TrimSpace(ownGroup)
-	if ownGroup == "" {
+	if strings.TrimSpace(ownGroup) == "" {
 		return StatusResponse{}, requestError(ErrorRequest)
 	}
 	adminAccountID, err := s.currentAdminAccountID(ctx, userID)
@@ -421,7 +469,10 @@ func (s *Service) RemoveMapping(ctx context.Context, userID string, ownGroup str
 		return StatusResponse{}, err
 	}
 	state, err := s.mutateState(ctx, userID, adminAccountID, func(latest *State) error {
-		index := findMappingIndexByOwnGroup(latest.Mappings, ownGroup)
+		index, err := mappingToRemove(latest, ownGroup)
+		if err != nil {
+			return err
+		}
 		if index < 0 {
 			return requestError(ErrorRequest)
 		}
@@ -443,10 +494,16 @@ func (s *Service) RemoveMapping(ctx context.Context, userID string, ownGroup str
 
 // normalizeMappingRequest applies the stable defaults and validation shared by
 // full-array PUT and single-group PATCH. The boolean is false for an empty group name.
-func normalizeMappingRequest(mapping MappingRequest) (GroupMapping, bool, error) {
+func normalizeMappingRequest(mapping MappingRequest, exactNames bool) (GroupMapping, bool, error) {
 	ownGroup := strings.TrimSpace(mapping.OwnGroup)
 	if ownGroup == "" {
+		if exactNames {
+			return GroupMapping{}, false, requestError(ErrorRequest)
+		}
 		return GroupMapping{}, false, nil
+	}
+	if exactNames {
+		ownGroup = mapping.OwnGroup
 	}
 	targets := make([]UpstreamGroupRef, 0, len(mapping.UpstreamTargets))
 	seenTargets := make(map[string]struct{}, len(mapping.UpstreamTargets))
@@ -536,10 +593,15 @@ func (s *Service) RunAutoPricingNow(ctx context.Context, userID string, req Auto
 		return AutoPricingRunResponse{}, err
 	}
 
-	mapping, ok := findMappingByOwnGroup(state.Mappings, ownGroup)
-	if !ok || !mapping.EnableAutoPricing {
+	exactNames := state.Session.Platform == upstream.PlatformSub2API
+	index, err := resolveMapping(state.Mappings, req.OwnGroup, exactNames)
+	if err != nil {
+		return AutoPricingRunResponse{}, err
+	}
+	if index < 0 || !state.Mappings[index].EnableAutoPricing {
 		return AutoPricingRunResponse{}, requestError(ErrorRequest)
 	}
+	mapping := state.Mappings[index]
 	mapping, missingReason, err := s.withoutMissingConnectionTargets(ctx, userID, adminAccountID, mapping)
 	if err != nil {
 		return AutoPricingRunResponse{}, err
@@ -557,11 +619,11 @@ func (s *Service) RunAutoPricingNow(ctx context.Context, userID string, req Auto
 	if err != nil {
 		return AutoPricingRunResponse{}, err
 	}
-	adminGroupMap := make(map[string]upstream.AdminGroupInfo, len(adminGroups))
-	for _, group := range adminGroups {
-		adminGroupMap[group.Name] = group
+	adminGroup, err := pricingGroupLookup(adminGroups, exactNames)(mapping.OwnGroup)
+	if err != nil {
+		return AutoPricingRunResponse{}, err
 	}
-	result, updatedMapping, err := s.processManualAutoPricing(ctx, userID, adminAccountID, state, mapping, adminGroupMap, s.buildWorkspaceLookupMultiplier(ctx, userID, adminAccountID))
+	result, updatedMapping, err := s.processManualAutoPricing(ctx, userID, adminAccountID, state, mapping, adminGroup, s.buildWorkspaceLookupMultiplier(ctx, userID, adminAccountID))
 	if err != nil {
 		return AutoPricingRunResponse{}, err
 	}
@@ -1317,15 +1379,12 @@ func (s *Service) validatedStateObserved(ctx context.Context, state *State, onFa
 		}
 		return nil, requestError(ErrorAdminOnly)
 	}
-	if refreshedSession.AccessToken != state.Session.AccessToken || refreshedSession.RefreshToken != state.Session.RefreshToken ||
-		refreshedSession.Cookie != state.Session.Cookie {
-		state.Session = refreshedSession
-		if err := s.repository.Save(ctx, *state); err != nil {
-			if onFailure != nil {
-				onFailure("save_session", "local", err)
-			}
-			return nil, err
+	state, err = s.mergeRefreshedSession(ctx, state, refreshedSession)
+	if err != nil {
+		if onFailure != nil {
+			onFailure("save_session", "local", err)
 		}
+		return nil, err
 	}
 	if err := s.platformService.VerifyAdmin(state.Session); err != nil {
 		if onFailure != nil {
@@ -1700,26 +1759,6 @@ func mergeLastAutoPricingRunByOwnGroup(next []GroupMapping, existing []GroupMapp
 	}
 }
 
-func findMappingByOwnGroup(mappings []GroupMapping, ownGroup string) (GroupMapping, bool) {
-	key := normalizedOwnGroupKey(ownGroup)
-	for _, mapping := range mappings {
-		if normalizedOwnGroupKey(mapping.OwnGroup) == key {
-			return mapping, true
-		}
-	}
-	return GroupMapping{}, false
-}
-
-func findMappingIndexByOwnGroup(mappings []GroupMapping, ownGroup string) int {
-	key := normalizedOwnGroupKey(ownGroup)
-	for i, mapping := range mappings {
-		if normalizedOwnGroupKey(mapping.OwnGroup) == key {
-			return i
-		}
-	}
-	return -1
-}
-
 func pointerFloat64(value float64) *float64 {
 	return &value
 }
@@ -1807,10 +1846,10 @@ func (s *Service) ApplyAutoPricingAfterSync(ctx context.Context, userID, adminAc
 		log.Printf("[auto-pricing] session 刷新失败 user_id=%s err=%v", userID, err)
 		return
 	}
-	if refreshedSession.AccessToken != state.Session.AccessToken || refreshedSession.RefreshToken != state.Session.RefreshToken ||
-		refreshedSession.Cookie != state.Session.Cookie {
-		state.Session = refreshedSession
-		_ = s.repository.Save(ctx, *state)
+	state, err = s.mergeRefreshedSession(ctx, state, refreshedSession)
+	if err != nil {
+		log.Printf("[auto-pricing] 登录资料刷新未完成，本次未继续执行，请重新加载后核对。user_id=%s", userID)
+		return
 	}
 
 	// 3. 筛选启用自动调价的 mappings
@@ -1831,10 +1870,8 @@ func (s *Service) ApplyAutoPricingAfterSync(ctx context.Context, userID, adminAc
 		log.Printf("[auto-pricing] 获取 admin 分组失败 user_id=%s err=%v", userID, err)
 		return
 	}
-	adminGroupMap := make(map[string]upstream.AdminGroupInfo, len(adminGroups))
-	for _, g := range adminGroups {
-		adminGroupMap[g.Name] = g
-	}
+	exactNames := state.Session.Platform == upstream.PlatformSub2API
+	findGroup := pricingGroupLookup(adminGroups, exactNames)
 
 	// 5. 遍历自动调价 mappings（非 changes×mappings），每个 mapping 最多处理一次
 	lookupFn := s.buildWorkspaceLookupMultiplier(ctx, userID, adminAccountID)
@@ -1850,6 +1887,17 @@ func (s *Service) ApplyAutoPricingAfterSync(ctx context.Context, userID, adminAc
 			}
 		}
 		if !originalAffected {
+			continue
+		}
+		if exactNames {
+			if _, err := resolveMapping(state.Mappings, mapping.OwnGroup, true); err != nil {
+				log.Printf("[auto-pricing] 调价配置名称冲突，本次跳过 own_group=%q", mapping.OwnGroup)
+				continue
+			}
+		}
+		adminGroup, err := findGroup(mapping.OwnGroup)
+		if err != nil {
+			log.Printf("[auto-pricing] 主站分组名称冲突，本次跳过 own_group=%q", mapping.OwnGroup)
 			continue
 		}
 		filteredMapping, missingReason, filterErr := s.withoutMissingConnectionTargets(ctx, userID, adminAccountID, mapping)
@@ -1877,7 +1925,7 @@ func (s *Service) ApplyAutoPricingAfterSync(ctx context.Context, userID, adminAc
 			continue
 		}
 
-		result := s.processAutoPricing(ctx, userID, adminAccountID, state, filteredMapping, siteID, siteName, changesByGroup, newMetrics.Groups, adminGroupMap, lookupFn)
+		result := s.processAutoPricing(ctx, userID, adminAccountID, state, filteredMapping, siteID, siteName, changesByGroup, newMetrics.Groups, adminGroup, lookupFn)
 		logAutoPricingResult(siteName, result)
 	}
 }
@@ -1912,7 +1960,7 @@ func buildChangesByGroup(oldMetrics, newMetrics upstream.Metrics) map[string]gro
 // processAutoPricing 处理单个 mapping 的自动调价逻辑。
 // 使用 changesByGroup 快照和 newMetricsGroups 计算参考倍率，保证每个 mapping 只处理一次。
 // siteName 为触发同步的上游站点名称，用于调价成功通知的模板变量。
-func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAccountID string, state *State, mapping GroupMapping, siteID, siteName string, changesByGroup map[string]groupMultiplierChange, newMetricsGroups []upstream.GroupInfo, adminGroupMap map[string]upstream.AdminGroupInfo, lookupFn func(string, string) *float64) (result autoPricingResult) {
+func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAccountID string, state *State, mapping GroupMapping, siteID, siteName string, changesByGroup map[string]groupMultiplierChange, newMetricsGroups []upstream.GroupInfo, adminGroup *upstream.AdminGroupInfo, lookupFn func(string, string) *float64) (result autoPricingResult) {
 	result = autoPricingResult{OwnGroup: mapping.OwnGroup}
 	defer func() {
 		if result.Status == "" {
@@ -1924,6 +1972,9 @@ func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAc
 		}
 		if _, err := s.persistAutoPricingRunStatus(ctx, userID, adminAccountID, result, "after_sync", updatedMultiplier); err != nil {
 			result.PersistError = err
+			if result.Status == "applied" && state.Session.Platform == upstream.PlatformSub2API {
+				return
+			}
 			result.Status = "failed"
 			result.Reason = "status_persist_failed"
 		}
@@ -1967,8 +2018,7 @@ func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAc
 	result.TargetSet = true
 
 	// 查找 admin 端对应的自有分组
-	adminGroup, found := adminGroupMap[mapping.OwnGroup]
-	if !found {
+	if adminGroup == nil {
 		result.Status = "skipped"
 		result.Reason = "own_group_not_found_in_admin"
 		return result
@@ -1987,7 +2037,7 @@ func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAc
 	oldOwnMultiplier := adminGroup.Multiplier
 
 	// 调用远端 API 更新倍率
-	if err := s.platformService.UpdateAdminGroupMultiplier(state.Session, adminGroup, target); err != nil {
+	if err := s.platformService.UpdateAdminGroupMultiplier(state.Session, *adminGroup, target); err != nil {
 		log.Printf("[auto-pricing] 远端倍率更新失败 own_group=%s target=%.4f err=%v", mapping.OwnGroup, target, err)
 		result.Status = "failed"
 		result.Reason = "remote_update_failed"
@@ -1995,13 +2045,6 @@ func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAc
 		return result
 	}
 
-	// 更新本地缓存的分组倍率
-	for i, g := range state.OwnGroups {
-		if g.Name == mapping.OwnGroup {
-			state.OwnGroups[i].Multiplier = target
-			break
-		}
-	}
 	result.NewOwnMultiplier = pointerFloat64(target)
 	result.Status = "applied"
 
@@ -2015,7 +2058,7 @@ func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAc
 }
 
 // processManualAutoPricing 使用当前缓存倍率执行一次手动自动调价，并持久化本次运行状态。
-func (s *Service) processManualAutoPricing(ctx context.Context, userID string, adminAccountID string, state *State, mapping GroupMapping, adminGroupMap map[string]upstream.AdminGroupInfo, lookupFn func(string, string) *float64) (autoPricingResult, GroupMapping, error) {
+func (s *Service) processManualAutoPricing(ctx context.Context, userID string, adminAccountID string, state *State, mapping GroupMapping, adminGroup *upstream.AdminGroupInfo, lookupFn func(string, string) *float64) (autoPricingResult, GroupMapping, error) {
 	result := autoPricingResult{OwnGroup: mapping.OwnGroup}
 	ref, ok, reason := computeCurrentReferenceMultiplier(mapping, lookupFn)
 	if !ok {
@@ -2030,8 +2073,7 @@ func (s *Service) processManualAutoPricing(ctx context.Context, userID string, a
 	result.TargetMultiplier = target
 	result.TargetSet = true
 
-	adminGroup, found := adminGroupMap[mapping.OwnGroup]
-	if !found {
+	if adminGroup == nil {
 		result.Status = "skipped"
 		result.Reason = "own_group_not_found_in_admin"
 		updated, err := s.persistAutoPricingRunStatus(ctx, userID, adminAccountID, result, "manual", nil)
@@ -2046,7 +2088,7 @@ func (s *Service) processManualAutoPricing(ctx context.Context, userID string, a
 		updated, err := s.persistAutoPricingRunStatus(ctx, userID, adminAccountID, result, "manual", nil)
 		return result, updated, err
 	}
-	if err := s.platformService.UpdateAdminGroupMultiplier(state.Session, adminGroup, target); err != nil {
+	if err := s.platformService.UpdateAdminGroupMultiplier(state.Session, *adminGroup, target); err != nil {
 		log.Printf("[auto-pricing] 手动运行远端倍率更新失败 own_group=%s target=%.4f err=%v", mapping.OwnGroup, target, err)
 		result.Status = "failed"
 		result.Reason = "remote_update_failed"
@@ -2058,6 +2100,9 @@ func (s *Service) processManualAutoPricing(ctx context.Context, userID string, a
 	result.Status = "applied"
 	updated, err := s.persistAutoPricingRunStatus(ctx, userID, adminAccountID, result, "manual", pointerFloat64(target))
 	if err != nil {
+		if state.Session.Platform == upstream.PlatformSub2API {
+			return result, GroupMapping{}, pricingRecordFailure(err)
+		}
 		return result, GroupMapping{}, err
 	}
 	if mapping.EnableAutoPricingNotify && len(mapping.AutoPricingNotifyBotIDs) > 0 && s.botNotifier != nil {
@@ -2122,18 +2167,16 @@ func autoPricingStatusFromResult(result autoPricingResult, trigger string, ranAt
 func (s *Service) persistAutoPricingRunStatus(ctx context.Context, userID string, adminAccountID string, result autoPricingResult, trigger string, updatedOwnMultiplier *float64) (GroupMapping, error) {
 	var updated GroupMapping
 	latest, err := s.mutateState(ctx, userID, adminAccountID, func(latest *State) error {
-		index := findMappingIndexByOwnGroup(latest.Mappings, result.OwnGroup)
+		index, resolveErr := resolveMapping(latest.Mappings, result.OwnGroup, latest.Session.Platform == upstream.PlatformSub2API)
+		if resolveErr != nil {
+			return resolveErr
+		}
 		if index < 0 {
 			return requestError(ErrorRequest)
 		}
 		latest.Mappings[index].LastAutoPricingRun = pointerAutoPricingRunStatus(autoPricingStatusFromResult(result, trigger, time.Now()))
 		if updatedOwnMultiplier != nil {
-			for i, group := range latest.OwnGroups {
-				if normalizedOwnGroupKey(group.Name) == normalizedOwnGroupKey(result.OwnGroup) {
-					latest.OwnGroups[i].Multiplier = *updatedOwnMultiplier
-					break
-				}
-			}
+			updateCachedGroupRate(latest, result.OwnGroup, *updatedOwnMultiplier)
 		}
 		updated = cloneGroupMappingValue(latest.Mappings[index])
 		return nil
@@ -2154,7 +2197,11 @@ func pointerAutoPricingRunStatus(status AutoPricingRunStatus) *AutoPricingRunSta
 // logAutoPricingResult 记录自动调价执行结果日志。
 func logAutoPricingResult(siteName string, result autoPricingResult) {
 	if result.PersistError != nil {
-		log.Printf("[auto-pricing] 状态持久化失败 site=%s own_group=%s err=%v", siteName, result.OwnGroup, result.PersistError)
+		if result.Status == "applied" {
+			log.Printf("[auto-pricing] %s，请核对主站当前售价，不要重复运行 site=%s own_group=%q target=%.4f", pricingRecordFailure(result.PersistError).Detail, siteName, result.OwnGroup, result.TargetMultiplier)
+			return
+		}
+		log.Printf("[auto-pricing] 状态持久化失败 site=%s own_group=%s err=%s", siteName, result.OwnGroup, safeLocalStorageCause(result.PersistError))
 	}
 	switch result.Status {
 	case "applied":

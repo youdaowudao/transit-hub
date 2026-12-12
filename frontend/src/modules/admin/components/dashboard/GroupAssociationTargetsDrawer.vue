@@ -3,6 +3,7 @@ import { OverlayTransition } from '@/components/ui/transition'
 import { computed, nextTick, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronUp, Link2, Loader2, Search, Server, Settings2, X } from 'lucide-vue-next'
 import { t } from '@/locales'
+import { spaceLabel } from '../../utils/groupMappingNames'
 import type { MySiteGroupRef, MySiteUpstreamTargetOption } from '../../types/mySites'
 import {
   createDefaultGroupAssociationsPreferences,
@@ -26,6 +27,8 @@ const props = defineProps<{
   selected: MySiteGroupRef[]
   preferenceScope: string
   saving?: boolean
+  failure?: string
+  readOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -211,6 +214,7 @@ const formatOptionMultiplier = (option: MySiteUpstreamTargetOption): string => {
                 <Link2 class="h-4 w-4 text-primary" />
                 <h2 class="truncate text-sm font-semibold">{{ t(`${prefix}.titleWithGroup`, { group: ownGroup }) }}</h2>
               </div>
+              <p v-if="spaceLabel(ownGroup)" class="text-xs text-muted-foreground">{{ spaceLabel(ownGroup) }}</p>
               <p class="mt-1 text-xs text-muted-foreground">{{ t(`${prefix}.selectedCount`, { count: selectedKeys.length }) }}</p>
             </div>
             <button
@@ -352,6 +356,7 @@ const formatOptionMultiplier = (option: MySiteUpstreamTargetOption): string => {
             </template>
           </div>
 
+          <p v-if="failure" role="alert" class="break-words bg-warning/10 px-5 py-3 text-sm text-warning">{{ failure }}</p>
           <footer class="flex items-center justify-between gap-3 border-t border-border/60 bg-card px-5 py-4">
             <span class="text-xs text-muted-foreground">{{ t(`${prefix}.selectedCount`, { count: selectedKeys.length }) }}</span>
             <div class="flex items-center gap-2">
@@ -366,7 +371,7 @@ const formatOptionMultiplier = (option: MySiteUpstreamTargetOption): string => {
               <button
                 type="button"
                 class="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
-                :disabled="saving"
+                :disabled="saving || readOnly"
                 @click="submit"
               >
                 <Loader2 v-if="saving" class="h-4 w-4 animate-spin" />

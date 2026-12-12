@@ -1,3 +1,4 @@
+import { compareTime, rateTimes, sameRateSettings, singaporeTime } from '../utils/rateReports'
 import { sameSignupRiskSettings, validSignupRiskSchedule } from '../utils/signupRiskSettings'
 import {
   authUnauthorizedErrorKey,
@@ -12,7 +13,7 @@ import type {
   NotificationLevel, NotificationPreferencesRequest, NotificationPreferencesResponse,
   NotificationProgress, NotificationProgressRequest, NotificationProgressResponse,
   NotificationSamplingState, NotificationSummaryQuery, NotificationSummaryResponse,
-  NotificationWarning, SiteNotification,
+  NotificationWarning, SiteNotification, RateReport, RateReportItem, RateSchedule, RateScheduleResponse, RateReportSettings,
 } from '../types/notifications'
 
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
@@ -237,6 +238,7 @@ export const getNotificationSummary = async (query: NotificationSummaryQuery, si
     active: { attention: bucket(active.attention, workspace, 2), important: bucket(active.important, workspace, 3), critical: bucket(active.critical, workspace, 4) },
     samplingState: sampling(result.samplingState, workspace), displayedStates,
   }
+  if (result.rateSchedule !== undefined) output.rateSchedule = optionalRateSchedule(result.rateSchedule, workspace)
   if (result.preferenceWarning !== undefined) output.preferenceWarning = warning(result.preferenceWarning, workspace)
   if (result.signupRisk !== undefined) {
     const risk = record(result.signupRisk, workspace)
@@ -296,7 +298,12 @@ export const saveNotificationProgress = async (request: NotificationProgressRequ
 
 const preferenceResponse = (value: unknown, workspace: string): NotificationPreferencesResponse => {
   const result = scope(value, workspace)
-  return { workspaceAdminAccountId: workspace, intervalSeconds: interval(result.intervalSeconds, workspace), updatedAt: nullableDate(result.updatedAt, workspace) }
+  const output: NotificationPreferencesResponse = { workspaceAdminAccountId: workspace, intervalSeconds: interval(result.intervalSeconds, workspace), updatedAt: nullableDate(result.updatedAt, workspace) }
+  if (result.rateSchedule !== undefined || result.serverTime !== undefined) {
+    output.rateSchedule = optionalRateSchedule(result.rateSchedule, workspace)
+    try { output.serverTime = date(result.serverTime, workspace) } catch { output.rateSchedule = null }
+  }
+  return output
 }
 export const getNotificationPreferences = async (workspace: string, signal?: AbortSignal): Promise<NotificationPreferencesResponse> => (
   preferenceResponse(await requestJson(`/preferences?${parameters(workspace)}`, workspace, { signal }), workspace)
@@ -340,4 +347,68 @@ export const saveSignupRiskPreferences = async (request: Pick<SignupRiskPreferen
   const result = signupRiskPreferenceResponse(await requestJson('/signup-risk-preferences', workspace, { method: 'PUT', body: JSON.stringify(request), signal }, 'write'), workspace)
   if (!sameSignupRiskSettings(result, request) || result.updatedAt === null) return malformed(workspace)
   return result
+}
+
+const rateSchedule = (value: unknown, workspace: string): RateSchedule => {
+  const result = record(value, workspace)
+  if (typeof result.enabled !== 'boolean') return malformed(workspace)
+  const settings = {
+    enabled: result.enabled, start: text(result.start, workspace), end: text(result.end, workspace),
+    intervalHours: count(result.intervalHours, workspace), shownThrough: nullableDate(result.shownThrough, workspace),
+  }
+  if (!rateTimes(settings).length) return malformed(workspace)
+  return settings
+}
+// A bad report schedule must not suppress unrelated reminders or their settings.
+const optionalRateSchedule = (value: unknown, workspace: string) => {
+  try { return rateSchedule(value, workspace) } catch { return null }
+}
+export const saveRateSettings = async (workspace: string, settings: RateReportSettings, signal: AbortSignal): Promise<RateScheduleResponse> => {
+  parameters(workspace)
+  const body = JSON.stringify({ workspaceAdminAccountId: workspace, ...settings })
+  const result = scope(await requestJson('/rate-report-settings', workspace, { method: 'PUT', body, signal }, 'write'), workspace)
+  const saved = rateSchedule(result.rateSchedule, workspace)
+  if (!sameRateSettings(saved, settings)) return malformed(workspace)
+  return { workspaceAdminAccountId: workspace, serverTime: date(result.serverTime, workspace), rateSchedule: saved }
+}
+export const saveRateShown = async (workspace: string, until: string, signal: AbortSignal): Promise<string> => {
+  parameters(workspace)
+  const body = JSON.stringify({ workspaceAdminAccountId: workspace, until })
+  const result = scope(await requestJson('/rate-report-shown', workspace, { method: 'PUT', body, signal }, 'write'), workspace)
+  const shown = date(result.shownThrough, workspace)
+  if (compareTime(shown, until) < 0) return malformed(workspace)
+  return shown
+}
+const rateItem = (value: unknown, workspace: string): RateReportItem => {
+  const item = record(value, workspace)
+  const level = count(item.level, workspace)
+  const amount = (value: unknown) => value === null || typeof value === 'number' && Number.isFinite(value) ? value : malformed(workspace)
+  const { direction, unit } = item
+  if (level < 1 || level > 4 || direction !== 'up' && direction !== 'down' && direction !== 'unknown'
+    || unit !== 'cost' && unit !== 'raw' && unit !== 'unknown') return malformed(workspace)
+  return {
+    id: text(item.id, workspace), subjectId: text(item.subjectId, workspace), level: level as NotificationLevel,
+    readAt: nullableDate(item.readAt, workspace), createdAt: date(item.createdAt, workspace), discoveredAt: date(item.discoveredAt, workspace),
+    siteName: text(item.siteName, workspace, 1000, true), groupName: text(item.groupName, workspace, 1000, true),
+    basis: text(item.basis, workspace, 1000, true), before: amount(item.before), after: amount(item.after),
+    percent: amount(item.percent), unit, direction,
+  }
+}
+export const getRateReports = async (workspace: string, day: string | undefined, signal: AbortSignal): Promise<RateReport> => {
+  const params = parameters(workspace)
+  if (day) params.set('date', day)
+  const result = scope(await requestJson(`/rate-reports?${params}`, workspace, { signal }), workspace)
+  const serverTime = date(result.serverTime, workspace)
+  const today = singaporeTime(serverTime).slice(0, 10)
+  const reportDate = day ?? today
+  if (result.date !== reportDate || reportDate > today) return malformed(workspace)
+  const slots = list(result.slots, workspace, 24).map(value => {
+    const slot = record(value, workspace)
+    const from = date(slot.from, workspace), until = date(slot.until, workspace)
+    if (compareTime(from, until) >= 0 || compareTime(until, serverTime) > 0 || singaporeTime(until).slice(0, 10) !== reportDate) return malformed(workspace)
+    return { from, until }
+  })
+  const items = unique(list(result.items, workspace, Infinity).map(item => rateItem(item, workspace)), workspace)
+  items.sort((a, b) => compareTime(b.discoveredAt, a.discoveredAt) || b.id.localeCompare(a.id))
+  return { workspaceAdminAccountId: workspace, serverTime, date: reportDate, rateSchedule: rateSchedule(result.rateSchedule, workspace), slots, items }
 }

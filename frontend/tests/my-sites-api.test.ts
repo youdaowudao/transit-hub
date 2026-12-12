@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { checkRealConnections, realConnect, realDisconnect, saveMySiteMapping, readConnectionMainSiteGroups, changeConnectionMainSiteGroups, syncConnectionHubGroups } from '../src/modules/admin/api/mySites'
+import { checkRealConnections, realConnect, realDisconnect, getMySiteMappingOptions, removeMySiteMapping, saveMySiteMappings, saveMySiteMapping, readConnectionMainSiteGroups, changeConnectionMainSiteGroups, syncConnectionHubGroups } from '../src/modules/admin/api/mySites'
 import type { MySiteMapping, RealConnectRequest } from '../src/modules/admin/types/mySites'
 
 const mappingWithLastRun = (): MySiteMapping => ({
@@ -48,6 +48,26 @@ describe('my sites mapping API', () => {
     expect(fetchMock.mock.calls[0][1]).not.toHaveProperty('body')
   })
 
+  it('preserves exact names in the opt-in read and never retries PATCH or DELETE as PUT', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ storedOwnGroupNames: ['GPT', 'GPT '] }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockImplementation(async () => Response.json({ message: 'admin.mySites.errors.request' }, { status: 400 }))
+    vi.stubGlobal('fetch', fetchMock)
+    expect((await getMySiteMappingOptions({ exactNames: true })).storedOwnGroupNames).toEqual(['GPT', 'GPT '])
+    await getMySiteMappingOptions()
+    await expect(saveMySiteMapping({ ...mappingWithLastRun(), ownGroup: 'GPT ' })).rejects.toThrow('admin.mySites.errors.request')
+    await expect(removeMySiteMapping('GPT ')).rejects.toThrow('admin.mySites.errors.request')
+    expect(fetchMock.mock.calls.map(([url, options]) => [url, options.method ?? 'GET'])).toEqual([
+      ['/api/my-sites/mapping-options?exactNames=1', 'GET'],
+      ['/api/my-sites/mapping-options', 'GET'],
+      ['/api/my-sites/mappings', 'PATCH'],
+      ['/api/my-sites/mappings/GPT%20', 'DELETE'],
+    ])
+    expect(JSON.parse(fetchMock.mock.calls[2]![1].body).mapping.ownGroup).toBe('GPT ')
+  })
+
   it('serializes only writable fields in PATCH mapping saves', async () => {
     vi.stubGlobal('localStorage', { getItem: vi.fn().mockReturnValue(null) })
     const mapping = mappingWithLastRun()
@@ -57,7 +77,7 @@ describe('my sites mapping API', () => {
     }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await saveMySiteMapping(mapping, [mapping])
+    await saveMySiteMapping(mapping)
 
     const [url, options] = fetchMock.mock.calls[0]
     const requestBody = JSON.parse(String(options.body))
@@ -68,7 +88,7 @@ describe('my sites mapping API', () => {
     expect(requestBody.mapping).not.toHaveProperty('lastAutoPricingRun')
   })
 
-  it('serializes only writable fields in fallback PUT mapping saves', async () => {
+  it('serializes only writable fields in explicit PUT mapping saves', async () => {
     vi.stubGlobal('localStorage', { getItem: vi.fn().mockReturnValue(null) })
     const mapping = mappingWithLastRun()
     const otherMapping: MySiteMapping = {
@@ -80,17 +100,14 @@ describe('my sites mapping API', () => {
     }
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({
-        message: 'admin.mySites.errors.request',
-      }), { status: 400 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
         authenticated: true,
         mappings: [mapping, otherMapping],
       }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await saveMySiteMapping(mapping, [mapping, otherMapping])
+    await saveMySiteMappings([mapping, otherMapping])
 
-    const [url, options] = fetchMock.mock.calls[1]
+    const [url, options] = fetchMock.mock.calls[0]
     const requestBody = JSON.parse(String(options.body))
     const { lastAutoPricingRun: _mappingLastRun, ...writableMapping } = mapping
     const { lastAutoPricingRun: _otherLastRun, ...writableOtherMapping } = otherMapping

@@ -18,7 +18,7 @@ import type { GroupRate, GroupRateHistoryRow } from '../types/groupRates'
 import type { ConnectionMainSiteGroups, MainSiteGroupMutationResult, OwnGroupRate, AdminResourceOption, ConnectionCapabilities, ImportAccountSettings, ImportConfiguration, ImportDiagnostic, ImportFailure, MySiteMapping, MySiteMappingOwnGroupOption, RealConnectRequest, RealConnectResponse, RealConnection, ConnectionNeedingAttention, ExpectedRealConnection, ScopedCheckIssue, ScopedCheckRequest, ScopedCheckResult, ScopedGroupRef, UpstreamKeyItem } from '../types/mySites'
 import type { ImportApiError } from '../api/mySites'
 import { LEGACY_NEW_API_CHANNEL_SUGGESTIONS, NEW_API_CHANNEL_TYPES } from '../types/mySites'
-import { isImportAccountPlatform } from '../utils/importPlatforms'
+import { catalogImportPlatforms, isImportAccountPlatform } from '../utils/importPlatforms'
 import { groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
 
 import { t, te, locale } from '@/locales'
@@ -335,7 +335,6 @@ const catalogImportBlocked = (rate: GroupRate) => (
 const connectCatalogBlocked = computed(() => connectingRate.value !== null && catalogImportBlocked(connectingRate.value))
 const automaticConnectDescription = computed(() => t(connectCatalogBlocked.value
   ? 'admin.groupCatalog.automaticMode' : 'admin.groupRates.connect.realDescription'))
-const catalogImportPlatforms = new Set(['openai', 'anthropic', 'gemini', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax'])
 const defaultConnectPlatform = computed(() => {
   if (!isC5Import.value) return ''
   if (isImportAccountPlatform(connectUpstreamPlatform.value)) return connectUpstreamPlatform.value

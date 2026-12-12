@@ -8,6 +8,7 @@ import { NotificationControllerKey, useNotifications } from '../composables/useN
 import ChanshuiHost from '../components/chanshui/ChanshuiHost.vue'
 import { openChanshui } from '../composables/useChanshuiLauncher'
 import NotificationBell from '../components/notifications/NotificationBell.vue'
+import RateReportInbox from '../components/notifications/RateReportInbox.vue'
 import NotificationDrawer from '../components/notifications/NotificationDrawer.vue'
 import NotificationSummary from '../components/notifications/NotificationSummary.vue'
 import NotificationCriticalDialog from '../components/notifications/NotificationCriticalDialog.vue'
@@ -399,6 +400,10 @@ watch(
         <div v-if="!isWorkspaceSelectionPage && noticeKey" class="mb-4 rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm text-warning">
           {{ t(noticeKey) }}
         </div>
+        <div v-if="notifications.rateReports.autoError.value" role="alert" class="mb-4 space-y-2 rounded-lg border border-destructive/40 p-4 text-sm text-destructive">
+          <p>{{ notifications.rateReports.autoError.value }}</p>
+          <button type="button" class="underline" @click="notifications.rateReports.retryAuto()">重试读取涨跌报表</button>
+        </div>
         <div v-if="!isWorkspaceSelectionPage && notifications.summaryError.value" role="alert" class="mb-4 space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
           <p class="break-words">{{ notifications.summaryError.value }}</p>
           <button type="button" class="underline" :disabled="notifications.summaryLoading.value" @click="notifications.refreshSummary()">重试读取</button>
@@ -409,6 +414,7 @@ watch(
   </div>
   <NotificationSummary :controller="notifications" />
   <NotificationDrawer :controller="notifications" />
+  <RateReportInbox :controller="notifications" />
   <NotificationCriticalDialog :controller="notifications" />
 </template>
 <style scoped>

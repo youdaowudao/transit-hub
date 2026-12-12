@@ -10,6 +10,7 @@ import { saveStrategyWithDailyReport } from '../api/reports'
 import type { DailyReportBot, DailyReportScope } from '../types/reports'
 import NotificationTemplateEditor from '../components/settings/NotificationTemplateEditor.vue'
 import TestQuestionsPanel from '../components/settings/TestQuestionsPanel.vue'
+import RateReportSettings from '../components/settings/RateReportSettings.vue'
 import SignupRiskNotificationSettings from '../components/settings/SignupRiskNotificationSettings.vue'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { NotificationControllerKey } from '../composables/useNotifications'
@@ -1225,6 +1226,7 @@ onBeforeUnmount(() => {
               <p v-if="!notificationIntervalValid" class="text-sm text-destructive">请输入1—60之间的整数分钟后保存。</p>
               <p v-if="notifications.displayedPreferenceError.value" role="alert" class="break-words text-sm text-destructive">{{ notifications.displayedPreferenceError.value }}</p>
               <p v-if="notifications.preferenceSaved.value" role="status" aria-live="polite" class="text-sm text-green-500">通知检查间隔已确认保存为{{ notifications.intervalSeconds.value / 60 }}分钟；当前工作区使用新间隔，不会修改主站。</p>
+              <RateReportSettings :key="notifications.workspaceId.value" :controller="notifications" />
               <SignupRiskNotificationSettings :workspace-id="notifications.workspaceId.value" :platform="notificationAccount?.platform ?? ''" :switching="notificationSwitching" @settings-changing="notifications.setSignupRiskSettingsSaving($event)" />
             </div>
           </section>

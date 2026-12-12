@@ -26,7 +26,7 @@ export const accountInventorySummary = (result: ScopedCheckResult) => {
 }
 
 /** The same explicit inventory operation is used on all three buttons; no polling. */
-export function useMainAccountInventoryCheck(account: () => Account, reload: (current: () => boolean) => Promise<boolean>) {
+export function useMainAccountInventoryCheck(account: () => Account, reload: (current: () => boolean) => Promise<boolean>, registrationName?: (id: string) => string) {
   const busy = ref(false)
   const site = ref('')
   const summary = ref('')
@@ -73,7 +73,7 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
       if (!current()) return
       if (result) {
         summary.value = accountInventorySummary(result)
-        registrationLines.value = groupRegistrationLines(result.newAPIGroupRegistration)
+        registrationLines.value = groupRegistrationLines(result.newAPIGroupRegistration, registrationName)
         const details = result.issues.map(issue => [issue.accountName, issue.detail, issue.next].map(safe).filter(Boolean).join('：'))
         failure = [failure, ...new Set(details)].filter(Boolean).join('；')
       }

@@ -1255,7 +1255,7 @@ export default {
       disabledUpstream: {
         row: '上游站点已禁用，主站“可调度”开关仍开着',
         title: '以下账号对接的上游站点已在调度站禁用，但主站的“可调度”开关仍开着，请到主站处理',
-        account: '「{name}」（主站账号 ID {id}）· 上游站点「{site}」· 主站分组：{groups} —— {status} 请到主站账号列表搜索这个名称或 ID，关闭“可调度”或把它移出这些分组；如果这个上游还要继续用，就到调度站“上游站点”重新启用它。',
+        account: '「{name}」· 上游站点「{site}」· 主站分组：{groups} —— {status} 请按账号名检查可调度设置。需要停止派单时，关闭“可调度”或把它移出这些分组；如果这个上游还要继续用，就到调度站“上游站点”重新启用它。',
         status: {
           active: '主站账号是启用状态，“可调度”开关开着。',
           inactive: '主站账号已停用，“可调度”开关仍开着；账号被重新启用后就可能被调度。',
@@ -1283,10 +1283,9 @@ export default {
         staleConnections: '有 {count} 条对接已被标记为主站账号不存在，去核对并清理',
         priority: {
           siteReference: '（站点问题见上方）',
-          groupMissing: 'Key 所在分组{group}在站点资料里已找不到。站点现有分组：{groups}。请到上游网站把这个 Key 改到要用的分组，改好后点这个账号倍率旁的刷新图标；不再使用就到分组倍率页解除这条对接。',
+          groupMissing: '在站点资料里找不到原分组{group}。请检查上游 Key 当前分组，再刷新该账号倍率。不再使用时可到分组倍率页解除这条对接。',
           keyMissing: '上游 Key 资料已查不到（可能已删除），不会自动删除主站账号。若确认 Key 不再使用，请到分组倍率仅解除本地对接，再配置对接并选择已有主站账号。',
           bindingMissing: '这条对接缺少站点或 Key 资料，不会自动删除主站账号。请到分组倍率核对；若确认无需旧对接，可仅解除本地对接，再配置对接并选择已有主站账号。',
-          unknownGroup: '（名称和 ID 未读到）',
           groupsUnavailable: '站点现有分组暂时没读到',
           unknownMultiplier: '倍率未知',
         },
@@ -1319,8 +1318,8 @@ export default {
           complete: '刷新完成',
           unknown: '刷新处理中',
         },
-        success: '本轮刷新全部成功',
-        partial: '本轮刷新部分完成',
+        success: '站点和分组已刷新',
+        partial: '部分资料未更新，查看详情后可重试',
         failure: '本轮刷新失败，已保留旧数据',
 	        timeout: '本轮刷新包含超时站点',
 	        sitesLabel: '站点终态',

@@ -30,13 +30,13 @@ export function parseNewAPIGroupRegistration(value: unknown, scheduled = false):
     ...(issues.length ? { issues: scheduled ? issues.slice(0, 1) : issues } : {}) }
 }
 
-export function groupRegistrationLines(value: NewAPIGroupRegistration | null | undefined): string[] {
+export function groupRegistrationLines(value: NewAPIGroupRegistration | null | undefined, accountName?: (id: string) => string): string[] {
   if (value === undefined) return []
   if (value === null) return ['New API 分组登记结果无法确认；请在分组健康手动刷新后核对主站账号。原核对或刷新结果仍保留。']
   if (!value.updated && !value.unchanged && !value.unconfirmed) return []
   return [
     `New API 分组登记：${value.updated} 个已更新、${value.unchanged} 个登记值相同或无需更新、${value.unconfirmed} 个未确认。`,
-    ...(value.issues ?? []).map(issue => [issue.accountName || (issue.accountId ? `主站账号 ${issue.accountId}` : ''), issue.detail, issue.next].filter(Boolean).join('；')),
+    ...(value.issues ?? []).map(issue => [issue.accountName || (issue.accountId ? accountName?.(issue.accountId) || '未命名账号' : ''), issue.detail, issue.next].filter(Boolean).join('；')),
   ]
 }
 

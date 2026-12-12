@@ -442,7 +442,7 @@ describe('connection health refresh progress behavior', () => {
 
     expect(wrapper.text()).not.toContain('本轮刷新失败，已保留旧数据')
     expect(wrapper.text()).toContain('主站分组读取')
-    expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+    expect(wrapper.text()).not.toContain('站点和分组已刷新')
   })
 
   it('keeps the fatal terminal reason visible beside failed and disabled site summaries', async () => {
@@ -463,7 +463,7 @@ describe('connection health refresh progress behavior', () => {
     expect(wrapper.text()).not.toContain('阻塞站点: 上游站点同步：站点已禁用')
     expect(wrapper.text()).not.toContain('本轮刷新失败，已保留旧数据')
     expect(wrapper.text()).toContain('主站分组读取')
-    expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+    expect(wrapper.text()).not.toContain('站点和分组已刷新')
   })
 
   it('uses different safe messages for queue timeout and started request timeout', async () => {
@@ -538,8 +538,8 @@ describe('connection health refresh progress behavior', () => {
   })
 
   it.each([
-    ['success', '本轮刷新全部成功'],
-    ['partial', '本轮刷新部分完成'],
+    ['success', '站点和分组已刷新'],
+    ['partial', '部分资料未更新，查看详情后可重试'],
     ['failure', '本轮刷新失败，已保留旧数据'],
   ])('excludes the automatic %s terminal from the button status during and after completion', async (state, statusText) => {
     const wrapper = await mountView()
@@ -549,7 +549,7 @@ describe('connection health refresh progress behavior', () => {
     })
     await findButton(wrapper, '刷新').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('本轮刷新全部成功')
+    expect(wrapper.text()).toContain('站点和分组已刷新')
 
     const automatic = deferred<boolean>()
     harness.refreshAdminGroupsAutomatically.mockReturnValueOnce(automatic.promise)
@@ -560,7 +560,7 @@ describe('connection health refresh progress behavior', () => {
     }
     await nextTick()
     expect(wrapper.text()).not.toContain(statusText)
-    expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+    expect(wrapper.text()).not.toContain('站点和分组已刷新')
 
     automatic.resolve(state === 'success')
     await flushPromises()
@@ -675,7 +675,7 @@ it('shows New API registration independently of successful or failed refresh and
   expect(wrapper.text()).toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
   expect(wrapper.text()).toContain('停止显示旧分组倍率')
   expect(wrapper.text()).toContain('本轮刷新失败阶段')
-  expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+  expect(wrapper.text()).not.toContain('站点和分组已刷新')
   harness.refs.terminalRefreshSummary.value = {state:'success',sites:[],newAPIGroupRegistration:null}
   await nextTick()
   expect(wrapper.text()).toContain('New API 分组登记结果无法确认')

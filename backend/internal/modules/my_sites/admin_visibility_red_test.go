@@ -2,6 +2,7 @@ package my_sites
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 	"transithub/backend/internal/modules/upstream"
@@ -11,6 +12,9 @@ func TestAdminVisibilityMissingRowsCollapsed(t *testing.T) {
 	repo := &inventoryTestRepo{scopedAdditionalRepo: scopedAdditionalRepo{snapshots: []ScopedConnectionSnapshot{scopedTestRow("r1", "101"), scopedTestRow("r2", "102")}}, valid: true}
 	session := upstream.Session{Platform: upstream.PlatformSub2API, BaseURL: "https://fixture.invalid", AdminAPIKey: "synthetic-key"}
 	svc, _ := scopedTestService(&repo.scopedAdditionalRepo, session, func(r *http.Request) (*http.Response, error) {
+		if r.Method == "GET" && (r.URL.Path == "/api/v1/admin/accounts/101" || r.URL.Path == "/api/v1/admin/accounts/102") {
+			return scopedResponse(`{"code":404,"message":"账户不存在"}`, 404), nil
+		}
 		if r.Method != "GET" || (r.URL.Path != "/api/v1/admin/groups" && r.URL.Path != "/api/v1/admin/accounts") {
 			t.Errorf("unexpected call %s", r.URL.Path)
 		}
@@ -18,15 +22,25 @@ func TestAdminVisibilityMissingRowsCollapsed(t *testing.T) {
 	})
 	svc.connRepository = repo
 	result, err := svc.CheckScopedRealConnections(t.Context(), "u", ScopedCheckRequest{WorkspaceAdminAccountID: "w", WorkspaceCreatedAt: "2026-11-27T01:00:00Z", Mode: "inventory", WorkspaceWide: true})
-	if err != nil || len(result.Issues) != 1 || result.Issues[0].ConnectionID != "" || len(result.UnconfirmedConnectionIDs) != 2 {
+	if err != nil || len(result.Issues) != 1 || result.Issues[0].ConnectionID != "" || len(result.UnconfirmedConnectionIDs) != 2 || result.Issues[0].Detail != "主站账号详情返回 404，但无法确认账号已删除，已保留 2 条对接。" || !strings.Contains(result.Issues[0].Next, "账号管理全权") || !result.Issues[0].RetryAllowed || result.Issues[0].HTTPStatus != 404 {
 		t.Fatalf("need one workspace issue for two retained rows, got %+v err=%v", result, err)
 	}
 }
-func TestAdminVisibilityCleanupOnlyWithBothProofsPostgres(t *testing.T) {
+
+func TestAdminVisibilityCleanupExistingMainResponsePostgres(t *testing.T) {
 	for _, tc := range []struct {
-		name                string
-		list, detail, clean bool
-	}{{"both", true, true, true}, {"no detail proof", true, false, false}, {"no list proof", false, true, false}} {
+		name   string
+		status int
+		body   string
+		clean  bool
+	}{
+		{"full access", 404, `{"code":404,"reason":"ACCOUNT_NOT_FOUND","message":"account not found"}`, true},
+		{"restricted", 404, `{"code":404,"message":"账户不存在"}`, false},
+		{"gateway", 404, `<html>not found</html>`, false},
+		{"different reason", 404, `{"reason":"FORBIDDEN"}`, false},
+		{"forbidden", 403, `{"reason":"ACCOUNT_NOT_FOUND"}`, false},
+		{"business error", 200, `{"code":404,"reason":"ACCOUNT_NOT_FOUND"}`, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, repo := openMySitesCleanupPostgres(t)
 			ctx := t.Context()
@@ -45,7 +59,7 @@ func TestAdminVisibilityCleanupOnlyWithBothProofsPostgres(t *testing.T) {
 			}
 			details := 0
 			transport := scopedRoundTripper(func(r *http.Request) (*http.Response, error) {
-				if r.Method != "GET" || r.URL.Host != "main.fixture.invalid" {
+				if r.Header.Get("X-Admin-Account-Contract") != "" || r.Method != "GET" || r.URL.Host != "main.fixture.invalid" {
 					t.Error("unexpected remote write or upstream call")
 					return scopedResponse("{}", 500), nil
 				}
@@ -54,15 +68,9 @@ func TestAdminVisibilityCleanupOnlyWithBothProofsPostgres(t *testing.T) {
 				case "/api/v1/admin/groups":
 					return res, nil
 				case "/api/v1/admin/accounts":
-					if tc.list {
-						res.Header.Set("X-Sub2API-Account-Visibility", "all")
-					}
 				case "/api/v1/admin/accounts/101":
 					details++
-					res = scopedResponse(`{"code":404,"message":"not found"}`, 404)
-					if tc.detail {
-						res.Header.Set("X-Sub2API-Account-Visibility", "all")
-					}
+					res = scopedResponse(tc.body, tc.status)
 				default:
 					t.Errorf("unexpected path %s", r.URL.Path)
 				}
@@ -84,7 +92,7 @@ func TestAdminVisibilityCleanupOnlyWithBothProofsPostgres(t *testing.T) {
 			if tc.clean {
 				want = 1
 			}
-			if len(result.CleanedConnectionIDs) != want || runtime.calls != want || result.UpstreamCleanupFailedCount != 0 || (details == 1) != tc.list {
+			if len(result.CleanedConnectionIDs) != want || runtime.calls != want || result.UpstreamCleanupFailedCount != 0 || details != 1 || len(result.UnconfirmedConnectionIDs) != 1-want {
 				t.Fatalf("cleanup=%+v runtime=%d detail=%d", result, runtime.calls, details)
 			}
 			assertCleanupConnectionCount(t, pool, "old", 1-want)

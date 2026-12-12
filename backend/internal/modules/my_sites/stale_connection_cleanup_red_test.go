@@ -60,7 +60,7 @@ func TestStaleCleanupREDInventoryAbsenceNeedsIndependentConfirmation(t *testing.
 			if result.ConfirmedStatuses["candidate"] == "missing" || repo.determined["candidate"] == "missing" || deletes != 0 {
 				t.Fatalf("absence without full access and detail proof must not confirm deletion: status=%s writes=%d deletes=%d", result.ConfirmedStatuses["candidate"], repo.writes, deletes)
 			}
-			if !tc.restricted && detailCalls != 1 {
+			if detailCalls != 1 {
 				t.Fatalf("missing candidate requires one independent detail query, got %d", detailCalls)
 			}
 		})

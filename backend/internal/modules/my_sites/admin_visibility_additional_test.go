@@ -21,14 +21,13 @@ func visibilitySession() upstream.Session {
 	return upstream.Session{Platform: upstream.PlatformSub2API, BaseURL: "https://main.invalid", AdminAPIKey: "synthetic-key"}
 }
 
-func visibilityTransport(t *testing.T, calls *[]string, listProof, detailProof bool) scopedRoundTripper {
+func visibilityTransport(t *testing.T, calls *[]string, explicitMissing bool) scopedRoundTripper {
 	t.Helper()
 	return func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet || r.URL.Host != "main.invalid" || r.Header.Get("x-api-key") == "" {
 			t.Error("unexpected remote write or upstream read")
 		}
 		res := scopedResponse(`{"code":0,"data":{"items":[],"total":0}}`, 200)
-		proof := listProof
 		switch r.URL.Path {
 		case "/api/v1/admin/groups":
 			return res, nil
@@ -36,13 +35,12 @@ func visibilityTransport(t *testing.T, calls *[]string, listProof, detailProof b
 			*calls = append(*calls, "list")
 		case "/api/v1/admin/accounts/101":
 			*calls = append(*calls, "detail")
-			res = scopedResponse(`{"code":404,"message":"not found"}`, 404)
-			proof = detailProof
+			res = scopedResponse(`{"code":404,"message":"账户不存在"}`, 404)
+			if explicitMissing {
+				res = scopedResponse(`{"code":404,"reason":"ACCOUNT_NOT_FOUND"}`, 404)
+			}
 		default:
 			t.Errorf("unexpected remote request %s", r.URL.Path)
-		}
-		if proof {
-			res.Header.Set("X-Sub2API-Account-Visibility", "all")
 		}
 		return res, nil
 	}
@@ -57,7 +55,7 @@ func TestAdminVisibilityScheduleSummary(t *testing.T) {
 		repo.snapshots = append(repo.snapshots, row)
 	}
 	var calls []string
-	svc, _ := scopedTestService(&repo.scopedAdditionalRepo, visibilitySession(), visibilityTransport(t, &calls, true, false))
+	svc, _ := scopedTestService(&repo.scopedAdditionalRepo, visibilitySession(), visibilityTransport(t, &calls, false))
 	svc.connRepository = repo
 	now := time.Date(2026, 11, 27, 9, 0, 0, 0, businesstime.Location())
 	cfg := &scheduleConfigFake{items: []settings.MainAccountCheckWorkspace{{Scope: visibilityScope, Config: settings.MainAccountCheckConfig{Enabled: true, Times: []string{"09:00", "13:00", "18:00", "22:00"}}}}}
@@ -65,7 +63,7 @@ func TestAdminVisibilityScheduleSummary(t *testing.T) {
 	s := &InventorySchedule{configs: cfg, markers: markers, now: func() time.Time { return now }, check: svc.checkConnectionInventoryForWorkspace}
 	s.run(t.Context(), scheduledAccountCheck{scope: visibilityScope, scheduled: now})
 	record, err := s.RecentMainAccountCheck(t.Context(), visibilityScope)
-	if err != nil || record == nil || record.Status != "failed" || record.Unconfirmed != 113 || record.ConfirmedMissing != 0 || record.Cleaned == nil || *record.Cleaned != 0 || !strings.Contains(record.Reason, "已保留 113 条对接") || !strings.Contains(record.Next, "代理设置") {
+	if err != nil || record == nil || record.Status != "failed" || record.Unconfirmed != 113 || record.ConfirmedMissing != 0 || record.Cleaned == nil || *record.Cleaned != 0 || !strings.Contains(record.Reason, "已保留 113 条对接") || !strings.Contains(record.Next, "代理返回内容") {
 		t.Fatalf("unexpected schedule summary %+v err=%v", record, err)
 	}
 	for _, value := range markers.values {
@@ -80,12 +78,12 @@ func TestAdminVisibilityScheduleSummary(t *testing.T) {
 	}
 }
 
-func TestAdminVisibilityManualRequiresProofAndCheckedRepository(t *testing.T) {
-	for _, name := range []string{"automatic", "manual without list proof", "manual without detail proof", "manual legacy repository"} {
+func TestAdminVisibilityManualRequiresExplicitAbsenceAndCheckedRepository(t *testing.T) {
+	for _, name := range []string{"automatic", "manual without reason", "manual legacy repository"} {
 		t.Run(name, func(t *testing.T) {
 			repo := &scopedAdditionalRepo{snapshots: []ScopedConnectionSnapshot{scopedTestRow("a", "101")}}
 			var calls []string
-			svc, _ := scopedTestService(repo, visibilitySession(), visibilityTransport(t, &calls, name != "manual without list proof", name != "manual without detail proof"))
+			svc, _ := scopedTestService(repo, visibilitySession(), visibilityTransport(t, &calls, name != "manual without reason"))
 			mode := "manual"
 			want := []string{"detail", "list"}
 			if name == "automatic" {
@@ -93,7 +91,7 @@ func TestAdminVisibilityManualRequiresProofAndCheckedRepository(t *testing.T) {
 				want = want[:1]
 			}
 			result, err := svc.CheckScopedRealConnections(t.Context(), "u", ScopedCheckRequest{WorkspaceAdminAccountID: "w", Mode: mode, GroupRefs: []ScopedGroupRef{{SiteID: "site", GroupID: "1"}}})
-			if err != nil || repo.writes != 0 || len(result.UnconfirmedConnectionIDs) != 1 || len(result.Issues) != 1 || !slices.Equal(calls, want) {
+			if err != nil || repo.writes != 0 || len(result.UnconfirmedConnectionIDs) != 1 || len(result.Issues) != 1 || !slices.Equal(calls, want) || name == "manual without reason" && !strings.Contains(result.Issues[0].Detail, "无法确认账号已删除") || name == "manual legacy repository" && result.Issues[0].Step != "save" {
 				t.Fatalf("invalid downgrade calls=%v writes=%d result=%+v err=%v", calls, repo.writes, result, err)
 			}
 		})
@@ -139,7 +137,7 @@ func TestAdminVisibilityScopedCleanupPostgres(t *testing.T) {
 			}
 			var calls []string
 			lookup := &siteNameLookupSpy{}
-			svc := NewService(repo, upstream.NewPlatformService(upstream.NewHTTPClient(&http.Client{Transport: visibilityTransport(t, &calls, true, true)})), lookup)
+			svc := NewService(repo, upstream.NewPlatformService(upstream.NewHTTPClient(&http.Client{Transport: visibilityTransport(t, &calls, true)})), lookup)
 			svc.SetAdminAccountResolver(testAdminResolver{currentID: "w"})
 			clean := &cleanupRuntimeRecorder{}
 			svc.SetConnectionRuntimeCleaner(clean)
@@ -213,7 +211,7 @@ func TestAdminVisibilityCleanupFailuresPostgres(t *testing.T) {
 				return nil
 			}}
 			var calls []string
-			svc := NewService(race, upstream.NewPlatformService(upstream.NewHTTPClient(&http.Client{Transport: visibilityTransport(t, &calls, true, true)})), nil)
+			svc := NewService(race, upstream.NewPlatformService(upstream.NewHTTPClient(&http.Client{Transport: visibilityTransport(t, &calls, true)})), nil)
 			clean := &cleanupRuntimeRecorder{}
 			svc.SetConnectionRuntimeCleaner(clean)
 			if name == "same group" {
@@ -299,7 +297,6 @@ func TestAdminVisibilityMixedDetailFailures(t *testing.T) {
 		default:
 			t.Error("unexpected request")
 		}
-		res.Header.Set("X-Sub2API-Account-Visibility", "all")
 		return res, nil
 	})
 	svc.connRepository = repo
@@ -333,11 +330,10 @@ func TestAdminVisibilitySharedPricingPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls []string
-	fallback := visibilityTransport(t, &calls, true, true)
+	fallback := visibilityTransport(t, &calls, true)
 	transport := scopedRoundTripper(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/api/v1/admin/accounts" {
 			res := scopedResponse(`{"code":0,"data":{"items":[{"id":202}],"total":1}}`, 200)
-			res.Header.Set("X-Sub2API-Account-Visibility", "all")
 			return res, nil
 		}
 		return fallback(r)

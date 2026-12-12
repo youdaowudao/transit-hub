@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,12 +14,12 @@ func TestAdminVisibilityStrictPages(t *testing.T) {
 	for i := range items {
 		items[i] = fmt.Sprintf(`{"id":%d}`, i+1)
 	}
-	for _, name := range []string{"complete", "missing first", "missing last", "repeated", "combined", "restricted", "total drift", "duplicate id", "redirect"} {
+	for _, name := range []string{"complete", "total drift", "duplicate id", "redirect"} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
 			s := c5ImportService(func(r *http.Request) (*http.Response, error) {
 				calls++
-				if r.Method != "GET" || r.URL.Path != "/api/v1/admin/accounts" || r.URL.RawQuery != fmt.Sprintf("page=%d&page_size=100", calls) || r.Header.Get("x-api-key") != session.AdminAPIKey {
+				if r.Header.Get("X-Admin-Account-Contract") != "" || r.Method != "GET" || r.URL.Path != "/api/v1/admin/accounts" || r.URL.RawQuery != fmt.Sprintf("page=%d&page_size=100", calls) || r.Header.Get("x-api-key") != session.AdminAPIKey {
 					t.Fatal("unexpected request, filter or redirect")
 				}
 				page, total := strings.Join(items, ","), 101
@@ -32,27 +33,16 @@ func TestAdminVisibilityStrictPages(t *testing.T) {
 					}
 				}
 				res := reuseCredentialReply(r, 200, fmt.Sprintf(`{"code":0,"data":{"items":[%s],"total":%d}}`, page, total))
-				const header = "X-Sub2API-Account-Visibility"
-				res.Header.Set(header, "  all ")
-				switch {
-				case name == "missing first" && calls == 1, name == "missing last" && calls == 2:
-					res.Header.Del(header)
-				case name == "repeated":
-					res.Header.Add(header, "all")
-				case name == "combined":
-					res.Header.Set(header, "all, all")
-				case name == "restricted":
-					res.Header.Set(header, "limited")
-				case name == "redirect" && calls == 2:
+				if name == "redirect" && calls == 2 {
 					res.StatusCode = 302
 					res.Header.Set("Location", "/unexpected")
 				}
 				return res, nil
 			})
-			ids, _, all, err := s.ListSub2APIAdminAccountsForCleanupContext(t.Context(), session, true)
+			ids, err := s.ListSub2APIAdminAccountsForCleanupContext(t.Context(), session)
 			failed := name == "total drift" || name == "duplicate id" || name == "redirect"
-			if calls != 2 || (err != nil) != failed || all != (name == "complete") || failed && ids != nil || !failed && len(ids) != 101 {
-				t.Fatalf("calls=%d ids=%d visible=%t err=%v", calls, len(ids), all, err)
+			if calls != 2 || (err != nil) != failed || failed && ids != nil || !failed && len(ids) != 101 {
+				t.Fatalf("calls=%d ids=%d err=%v", calls, len(ids), err)
 			}
 		})
 	}
@@ -60,7 +50,7 @@ func TestAdminVisibilityStrictPages(t *testing.T) {
 
 func TestAdminVisibilityDetailRequiresDirectNotFound(t *testing.T) {
 	session := Session{Platform: PlatformSub2API, BaseURL: "https://main.invalid", AdminAPIKey: "synthetic"}
-	for _, name := range []string{"complete", "no proof", "duplicate", "forbidden", "business 404", "exists", "redirect", "ordinary redirect"} {
+	for _, name := range []string{"complete", "no reason", "oversized", "forbidden", "business 404", "exists", "redirect", "ordinary redirect"} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
 			s := c5ImportService(func(r *http.Request) (*http.Response, error) {
@@ -71,14 +61,15 @@ func TestAdminVisibilityDetailRequiresDirectNotFound(t *testing.T) {
 					}
 					return reuseCredentialReply(r, 200, `{"code":0,"data":{"id":101}}`), nil
 				}
-				res := reuseCredentialReply(r, 404, `{"code":404,"message":"not found"}`)
-				const header = "X-Sub2API-Account-Visibility"
-				res.Header.Set(header, "all")
+				if r.Header.Get("X-Admin-Account-Contract") != "" || r.Method != "GET" || r.URL.Path != "/api/v1/admin/accounts/101" {
+					t.Fatal("unexpected detail request")
+				}
+				res := reuseCredentialReply(r, 404, `{"code":404,"reason":"ACCOUNT_NOT_FOUND"}`)
 				switch name {
-				case "no proof":
-					res.Header.Del(header)
-				case "duplicate":
-					res.Header.Add(header, "all")
+				case "no reason":
+					res = reuseCredentialReply(r, 404, `{"code":404,"message":"账户不存在"}`)
+				case "oversized":
+					res = reuseCredentialReply(r, 404, `{"code":404,"reason":"ACCOUNT_NOT_FOUND","message":"`+strings.Repeat("a", 4097)+`"}`)
 				case "forbidden":
 					res.StatusCode = 403
 				case "business 404":
@@ -98,9 +89,11 @@ func TestAdminVisibilityDetailRequiresDirectNotFound(t *testing.T) {
 				}
 				return
 			}
-			found, all, err := s.ReadSub2APIAdminAccountForCleanupContext(t.Context(), session, "101")
-			if calls != 1 || all != (name == "complete") || found != (name == "exists") || found != (err == nil) {
-				t.Fatalf("calls=%d found=%t visible=%t err=%v", calls, found, all, err)
+			found, err := s.ReadSub2APIAdminAccountForCleanupContext(t.Context(), session, "101")
+			var remote *RequestError
+			explicit := errors.As(err, &remote) && remote.StatusCode == 404 && remote.RemoteReason == "ACCOUNT_NOT_FOUND"
+			if explicit != (name == "complete") || calls != 1 || found != (name == "exists") || found != (err == nil) {
+				t.Fatalf("calls=%d found=%t err=%v", calls, found, err)
 			}
 		})
 	}

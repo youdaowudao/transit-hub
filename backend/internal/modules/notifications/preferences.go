@@ -9,14 +9,21 @@ import (
 )
 
 func readPreference(ctx context.Context, q queryer, user, workspace string) (PreferencesResponse, error) {
-	result := PreferencesResponse{WorkspaceAdminAccountID: workspace, IntervalSeconds: 300}
-	err := q.QueryRow(ctx, `SELECT poll_interval_seconds,updated_at FROM site_notification_preferences WHERE user_id=$1 AND admin_account_id=$2`, user, workspace).Scan(&result.IntervalSeconds, &result.UpdatedAt)
+	var enabled bool
+	var start, end, hours int
+	var shown *time.Time
+	var now time.Time
+	result := PreferencesResponse{WorkspaceAdminAccountID: workspace, ServerTime: &now}
+	err := q.QueryRow(ctx, `SELECT poll_interval_seconds,updated_at,rate_enabled,rate_start_minute,rate_end_minute,rate_interval_hours,rate_shown_through,clock_timestamp()
+ FROM site_notification_preferences WHERE user_id=$1 AND admin_account_id=$2`, user, workspace).Scan(&result.IntervalSeconds, &result.UpdatedAt, &enabled, &start, &end, &hours, &shown, &now)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return PreferencesResponse{WorkspaceAdminAccountID: workspace, IntervalSeconds: 300}, nil
-	}
-	if err != nil {
+		now = time.Now().UTC()
+		result.IntervalSeconds = 300
+		enabled, start, end, hours = true, 540, 1440, 4
+	} else if err != nil {
 		return result, err
 	}
+	result.RateSchedule = readRateSchedule(enabled, start, end, hours, shown)
 	if result.IntervalSeconds < 60 || result.IntervalSeconds > 3600 || result.IntervalSeconds%60 != 0 {
 		return result, errStoredPreference
 	}

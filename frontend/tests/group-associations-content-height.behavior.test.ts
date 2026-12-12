@@ -152,7 +152,11 @@ describe('association list content height and retained selection', () => {
 
   it('retains associated, unassociated and stale filters and their own selection', async () => {
     const data = fixture(3)
-    data.staleOwnGroups = ['分组02']
+    // The stale filter now counts current groups with invalid references, never historical names.
+    data.staleTargets = [{ siteId: 'site-height', groupName: '末组数据源' }]
+    data.staleOwnGroups = ['旧组']
+    data.mappings.push({ ownGroup: '旧组', upstreamTargets: [] })
+    data.storedOwnGroupNames = ['分组03', '旧组']
     api.getMySiteMappingOptions.mockResolvedValue(data)
     const wrapper = await open()
     const tabs = wrapper.get('[role="tablist"]').findAll('button')
@@ -163,8 +167,11 @@ describe('association list content height and retained selection', () => {
     expect(names(wrapper)).toEqual(['分组01', '分组02'])
     expect(detail(wrapper).get('h2').text()).toBe('分组01')
     await tabs[3]!.trigger('click')
-    expect(names(wrapper)).toEqual(['分组02'])
-    expect(detail(wrapper).get('h2').text()).toBe('分组02')
+    expect(names(wrapper)).toEqual(['分组03'])
+    expect(detail(wrapper).get('h2').text()).toBe('分组03')
+    expect(nav(wrapper).text()).not.toContain('旧组')
+    await click(wrapper, '历史与待核对（1）')
+    expect(wrapper.get('article').text()).toContain('旧组')
   })
 
   it('keeps display order and hidden preferences across remounts and restores hidden selection', async () => {

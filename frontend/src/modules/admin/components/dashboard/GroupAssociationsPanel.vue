@@ -20,6 +20,9 @@ import {
   X,
   Zap,
 } from 'lucide-vue-next'
+import { partitionGroupMappings, spaceLabel } from '../../utils/groupMappingNames'
+import { safeScopedErrorText } from '../../utils/scopedErrorText'
+import { calculateEffectiveCostMultiplier, calculateProfitMargin } from '../../utils/groupMargin'
 import { judgedModelHealth } from '../../composables/useConnectionHealth'
 import { getConnectionHealthAdminGroups } from '../../api/connectionHealth'
 import { listAllGroupRates } from '../../api/groupRates'
@@ -40,6 +43,7 @@ import type {
   AutoPricingRunResult,
   MySiteGroupRef,
   MySiteMapping,
+  MySiteMappingOptionsResponse,
   MySiteMappingOwnGroupOption,
   MySiteUpstreamTargetOption,
   RealConnection,
@@ -59,9 +63,9 @@ type HealthStatus = 'healthy' | 'partial' | 'autoStopped' | 'unmonitored' | 'unk
 interface AssociationRow {
   id: string
   ownGroup: string
-  ownGroupInfo: MySiteMappingOwnGroupOption | null
+  ownGroupInfo: MySiteMappingOwnGroupOption
   mapping: MySiteMapping
-  stale: boolean
+  conflict: boolean
   staleTargetCount: number
 }
 
@@ -87,7 +91,7 @@ interface AssociationTargetRow {
   multiplierMode?: string
 }
 
-import { t, locale } from '@/locales'
+import { t, te, locale } from '@/locales'
 const { currentAccount } = useAdminAccounts()
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -101,18 +105,29 @@ const realConnectionsAvailable = ref(false)
 const groupRatesAvailable = ref(false)
 const healthDataAvailable = ref(false)
 const upstreamSitesAvailable = ref(false)
-const staleOwnGroupNames = ref<string[]>([])
+const storedOwnGroupNames = ref<string[]>()
+const historyOpen = ref(false)
+const cleanupIndex = ref<number>()
+const requiresReload = ref(false)
+let generation = 0
 const staleTargetRefs = ref<MySiteGroupRef[]>([])
 const botOptions = ref<BotOption[]>([])
 const search = ref('')
 const filter = ref<AssociationFilter>('all')
-const selectedOwnGroup = ref('')
+const selectedGroupId = ref('')
 const savingOwnGroup = ref<string | null>(null)
 const savedOwnGroup = ref<string | null>(null)
 const runningOwnGroup = ref<string | null>(null)
 const targetsDrawerOpen = ref(false)
 const pricingDrawerOpen = ref(false)
-const cleanupDialogOpen = ref(false)
+const writing = computed(() => savingOwnGroup.value !== null || runningOwnGroup.value !== null)
+const readOnly = computed(() => !storedOwnGroupNames.value || requiresReload.value || loading.value)
+const closeEditors = () => {
+  targetsDrawerOpen.value = false
+  pricingDrawerOpen.value = false
+  cleanupIndex.value = undefined
+  profitCalculatorOpen.value = false
+}
 const profitCalculatorOpen = ref(false)
 const profitCalculatorMode = ref<ProfitCalculatorMode>('group')
 const simulatedRevenueInput = ref<string | number>('100')
@@ -148,7 +163,6 @@ const targetKey = (siteId: string, groupName: string): string => `${siteId}\u000
 const mappingTargets = (mapping: MySiteMapping): MySiteGroupRef[] => (
   Array.isArray(mapping.upstreamTargets) ? mapping.upstreamTargets : []
 )
-const staleOwnGroupSet = computed(() => new Set(staleOwnGroupNames.value))
 const staleTargetSet = computed(() => new Set(staleTargetRefs.value.map(target => targetKey(target.siteId, target.groupName))))
 const siteById = computed(() => new Map(upstreamSites.value.map(site => [site.id, site])))
 const upstreamLabels = computed(() => new Map(upstreamSites.value.map(site => [site.id, site.name])))
@@ -163,49 +177,41 @@ const upstreamMultiplierMap = computed(() => {
   return values
 })
 
-const mappingByOwnGroup = computed(() => new Map(mappings.value.map(mapping => [mapping.ownGroup, mapping])))
-
-const groupIdForRow = (row: AssociationRow): string => row.ownGroupInfo?.id ?? `stale:${row.ownGroup}`
-
+const partition = computed(() => partitionGroupMappings(ownGroups.value, mappings.value, storedOwnGroupNames.value))
 const connectionBelongsToRow = (connection: RealConnection, row: AssociationRow): boolean => {
-  if (row.ownGroupInfo && connection.ownGroupIds.includes(row.ownGroupInfo.id)) return true
-  return connection.ownGroupNames?.includes(row.ownGroup) ?? false
+  if (connection.ownGroupIds?.length) return connection.ownGroupIds.includes(row.id)
+  return partition.value.currentCounts.get(row.ownGroup) === 1 && !!connection.ownGroupNames?.includes(row.ownGroup)
 }
 
 const rows = computed<AssociationRow[]>(() => {
-  const result: AssociationRow[] = []
-  const seen = new Set<string>()
-  for (const group of ownGroups.value) {
-    seen.add(group.groupName)
-    const mapping = mappingByOwnGroup.value.get(group.groupName) ?? { ownGroup: group.groupName, upstreamTargets: [] }
-    result.push({
-      id: group.id,
-      ownGroup: group.groupName,
-      ownGroupInfo: group,
-      mapping,
-      stale: staleOwnGroupSet.value.has(group.groupName),
+  const { groups, byName, conflict } = partition.value
+  return groups.map(group => {
+    const ownGroup = group.groupName
+    const ambiguous = conflict(ownGroup)
+    const mapping = (!ambiguous && byName.get(ownGroup)) || { ownGroup, upstreamTargets: [] }
+    return {
+      id: group.id, ownGroup, ownGroupInfo: group, mapping, conflict: ambiguous,
       staleTargetCount: mappingTargets(mapping).filter(target => staleTargetSet.value.has(targetKey(target.siteId, target.groupName))).length,
-    })
-  }
-  for (const mapping of mappings.value) {
-    if (seen.has(mapping.ownGroup)) continue
-    result.push({
-      id: `stale:${mapping.ownGroup}`,
-      ownGroup: mapping.ownGroup,
-      ownGroupInfo: null,
-      mapping,
-      stale: true,
-      staleTargetCount: mappingTargets(mapping).filter(target => staleTargetSet.value.has(targetKey(target.siteId, target.groupName))).length,
-    })
-  }
-  return result.sort((first, second) => first.ownGroup.localeCompare(second.ownGroup))
+    }
+  }).sort((first, second) => first.ownGroup.localeCompare(second.ownGroup))
 })
+
+const matchesMapping = (mapping: MySiteMapping, query: string) =>
+  !query || mapping.ownGroup.toLocaleLowerCase().includes(query) || mappingTargets(mapping).some(target => {
+    const siteName = siteById.value.get(target.siteId)?.name ?? target.siteId
+    return target.groupName.toLocaleLowerCase().includes(query) || siteName.toLocaleLowerCase().includes(query)
+  })
+
+const history = computed(() => partition.value.history.filter(item => matchesMapping(item.mapping, search.value.trim().toLocaleLowerCase())))
+const cleanupItem = computed(() => history.value.find(item => item.index === cleanupIndex.value && item.removable && !item.restores))
+watch([historyOpen, search, filter], () => { if (!writing.value) cleanupIndex.value = undefined })
+const pricingSwitch = (mapping: MySiteMapping) => mapping.enableAutoPricing ? '已开启' : '已关闭'
 
 const counts = computed(() => ({
   all: rows.value.length,
-  associated: rows.value.filter(row => mappingTargets(row.mapping).length > 0).length,
-  unassociated: rows.value.filter(row => mappingTargets(row.mapping).length === 0).length,
-  stale: rows.value.filter(row => row.stale || row.staleTargetCount > 0).length,
+  associated: rows.value.filter(row => !row.conflict && mappingTargets(row.mapping).length > 0).length,
+  unassociated: rows.value.filter(row => !row.conflict && mappingTargets(row.mapping).length === 0).length,
+  stale: rows.value.filter(row => row.conflict || row.staleTargetCount > 0).length,
 }))
 
 const orderedRows = computed(() => {
@@ -225,20 +231,16 @@ const filteredRows = computed(() => {
   return orderedRows.value
     .filter(row => !preferences.value.hiddenGroupIds.includes(row.id))
     .filter(row => {
-      const matchesMappingSearch = mappingTargets(row.mapping).some(target => {
-        const siteName = siteById.value.get(target.siteId)?.name ?? target.siteId
-        return target.groupName.toLocaleLowerCase().includes(query) || siteName.toLocaleLowerCase().includes(query)
-      })
       const matchesConnectionSearch = realConnections.value.some(connection => (
         connectionBelongsToRow(connection, row)
         && (connection.upstreamGroupName.toLocaleLowerCase().includes(query)
           || (siteById.value.get(connection.upstreamSiteId)?.name ?? connection.upstreamSiteId).toLocaleLowerCase().includes(query))
       ))
-      const matchesSearch = !query || row.ownGroup.toLocaleLowerCase().includes(query) || matchesMappingSearch || matchesConnectionSearch
+      const matchesSearch = matchesMapping(row.mapping, query) || matchesConnectionSearch
       if (!matchesSearch) return false
-      if (filter.value === 'associated') return mappingTargets(row.mapping).length > 0
-      if (filter.value === 'unassociated') return mappingTargets(row.mapping).length === 0
-      if (filter.value === 'stale') return row.stale || row.staleTargetCount > 0
+      if (filter.value === 'associated') return !row.conflict && mappingTargets(row.mapping).length > 0
+      if (filter.value === 'unassociated') return !row.conflict && mappingTargets(row.mapping).length === 0
+      if (filter.value === 'stale') return row.conflict || row.staleTargetCount > 0
       return true
     })
 })
@@ -250,12 +252,21 @@ const emptyGroupMessage = computed(() => {
   return t('admin.groupAssociations.groupDisplay.noVisibleGroups')
 })
 
-const selectedRow = computed(() => rows.value.find(row => row.ownGroup === selectedOwnGroup.value) ?? null)
-const selectedMapping = computed<MySiteMapping | null>(() => selectedRow.value?.mapping ?? null)
+const selectedRow = computed(() => rows.value.find(row => row.id === selectedGroupId.value) ?? null)
+const selectedMapping = computed<MySiteMapping | null>(() => selectedRow.value?.conflict ? null : selectedRow.value?.mapping ?? null)
+const canEdit = computed(() => !readOnly.value && !writing.value && !!selectedMapping.value?.ownGroup.trim())
+watch(selectedGroupId, () => {
+  closeEditors()
+  if (!requiresReload.value && !writing.value) error.value = null
+  if (writing.value) {
+    requiresReload.value = true
+    error.value = '已切换分组，上一次操作的结果未确认。请刷新后核对，再继续操作。'
+  }
+}, { flush: 'sync' })
 
 watch(filteredRows, (nextRows) => {
-  if (nextRows.some(row => row.ownGroup === selectedOwnGroup.value)) return
-  selectedOwnGroup.value = nextRows[0]?.ownGroup ?? ''
+  if (nextRows.some(row => row.id === selectedGroupId.value)) return
+  selectedGroupId.value = nextRows[0]?.id ?? ''
 }, { immediate: true })
 
 
@@ -296,34 +307,6 @@ const targetOptions = computed<MySiteUpstreamTargetOption[]>(() => {
 
 const selectedTargets = computed(() => selectedMapping.value?.upstreamTargets ?? [])
 
-const calculateEffectiveCostMultiplier = (
-  multiplier: number | null | undefined,
-  rechargeRate: number | null | undefined,
-): number | null => {
-  if (
-    multiplier == null
-    || rechargeRate == null
-    || !Number.isFinite(multiplier)
-    || !Number.isFinite(rechargeRate)
-    || multiplier < 0
-    || rechargeRate <= 0
-  ) return null
-  return multiplier * rechargeRate
-}
-
-const calculateProfitMargin = (
-  saleMultiplier: number | null | undefined,
-  costMultiplier: number | null,
-): number | null => {
-  if (
-    saleMultiplier == null
-    || costMultiplier == null
-    || !Number.isFinite(saleMultiplier)
-    || saleMultiplier <= 0
-  ) return null
-  return (saleMultiplier - costMultiplier) / saleMultiplier
-}
-
 // Keep all candidates until identity has been checked; a name map would
 // otherwise replace old A with same-name B before the comparison can run.
 const matchingIdentity = <T extends { id: string; name: string }>(candidates: T[], groupId: string, groupName: string): T | null => {
@@ -357,9 +340,7 @@ const sourceStatusFor = (siteId: string, groupInfo: UpstreamGroupInfo | null, am
 
 const healthGroupFor = (row: AssociationRow): AdminGroupHealth | null => {
   if (!healthDataAvailable.value) return null
-  return healthGroups.value.find(group => (
-    (row.ownGroupInfo != null && group.id === row.ownGroupInfo.id) || group.name === row.ownGroup
-  )) ?? null
+  return healthGroups.value.find(group => group.id === row.id) ?? null
 }
 
 const ACTIVE_MAIN_RESOURCE_STATUSES = new Set(['1', 'active', 'enabled'])
@@ -534,7 +515,7 @@ const associationRows = computed<AssociationTargetRow[]>(() => {
       upstreamMultiplier,
       delta: rate?.delta ?? null,
       effectiveCostMultiplier,
-      profitMargin: calculateProfitMargin(row.ownGroupInfo?.multiplier, effectiveCostMultiplier),
+      profitMargin: row.conflict ? null : calculateProfitMargin(row.ownGroupInfo.multiplier, effectiveCostMultiplier),
       sourceStatus: sourceStatusFor(entry.siteId, groupInfo, ambiguous),
       mainSiteStatus: mainSiteStatusFor(entry.connections, row),
       healthStatus: healthStatusFor(entry.connections, row),
@@ -899,9 +880,8 @@ const runTriggerLabel = (trigger: string | undefined): string => {
   return t('admin.groupAssociations.lastRun.triggerUnknown')
 }
 
-const runReasonLabel = (run: AutoPricingRunResult | null | undefined): string => {
+const runReasonLabel = (run: AutoPricingRunResult | null | undefined, mapping = selectedMapping.value): string => {
   if (!run?.reason) return t('admin.groupAssociations.lastRun.reasonUnknown')
-  const mapping = selectedMapping.value
   const primaryRemoved = run.reason === 'main_account_missing' && run.trigger === 'connection_cleanup' && mapping?.enableAutoPricing === false &&
     mapping.autoPricingSource === 'primary_upstream' && !mapping.upstreamTargets.some(target =>
       target.siteId === mapping.primaryUpstreamSiteId && target.groupName === mapping.primaryUpstreamGroupName)
@@ -916,35 +896,65 @@ const setSaved = (ownGroup: string) => {
   savedTimer = setTimeout(() => { savedOwnGroup.value = null }, 2200)
 }
 
-const replaceMappings = (nextMappings: MySiteMapping[] | undefined, fallback: MySiteMapping) => {
-  if (nextMappings) {
-    mappings.value = nextMappings
+const failureReason = (caught: unknown): string => {
+  const err = caught as { message?: string; detail?: string; next?: string } | undefined
+  const key = err?.message ?? ''
+  const reason = key === 'admin.mySites.errors.network' ? '没有连上本站服务'
+    : key === 'admin.mySites.errors.request' ? '服务未接受本次请求'
+    : key === 'admin.mySites.errors.mappingConflict' && !err?.detail ? '原名有冲突或原配置已不存在'
+    : te(key) ? t(key) : /^(admin|auth)\./.test(key) ? '' : safeScopedErrorText(key)
+  return [reason, err?.detail, err?.next].filter(Boolean).join('，') || '原因尚未确认'
+}
+
+const writeFailure = (operation: string, name: string, caught: unknown) => {
+  const key = caught instanceof Error ? caught.message : ''
+  const reason = failureReason(caught)
+  const object = '“' + name + '”' + (spaceLabel(name) ? '（' + spaceLabel(name) + '）' : '')
+  if (key === 'admin.mySites.errors.invalidAutoPricingConfig') {
+    error.value = object + operation + '未执行，' + reason + '请核对策略后重试。'
     return
   }
-  const index = mappings.value.findIndex(mapping => mapping.ownGroup === fallback.ownGroup)
-  if (index >= 0) mappings.value.splice(index, 1, fallback)
-  else mappings.value.push(fallback)
+  requiresReload.value = true
+  if (key === 'admin.mySites.errors.pricingRecordFailed') {
+    error.value = object + (reason.includes('主站已改价') ? reason : '主站已改价，但运行记录保存失败，' + reason + '。请核对主站当前售价，不要重复运行。')
+    return
+  }
+  const result = key === 'admin.mySites.errors.mappingConflict' || reason.includes('本次未继续执行') ? '未执行' : '结果未确认'
+  error.value = object + operation + result + '，' + reason + '。请先刷新核对' + (operation === '立即执行' ? '主站当前售价，不要重复运行。' : '调价映射，再继续操作。')
+}
+
+const replaceSelectedMapping = (mapping: MySiteMapping) => {
+  const index = mappings.value.findIndex(item => item.ownGroup === mapping.ownGroup)
+  if (index >= 0) mappings.value.splice(index, 1, mapping)
+  else mappings.value.push(mapping)
 }
 
 const saveMapping = async (mapping: MySiteMapping) => {
+  if (!canEdit.value) return false
+  const owner = generation
+  const selection = selectedGroupId.value
   savingOwnGroup.value = mapping.ownGroup
   error.value = null
   try {
-    const status = await saveMySiteMapping(mapping, mappings.value)
-    replaceMappings(status.mappings, mapping)
+    const { mappings: saved } = await saveMySiteMapping(mapping)
+    if (owner !== generation || selection !== selectedGroupId.value || requiresReload.value) return false
+    const result = saved?.filter(item => item.ownGroup === mapping.ownGroup)
+    if (!saved || result?.length !== 1) throw new Error('服务没有返回该组保存后的配置')
+    storedOwnGroupNames.value = saved.map(item => item.ownGroup)
+    replaceSelectedMapping(result[0]!)
     setSaved(mapping.ownGroup)
     return true
   } catch (caught) {
-    error.value = caught instanceof Error ? caught.message : 'admin.groupAssociations.saveError'
+    if (owner === generation && selection === selectedGroupId.value) writeFailure('保存', mapping.ownGroup, caught)
     return false
   } finally {
-    savingOwnGroup.value = null
+    if (owner === generation) savingOwnGroup.value = null
   }
 }
 
 const saveTargets = async (targets: MySiteGroupRef[]) => {
   const current = selectedMapping.value
-  if (!current) return
+  if (!current || !targetsDrawerOpen.value || !canEdit.value) return
   if (current.enableAutoPricing && current.autoPricingSource === 'primary_upstream') {
     const keepsPrimary = targets.some(target => (
       target.siteId === current.primaryUpstreamSiteId && target.groupName === current.primaryUpstreamGroupName
@@ -959,43 +969,70 @@ const saveTargets = async (targets: MySiteGroupRef[]) => {
 
 const savePricing = async (config: Partial<MySiteMapping>) => {
   const current = selectedMapping.value
-  if (!current) return
+  if (!current || !pricingDrawerOpen.value || !canEdit.value) return
   if (await saveMapping({ ...current, ...config, ownGroup: current.ownGroup })) pricingDrawerOpen.value = false
 }
 
 const runNow = async () => {
   const mapping = selectedMapping.value
-  if (!mapping?.enableAutoPricing || runningOwnGroup.value) return
+  if (!mapping?.enableAutoPricing || !canEdit.value) return
+  const owner = generation
+  const selection = selectedGroupId.value
   runningOwnGroup.value = mapping.ownGroup
   error.value = null
   try {
     const response = await runAutoPricing({ ownGroup: mapping.ownGroup })
-    replaceMappings(undefined, response.mapping)
+    if (owner !== generation || selection !== selectedGroupId.value || requiresReload.value) return
+    if (response.mapping?.ownGroup !== mapping.ownGroup) throw new Error('服务没有返回该组的运行结果')
+    replaceSelectedMapping(response.mapping)
   } catch (caught) {
-    error.value = caught instanceof Error ? caught.message : 'admin.groupAssociations.runError'
+    if (owner === generation && selection === selectedGroupId.value) writeFailure('立即执行', mapping.ownGroup, caught)
   } finally {
-    runningOwnGroup.value = null
+    if (owner === generation) runningOwnGroup.value = null
   }
 }
 
+const applyOptions = (response: MySiteMappingOptionsResponse) => {
+  ownGroups.value = response.ownGroups ?? []
+  mappings.value = response.mappings ?? []
+  storedOwnGroupNames.value = Array.isArray(response.storedOwnGroupNames) ? response.storedOwnGroupNames : undefined
+  staleTargetRefs.value = response.staleTargets ?? []
+  requiresReload.value = false
+}
+
 const cleanupMapping = async () => {
-  const row = selectedRow.value
-  if (!row) return
-  savingOwnGroup.value = row.ownGroup
+  if (writing.value || readOnly.value || !cleanupItem.value) return
+  const owner = generation
+  const name = cleanupItem.value.mapping.ownGroup
+  savingOwnGroup.value = name
   error.value = null
   try {
-    const status = await removeMySiteMapping(row.ownGroup, mappings.value)
-    mappings.value = status.mappings ?? mappings.value.filter(mapping => mapping.ownGroup !== row.ownGroup)
-    staleOwnGroupNames.value = staleOwnGroupNames.value.filter(name => name !== row.ownGroup)
-    cleanupDialogOpen.value = false
+    const status = await removeMySiteMapping(name)
+    if (owner !== generation || name !== cleanupItem.value?.mapping.ownGroup) return
+    if (!status.mappings || status.mappings.some(item => item.ownGroup === name)) throw new Error('服务没有返回能确认删除结果的配置列表')
+    cleanupIndex.value = undefined
+    mappings.value = status.mappings
+    storedOwnGroupNames.value = status.mappings.map(item => item.ownGroup)
+    try {
+      const options = await getMySiteMappingOptions({ exactNames: true })
+      if (owner === generation) applyOptions(options)
+    } catch (caught) {
+      if (owner !== generation) return
+      requiresReload.value = true
+      error.value = '“' + name + '”清理已成功，列表刷新失败，请重新加载。' + failureReason(caught)
+    }
   } catch (caught) {
-    error.value = caught instanceof Error ? caught.message : 'admin.groupAssociations.saveError'
+    if (owner === generation && name === cleanupItem.value?.mapping.ownGroup) writeFailure('清理', name, caught)
   } finally {
-    savingOwnGroup.value = null
+    if (owner === generation) savingOwnGroup.value = null
   }
 }
 
 const loadData = async () => {
+  if (writing.value) return
+  const owner = ++generation
+  closeEditors()
+  savedOwnGroup.value = null
   loading.value = true
   error.value = null
   realConnectionsAvailable.value = false
@@ -1004,7 +1041,7 @@ const loadData = async () => {
   upstreamSitesAvailable.value = false
   try {
     const [mappingResponse, sitesResult, channelSettings, connectionsResult, ratesResult, healthResult] = await Promise.all([
-      getMySiteMappingOptions(),
+      getMySiteMappingOptions({ exactNames: true }),
       listUpstreamSites()
         .then(items => ({ items, available: true }))
         .catch(() => ({ items: [] as UpstreamSiteResponse[], available: false })),
@@ -1019,10 +1056,8 @@ const loadData = async () => {
         .then(items => ({ items, available: true }))
         .catch(() => ({ items: [] as AdminGroupHealth[], available: false })),
     ])
-    ownGroups.value = mappingResponse.ownGroups ?? []
-    mappings.value = mappingResponse.mappings ?? []
-    staleOwnGroupNames.value = mappingResponse.staleOwnGroups ?? []
-    staleTargetRefs.value = mappingResponse.staleTargets ?? []
+    if (owner !== generation) return
+    applyOptions(mappingResponse)
     upstreamSites.value = sitesResult.items
     realConnections.value = connectionsResult.items
     groupRates.value = ratesResult.items
@@ -1048,17 +1083,31 @@ const loadData = async () => {
       ...(channelSettings?.telegram ?? []).filter(bot => bot.enabled).map(bot => ({ id: bot.id, name: bot.name, channel: 'Telegram' })),
     ]
   } catch (caught) {
-    error.value = caught instanceof Error ? caught.message : 'admin.groupAssociations.loadError'
+    if (owner !== generation) return
+    requiresReload.value = true
+    error.value = '读取调价映射失败，' + failureReason(caught) + '。未更新列表，请检查主站连接后重试。'
   } finally {
-    loading.value = false
+    if (owner === generation) loading.value = false
   }
 }
 
+watch(preferenceScope, () => {
+  savingOwnGroup.value = runningOwnGroup.value = null
+  selectedGroupId.value = ''
+  ownGroups.value = []
+  mappings.value = []
+  storedOwnGroupNames.value = undefined
+  realConnections.value = []
+  upstreamSites.value = []
+  historyOpen.value = false
+  void loadData()
+}, { flush: 'sync' })
 onMounted(() => {
   void loadData()
   window.addEventListener('keydown', handleWindowKeydown)
 })
 onBeforeUnmount(() => {
+  generation++
   if (savedTimer) clearTimeout(savedTimer)
   window.removeEventListener('keydown', handleWindowKeydown)
 })
@@ -1072,6 +1121,7 @@ onBeforeUnmount(() => {
           <Layers class="h-5 w-5 text-primary" />
           <h2 class="text-lg font-semibold text-foreground">{{ t('admin.groupAssociations.title') }}</h2>
         </div>
+        <p class="mt-1 text-sm text-muted-foreground">本页是登记的调价参考。查看当前预估请到上游管理。</p>
         <p class="mt-1 text-sm text-muted-foreground">
           {{ t('admin.groupAssociations.subtitle', { count: counts.all, associated: counts.associated, unassociated: counts.unassociated }) }}
         </p>
@@ -1089,7 +1139,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-border/60 bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
-          :disabled="loading"
+          :disabled="loading || writing"
           @click="loadData"
         >
           <Loader2 v-if="loading" class="h-4 w-4 animate-spin" />
@@ -1099,12 +1149,15 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="error" class="flex items-center justify-between gap-4 border-b border-warning/25 bg-warning/10 px-5 py-3 text-sm text-warning">
+    <p v-if="!loading && !storedOwnGroupNames && !requiresReload" class="bg-warning/10 px-5 py-3 text-sm text-warning" role="status">
+      未能取得主站原名，请更新服务并重新加载。暂时只能查看。
+    </p>
+    <div v-if="error" role="alert" class="flex items-center justify-between gap-4 border-b border-warning/25 bg-warning/10 px-5 py-3 text-sm text-warning">
       <span class="flex min-w-0 items-center gap-2">
         <AlertCircle class="h-4 w-4 shrink-0" />
-        <span class="truncate">{{ t(error) }}</span>
+        <span class="break-words">{{ t(error) }}</span>
       </span>
-      <button type="button" class="shrink-0 font-medium underline underline-offset-4" @click="loadData">
+      <button type="button" class="shrink-0 font-medium underline underline-offset-4" :disabled="loading || writing" @click="loadData">
         {{ t('admin.groupAssociations.actions.retry') }}
       </button>
     </div>
@@ -1184,7 +1237,7 @@ onBeforeUnmount(() => {
                   class="h-4 w-4 rounded border-border accent-primary"
                   @change="toggleGroupVisibility(row.id)"
                 >
-                <span class="min-w-0 truncate text-xs text-foreground">{{ row.ownGroup }}</span>
+                <span class="min-w-0 truncate text-xs text-foreground">{{ row.ownGroup }} {{ spaceLabel(row.ownGroup) }} {{ row.conflict ? "编号 " + row.id : "" }}</span>
               </label>
               <span class="shrink-0 text-[11px] text-muted-foreground">{{ mappingTargets(row.mapping).length }}</span>
               <button
@@ -1221,8 +1274,8 @@ onBeforeUnmount(() => {
               :key="row.id"
               type="button"
               class="mb-1 flex w-full items-start gap-3 rounded-lg px-3 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              :class="selectedOwnGroup === row.ownGroup ? 'bg-primary/[0.08]' : 'hover:bg-surface/60'"
-              @click="selectedOwnGroup = row.ownGroup"
+              :class="selectedGroupId === row.id ? 'bg-primary/[0.08]' : 'hover:bg-surface/60'"
+              @click="selectedGroupId = row.id"
             >
               <span
                 class="mt-1.5 h-2 w-2 shrink-0 rounded-full"
@@ -1231,9 +1284,11 @@ onBeforeUnmount(() => {
               <span class="min-w-0 flex-1">
                 <span class="flex items-center justify-between gap-2">
                   <span class="truncate text-sm font-medium text-foreground">{{ row.ownGroup }}</span>
-                  <TriangleAlert v-if="row.stale || row.staleTargetCount" class="h-3.5 w-3.5 shrink-0 text-warning" />
+                  <TriangleAlert v-if="row.conflict || row.staleTargetCount" class="h-3.5 w-3.5 shrink-0 text-warning" />
                 </span>
-                <span class="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span v-if="spaceLabel(row.ownGroup)" class="text-xs text-muted-foreground">{{ spaceLabel(row.ownGroup) }}</span>
+                <span v-if="row.conflict" class="block text-xs text-warning">编号 {{ row.id }} · 名称有冲突</span>
+                <span v-else class="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span>{{ t('admin.groupAssociations.targetCount', { count: mappingTargets(row.mapping).length }) }}</span>
                   <span>{{ formatMultiplier(row.ownGroupInfo?.multiplier) }}</span>
                 </span>
@@ -1250,26 +1305,15 @@ onBeforeUnmount(() => {
         </div>
 
         <template v-else>
-          <div v-if="selectedRow.stale" class="flex flex-col gap-3 border-b border-warning/25 bg-warning/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
-            <div class="flex min-w-0 gap-2.5 text-sm text-warning">
-              <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{{ t('admin.groupAssociations.staleOwnGroup') }}</span>
-            </div>
-            <button
-              type="button"
-              class="inline-flex shrink-0 items-center gap-1.5 self-start rounded-md border border-warning/30 px-2.5 py-1.5 text-xs font-medium text-warning transition-colors hover:bg-warning/10 disabled:opacity-50 sm:self-auto"
-              :disabled="savingOwnGroup === selectedRow.ownGroup"
-              @click="cleanupDialogOpen = true"
-            >
-              <Trash2 class="h-3.5 w-3.5" />
-              {{ t('admin.groupAssociations.actions.cleanup') }}
-            </button>
-          </div>
+          <p v-if="selectedRow.conflict" class="border-b border-warning/25 bg-warning/10 px-5 py-4 text-sm text-warning">
+            名称有冲突，请先核对下面的旧配置。当前组编号 {{ selectedRow.id }}，暂时不能编辑或执行调价。
+          </p>
 
           <header class="flex flex-col gap-4 border-b border-border/50 px-5 py-5 sm:flex-row sm:items-start sm:justify-between">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <h2 class="truncate text-xl font-semibold text-foreground">{{ selectedRow.ownGroup }}</h2>
+                <span v-if="spaceLabel(selectedRow.ownGroup)" class="text-xs text-muted-foreground">{{ spaceLabel(selectedRow.ownGroup) }}</span>
                 <span v-if="selectedRow.ownGroupInfo" class="rounded border border-border/60 bg-surface px-2 py-0.5 text-xs text-muted-foreground">
                   {{ selectedRow.ownGroupInfo.platform || t('admin.groupAssociations.common.unknown') }}
                 </span>
@@ -1281,14 +1325,14 @@ onBeforeUnmount(() => {
                   {{ t('admin.groupAssociations.saveSuccess') }}
                 </span>
               </div>
-              <p class="mt-1 text-sm text-muted-foreground">
+              <p v-if="!selectedRow.conflict" class="mt-1 text-sm text-muted-foreground">
                 {{ t('admin.groupAssociations.connectionSummary', { included: includedAssociationRows.length, excluded: excludedAssociationRows.length }) }}
               </p>
             </div>
             <button
               type="button"
               class="inline-flex h-9 items-center justify-center gap-2 rounded-lg bg-primary px-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
-              :disabled="savingOwnGroup === selectedRow.ownGroup"
+              :disabled="!canEdit"
               @click="targetsDrawerOpen = true"
             >
               <Link2 class="h-4 w-4" />
@@ -1296,7 +1340,7 @@ onBeforeUnmount(() => {
             </button>
           </header>
 
-          <dl class="grid border-b border-border/50 sm:grid-cols-4">
+          <dl v-if="!selectedRow.conflict" class="grid border-b border-border/50 sm:grid-cols-4">
             <div class="border-b border-border/50 px-5 py-4 sm:border-b-0 sm:border-r">
               <dt class="text-xs font-medium text-muted-foreground">{{ t('admin.groupAssociations.metrics.ownMultiplier') }}</dt>
               <dd class="mt-1 text-lg font-semibold tabular-nums text-foreground">{{ formatMultiplier(selectedRow.ownGroupInfo?.multiplier) }}</dd>
@@ -1330,7 +1374,7 @@ onBeforeUnmount(() => {
             </div>
           </dl>
 
-          <div class="space-y-7 px-5 py-6">
+          <div v-if="!selectedRow.conflict" class="space-y-7 px-5 py-6">
             <section>
               <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div>
@@ -1344,6 +1388,7 @@ onBeforeUnmount(() => {
                     v-if="selectedTargets.length > 0"
                     type="button"
                     class="text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    :disabled="!canEdit"
                     @click="targetsDrawerOpen = true"
                   >
                     {{ t('admin.groupAssociations.actions.manage') }}
@@ -1536,7 +1581,8 @@ onBeforeUnmount(() => {
                   <p class="mt-1 text-xs text-muted-foreground">
                     {{ t(`admin.groupAssociations.autoPricingStatus.${autoPricingStatus}`) }}
                   </p>
-                  <div class="mt-3 text-xs text-muted-foreground">
+                  <p v-if="requiresReload" class="mt-3 text-xs text-warning">当前列表可能未更新，请先刷新并核对主站售价和运行记录。</p>
+                  <div v-else class="mt-3 text-xs text-muted-foreground">
                     {{ t('admin.groupAssociations.lastRun.summary', {
                       status: t(`admin.groupAssociations.lastRun.status.${runStatusKey(selectedMapping?.lastAutoPricingRun?.status)}`),
                       trigger: runTriggerLabel(selectedMapping?.lastAutoPricingRun?.trigger),
@@ -1544,7 +1590,7 @@ onBeforeUnmount(() => {
                     }) }}
                   </div>
                   <p v-if="selectedMapping?.autoPricingNotifyRecipientsUnavailable" class="mt-1 text-xs text-warning" role="status">{{ t('admin.settings.recipientsUnavailable') }}</p>
-                  <p v-if="selectedMapping?.lastAutoPricingRun?.reason" class="mt-1 text-xs text-muted-foreground">
+                  <p v-if="!requiresReload && selectedMapping?.lastAutoPricingRun?.reason" class="mt-1 text-xs text-muted-foreground">
                     {{ t('admin.groupAssociations.lastRun.reason', { reason: runReasonLabel(selectedMapping.lastAutoPricingRun) }) }}
                   </p>
                 </div>
@@ -1553,7 +1599,7 @@ onBeforeUnmount(() => {
                     v-if="selectedMapping?.enableAutoPricing && selectedTargets.length > 0"
                     type="button"
                     class="inline-flex h-9 items-center gap-2 rounded-lg border border-border/60 px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-elevated disabled:opacity-50"
-                    :disabled="runningOwnGroup !== null"
+                    :disabled="!canEdit"
                     @click="runNow"
                   >
                     <Loader2 v-if="runningOwnGroup === selectedRow.ownGroup" class="h-4 w-4 animate-spin" />
@@ -1563,7 +1609,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="inline-flex h-9 items-center gap-2 rounded-lg border border-border/60 px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-elevated disabled:opacity-50"
-                    :disabled="selectedTargets.length === 0"
+                    :disabled="!canEdit || selectedTargets.length === 0"
                     @click="pricingDrawerOpen = true"
                   >
                     <Settings2 class="h-4 w-4" />
@@ -1577,6 +1623,36 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
+    <section v-if="!loading" class="border-t border-border/60 p-5 text-sm">
+      <button type="button" :aria-expanded="historyOpen" class="flex items-center gap-2 font-medium" @click="historyOpen = !historyOpen">
+        <ChevronUp v-if="historyOpen" class="size-4" /><ChevronDown v-else class="size-4" />
+        历史与待核对（{{ history.length }}）
+      </button>
+      <div v-if="historyOpen" class="mt-2 space-y-3">
+        <p class="text-muted-foreground">这里只整理显示，旧配置仍保留。自动调价是否运行以原开关为准。展开查看不会修改主站，请核对原名后再清理。</p>
+        <p v-if="!history.length" class="text-muted-foreground">暂无匹配的旧配置或冲突配置。</p>
+        <article v-for="item in history" :key="item.index" class="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-3">
+          <div class="min-w-0 space-y-1 break-words">
+            <p><strong class="whitespace-pre-wrap">{{ item.mapping.ownGroup }}</strong> · {{ spaceLabel(item.mapping.ownGroup, true) }}</p>
+            <p>自动调价{{ pricingSwitch(item.mapping) }} · 上次{{ t('admin.groupAssociations.lastRun.status.' + runStatusKey(item.mapping.lastAutoPricingRun?.status)) }} · {{ formatRunTime(item.mapping.lastAutoPricingRun?.ranAt) }}</p>
+            <p v-if="item.mapping.lastAutoPricingRun?.reason">{{ runReasonLabel(item.mapping.lastAutoPricingRun, item.mapping) }}</p>
+            <p class="text-xs text-muted-foreground">参考源
+              {{ mappingTargets(item.mapping).map(target => (upstreamLabels.get(target.siteId) ?? target.siteId) + ' / ' + target.groupName).join('、') || '暂无' }}
+            </p>
+            <p v-if="item.removable && item.restores" class="text-warning">清理后有旧策略可能恢复改价，本次不删除，请先核对自动调价。</p>
+            <p v-else-if="!item.removable && storedOwnGroupNames" class="text-warning">原名与现有分组相同或有多份同名配置，不能清理。请先核对主站原名。</p>
+          </div>
+          <button
+            v-if="item.removable" type="button" :disabled="writing || readOnly || item.restores"
+            class="inline-flex items-center gap-1.5 rounded-md border border-warning/30 px-2.5 py-1.5 text-xs font-medium text-warning hover:bg-warning/10 disabled:opacity-50"
+            @click="cleanupIndex = item.index"
+          >
+            <Trash2 class="size-4" />{{ t('admin.groupAssociations.actions.cleanup') }}
+          </button>
+        </article>
+      </div>
+    </section>
+
     <GroupAssociationTargetsDrawer
       :open="targetsDrawerOpen"
       :own-group="selectedRow?.ownGroup ?? ''"
@@ -1584,6 +1660,8 @@ onBeforeUnmount(() => {
       :selected="selectedTargets"
       :preference-scope="preferenceScope"
       :saving="savingOwnGroup === selectedRow?.ownGroup"
+      :failure="error ? t(error) : undefined"
+      :read-only="readOnly"
       @close="targetsDrawerOpen = false"
       @save="saveTargets"
     />
@@ -1595,6 +1673,8 @@ onBeforeUnmount(() => {
       :upstream-labels="upstreamLabels"
       :available-bots="botOptions"
       :saving="savingOwnGroup === selectedRow?.ownGroup"
+      :failure="error ? t(error) : undefined"
+      :read-only="readOnly"
       @close="pricingDrawerOpen = false"
       @save="savePricing"
     />
@@ -1643,7 +1723,7 @@ onBeforeUnmount(() => {
                 class="rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-50"
                 :class="profitCalculatorMode === 'group' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
                 :aria-selected="profitCalculatorMode === 'group'"
-                :disabled="!selectedRow"
+                :disabled="!selectedMapping"
                 @click="profitCalculatorMode = 'group'"
               >
                 {{ t('admin.groupAssociations.profitCalculator.groupMode') }}
@@ -1839,28 +1919,30 @@ onBeforeUnmount(() => {
     </Teleport>
 
     <Teleport to="body">
-      <div v-if="cleanupDialogOpen && selectedRow" class="fixed inset-0 z-[170] flex items-center justify-center bg-background/75 p-4 backdrop-blur-sm">
+      <div v-if="cleanupItem" class="fixed inset-0 z-[170] flex items-center justify-center bg-background/75 p-4 backdrop-blur-sm">
         <div role="alertdialog" aria-modal="true" class="w-full max-w-md rounded-lg border border-border/60 bg-card p-5 shadow-xl">
           <div class="flex items-start gap-3">
             <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-warning/10 text-warning">
               <TriangleAlert class="h-4 w-4" />
             </div>
-            <div>
+            <div class="min-w-0">
               <h2 class="text-base font-semibold text-foreground">{{ t('admin.groupAssociations.cleanup.title') }}</h2>
-              <p class="mt-1 text-sm leading-6 text-muted-foreground">{{ t('admin.groupAssociations.cleanup.description', { group: selectedRow.ownGroup }) }}</p>
+              <p class="mt-1 break-words text-sm">原名“<strong class="whitespace-pre-wrap">{{ cleanupItem.mapping.ownGroup }}</strong>” · {{ spaceLabel(cleanupItem.mapping.ownGroup, true) }} · 自动调价{{ pricingSwitch(cleanupItem.mapping) }}</p>
+              <p class="mt-1 text-sm leading-6 text-muted-foreground">仅删除选中的这份 Hub 配置，不删除账号、不改主站售价。清理后该配置不再参与自动调价。清理不会撤销已发出的主站操作。</p>
+              <p v-if="error" class="mt-2 break-words text-sm text-warning" role="alert">{{ t(error) }}</p>
             </div>
           </div>
           <div class="mt-5 flex justify-end gap-2">
-            <button type="button" class="rounded-lg border border-border/60 px-3 py-2 text-sm font-medium text-muted-foreground hover:bg-surface-elevated" @click="cleanupDialogOpen = false">
+            <button type="button" class="rounded-lg border border-border/60 px-3 py-2 text-sm font-medium text-muted-foreground hover:bg-surface-elevated" :disabled="writing" @click="cleanupIndex = undefined">
               {{ t('admin.groupAssociations.cleanup.cancel') }}
             </button>
             <button
               type="button"
               class="inline-flex items-center gap-2 rounded-lg bg-destructive px-3 py-2 text-sm font-medium text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
-              :disabled="savingOwnGroup === selectedRow.ownGroup"
+              :disabled="writing || readOnly"
               @click="cleanupMapping"
             >
-              <Loader2 v-if="savingOwnGroup === selectedRow.ownGroup" class="h-4 w-4 animate-spin" />
+              <Loader2 v-if="writing" class="h-4 w-4 animate-spin" />
               <Trash2 v-else class="h-4 w-4" />
               {{ t('admin.groupAssociations.cleanup.confirm') }}
             </button>

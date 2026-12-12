@@ -49,6 +49,7 @@ export interface NotificationSamplingState {
   warning?: NotificationWarning
 }
 export interface NotificationSummaryResponse {
+  rateSchedule?: RateSchedule | null
   signupRisk?: { enabled: boolean; items: SiteNotification[]; activeUntil: string | null; nextStartAt: string | null }
   serverTime: string
   workspaceAdminAccountId: string
@@ -94,6 +95,8 @@ export interface NotificationProgressResponse {
   items: NotificationProgress[]
 }
 export interface NotificationPreferencesResponse {
+  serverTime?: string
+  rateSchedule?: RateSchedule | null
   workspaceAdminAccountId: string
   intervalSeconds: number
   updatedAt: string | null
@@ -117,3 +120,32 @@ export interface NotificationProgressRequest {
   action: NotificationProgressAction
 }
 export interface NotificationPreferencesRequest { workspaceAdminAccountId: string; intervalMinutes: number }
+
+export interface RateReportSettings {
+  enabled: boolean
+  start: string
+  end: string
+  intervalHours: number
+}
+export interface RateSchedule extends RateReportSettings { shownThrough: string | null }
+export interface RateScheduleResponse {
+  workspaceAdminAccountId: string
+  serverTime: string
+  rateSchedule: RateSchedule
+}
+export interface RateReportSlot { from: string; until: string }
+export interface RateReportItem extends Pick<SiteNotification, 'id' | 'subjectId' | 'level' | 'readAt' | 'createdAt' | 'discoveredAt'> {
+  siteName: string
+  groupName: string
+  basis: string
+  before: number | null
+  after: number | null
+  unit: 'cost' | 'raw' | 'unknown'
+  direction: 'up' | 'down' | 'unknown'
+  percent: number | null
+}
+export interface RateReport extends RateScheduleResponse {
+  date: string
+  slots: RateReportSlot[]
+  items: RateReportItem[]
+}

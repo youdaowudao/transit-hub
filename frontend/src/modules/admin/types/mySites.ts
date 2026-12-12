@@ -58,6 +58,7 @@ export interface MySiteStatus {
 }
 
 export interface MySiteMappingOptionsResponse {
+  storedOwnGroupNames?: string[]
   ownGroups: MySiteMappingOwnGroupOption[]
   mappings: MySiteMapping[]
   staleOwnGroups?: string[]

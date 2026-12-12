@@ -29,15 +29,18 @@ type RateNoticeInput struct {
 }
 
 type RateNoticeBinding struct {
-	AccountID     string
-	AccountName   string
-	KeyID         string
-	Status        string
-	AdminPlatform string
+	AccountID         string
+	AccountName       string
+	KeyID             string
+	Status            string
+	AdminPlatform     string
+	UpstreamGroupID   string
+	UpstreamGroupName string
 }
 
 type RateNoticeKeyAssignment struct {
 	Confirmed   bool
+	Deleted     bool
 	GroupID     string
 	GroupName   string
 	ConfirmedAt time.Time
@@ -130,7 +133,7 @@ func (r *Repository) ReadRateNoticeBindingsTx(ctx context.Context, tx pgx.Tx, us
 	if err := tx.QueryRow(ctx, `SELECT platform FROM admin_accounts WHERE user_id=$1 AND id=$2`, userID, workspaceID).Scan(&platform); err != nil {
 		return nil, "", fmt.Errorf("核查本站主站平台失败：%s", notifications.SafeStorageCause(err))
 	}
-	rows, err := tx.Query(ctx, `SELECT admin_account_id,admin_account_name,upstream_key_id,status,admin_platform FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND upstream_site_id=$3 ORDER BY id`, userID, workspaceID, siteID)
+	rows, err := tx.Query(ctx, `SELECT admin_account_id,admin_account_name,upstream_key_id,status,admin_platform,upstream_group_id,upstream_group_name FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND upstream_site_id=$3 ORDER BY id`, userID, workspaceID, siteID)
 	if err != nil {
 		return nil, "", fmt.Errorf("读取本站已登记主站接入失败：%s", notifications.SafeStorageCause(err))
 	}
@@ -138,7 +141,7 @@ func (r *Repository) ReadRateNoticeBindingsTx(ctx context.Context, tx pgx.Tx, us
 	bindings := make([]RateNoticeBinding, 0)
 	for rows.Next() {
 		var b RateNoticeBinding
-		if err := rows.Scan(&b.AccountID, &b.AccountName, &b.KeyID, &b.Status, &b.AdminPlatform); err != nil {
+		if err := rows.Scan(&b.AccountID, &b.AccountName, &b.KeyID, &b.Status, &b.AdminPlatform, &b.UpstreamGroupID, &b.UpstreamGroupName); err != nil {
 			return nil, "", fmt.Errorf("核查本站已登记主站接入资料失败：%s", notifications.SafeStorageCause(err))
 		}
 		if platform == PlatformSub2API && (strings.TrimSpace(b.AdminPlatform) == "" || strings.EqualFold(strings.TrimSpace(b.AdminPlatform), string(PlatformSub2API))) {
@@ -254,79 +257,78 @@ type rateNoticeClassification struct {
 	unknownReasons []string
 }
 
-const rateNoticeUnknownScopeDescription = "这个网站已有登记的主站接入，但当前无法确认受影响范围，请进入分组健康核查。"
-
 func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding, assignments map[string]RateNoticeKeyAssignment) rateNoticeClassification {
-	result := rateNoticeClassification{level: notifications.LevelNormal, description: "未发现这个分组的已登记主站接入"}
-	accounts := make(map[string][]RateNoticeBinding)
-	unclassifiable := false
-	for _, b := range bindings {
-		if strings.TrimSpace(b.Status) == "missing" {
-			continue
-		}
-		id := strings.TrimSpace(b.AccountID)
-		if id == "" {
-			unclassifiable = true
-			continue
-		}
-		accounts[id] = append(accounts[id], b)
-	}
-	ids := make([]string, 0, len(accounts))
-	for id := range accounts {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	result.accountCount = len(accounts)
-	matched, unknown := false, false
+	result := rateNoticeClassification{level: notifications.LevelNormal, description: "未匹配到接入"}
+	matched := make(map[string]string)
 	reasons := make(map[string]bool)
-	for _, id := range ids {
-		rows := accounts[id]
-		name := strings.TrimSpace(rows[0].AccountName)
-		if name == "" {
-			name = "未命名主站账号"
+	var actualMatch, usedRegistration, unknown bool
+	for _, binding := range bindings {
+		if status := strings.TrimSpace(binding.Status); status != "" && status != "active" {
+			continue
 		}
-		if len(result.accountNames) < 20 {
-			result.accountNames = append(result.accountNames, limitRateNoticeText(name, 40))
+		accountID := strings.TrimSpace(binding.AccountID)
+		if accountID == "" {
+			unknown = true
+			continue
 		}
-		var accountKey string
-		accountKnown := true
-		for _, b := range rows {
-			assignment, ok := assignments[strings.TrimSpace(b.KeyID)]
-			if !ok || !assignment.Confirmed || assignment.GroupID == "" && assignment.GroupName == "" {
-				accountKnown = false
-				reason := assignment.Reason
-				if reason == "" {
-					reason = "关联Key的最近分组归属尚未确认，请核查原关联"
-				}
-				reasons[safeCostReason(reason)] = true
+		assignment := assignments[strings.TrimSpace(binding.KeyID)]
+		if assignment.Reason != "" {
+			reasons[safeCostReason(assignment.Reason)] = true
+		}
+		if assignment.Deleted {
+			continue
+		}
+		id, name := assignment.GroupID, assignment.GroupName
+		actual := assignment.Confirmed && (id != "" || name != "")
+		if !actual {
+			id, name = binding.UpstreamGroupID, binding.UpstreamGroupName
+			usedRegistration = true
+		}
+		// 有双侧编号时不以同名替代。已核实的分组即使未命中，也不再回看登记。
+		if id != "" && group.ID != "" {
+			if id != group.ID {
 				continue
 			}
-			key := rateNoticeGroupKey(assignment.GroupID, assignment.GroupName)
-			if accountKey != "" && accountKey != key {
-				accountKnown = false
-				reasons["同一已登记主站账号关联的Key分组不一致，请核查原关联"] = true
-			}
-			accountKey = key
+		} else if name == "" || group.Name == "" {
+			unknown = true
+			continue
+		} else if name != group.Name {
+			continue
+		}
+		if actual {
+			actualMatch = true
 			if !assignment.ConfirmedAt.IsZero() && (result.confirmedAt.IsZero() || assignment.ConfirmedAt.Before(result.confirmedAt)) {
 				result.confirmedAt = assignment.ConfirmedAt
 			}
 		}
-		if !accountKnown {
-			unknown = true
-		} else if accountKey == rateNoticeGroupKey(group.ID, group.Name) {
-			matched = true
+		if matched[accountID] == "" {
+			matched[accountID] = strings.TrimSpace(binding.AccountName)
 		}
 	}
-	if matched {
+	switch {
+	case actualMatch:
 		result.level = notifications.LevelUrgent
-		result.description = "最近确认的Key分组归属与变化分组一致，可能影响已登记主站账号"
-	} else if unknown {
+		result.description = "按最近核实的分组判断"
+	case len(matched) > 0:
 		result.level = notifications.LevelUrgent
-		result.description = rateNoticeUnknownScopeDescription
-	} else if unclassifiable {
-		result.level = notifications.LevelImportant
-		result.description = "接入情况暂未确认，请核查本站已登记资料"
-		result.accountCount = -1
+		result.description = "按登记分组判断，实际归属暂未核实。换过组请到分组健康核对。"
+	case unknown:
+		result.description = "接入待核实，请到分组健康核对账号和分组"
+	case usedRegistration:
+		result.description = "按登记判断，未匹配到接入"
+	}
+	result.accountCount = len(matched)
+	ids := make([]string, 0, len(matched))
+	for id := range matched {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids[:min(20, len(ids))] {
+		name := matched[id]
+		if name == "" {
+			name = "未命名主站账号"
+		}
+		result.accountNames = append(result.accountNames, limitRateNoticeText(name, 40))
 	}
 	for reason := range reasons {
 		result.unknownReasons = append(result.unknownReasons, reason)
@@ -359,9 +361,19 @@ func rateChangeNotice(site Site, group GroupInfo, old float64, observedAt time.T
 			details = append(details, notifications.Detail{Label: "变化比例", Value: strconv.FormatFloat(percent, 'g', -1, 64) + "%"})
 		}
 	}
-	if classification.accountCount >= 0 {
-		details = append(details, notifications.Detail{Label: "已登记主站账号数量", Value: strconv.Itoa(classification.accountCount)})
+	price := "上游倍率" + oldText + "×→" + newText + "×，成本未知"
+	before, after := convertedGroupCost(&old, site.RechargeRate), convertedGroupCost(group.Multiplier, site.RechargeRate)
+	if before != nil && after != nil {
+		beforeText, afterText := strconv.FormatFloat(*before, 'g', -1, 64), strconv.FormatFloat(*after, 'g', -1, 64)
+		details = append(details, notifications.Detail{Label: "变动前成本", Value: beforeText}, notifications.Detail{Label: "变动后成本", Value: afterText})
+		// 摘要省去浮点尾数，但不能把不同成本显示成同价。明细保留完整精度。
+		from, to := strconv.FormatFloat(*before, 'g', 15, 64), strconv.FormatFloat(*after, 'g', 15, 64)
+		if from == to && *before != *after {
+			from, to = beforeText, afterText
+		}
+		price = "成本" + from + "×→" + to + "×"
 	}
+	details = append(details, notifications.Detail{Label: "已登记主站账号数量", Value: strconv.Itoa(classification.accountCount)})
 	if len(classification.accountNames) > 0 {
 		names := strings.Join(classification.accountNames, "、")
 		if classification.accountCount > 20 {
@@ -382,16 +394,12 @@ func rateChangeNotice(site Site, group GroupInfo, old float64, observedAt time.T
 		action.FocusGroup = group.Name
 	}
 	title := siteName + "的上游倍率发生变化"
-	summary := groupName + "：" + oldText + "×变为" + newText + "×。" + classification.description + "；请查看倍率和原关联，不会自动修改主站。"
-	rateFact := siteName + "·" + groupName + "：上游倍率" + oldText + "×→" + newText + "×。"
 	if classification.level == notifications.LevelUrgent {
-		title = "已登记主站接入的上游倍率发生变化"
-		summary = rateFact + "请检查成本、定价和调度安排；查看或确认不会修改主站。"
-		if classification.description == rateNoticeUnknownScopeDescription {
-			summary += rateNoticeUnknownScopeDescription
+		title = "已接入分组涨价"
+		if *group.Multiplier < old {
+			title = "已接入分组降价"
 		}
-	} else if classification.level == notifications.LevelNormal {
-		summary = rateFact + "上游倍率发生变化；未发现这个分组的已登记主站接入。"
 	}
+	summary := siteName + "·" + groupName + "：" + price + "。" + strings.TrimSuffix(classification.description, "。") + "。查看或知悉不会调整主站售价。"
 	return notifications.NoticeInput{UserID: site.UserID, AdminAccountID: site.AdminAccountID, Kind: "upstream.group_rate_changed", EventKey: eventKey, SubjectType: "upstream_site", SubjectID: site.ID, Level: classification.level, DiscoveredAt: observedAt, Content: notifications.Content{Title: title, Summary: summary, Details: details, Action: action}}, nil
 }

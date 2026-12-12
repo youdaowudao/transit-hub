@@ -42,6 +42,7 @@ func (s *Service) PeekKeyAssignments(userID, workspaceID, siteID string, mainPla
 	for _, keyID := range orderedKeys {
 		assignment := result[keyID]
 		if _, deleted := entry.confirmedDeletedKeys[keyID]; deleted {
+			assignment.Deleted = true
 			assignment.Reason = "关联Key已确认删除且仍保留原关联，请核查并解绑"
 			result[keyID] = assignment
 			continue
@@ -87,42 +88,6 @@ func (s *Service) PeekKeyAssignments(userID, workspaceID, siteID string, mainPla
 			continue
 		}
 		result[keyID] = upstream.RateNoticeKeyAssignment{Confirmed: true, GroupID: matched.ID, GroupName: matched.Name, ConfirmedAt: entry.fetchedAt}
-	}
-
-	accountKeys := make(map[string][]string)
-	for _, binding := range bindings {
-		if status := strings.TrimSpace(binding.Status); status != "" && status != "active" {
-			continue
-		}
-		if platform := strings.TrimSpace(binding.AdminPlatform); platform != "" && !strings.EqualFold(platform, string(mainPlatform)) {
-			continue
-		}
-		if accountID := strings.TrimSpace(binding.AccountID); accountID != "" {
-			accountKeys[accountID] = append(accountKeys[accountID], strings.TrimSpace(binding.KeyID))
-		}
-	}
-	for _, keyIDs := range accountKeys {
-		identity := ""
-		conflict := false
-		for _, keyID := range keyIDs {
-			assignment := result[keyID]
-			if !assignment.Confirmed {
-				continue
-			}
-			candidate := "name:" + assignment.GroupName
-			if assignment.GroupID != "" {
-				candidate = "id:" + assignment.GroupID
-			}
-			if identity != "" && identity != candidate {
-				conflict = true
-			}
-			identity = candidate
-		}
-		if conflict {
-			for _, keyID := range keyIDs {
-				result[keyID] = upstream.RateNoticeKeyAssignment{Reason: "同一已登记主站账号关联的Key分组不一致，请核查原关联"}
-			}
-		}
 	}
 	return result
 }

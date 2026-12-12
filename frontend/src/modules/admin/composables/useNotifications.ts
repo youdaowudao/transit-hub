@@ -8,6 +8,7 @@ import type {
   NotificationDetailResponse, NotificationDisplayedState, NotificationHistoryFilter, NotificationLevel, NotificationProgress,
   NotificationProgressAction, NotificationSummaryQuery, NotificationSummaryResponse, SiteNotification,
 } from '../types/notifications'
+import { useRateReports } from './useRateReports'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 
 export interface NotificationControllerOptions {
@@ -77,6 +78,7 @@ export function useNotifications(options: NotificationControllerOptions) {
   const criticalNextCursor = ref<string | null>(null)
   const criticalTotalCount = ref(0)
   const criticalOpen = ref(false)
+  let deferredCritical: Set<string> | undefined
   const drawerOpen = ref(false)
   const historyFilter = ref<NotificationHistoryFilter>('all')
   const historyItems = shallowRef<SiteNotification[]>([])
@@ -172,6 +174,7 @@ export function useNotifications(options: NotificationControllerOptions) {
   }
   const pause = () => {
     workspaceEpoch++
+    rateReports.pause()
     signupRiskSettingsSaving = false
     clearRiskWindow()
     cancelSummary()
@@ -185,6 +188,8 @@ export function useNotifications(options: NotificationControllerOptions) {
     signupRiskItems.value = []
   }
   const reset = () => {
+    rateReports.reset()
+    deferredCritical = undefined
     summary.value = null
     managementRefreshPending.value = false
     notices.clear()
@@ -295,20 +300,32 @@ export function useNotifications(options: NotificationControllerOptions) {
     if (summary.value) schedule()
     else void refreshSummary()
   }
-  const showReminders = (forceCritical = false) => {
-    if (!summary.value || !ready() || !isVisible() || managementRefreshPending.value) return
-    importantItems.value = filterRisk(summary.value.active.important.items.filter(item => item.subjectActive && !item.reminderCompletedAt))
-    if (criticalOpen.value && !forceCritical) return
-    if (drawerOpen.value || hasVisibleNotificationDialog()) return
-    const critical = summary.value.active.critical.items.filter(item => item.subjectActive && !item.reminderCompletedAt)
-    if (critical.length) {
-      criticalBatch.value = critical.slice(0, 20)
-      criticalNextCursor.value = summary.value.active.critical.nextCursor
-      criticalTotalCount.value = summary.value.active.critical.totalCount
-      criticalOpen.value = true
-      attentionItems.value = []
+  const presentCritical = (eligible?: Set<string>) => {
+    const bucket = summary.value?.active.critical
+    if (!bucket || managementRefreshPending.value) return false
+    const items = bucket.items.filter(item => item.subjectActive && !item.reminderCompletedAt && (!eligible || eligible.has(item.id)))
+    if (!items.length) return false
+    criticalBatch.value = items.slice(0, 20)
+    criticalNextCursor.value = bucket.nextCursor
+    criticalTotalCount.value = bucket.totalCount
+    criticalOpen.value = true
+    attentionItems.value = []
+    return true
+  }
+  const showReminders = () => {
+    deferredCritical = undefined
+    if (!summary.value || !ready() || managementRefreshPending.value) return
+    const visible = isVisible()
+    if (visible) importantItems.value = filterRisk(summary.value.active.important.items.filter(item => item.subjectActive && !item.reminderCompletedAt))
+    if (criticalOpen.value) return
+    if (!visible || drawerOpen.value || rateReports.open.value || hasVisibleNotificationDialog()) {
+      // Only an ordinary check can defer a batch. Registration-only refreshes may
+      // remove completed ids, but cannot make new critical notices eligible.
+      const items = summary.value.active.critical.items
+      if (items.length) deferredCritical = new Set(items.map(item => item.id))
       return
     }
+    if (presentCritical()) return
     attentionItems.value = summary.value.active.attention.items.filter(item => item.subjectActive && !item.reminderCompletedAt).slice(0, 20)
   }
   const schedule = () => {
@@ -399,6 +416,7 @@ export function useNotifications(options: NotificationControllerOptions) {
           if (cursors.attentionCursor) attentionItems.value = active.attention.items
           if (!emptiedCritical && !suppressNewReminders) showReminders()
         }
+        rateReports.sync(response)
         return true
       } catch (error) {
         if (scope.current() && flight === candidate) summaryError.value = managementRefreshPending.value
@@ -584,6 +602,8 @@ export function useNotifications(options: NotificationControllerOptions) {
     try {
       const response = await getNotificationPreferences(scope.workspace, scope.controller.signal)
       if (!scope.current() || preferenceRequest !== scope.controller) return false
+      rateReports.sync(response)
+      if (response.rateSchedule) { rateReports.needsCheck.value = false; rateReports.saveError.value = '' }
       intervalSeconds.value = response.intervalSeconds
       preferenceConfirmed.value = true
       summaryPreferenceError.value = ''
@@ -677,6 +697,16 @@ export function useNotifications(options: NotificationControllerOptions) {
     else if (!signupRiskSettingsSaving && signupRiskEnabled.value && (riskAllowed() || signupRiskNextStart !== null && Date.now() >= signupRiskNextStart)) void refreshSummary({}, false, false, true)
     else schedule()
   }
+  const rateReports = useRateReports({
+    requestScope, ready, visible: isVisible, dialogVisible: hasVisibleNotificationDialog,
+    presentDeferredCritical: () => {
+      const ids = deferredCritical
+      deferredCritical = undefined
+      return !!ids && presentCritical(ids)
+    },
+    busy: computed(() => criticalOpen.value || drawerOpen.value || summaryLoading.value),
+    refresh: () => { cancelSummary(); void refreshSummary() }, reason, mayHaveSaved,
+  })
   const stop = () => { stopped = true; pause(); reset() }
   watch([workspaceId, () => options.isSwitching.value, () => options.enabled?.value !== false], ([workspace, switching, enabled], previous) => {
     const changed = workspace !== previous?.[0]
@@ -684,7 +714,7 @@ export function useNotifications(options: NotificationControllerOptions) {
     if (changed || !workspace) reset()
     if (!ready()) return
     if (changed || lastCompletedAt === null) void refreshSummary()
-    else handleVisibility()
+    else { handleVisibility(); rateReports.check() }
   }, { flush: 'sync' })
   onMounted(() => {
     mounted = true
@@ -698,7 +728,8 @@ export function useNotifications(options: NotificationControllerOptions) {
   })
 
   return {
-    workspaceId, summary, unreadCount, pendingCriticalCount, intervalSeconds, preferenceConfirmed, preferenceLoading,
+    get workspaceEpoch() { return workspaceEpoch },
+    workspaceId, rateReports, summary, unreadCount, pendingCriticalCount, intervalSeconds, preferenceConfirmed, preferenceLoading,
     preferenceSaving, preferenceSaved, preferenceError, summaryPreferenceError, displayedPreferenceError, summaryLoading, summaryError, managementRefreshPending, progressError, lastCheckedAt,
     attentionItems, importantItems, importantCountReliable, signupRiskItems, signupRiskEnabled, signupRiskActive, setSignupRiskSettingsSaving, dismissSignupRisk, criticalBatch, criticalNextCursor, criticalTotalCount, criticalOpen, drawerOpen, historyFilter, historyItems,
     historyNextCursor, historyLoading, historyError, detail, detailLoading, detailError, busyIds,

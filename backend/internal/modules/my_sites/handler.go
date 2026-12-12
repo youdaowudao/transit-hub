@@ -84,7 +84,7 @@ func (h *Handler) mappingOptions(w http.ResponseWriter, r *http.Request) {
 		httpjson.WriteError(w, http.StatusUnauthorized, "auth.errors.unauthorized")
 		return
 	}
-	response, err := h.service.MappingOptions(r.Context(), userID)
+	response, err := h.service.mappingOptions(r.Context(), userID, r.URL.Query().Get("exactNames") == "1")
 	if err != nil {
 		writeError(w, err)
 		return

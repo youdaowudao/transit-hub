@@ -7,6 +7,7 @@ import type { NotificationHistoryFilter, SiteNotification } from '../../types/no
 import { healthNavigationGroupRegistrationHelp } from '../../utils/newAPIGroupRegistration'
 const props = defineProps<{ controller: NotificationController }>()
 const { drawerOpen, historyFilter, historyItems, historyNextCursor, historyLoading, historyError, detail, detailLoading, detailError, busyIds, progressError, summaryError, managementRefreshPending, lastCheckedAt, summary, displayedPreferenceError: preferenceError, acknowledgeCritical } = props.controller
+const { open: reportOpen, load: loadReport, unavailable } = props.controller.rateReports
 const checkRoute = computed(() => detail.value ? getNotificationCheckRoute(detail.value) : null)
 const checkRouteIsHealth = computed(() => checkRoute.value && typeof checkRoute.value === 'object' && 'path' in checkRoute.value && checkRoute.value.path === '/admin/connection-health')
 const filters: { value: NotificationHistoryFilter; label: string }[] = [{ value: 'all', label: '全部消息' }, { value: 'unread', label: '未读消息' }, { value: 'pending', label: '待确认消息' }]
@@ -47,7 +48,7 @@ const readRenderedDetail = async (focusDetail = false) => {
   const workspace = props.controller.workspaceId.value
   if (!id) return
   await nextTick()
-  if (drawerOpen.value && workspace === props.controller.workspaceId.value && detail.value?.item.id === id && detailRef.value?.isConnected && document.visibilityState !== 'hidden') {
+  if (drawerOpen.value && !reportOpen.value && workspace === props.controller.workspaceId.value && detail.value?.item.id === id && detailRef.value?.isConnected && document.visibilityState !== 'hidden') {
     if (focusDetail) detailRef.value.focus()
     void props.controller.markDetailRead(id)
   }
@@ -60,7 +61,7 @@ onMounted(() => document.addEventListener('visibilitychange', readVisibleDetail)
 watch([detailLoading, detailError], async ([loading, error]) => {
   if (!loading && !error) return
   await nextTick()
-  if (drawerOpen.value && !detail.value && (detailLoading.value || detailError.value) && document.visibilityState !== 'hidden') dialogRef.value?.focus()
+  if (drawerOpen.value && !reportOpen.value && !detail.value && (detailLoading.value || detailError.value) && document.visibilityState !== 'hidden') dialogRef.value?.focus()
 }, { flush: 'post' })
 const keydown = (event: KeyboardEvent) => {
   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); props.controller.closeDrawer(); return }
@@ -81,17 +82,21 @@ const showHistory = async () => {
   detailError.value = ''
   void props.controller.loadHistory()
   await nextTick()
-  if (drawerOpen.value && workspace === props.controller.workspaceId.value && !detail.value && !detailLoading.value) dialogRef.value?.focus()
+  if (drawerOpen.value && !reportOpen.value && workspace === props.controller.workspaceId.value && !detail.value && !detailLoading.value) dialogRef.value?.focus()
 }
 onBeforeUnmount(() => { document.removeEventListener('visibilitychange', readVisibleDetail); if (drawerOpen.value || previousFocus) restore() })
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="drawerOpen" class="fixed inset-0 z-[100] flex justify-end bg-black/50" @click.self="controller.closeDrawer()" @keydown="keydown">
+    <div v-if="drawerOpen" v-show="!reportOpen" class="fixed inset-0 z-[100] flex justify-end bg-black/50" @click.self="controller.closeDrawer()" @keydown="keydown">
       <section ref="dialogRef" role="dialog" aria-modal="true" aria-labelledby="notification-drawer-title" tabindex="-1" class="flex h-full w-full max-w-xl flex-col overflow-hidden border-l border-border/50 bg-card shadow-2xl" @click.capture="focusBeforeButtonAction">
         <div class="flex shrink-0 items-start justify-between gap-3 border-b border-border/50 p-4 sm:p-5"><div><h2 id="notification-drawer-title" class="text-lg font-semibold">站内通知</h2><p class="mt-1 break-words text-sm text-muted-foreground">这里保留当前工作区的消息。已读表示看过；紧急消息还需要点击‘我已知悉’。</p><p class="mt-2 text-xs text-muted-foreground">紧急（红底）：优先确认，点‘我已知悉’后才变灰；重要（黄底）：尽快检查；关注、普通（蓝底）：建议查看或知道即可；其他消息看过后变灰，不再有底色；网站停止管理后保留的历史消息也是灰色。</p><p class="mt-2 text-xs text-muted-foreground">铃铛上：红色数字是待确认的紧急消息，黄色数字是还没收起或查看的重要提醒，小圆点表示还有没看过的消息。</p></div><button type="button" class="shrink-0 text-muted-foreground hover:text-foreground" aria-label="关闭消息抽屉" @click="controller.closeDrawer()"><X class="h-5 w-5" /></button></div>
         <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 sm:p-5">
+          <div class="flex flex-wrap items-center gap-3">
+            <Button id="open-rate-report" size="sm" :disabled="!!unavailable || detailLoading" @click="loadReport(undefined, 'today')">涨跌报表</Button>
+            <p class="text-xs text-muted-foreground">{{ unavailable || (detailLoading ? '正在读取消息详情，请等详情加载完成后再查看涨跌报表。' : '查看全部上游的涨跌，可翻看往期，不会修改价格。') }}</p>
+          </div>
           <div class="space-y-2 rounded-lg border border-border/50 bg-surface-elevated p-3">
             <h3 class="text-sm font-semibold">同步状态</h3>
             <p v-if="managementRefreshPending && !summaryError" role="status" class="text-sm text-muted-foreground">站点设置已变化，正在重新确认通知数量；这里不会修改主站。</p>

@@ -49,6 +49,7 @@ type DisplayedState struct {
 }
 
 type SummaryResponse struct {
+	RateSchedule            *RateSchedule       `json:"rateSchedule"`
 	SignupRisk              *SignupRiskSummary  `json:"signupRisk,omitempty"`
 	DisplayedStates         []DisplayedState    `json:"displayedStates"`
 	ServerTime              time.Time           `json:"serverTime"`
@@ -96,7 +97,9 @@ type ProgressResponse struct {
 }
 
 type PreferencesResponse struct {
-	WorkspaceAdminAccountID string     `json:"workspaceAdminAccountId"`
-	IntervalSeconds         int        `json:"intervalSeconds"`
-	UpdatedAt               *time.Time `json:"updatedAt"`
+	RateSchedule            *RateSchedule `json:"rateSchedule,omitempty"`
+	ServerTime              *time.Time    `json:"serverTime,omitempty"`
+	WorkspaceAdminAccountID string        `json:"workspaceAdminAccountId"`
+	IntervalSeconds         int           `json:"intervalSeconds"`
+	UpdatedAt               *time.Time    `json:"updatedAt"`
 }

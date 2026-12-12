@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { spaceLabel } from '../../utils/groupMappingNames'
 import { OverlayTransition } from '@/components/ui/transition'
 import { computed, ref, watch } from 'vue'
 import { X, Zap, ZapOff, Calculator, CircleHelp, Bell, BellOff, Copy, Check, Loader2 } from 'lucide-vue-next'
@@ -18,6 +19,8 @@ const props = defineProps<{
   upstreamLabels?: Map<string, string>
   availableBots: BotOption[]
   saving?: boolean
+  failure?: string
+  readOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -268,6 +271,7 @@ const parseNumberInput = (value: string): number | null => {
                 </div>
                 <h3 class="text-sm font-semibold text-foreground">
                   {{ mapping?.ownGroup ? t(`${prefix}.titleWithGroup`, { group: mapping.ownGroup }) : t(`${prefix}.title`) }}
+                  <span v-if="mapping && spaceLabel(mapping.ownGroup)" class="block text-xs font-normal text-muted-foreground">{{ spaceLabel(mapping.ownGroup) }}</span>
                 </h3>
               </div>
               <button
@@ -577,6 +581,7 @@ const parseNumberInput = (value: string): number | null => {
               </template>
             </div>
 
+            <p v-if="failure" role="alert" class="break-words bg-warning/10 px-5 py-3 text-sm text-warning">{{ failure }}</p>
             <!-- Footer -->
             <div v-if="hasUpstreams" class="sticky bottom-0 flex items-center justify-end gap-2 border-t border-border/60 bg-card/95 backdrop-blur px-5 py-4">
               <button
@@ -590,7 +595,7 @@ const parseNumberInput = (value: string): number | null => {
               <button
                 type="button"
                 class="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
-                :disabled="saving"
+                :disabled="saving || readOnly"
                 @click="handleSave"
               >
                 <Loader2 v-if="saving" class="h-4 w-4 animate-spin" />

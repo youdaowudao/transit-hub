@@ -100,8 +100,8 @@ describe('Settings legacy strategy and daily patch integration', () => {
     await button(w, t('admin.settings.save')).trigger('click'); await flushPromises()
     expect(api.saveChannels).not.toHaveBeenCalled(); expect(api.saveLegacy).not.toHaveBeenCalled(); expect(api.saveReport).not.toHaveBeenCalled(); expect(api.testBot).not.toHaveBeenCalled()
   })
-  it('keeps the original tabs and bot add/test controls, and credentials are display-only', async () => {
-    const w = settings(); await flushPromises(); expect(w.findAll('[role="tab"]').map(tab => tab.attributes('id'))).toEqual(['settings-tab-strategy', 'settings-tab-questions', 'settings-tab-channels', 'settings-tab-email', 'settings-tab-system'])
+  it('adds registration alongside the original tabs and keeps bot add/test controls, and credentials are display-only', async () => {
+    const w = settings(); await flushPromises(); expect(w.findAll('[role="tab"]').map(tab => tab.attributes('id'))).toEqual(['settings-tab-strategy', 'settings-tab-registration', 'settings-tab-questions', 'settings-tab-channels', 'settings-tab-email', 'settings-tab-system'])
     await w.get('#settings-tab-system').trigger('click'); expect(w.text()).toContain(legacyMessage); expect(w.find('input[type="password"]').exists()).toBe(false); expect(api.status).toHaveBeenCalledOnce()
     await w.get('#settings-tab-channels').trigger('click'); await button(w, t('admin.settings.sections.channels.testConnection')).trigger('click'); await flushPromises(); expect(api.testBot).toHaveBeenCalledOnce()
     const add = w.findAll('button').find(b => b.text().includes(t('admin.settings.addTelegramBot'))); expect(add).toBeDefined(); const before = w.findAll('input').length; await add!.trigger('click'); expect(w.findAll('input').length).toBeGreaterThan(before)

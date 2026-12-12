@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/authctx"
 	"transithub/backend/internal/shared/httpjson"
 	"transithub/backend/internal/shared/workspacescope"
@@ -20,25 +19,27 @@ type MainAccountCheckConfig struct {
 }
 
 type MainAccountCheckWorkspace struct {
-	Scope       workspacescope.Scope
-	Config      MainAccountCheckConfig
-	ConfigError string
+	Scope                     workspacescope.Scope
+	Config                    MainAccountCheckConfig
+	ConfigError               string
+	Registration              NewAPIGroupRegistrationConfig
+	RegistrationError         string
+	HasRegistrationCandidates bool
 }
 
 type MainAccountCheckRecord struct {
-	ScheduledAt             time.Time                                `json:"scheduledAt"`
-	StartedAt               time.Time                                `json:"startedAt"`
-	FinishedAt              *time.Time                               `json:"finishedAt,omitempty"`
-	Status                  string                                   `json:"status"`
-	ConfirmedActive         int                                      `json:"confirmedActive"`
-	ConfirmedMissing        int                                      `json:"confirmedMissing"`
-	Cleaned                 *int                                     `json:"cleaned,omitempty"`
-	UpstreamCleanupFailed   *int                                     `json:"upstreamCleanupFailed,omitempty"`
-	Unconfirmed             int                                      `json:"unconfirmed"`
-	Skipped                 int                                      `json:"skipped"`
-	Reason                  string                                   `json:"reason,omitempty"`
-	Next                    string                                   `json:"next,omitempty"`
-	NewAPIGroupRegistration *upstream.NewAPIGroupRegistrationSummary `json:"newAPIGroupRegistration,omitempty"`
+	ScheduledAt           time.Time  `json:"scheduledAt"`
+	StartedAt             time.Time  `json:"startedAt"`
+	FinishedAt            *time.Time `json:"finishedAt,omitempty"`
+	Status                string     `json:"status"`
+	ConfirmedActive       int        `json:"confirmedActive"`
+	ConfirmedMissing      int        `json:"confirmedMissing"`
+	Cleaned               *int       `json:"cleaned,omitempty"`
+	UpstreamCleanupFailed *int       `json:"upstreamCleanupFailed,omitempty"`
+	Unconfirmed           int        `json:"unconfirmed"`
+	Skipped               int        `json:"skipped"`
+	Reason                string     `json:"reason,omitempty"`
+	Next                  string     `json:"next,omitempty"`
 }
 
 var errMainAccountCheckConfig = errors.New("定时核对设置需要明确的开关和四个不重复、按时间从早到晚排列的 HH:mm 时间；请修正后保存。")
@@ -93,8 +94,8 @@ func (s *Service) ReadMainAccountCheckConfig(ctx context.Context, scope workspac
 	}
 	var created time.Time
 	var platform string
-	var raw []byte
-	err := s.repository.db.QueryRow(ctx, `SELECT a.created_at,a.platform,s.settings->'mainAccountCheck' FROM admin_accounts a LEFT JOIN strategy_settings s ON s.user_id=a.user_id AND s.admin_account_id=a.id WHERE a.user_id=$1 AND a.id=$2`, scope.UserID, scope.AdminAccountID).Scan(&created, &platform, &raw)
+	var raw, registrationRaw []byte
+	err := s.repository.db.QueryRow(ctx, `SELECT a.created_at,a.platform,s.settings->'mainAccountCheck',s.settings->'newAPIGroupRegistrationSchedule' FROM admin_accounts a LEFT JOIN strategy_settings s ON s.user_id=a.user_id AND s.admin_account_id=a.id WHERE a.user_id=$1 AND a.id=$2`, scope.UserID, scope.AdminAccountID).Scan(&created, &platform, &raw, &registrationRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MainAccountCheckWorkspace{}, workspacescope.ErrChanged
 	}
@@ -113,11 +114,19 @@ func (s *Service) ReadMainAccountCheckConfig(ctx context.Context, scope workspac
 			return MainAccountCheckWorkspace{}, err
 		}
 	}
-	return MainAccountCheckWorkspace{Scope: scope, Config: config, ConfigError: configError}, nil
+	registration, problem := decodeNewAPIGroupRegistrationConfig(registrationRaw)
+	return MainAccountCheckWorkspace{Scope: scope, Config: config, ConfigError: configError, Registration: registration, RegistrationError: problem}, nil
 }
 
 func (s *Service) ListMainAccountCheckWorkspaces(ctx context.Context) ([]MainAccountCheckWorkspace, error) {
-	rows, err := s.repository.db.Query(ctx, `SELECT a.user_id,a.id,a.created_at,s.settings->'mainAccountCheck' FROM admin_accounts a LEFT JOIN strategy_settings s ON s.user_id=a.user_id AND s.admin_account_id=a.id WHERE a.platform='sub2api' AND EXISTS(SELECT 1 FROM real_connections c WHERE c.user_id=a.user_id AND c.workspace_admin_account_id=a.id AND c.admin_platform IN ('','sub2api') AND c.status IN ('','active','missing') AND btrim(c.admin_account_id)<>'') ORDER BY a.user_id,a.id`)
+	rows, err := s.repository.db.Query(ctx, `SELECT a.user_id,a.id,a.created_at,s.settings->'mainAccountCheck',s.settings->'newAPIGroupRegistrationSchedule',
+		EXISTS(SELECT 1 FROM real_connections c WHERE c.user_id=a.user_id AND c.workspace_admin_account_id=a.id
+			AND c.admin_platform IN ('','sub2api') AND c.status IN ('','active') AND btrim(c.admin_account_id)<>''
+			AND c.upstream_platform IN ('','newapi'))
+		FROM admin_accounts a LEFT JOIN strategy_settings s ON s.user_id=a.user_id AND s.admin_account_id=a.id
+		WHERE a.platform='sub2api' AND EXISTS(SELECT 1 FROM real_connections c WHERE c.user_id=a.user_id
+			AND c.workspace_admin_account_id=a.id AND c.admin_platform IN ('','sub2api')
+			AND c.status IN ('','active','missing') AND btrim(c.admin_account_id)<>'') ORDER BY a.user_id,a.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -126,12 +135,13 @@ func (s *Service) ListMainAccountCheckWorkspaces(ctx context.Context) ([]MainAcc
 	for rows.Next() {
 		var item MainAccountCheckWorkspace
 		var created time.Time
-		var raw []byte
-		if err = rows.Scan(&item.Scope.UserID, &item.Scope.AdminAccountID, &created, &raw); err != nil {
+		var raw, registrationRaw []byte
+		if err = rows.Scan(&item.Scope.UserID, &item.Scope.AdminAccountID, &created, &raw, &registrationRaw, &item.HasRegistrationCandidates); err != nil {
 			return nil, err
 		}
 		item.Scope.CreatedAt = created.Format(time.RFC3339Nano)
 		item.Config, item.ConfigError = decodeMainAccountCheckConfig(raw)
+		item.Registration, item.RegistrationError = decodeNewAPIGroupRegistrationConfig(registrationRaw)
 		result = append(result, item)
 	}
 	return result, rows.Err()
@@ -141,6 +151,10 @@ func (s *Service) SaveMainAccountCheckConfig(ctx context.Context, scope workspac
 	if !validMainAccountCheckConfig(config) {
 		return errMainAccountCheckConfig
 	}
+	return s.saveInventoryScheduleConfig(ctx, scope, "mainAccountCheck", config)
+}
+
+func (s *Service) saveInventoryScheduleConfig(ctx context.Context, scope workspacescope.Scope, key string, config any) error {
 	if !validMainCheckScope(scope) {
 		return workspacescope.ErrChanged
 	}
@@ -163,7 +177,7 @@ func (s *Service) SaveMainAccountCheckConfig(ctx context.Context, scope workspac
 		if root == nil {
 			root = map[string]json.RawMessage{}
 		}
-		root["mainAccountCheck"], err = json.Marshal(config)
+		root[key], err = json.Marshal(config)
 		if err != nil {
 			return err
 		}

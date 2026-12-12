@@ -312,29 +312,43 @@ func (m *newAPIGroupScheduleMarkers) complete(ctx context.Context, k string, old
 	return m.scheduleMarkersFake.complete(ctx, k, old, v)
 }
 
-func TestNewAPIGroupRegistrationScheduledSummaryUsesOriginalMarker(t *testing.T) {
+func TestNewAPIGroupRegistrationScheduledSummaryUsesIndependentMarker(t *testing.T) {
 	now := time.Date(2026, 12, 2, 9, 0, 0, 0, businesstime.Location())
 	scope := workspacescope.Scope{UserID: "u", AdminAccountID: "w", CreatedAt: "2026-10-01T00:00:00Z"}
-	cfg := &scheduleConfigFake{items: []settings.MainAccountCheckWorkspace{{Scope: scope, Config: settings.MainAccountCheckConfig{Enabled: true, Times: []string{"09:00", "13:00", "18:00", "22:00"}}}}}
+	cfg := &scheduleConfigFake{items: []settings.MainAccountCheckWorkspace{{Scope: scope, Registration: settings.NewAPIGroupRegistrationConfig{Enabled: true, Time: "09:00"}, HasRegistrationCandidates: true, Config: settings.MainAccountCheckConfig{Enabled: true, Times: []string{"09:00", "13:00", "18:00", "22:00"}}}}}
 	markers := &newAPIGroupScheduleMarkers{scheduleMarkersFake: &scheduleMarkersFake{values: map[string]string{}}}
 	s := &InventorySchedule{configs: cfg, markers: markers, now: func() time.Time { return now }, wake: make(chan struct{}, 1), check: func(context.Context, workspacescope.Scope, bool, string) (ScopedCheckResult, error) {
-		return ScopedCheckResult{ConfirmedStatuses: map[string]string{"local": "active"}, NewAPIGroupRegistration: &upstream.NewAPIGroupRegistrationSummary{Updated: 2, Unchanged: 1, Unconfirmed: 2, Issues: []upstream.NewAPIGroupRegistrationIssue{{AccountID: "synthetic-unique-id", AccountName: "synthetic-unique-name", Detail: "第一条安全原因", Next: "第一条处理建议"}, {AccountID: "second-id", Detail: "第二条原因", Next: "第二条建议"}}}}, nil
+		return ScopedCheckResult{ConfirmedStatuses: map[string]string{"local": "active"}}, nil
+	}, register: func(context.Context, workspacescope.Scope) (*upstream.NewAPIGroupRegistrationSummary, string, string) {
+		return &upstream.NewAPIGroupRegistrationSummary{Updated: 2, Unchanged: 1, Unconfirmed: 2, Issues: []upstream.NewAPIGroupRegistrationIssue{{AccountID: "synthetic-unique-id", AccountName: "synthetic-unique-name", Detail: "第一条安全原因", Next: "第一条处理建议"}, {AccountID: "second-id", Detail: "第二条原因", Next: "第二条建议"}}}, "", ""
 	}}
 	s.collect(t.Context(), now)
 	job, ok := s.pop()
-	if !ok {
+	if !ok || job.registration {
 		t.Fatal("due job missing")
 	}
 	s.run(t.Context(), job)
 	rec, err := s.RecentMainAccountCheck(t.Context(), scope)
-	if err != nil || rec == nil || rec.Status != "success" || rec.ConfirmedActive != 1 || rec.Unconfirmed != 0 || rec.NewAPIGroupRegistration == nil {
+	if err != nil || rec == nil || rec.Status != "success" || rec.ConfirmedActive != 1 || rec.Unconfirmed != 0 || markers.claims != 1 || len(markers.values) != 1 {
 		t.Fatal("metadata outcome altered old existence record")
 	}
-	summary := rec.NewAPIGroupRegistration
-	if summary.Updated != 2 || summary.Unchanged != 1 || summary.Unconfirmed != 2 || len(summary.Issues) != 1 || summary.Issues[0].Detail != "第一条安全原因" || summary.Issues[0].Next != "第一条处理建议" || summary.Issues[0].AccountName != "" || summary.Issues[0].AccountID != "" || markers.claims != 1 || markers.completes != 1 || len(markers.values) != 1 {
-		t.Fatal("metadata result did not use old marker with independent counts and first safe cause only")
+	job, ok = s.pop()
+	if !ok || !job.registration {
+		t.Fatal("registration must follow the account check")
 	}
-	for _, raw := range markers.values {
+	s.run(t.Context(), job)
+	registration, err := s.RecentNewAPIGroupRegistration(t.Context(), scope)
+	if err != nil || registration == nil || registration.Status != "partial" || registration.NewAPIGroupRegistration == nil {
+		t.Fatal("missing separate registration result")
+	}
+	summary := registration.NewAPIGroupRegistration
+	if summary.Updated != 2 || summary.Unchanged != 1 || summary.Unconfirmed != 2 || len(summary.Issues) != 1 || summary.Issues[0].Detail != "第一条安全原因" || summary.Issues[0].Next != "第一条处理建议" || summary.Issues[0].AccountName != "" || summary.Issues[0].AccountID != "" || markers.claims != 2 || markers.completes != 2 || len(markers.values) != 2 {
+		t.Fatal("metadata result did not use a separate marker with independent counts and first safe cause only")
+	}
+	for key, raw := range markers.values {
+		if strings.Contains(raw, "newAPIGroupRegistration") != strings.HasPrefix(key, "my-sites:newapi-group-registration:") {
+			t.Fatal("account check and registration records mixed")
+		}
 		if strings.Contains(raw, "synthetic-unique") || strings.Contains(raw, "第二条") {
 			t.Fatal("scheduled record retained private per-account details")
 		}

@@ -4,7 +4,7 @@ import { X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { getNotificationCheckRoute, type NotificationController } from '../../composables/useNotifications'
 import type { NotificationHistoryFilter, SiteNotification } from '../../types/notifications'
-import { healthNavigationGroupRegistrationHelp } from '../../utils/newAPIGroupRegistration'
+import { healthNavigationHelp } from '../../composables/useMainAccountInventoryCheck'
 const props = defineProps<{ controller: NotificationController }>()
 const { drawerOpen, historyFilter, historyItems, historyNextCursor, historyLoading, historyError, detail, detailLoading, detailError, busyIds, progressError, summaryError, managementRefreshPending, lastCheckedAt, summary, displayedPreferenceError: preferenceError, acknowledgeCritical } = props.controller
 const { open: reportOpen, load: loadReport, unavailable } = props.controller.rateReports
@@ -119,7 +119,7 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', readVis
             <p v-if="!detail.item.subjectActive" class="text-sm text-muted-foreground">{{ detail.item.subjectInactiveMessage }}</p>
             <h3 class="text-lg font-semibold">{{ detail.item.content.title }}</h3><p class="whitespace-pre-wrap text-sm">{{ detail.item.content.summary }}</p><p class="text-xs text-muted-foreground">发现时间：{{ new Date(detail.item.discoveredAt).toLocaleString() }}</p>
             <dl v-if="detail.item.content.details.length" class="space-y-3"><div v-for="(field, index) in detail.item.content.details" :key="index"><dt class="text-xs text-muted-foreground">{{ field.label }}</dt><dd class="whitespace-pre-wrap text-sm">{{ field.value }}</dd></div></dl>
-            <div v-if="detail.item.content.action" class="space-y-2"><Button variant="secondary" :disabled="!checkRoute" @click="controller.checkDetailAction()">查看对应分组</Button><p v-if="checkRoute" class="text-xs text-muted-foreground">{{ checkRouteIsHealth ? `打开分组健康检查。${healthNavigationGroupRegistrationHelp}` : '打开现有页面检查，不会自动修改主站。' }}</p><p class="break-words text-sm text-muted-foreground">{{ detail.checkAction?.message || '当前版本暂时不能打开这个检查入口，请从菜单进入对应功能' }}</p></div>
+            <div v-if="detail.item.content.action" class="space-y-2"><Button variant="secondary" :disabled="!checkRoute" @click="controller.checkDetailAction()">查看对应分组</Button><p v-if="checkRoute" class="text-xs text-muted-foreground">{{ checkRouteIsHealth ? `打开分组健康检查。${healthNavigationHelp}` : '打开现有页面检查，不会自动修改主站。' }}</p><p class="break-words text-sm text-muted-foreground">{{ detail.checkAction?.message || '当前版本暂时不能打开这个检查入口，请从菜单进入对应功能' }}</p></div>
             <Button v-if="!detail.item.readAt || detail.item.level === 3 && !detail.item.reminderCompletedAt" variant="secondary" :disabled="busyIds.includes(detail.item.id)" @click="controller.markDetailRead(detail.item.id)">重试标为已读</Button>
             <div v-if="detail.item.level === 4 && !detail.item.reminderCompletedAt" class="space-y-2"><Button :disabled="busyIds.includes(detail.item.id)" @click="controller.acknowledgeCritical([detail.item.id])">我已知悉这1条</Button><p class="text-xs text-muted-foreground">只停止这1条提醒，不表示定价或主站已调整。</p></div>
           </article>

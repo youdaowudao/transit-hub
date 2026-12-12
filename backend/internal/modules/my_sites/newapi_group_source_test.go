@@ -77,3 +77,16 @@ func TestNewAPIGroupSelectiveReadUsesActualSiteAndNoExtraLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestNewAPIGroupScheduledSelectiveReadDoesNotFollowPlatformChange(t *testing.T) {
+	session := platformTestSession(upstream.PlatformSub2API, "https://changed.invalid")
+	lookup := &newAPIGroupSourceLookup{site: &upstream.Site{ID: "site", UserID: "u", AdminAccountID: "w", Platform: session.Platform, Session: &session}}
+	transport := scopedRoundTripper(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("scheduled registration followed a platform change into a different Key API")
+		return nil, nil
+	})
+	s := NewService(&testStateRepo{}, upstream.NewPlatformService(upstream.NewHTTPClient(&http.Client{Transport: transport})), lookup)
+	if _, err := s.ListUpstreamKeysForWorkspaceUntil(WithNewAPIGroupRead(t.Context()), "u", "w", "site", []string{"11"}); err == nil || lookup.reads != 1 {
+		t.Fatal("expected exactly one lookup and a rejected selective request")
+	}
+}

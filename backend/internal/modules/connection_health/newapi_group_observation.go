@@ -1,12 +1,27 @@
 package connection_health
 
 import (
+	"context"
 	"slices"
 	"strings"
 
 	"transithub/backend/internal/modules/my_sites"
 	"transithub/backend/internal/modules/upstream"
 )
+
+// PrepareNewAPIGroupObservation uses the normal queue, retry delays and
+// signature. Completion only means the caller can now inspect the evidence.
+func (s *Service) PrepareNewAPIGroupObservation(ctx context.Context, userID, workspaceID, siteID string, keyIDs []string) bool {
+	reader, ok := s.mySites.(UpstreamKeyMetadataReader)
+	if !ok || s.sites == nil || len(keyIDs) == 0 || ctx.Err() != nil {
+		return false
+	}
+	if _, ok := reader.(UpstreamKeyMetadataSelectiveReader); !ok {
+		return false
+	}
+	return s.prepareMultiplierSnapshots(my_sites.WithNewAPIGroupRead(ctx), reader, userID, workspaceID,
+		upstream.PlatformSub2API, map[string]map[string]struct{}{siteID: stringSet(keyIDs)}, true, false)
+}
 
 type newAPIGroupRead struct {
 	keys       map[string]string
@@ -103,9 +118,9 @@ func (s *Service) PeekNewAPIGroupObservation(userID, workspaceID, siteID, keyID,
 	read := entry.groupRead
 	blockReason := ""
 	if _, attempted := read.attempted[accountID]; attempted {
-		blockReason = "依据这次 Key 分组资料已尝试登记；本次不会再次发送。请在分组健康手动刷新后核对。"
+		blockReason = "依据这次 Key 分组资料已尝试登记；本次不会再次发送。"
 	} else if !groupReadAvailable(read, accountID) {
-		blockReason = "本次上游 Key 分组资料的登记数量已达上限，此账号没有发送更新；请手动刷新后核对。"
+		blockReason = "本次上游 Key 分组资料的登记数量已达上限，此账号没有发送更新。"
 	}
 	return my_sites.NewAPIGroupObservation{
 		UserID: userID, WorkspaceID: workspaceID, SiteID: siteID, KeyID: keyID,

@@ -1220,9 +1220,9 @@ describe('New API group registration warning is independent of model and configu
 it.each(['newapi','sub2api'])('only explains new group registration for applicable upstream type: %s',async platform=>{
   const wrapper=await openView('openai',platform)
   expect(dialog(wrapper).text().includes('新建主站账号时会同时登记这个上游 Key 的分组')).toBe(platform==='newapi')
-  expect(dialog(wrapper).text()).not.toContain('已有账号的上游分组将在后续')
+  expect(dialog(wrapper).text()).not.toContain('开启定时登记后，已有账号的上游分组')
   await chooseReuse(wrapper)
-  expect(dialog(wrapper).text().includes('已有账号的上游分组将在后续分组健康刷新或主站账号核对时确认补齐')).toBe(platform==='newapi')
+  expect(dialog(wrapper).text().includes('开启定时登记后，已有账号的上游分组将在下一次任务中核对')).toBe(platform==='newapi')
   expect(dialog(wrapper).text()).not.toContain('新建主站账号时会同时登记')
   expect(harness.requests).toHaveLength(0)
   expect(harness.bindings).toHaveLength(0)

@@ -84,23 +84,23 @@ describe('主站定时核对设置',()=>{
 
 describe('group registration summary does not replace inventory status', () => {
   const registration = { updated: 1, unchanged: 2, unconfirmed: 1, issues: [{ accountName: '分组账号', detail: '主站地址不一致，本次未更新', next: '请核对主站账号和原上游 Key，再刷新' }] }
-  it.each(['all', 'site'])('shows both independent operation results at the %s entry', async entry => {
+  it.each(['all', 'site'])('ignores legacy registration results at the %s entry', async entry => {
     const w = await mountUpstream()
     if (entry === 'site') await open(w)
     h.check.mockResolvedValueOnce({ ...result('active'), newAPIGroupRegistration: registration })
     await w.get(entry === 'site' ? '[data-testid="check-site-main-accounts"]' : '[data-testid="check-all-main-accounts"]').trigger('click')
     await flushPromises()
     expect(w.text()).toContain('1 条对接的主站账号仍在')
-    expect(w.text()).toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
-    expect(w.text()).toContain('主站地址不一致，本次未更新')
+    expect(w.text()).not.toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
+    expect(w.text()).not.toContain('主站地址不一致，本次未更新')
     expect(w.text()).not.toContain('未修改主站或上游 Key')
   })
-  it('shows recent failed check and new group registration separately', async () => {
+  it('keeps a failed check without legacy registration', async () => {
     h.readSettings.mockResolvedValue({...settings(), recentScheduled: {status:'failed',startedAt:'2026-11-27T01:00:00Z',scheduledAt:'2026-11-27T01:00:00Z',confirmedActive:0,confirmedMissing:0,unconfirmed:1,skipped:0,newAPIGroupRegistration:{...registration, issues:[{detail:'分组登记未确认', next:'请刷新后核对'}]}}})
     const w = mount(MainAccountCheckSettings,{props:{scope}}); wrappers.push(w); await flushPromises()
     expect(w.text()).toContain('核对未完成')
-    expect(w.text()).toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
-    expect(w.text()).toContain('分组登记未确认')
+    expect(w.text()).not.toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
+    expect(w.text()).not.toContain('分组登记未确认')
     expect(w.text()).not.toContain('未修改主站或上游 Key')
     expect(w.text()).not.toContain('核对成功')
   })

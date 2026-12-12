@@ -442,7 +442,7 @@ describe('connection health refresh progress behavior', () => {
 
     expect(wrapper.text()).not.toContain('本轮刷新失败，已保留旧数据')
     expect(wrapper.text()).toContain('主站分组读取')
-    expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+    expect(wrapper.text()).not.toContain('站点和分组已刷新')
   })
 
   it('keeps the fatal terminal reason visible beside failed and disabled site summaries', async () => {
@@ -463,7 +463,7 @@ describe('connection health refresh progress behavior', () => {
     expect(wrapper.text()).not.toContain('阻塞站点: 上游站点同步：站点已禁用')
     expect(wrapper.text()).not.toContain('本轮刷新失败，已保留旧数据')
     expect(wrapper.text()).toContain('主站分组读取')
-    expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+    expect(wrapper.text()).not.toContain('站点和分组已刷新')
   })
 
   it('uses different safe messages for queue timeout and started request timeout', async () => {
@@ -538,8 +538,8 @@ describe('connection health refresh progress behavior', () => {
   })
 
   it.each([
-    ['success', '本轮刷新全部成功'],
-    ['partial', '本轮刷新部分完成'],
+    ['success', '站点和分组已刷新'],
+    ['partial', '部分资料未更新，查看详情后可重试'],
     ['failure', '本轮刷新失败，已保留旧数据'],
   ])('excludes the automatic %s terminal from the button status during and after completion', async (state, statusText) => {
     const wrapper = await mountView()
@@ -549,7 +549,7 @@ describe('connection health refresh progress behavior', () => {
     })
     await findButton(wrapper, '刷新').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('本轮刷新全部成功')
+    expect(wrapper.text()).toContain('站点和分组已刷新')
 
     const automatic = deferred<boolean>()
     harness.refreshAdminGroupsAutomatically.mockReturnValueOnce(automatic.promise)
@@ -560,7 +560,7 @@ describe('connection health refresh progress behavior', () => {
     }
     await nextTick()
     expect(wrapper.text()).not.toContain(statusText)
-    expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+    expect(wrapper.text()).not.toContain('站点和分组已刷新')
 
     automatic.resolve(state === 'success')
     await flushPromises()
@@ -665,20 +665,20 @@ describe('connection health refresh progress behavior', () => {
   })
 })
 
-it('shows New API registration independently of successful or failed refresh and hides old/empty results', async () => {
+it('ignores legacy registration fields without losing failed refresh evidence', async () => {
   harness.currentAccount.value = {id:'ws1',displayName:'测试工作区',platform:'sub2api'}
   const wrapper = await mountView()
-  expect(wrapper.text()).toContain('刷新时会把已核对的 New API Key 上游分组名称登记到主站')
+  expect(wrapper.text()).not.toContain('刷新时会把已核对的 New API Key 上游分组名称登记到主站')
   expect(wrapper.text()).not.toContain('New API 分组登记：')
   harness.refs.terminalRefreshSummary.value = { state:'failure',errorKey:'main_groups_unavailable',sites:[],newAPIGroupRegistration:{updated:1,unchanged:2,unconfirmed:1,issues:[{detail:'这个 Key 当前未指定固定分组，已通知主站停止显示旧分组倍率；没有修改成本倍率。',next:'请在主站查看'}]}}
   await nextTick()
-  expect(wrapper.text()).toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
-  expect(wrapper.text()).toContain('停止显示旧分组倍率')
+  expect(wrapper.text()).not.toContain('New API 分组登记：1 个已更新、2 个登记值相同或无需更新、1 个未确认')
+  expect(wrapper.text()).not.toContain('停止显示旧分组倍率')
   expect(wrapper.text()).toContain('本轮刷新失败阶段')
-  expect(wrapper.text()).not.toContain('本轮刷新全部成功')
+  expect(wrapper.text()).not.toContain('站点和分组已刷新')
   harness.refs.terminalRefreshSummary.value = {state:'success',sites:[],newAPIGroupRegistration:null}
   await nextTick()
-  expect(wrapper.text()).toContain('New API 分组登记结果无法确认')
+  expect(wrapper.text()).not.toContain('New API 分组登记结果无法确认')
   expect(wrapper.text()).not.toContain('本轮刷新失败阶段')
   expect(wrapper.text()).not.toContain('1 个已更新')
   harness.refs.terminalRefreshSummary.value = {state:'success',sites:[],newAPIGroupRegistration:{updated:0,unchanged:0,unconfirmed:0}}

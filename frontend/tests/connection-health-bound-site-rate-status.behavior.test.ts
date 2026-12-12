@@ -423,6 +423,13 @@ describe('bound upstream site rate status on group health', () => {
     expect(failedNames.text()).toContain('辅助读取失败（站点名称）')
     expect(failedNames.text()).not.toContain('辅助读取失败（已对接站点）')
     expect(block(failedNames).text()).toContain(P6_PREFIX)
+    const reads = harness.listUpstreamSites.mock.calls.length
+    harness.listUpstreamSites.mockResolvedValue([confirmedSite()])
+    harness.listRealConnections.mockRejectedValue(new Error('admin.mySites.errors.network'))
+    await clickRefresh(failedNames)
+    expect(harness.listUpstreamSites).toHaveBeenCalledTimes(reads + 1)
+    expect(failedNames.text()).not.toContain('辅助读取失败（站点名称）')
+    expect(block(failedNames).text()).toContain('读取对接资料失败')
   })
 })
 
@@ -441,14 +448,14 @@ it('manual inventory confirms missing links after readback without a daily clean
   expect(harness.refreshAdminGroups).not.toHaveBeenCalled()
 })
 
-it('manual inventory renders confirmed presence and registration independently without full refresh', async () => {
+it('manual inventory keeps confirmed presence and ignores legacy registration without full refresh', async () => {
   harness.currentAccount.value={id:'ws1',platform:'sub2api',createdAt:'2026-11-27T01:00:00Z',displayName:'测试工作区'}
   const w=await mountView()
   harness.checkInventory.mockResolvedValueOnce({workspaceAdminAccountId:'ws1',total:1,confirmedConnectionIds:['c-s1'],confirmedStatuses:{'c-s1':'active'},unconfirmedConnectionIds:[],changedConnectionIds:[],skippedConnectionIds:[],issues:[],storageUncertain:false,newAPIGroupRegistration:{updated:0,unchanged:0,unconfirmed:1,issues:[{accountId:'1',detail:'主站地址不一致，本次未更新',next:'请核对主站账号和原上游 Key，再刷新'}]}})
   await w.get('[data-testid="health-check-main-accounts"]').trigger('click');await flushPromises()
   expect(w.text()).toContain('1 条对接的主站账号仍在')
-  expect(w.text()).toContain('New API 分组登记：0 个已更新、0 个登记值相同或无需更新、1 个未确认')
-  expect(w.text()).toContain('主站地址不一致，本次未更新')
+  expect(w.text()).not.toContain('New API 分组登记：0 个已更新、0 个登记值相同或无需更新、1 个未确认')
+  expect(w.text()).not.toContain('主站地址不一致，本次未更新')
   expect(w.text()).not.toContain('未修改主站或上游 Key')
   expect(w.text()).not.toContain('有 1 条对接已被标记为主站账号不存在')
   expect(harness.refreshAdminGroups).not.toHaveBeenCalled()

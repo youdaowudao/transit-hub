@@ -181,6 +181,7 @@ func (s *Service) dispatchRemoteAction(ctx context.Context, claim RemoteActionCl
 }
 
 func (s *Service) dispatchSafeTargetAction(ctx context.Context, session upstream.Session, target AdminProbeTarget, stored TargetActionState, guard RemoteActionHealthGuard) (string, error) {
+	stored.PendingActionKind = TargetMutationStatus
 	claim := RemoteActionClaim{RemoteActionScope: RemoteActionScope{stored.UserID, stored.AdminAccountID, stored.TargetID}, Kind: ActionKindTarget, Target: &stored, Guard: guard}
 	return s.dispatchRemoteAction(ctx, claim, func(sendCtx context.Context) (string, error) {
 		return s.dispatcher.ApplyTargetState(sendCtx, session, target, stored.PendingWeight, stored.PendingStatus)
@@ -209,9 +210,13 @@ func targetObservation(userID, adminAccountID string, target AdminProbeTarget, i
 	for _, group := range inventory.groups {
 		for _, account := range group.accounts {
 			if account.ID == target.AccountID {
+				if !observation.Visible {
+					observation.Status = account.Status
+				} else if groupedMainStatus(observation.Status) != groupedMainStatus(account.Status) {
+					observation.Status = ""
+				}
 				observation.Visible = true
 				observation.Priority = cloneIntPointer(account.Priority)
-				observation.Status = account.Status
 				observation.Schedulable = account.Schedulable
 			}
 		}

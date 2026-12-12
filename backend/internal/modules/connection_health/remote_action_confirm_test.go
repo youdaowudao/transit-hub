@@ -182,11 +182,12 @@ func TestResolveUncertainActionPostgresManualAndLateReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name, accountID, rawStatus string
 		hadBaseline, wantConflict  bool
+		accepted                   string
 	}{
-		{"rejected without baseline", "50", "1", false, false},
-		{"applied without baseline", "51", "0", false, false},
-		{"rejected with baseline", "52", "active", true, false},
-		{"applied with baseline", "53", "disabled", true, true},
+		{"rejected without baseline", "50", "1", false, true, "active"},
+		{"applied without baseline", "51", "0", false, false, ""},
+		{"rejected with baseline", "52", "active", true, true, "active"},
+		{"applied with baseline", "53", "disabled", true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scope := RemoteActionScope{"u", "w", "sub2api:w:" + tc.accountID}
@@ -218,13 +219,13 @@ func TestResolveUncertainActionPostgresManualAndLateReceipt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.hadBaseline {
+			if !tc.hadBaseline && tc.accepted == "" {
 				if state != nil {
 					t.Fatalf("manual operation without baseline retained a row: %+v", state)
 				}
 				return
 			}
-			if state == nil || targetActionPending(state) || state.Conflict != tc.wantConflict ||
+			if state == nil || targetActionPending(state) || state.Conflict != tc.wantConflict || state.AcceptedMainStatus != tc.accepted ||
 				state.OriginalStatus != "active" || state.LastAppliedStatus != "active" ||
 				!equalIntPointers(state.OriginalWeight, intPtr(15)) || !equalIntPointers(state.LastAppliedWeight, intPtr(7)) {
 				t.Fatalf("manual resolution changed old baseline rules: %+v", state)

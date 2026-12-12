@@ -29,7 +29,7 @@ func TestMainAccountCheckConfigDefaultsAndValidation(t *testing.T) {
 func TestMainAccountCheckSettingsPostgres(t *testing.T) {
 	pool, scope, _ := absorbStrategyStore(t)
 	ctx := t.Context()
-	if _, err := pool.Exec(ctx, `ALTER TABLE admin_accounts ADD COLUMN platform text NOT NULL DEFAULT 'sub2api';CREATE TABLE real_connections(user_id text,workspace_admin_account_id text,admin_platform text,status text,admin_account_id text);INSERT INTO real_connections VALUES('fixture-user','fixture-workspace','sub2api','missing','42');`); err != nil {
+	if _, err := pool.Exec(ctx, `ALTER TABLE admin_accounts ADD COLUMN platform text NOT NULL DEFAULT 'sub2api';CREATE TABLE real_connections(user_id text,workspace_admin_account_id text,admin_platform text,status text,admin_account_id text,upstream_platform text);INSERT INTO real_connections VALUES('fixture-user','fixture-workspace','sub2api','missing','42','newapi');`); err != nil {
 		t.Fatal(err)
 	}
 	svc := absorbStrategyService(pool)

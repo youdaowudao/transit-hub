@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { useChanshuiLauncher } from '../composables/useChanshuiLauncher'
 import { costFailureText } from '../utils/upstream'
-import { accountLabelForTarget, accountNameText, accountReminderLabel, displayAccountName, missingAccountNameHelp, upstreamAccountStatus, type HistoryAccountLabel } from '../utils/connectionHealthAccountLabel'
-import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, watch, watchEffect } from 'vue'
+import { isUncertainStatus, accountLabelForTarget, accountNameText, accountReminderLabel, missingAccountNameHelp, upstreamAccountStatus, type HistoryAccountLabel } from '../utils/connectionHealthAccountLabel'
+import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -25,17 +25,17 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { modelControlRuleRevision, modelControlSupplyWarning } from '../utils/questionAnswerModelControl'
 import {
-  confirmRemoteActionCurrent, ConnectionHealthApiError, getPrioritySyncStatus, getRemoteActionCurrent,
-  probeTargetWithProgress, refreshTargetMultiplier, RemoteActionCurrentError,
+  ConnectionHealthApiError, getPrioritySyncStatus,
+  probeTargetWithProgress, refreshTargetMultiplier,
 } from '../api/connectionHealth'
-import type { AdminGroupsRefreshSite, ProbeTargetProgressPhase, RemoteActionCurrent, TargetMultiplierRefreshSite } from '../api/connectionHealth'
+import type { AdminGroupsRefreshSite, ProbeTargetProgressPhase, TargetMultiplierRefreshSite } from '../api/connectionHealth'
 import { listUpstreamSites } from '../api/upstream'
 import { listRealConnections } from '../api/mySites'
 import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
-import { groupRegistrationLines, inventoryGroupRegistrationHelp, refreshGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
+import { inventoryHelp } from '../composables/useMainAccountInventoryCheck'
 import type { UpstreamSiteResponse } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
-import { canOpenManualProbeHistory, connectionHealthMessageKey, formatConnectionHealthTime, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
+import { canOpenManualProbeHistory, connectionHealthMessageKey, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
 import { createRefreshCoordinator } from '../utils/connectionHealthRefresh'
 import { collectConnectionHealthSiteIssues, isSiteLevelPriorityFailure, siteWebsiteLink, type BoundSiteRateState } from '../utils/connectionHealthSiteIssues'
 import { publishChanshuiCatalog } from '../composables/chanshuiCatalog'
@@ -144,6 +144,7 @@ const selectedConnectionId = ref('')
 const eventsDialogOpen = ref(false)
 let eventsOpenRequestSequence = 0
 const siteNameMap = ref<Map<string, string>>(new Map())
+const expandedSiteIssues = ref(new Set<string>())
 // 常驻提示区：已对接站点最近一次分组倍率读取未确认。独立于站点名称读取和"辅助读取失败"。
 const boundSiteRateState = ref<BoundSiteRateState>({ kind: 'idle' })
 let boundSiteRateSeq = 0
@@ -156,34 +157,30 @@ const focusedAccountLabels = computed<Record<string, AccountFocusLabel>>(() => {
 })
 const preferences = ref<ConnectionHealthPreferences>(createDefaultConnectionHealthPreferences())
 const groupManagerOpen = ref(false)
+const healthDetails = ref<HTMLDialogElement | null>(null)
+const healthTrigger = ref<HTMLButtonElement | null>(null)
+const openHealthDetails = () => {
+  const dialog = healthDetails.value
+  if (!dialog || dialog.open) return
+  if (dialog.showModal) dialog.showModal()
+  else dialog.setAttribute('open', '')
+}
+const closeHealthDetails = () => {
+  const dialog = healthDetails.value
+  if (!dialog?.open) return
+  if (dialog.close) dialog.close()
+  else dialog.removeAttribute('open')
+  healthTrigger.value?.focus()
+}
 const prioritySyncStatus = ref<PrioritySyncStatus | null>(null)
 let priorityStatusRequestSequence = 0
-type RemoteAccountStatus = 'active' | 'inactive'
-type ConfirmableRemoteAction = RemoteActionCurrent & {
-  dispatchId: string
-  pendingValue: RemoteAccountStatus
-  currentValue: RemoteAccountStatus
-  willMarkAs: 'applied' | 'rejected'
-}
-type RemoteActionDialog = {
-  workspaceId: string
-  accountId: string
-  accountLabel: string
-  phase: 'reading' | 'ready' | 'submitting' | 'blocked'
-  preview?: ConfirmableRemoteAction
-  message?: string
-}
-const remoteActionDialog = shallowRef<RemoteActionDialog | null>(null)
-const remoteActionNotice = ref('')
-const clearRemoteAction = () => {
-  remoteActionDialog.value = null
-  remoteActionNotice.value = ''
-}
 const actionDiagnosticAccountLabel = (diagnostic: { accountId: string; accountName?: string }): string => {
   const targetId = `sub2api:${preferenceScope.value}:${diagnostic.accountId}`
   const live = adminGroups.value.flatMap(group => group.accounts).find(account => account.targetId === targetId)
   const label = accountLabelForTarget(accountLabelsByTarget.value, targetId)
-  return accountReminderLabel({ ...label, name: accountNameText(live?.name, diagnostic.accountName, label.name) })
+  const name = accountNameText(live?.name, diagnostic.accountName, label.name)
+  if (!name) return label.siteNames.length === 1 ? `${label.siteNames[0]} 的未命名账号` : '未命名账号'
+  return accountReminderLabel({ name }) + duplicateAccountContext(targetId, name)
 }
 const actionDiagnosticNameMissing = (diagnostic: { accountId: string; accountName?: string }): boolean => {
   const targetId = `sub2api:${preferenceScope.value}:${diagnostic.accountId}`
@@ -213,7 +210,6 @@ const clearMultiplierRefreshResults = () => {
   multiplierRefreshResults.value.clear()
 }
 watch(preferenceScope, () => { multiplierRefreshWorkspaceRevision++ }, { flush: 'sync' })
-watch([preferenceScope, () => currentAccount.value?.platform], clearRemoteAction, { flush: 'sync' })
 // 屏蔽清单：只影响分组详情账号表、批量问答候选、计划表单候选和模型管理条目，不改健康探测与统计。
 const hiddenAccounts = useHiddenAccounts()
 const hiddenNotice = ref('')
@@ -234,6 +230,22 @@ const accountLabelsByTarget = computed<Record<string, AccountFocusLabel>>(() => 
   }
   return labels
 })
+const duplicateAccountNames = computed(() => {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const { name } of Object.values(accountLabelsByTarget.value)) {
+    if (name && seen.has(name)) duplicates.add(name)
+    seen.add(name)
+  }
+  return duplicates
+})
+const duplicateAccountContext = (targetId: string, name: string, withSite = true) => {
+  if (!duplicateAccountNames.value.has(name)) return ''
+  const groups = adminGroups.value.filter(group => group.accounts.some(account => account.targetId === targetId))
+  const sites = accountLabelsByTarget.value[targetId]?.siteNames ?? []
+  const context = [withSite && sites.join('、'), groups.length && `主站分组 ${groups.map(group => group.name).join('、')}`].filter(Boolean)
+  return context.length ? `（${context.join('，')}）` : ''
+}
 const documentVisibility = useDocumentVisibility()
 const mainTableMounted = ref(false)
 const displayedQuestionAnswerTargetIds = ref<string[]>([])
@@ -480,7 +492,12 @@ const reloadHiddenAccounts = async () => {
   }
 }
 
+let entryWaitingForWorkspace = false
 watch(preferenceScope, (scope, previous) => {
+  closeHealthDetails()
+  auxiliaryFailures.value = []
+  siteNameMap.value.clear()
+  expandedSiteIssues.value.clear()
   prioritySyncStatus.value = null
   priorityStatusRequestSequence++
   historyAccountLabel.value = null
@@ -489,7 +506,7 @@ watch(preferenceScope, (scope, previous) => {
   boundSiteRateState.value = { kind: 'idle' }
   boundSiteRateSeq++
   // 整页打开时工作区在挂载后才读到，进入页面那次读取会被上面丢弃，需按新工作区重读；首次触发由进入页面负责读取。
-  if (previous !== undefined) void loadBoundSiteRateStatus()
+  if (previous !== undefined && !entryWaitingForWorkspace) void loadBoundSiteRateStatus()
   invalidateQuickProbeSession(true)
   clearQuestionAnswerSummaryRequests()
   recentSummaries.reset()
@@ -497,6 +514,7 @@ watch(preferenceScope, (scope, previous) => {
   scheduleReadOnlyBatch.value = null
   setAdminGroupsWorkspace(scope)
   loadPreferences(scope)
+  if (entryWaitingForWorkspace && mainTableMounted.value && scope !== 'anonymous') refreshOnEntry()
 }, { immediate: true })
 
 const filteredGroups = computed(() => {
@@ -683,9 +701,11 @@ const clearAuxiliaryFailure = (source: AuxiliaryFailureSource) => {
 }
 
 const runAuxiliaryRequest = async (source: AuxiliaryFailureSource, request: () => Promise<boolean | void>): Promise<boolean> => {
+  const revision = multiplierRefreshWorkspaceRevision
   clearAuxiliaryFailure(source)
   try {
     const ok = await request()
+    if (revision !== multiplierRefreshWorkspaceRevision) return false
     if (ok === false) {
       const reasonKey = 'admin.connectionHealth.errors.request'
       setAuxiliaryFailure(source, reasonKey)
@@ -693,6 +713,7 @@ const runAuxiliaryRequest = async (source: AuxiliaryFailureSource, request: () =
     }
     return true
   } catch (err) {
+    if (revision !== multiplierRefreshWorkspaceRevision) return false
     const reasonKey = err instanceof Error ? err.message : 'admin.connectionHealth.errors.request'
     setAuxiliaryFailure(source, reasonKey)
     return false
@@ -707,10 +728,13 @@ const priorityFailureTime = computed(() => {
 		? t('admin.connectionHealth.prioritySync.unknownTime')
 		: parsed.toLocaleString(locale, { hour12: false, timeZone: 'Asia/Singapore' })
 })
-const prioritySyncBlockers = computed(() => collectPrioritySyncBlockers(adminGroups.value).map(blocker => ({ ...blocker, accountName: displayAccountName(accountLabelsByTarget.value[blocker.targetId]?.name, blocker.accountName) })))
+const prioritySyncBlockers = computed(() => collectPrioritySyncBlockers(adminGroups.value).map(blocker => {
+  const name = accountNameText(accountLabelsByTarget.value[blocker.targetId]?.name, blocker.accountName) || '未命名账号'
+  return { ...blocker, accountName: name + duplicateAccountContext(blocker.targetId, name, false) }
+}))
 const priorityWorkspaceLabel = computed(() => resolvePriorityWorkspaceLabel(
   currentAccount.value?.displayName,
-  prioritySyncStatus.value?.workspaceId ?? currentAccount.value?.id ?? '',
+  '当前工作区',
 ))
 const priorityFailureText = computed(() => {
 	const status = prioritySyncStatus.value
@@ -727,35 +751,33 @@ const priorityFailureText = computed(() => {
 	)
 	return t(message.key, message.params)
 })
-const priorityFailedTargets = computed(() => prioritySyncStatus.value?.status === 'failed'
+const priorityFailureRows = computed(() => prioritySyncStatus.value?.status === 'failed'
   ? (prioritySyncStatus.value.failedTargets ?? []).slice(0, 10)
   : [])
+const statusAlsoWaiting = computed(() => {
+  const pending = new Set(prioritySyncStatus.value?.actionDiagnostics?.filter(isUncertainStatus).map(row => row.accountId))
+  return new Set(priorityFailureRows.value.filter(row => row.reason === 'waiting_timeout' && pending.has(row.accountId)).map(row => row.accountId))
+})
+const priorityFailedTargets = computed(() => priorityFailureRows.value.filter(row =>
+  row.reason !== 'waiting_timeout' || !statusAlsoWaiting.value.has(row.accountId)))
 const priorityFailedTargetsMore = computed(() => Math.max(0,
-  (prioritySyncStatus.value?.failedCount ?? 0) - priorityFailedTargets.value.length,
+  (prioritySyncStatus.value?.failedCount ?? 0) - priorityFailureRows.value.length,
 ))
 const priorityFailedTargetReasonLabel = (reason: string): string => {
   const prefix = 'admin.connectionHealth.prioritySync.failedTargetReasons'
   const key = `${prefix}.${reason}`
   return te(key) ? t(key) : t(`${prefix}.other`)
 }
-const pendingDiagnosticReasons = new Set(['pending', 'conflict', 'uncertain', 'legacy', 'dual_claim', 'overdue'])
-const pendingDiagnosticAccountIds = computed(() => new Set(
-  (prioritySyncStatus.value?.actionDiagnostics ?? [])
-    .filter(diagnostic => pendingDiagnosticReasons.has(diagnostic.reason))
-    .map(diagnostic => diagnostic.accountId),
-))
 const priorityBlockReasonLabel = (blocker: PrioritySyncBlocker): string => {
   if (blocker.reason === 'group_missing') {
     const group = blocker.groupName ? `「${blocker.groupName}」` : ''
-    const id = blocker.groupId ? `（ID ${blocker.groupId}）` : ''
     return t('admin.connectionHealth.siteIssues.priority.groupMissing', {
-      group: group + id || t('admin.connectionHealth.siteIssues.priority.unknownGroup'),
-      groups: availablePrioritySiteGroups(blocker.siteId),
+      group,
     })
   }
   if (blocker.reason === 'key_missing' || blocker.reason === 'key_deleted') return t('admin.connectionHealth.siteIssues.priority.keyMissing')
   if (blocker.reason === 'binding_missing') return t('admin.connectionHealth.siteIssues.priority.bindingMissing')
-  const message = resolvePrioritySyncBlockReasonMessage(blocker.reason, blocker.groupName, blocker.groupId)
+  const message = resolvePrioritySyncBlockReasonMessage(blocker.reason, blocker.groupName, undefined)
   return t(prioritySyncBlockReasonTranslationKey(message.key), message.params)
 }
 const priorityBlockerSiteLabel = (siteId: string): string =>
@@ -768,6 +790,7 @@ const priorityBlockerDetailsChanged = computed(() => {
 
 const loadPrioritySyncStatus = async (): Promise<boolean> => {
   const workspace = preferenceScope.value, sequence = ++priorityStatusRequestSequence
+  if (workspace === 'anonymous') return true
 	try {
     const result = await getPrioritySyncStatus()
     if (workspace !== preferenceScope.value || sequence !== priorityStatusRequestSequence || result.workspaceId !== workspace) return true
@@ -796,14 +819,21 @@ const applySavedGroupConfiguration = (configuration?: AdminGroupPolicyConfigurat
 	}
 }
 
+const applySiteNames = (sites: UpstreamSiteResponse[]) => {
+  siteNameMap.value = new Map(sites.filter(site => site?.id && site.name).map(site => [site.id, site.name]))
+  clearAuxiliaryFailure('siteNames')
+}
 const loadSiteNames = async (): Promise<boolean> => {
+  const previous = siteNameMap.value
+  const revision = multiplierRefreshWorkspaceRevision
   try {
     const sites = await listUpstreamSites()
-    siteNameMap.value = new Map(sites.map((site) => [site.id, site.name]))
+    if (revision !== multiplierRefreshWorkspaceRevision) return false
+    if (previous === siteNameMap.value) applySiteNames(sites)
     return true
   } catch {
-    // 站点名称仅用于事件展示，失败时保留 ID，不阻塞健康主流程。
-    return false
+    // A later bound-site read may already have supplied the same names.
+    return previous !== siteNameMap.value
   }
 }
 
@@ -827,6 +857,7 @@ const loadBoundSiteRateStatus = async (owner: () => boolean = () => true): Promi
   // 较早发出的读取（含切换工作区前发出的）成功、失败都丢弃。
   if (seq !== boundSiteRateSeq || !owner()) return false
   const sites = sitesResult.status === 'fulfilled' && Array.isArray(sitesResult.value) ? sitesResult.value : null
+  if (sites) applySiteNames(sites)
   const connections = connectionsResult.status === 'fulfilled' && Array.isArray(connectionsResult.value) ? connectionsResult.value : null
   const accountLabels: Record<string, AccountFocusLabel> = Object.create(null)
   for (const connection of connections ?? []) {
@@ -860,7 +891,7 @@ const loadBoundSiteRateStatus = async (owner: () => boolean = () => true): Promi
   return false
 }
 const mainAccountInventoryCheck = useMainAccountInventoryCheck(() => currentAccount.value, loadBoundSiteRateStatus)
-const { busy: inventoryBusy, summary: inventorySummary, error: inventoryError, registrationLines: inventoryRegistrationLines } = mainAccountInventoryCheck
+const { busy: inventoryBusy, summary: inventorySummary, error: inventoryError } = mainAccountInventoryCheck
 const checkMainAccountInventory = () => mainAccountInventoryCheck.run()
 
 const boundSiteRateTime = (value: unknown): string => {
@@ -902,12 +933,13 @@ const siteIssueIds = computed(() => new Set(siteIssues.value.map(site => site.id
 const siteIssuesPrefix = 'admin.connectionHealth.siteIssues'
 const siteIssueText = (site: (typeof siteIssues.value)[number]): string => {
   const reason = (te(site.issueKey) ? t(site.issueKey) : t(`${siteIssuesPrefix}.${site.issueKey ? 'unknownError' : 'noErrorRecorded'}`)).replace(/。$/, '')
-  const accounts = site.accounts.map(account => account.groups.length
+  const visible = expandedSiteIssues.value.has(site.id) ? site.accounts : site.accounts.slice(0, 5)
+  const accounts = visible.map(account => account.groups.length
     ? t(`${siteIssuesPrefix}.accountInGroups`, { account: account.name, groups: account.groups.join('、') })
     : account.name).join('、')
   return t(`${siteIssuesPrefix}.site`, {
     site: site.name, reason, count: site.count,
-    accounts: site.count > site.accounts.length ? accounts + t(`${siteIssuesPrefix}.moreAccounts`, { count: site.count }) : accounts,
+    accounts: site.count > visible.length ? accounts + t(`${siteIssuesPrefix}.moreAccounts`, { count: site.count }) : accounts,
     advice: t(`${siteIssuesPrefix}.advice.${site.category}`),
   })
 }
@@ -916,8 +948,8 @@ const boundSite = (siteId: string): UpstreamSiteResponse | undefined => boundSit
   : undefined
 const availablePrioritySiteGroups = (siteId: string): string => {
   const groups = boundSite(siteId)?.metrics?.groups
-  if (!groups?.length) return t(`${siteIssuesPrefix}.priority.groupsUnavailable`)
-  return [...groups].sort((first, second) => first.name.localeCompare(second.name, locale)).slice(0, 10)
+  if (!groups?.length) return ''
+  return [...groups].sort((first, second) => first.name.localeCompare(second.name, locale))
     .map(group => `${group.name} ${group.multiplier == null ? t(`${siteIssuesPrefix}.priority.unknownMultiplier`) : group.multiplierDisplay || `${group.multiplier}x`}`).join('、')
 }
 const priorityBlockerWebsite = (blocker: PrioritySyncBlocker): string => siteWebsiteLink(boundSite(blocker.siteId))
@@ -941,9 +973,9 @@ const disabledUpstreamAccounts = computed(() => {
     const siteName = state.kind === 'ready' ? state.sites.find(site => site.id === account.upstreamSiteId)?.name : ''
     return {
       targetId: account.targetId,
-      name: displayAccountName(account.name),
-      id: account.id,
-      site: siteName || account.upstreamSiteId || t('admin.connectionHealth.disabledUpstream.unknownSite'),
+      name: accountNameText(account.name) || '未命名账号',
+      enabled: upstreamAccountStatus(account.status) === 'active',
+      site: siteName || t('admin.connectionHealth.disabledUpstream.unknownSite'),
       groups: [...groupNames.values()].join('、'),
       status: t(`admin.connectionHealth.disabledUpstream.status.${upstreamAccountStatus(account.status)}`, {
         status: account.status || t('admin.connectionHealth.groupDetail.unknownUpstreamStatus'),
@@ -1115,6 +1147,8 @@ const completeRefresh = (generation: number) => {
 
 let lastEntryRefreshAt = 0
 const refreshOnEntry = () => {
+  entryWaitingForWorkspace = preferenceScope.value === 'anonymous'
+  if (entryWaitingForWorkspace) return
   const now = Date.now()
   if (now - lastEntryRefreshAt < 500) return
   lastEntryRefreshAt = now
@@ -1130,11 +1164,11 @@ const refreshOnEntry = () => {
 onMounted(() => { mainTableMounted.value = true; recentSummaries.resume(); refreshOnEntry() })
 onActivated(() => { mainTableMounted.value = true; recentSummaries.refreshTargets(displayedQuestionAnswerTargetIds.value); refreshOnEntry() })
 onDeactivated(() => {
+  closeHealthDetails()
   mainTableMounted.value = false
   mainAccountInventoryCheck.reset()
   recentSummaries.suspend()
   clearMultiplierRefreshResults()
-  clearRemoteAction()
 })
 const autoRefresh = async () => {
   if (documentVisibility.value !== 'visible' || probeDialogOpen.value || !refreshCoordinator.shouldRunAutomaticRefresh()) return
@@ -1196,7 +1230,6 @@ const refresh = async () => {
 
 onBeforeUnmount(() => {
   mainTableMounted.value = false
-  clearRemoteAction()
   recentSummaries.reset()
   clearQuestionAnswerSummaryRequests()
   invalidateQuickProbeSession(true)
@@ -1205,7 +1238,7 @@ onBeforeUnmount(() => {
 	groupReloadPending = false
 })
 
-const siteName = (siteId: string): string => siteNameMap.value.get(siteId) ?? siteId
+const siteName = (siteId: string): string => siteNameMap.value.get(siteId) || boundSite(siteId)?.name || '未命名站点'
 
 type RefreshFailureMessage = {
   phase: 'siteSync' | 'multiplier' | 'mainGroups' | 'refresh'
@@ -1358,87 +1391,6 @@ const onRefreshTargetMultiplier = async (targetId: string) => {
   if (viewRevision === multiplierRefreshViewRevision) multiplierRefreshResults.value.set(targetId, lines)
   void refreshAdminGroupsAutomatically()
   void loadBoundSiteRateStatus()
-}
-
-const remoteConfirmPrefix = 'admin.connectionHealth.remoteActionConfirm'
-const remoteStatusLabel = (value: RemoteAccountStatus): string => t(`${remoteConfirmPrefix}.status.${value}`)
-const canConfirmRemoteAction = (preview: RemoteActionCurrent): preview is ConfirmableRemoteAction => preview?.canConfirm === true
-  && typeof preview.dispatchId === 'string' && preview.dispatchId.length > 0
-  && (preview.pendingValue === 'active' || preview.pendingValue === 'inactive')
-  && (preview.currentValue === 'active' || preview.currentValue === 'inactive')
-  && (preview.willMarkAs === 'applied' || preview.willMarkAs === 'rejected')
-const remoteActionBlockedText = (source?: Pick<RemoteActionCurrent, 'blockedReason' | 'currentValue' | 'detail'>): string => {
-  const key = `${remoteConfirmPrefix}.blocked.${source?.blockedReason ?? ''}`
-  if (!te(key)) return ''
-  return t(key, {
-    value: safeScopedErrorText(source?.currentValue) || t(`${remoteConfirmPrefix}.emptyStatus`),
-    reason: safeScopedErrorText(source?.detail) || t(`${remoteConfirmPrefix}.mainSiteReasonUnknown`),
-  })
-}
-const remoteActionNotChangedText = (error: RemoteActionCurrentError): string => {
-  if (error.status !== 500 || (error.blockedReason !== 'read_failed' && error.blockedReason !== 'prepare_failed')) return ''
-  return safeScopedErrorText(error.detail) || t(`${remoteConfirmPrefix}.notChanged.${error.blockedReason}`)
-}
-const remoteActionIsCurrent = (dialog: RemoteActionDialog): boolean =>
-  remoteActionDialog.value === dialog && dialog.workspaceId === preferenceScope.value && currentAccount.value?.platform === 'sub2api'
-const remoteActionCanOpen = (diagnostic: {action: string; reason: string}): boolean =>
-  currentAccount.value?.platform === 'sub2api' && diagnostic.action === 'status' && diagnostic.reason === 'uncertain'
-const openRemoteAction = async (diagnostic: NonNullable<PrioritySyncStatus['actionDiagnostics']>[number]) => {
-  if (!remoteActionCanOpen(diagnostic) || !diagnostic.accountId || remoteActionDialog.value) return
-  remoteActionNotice.value = ''
-  const dialog: RemoteActionDialog = {
-    workspaceId: preferenceScope.value, accountId: diagnostic.accountId,
-    accountLabel: actionDiagnosticAccountLabel(diagnostic), phase: 'reading',
-  }
-  remoteActionDialog.value = dialog
-  try {
-    const preview = await getRemoteActionCurrent(dialog.accountId)
-    if (!remoteActionIsCurrent(dialog)) return
-    remoteActionDialog.value = canConfirmRemoteAction(preview)
-      ? { ...dialog, phase: 'ready', preview }
-      : { ...dialog, phase: 'blocked', message: remoteActionBlockedText(preview) || t(`${remoteConfirmPrefix}.previewFailed`) }
-  } catch (error) {
-    if (!remoteActionIsCurrent(dialog)) return
-    const reason = error instanceof RemoteActionCurrentError
-      ? remoteActionNotChangedText(error) || remoteActionBlockedText(error)
-      : error instanceof Error && error.message === 'admin.connectionHealth.errors.network'
-        ? t(`${remoteConfirmPrefix}.previewNetworkFailed`)
-        : ''
-    remoteActionDialog.value = { ...dialog, phase: 'blocked', message: reason || t(`${remoteConfirmPrefix}.previewFailed`) }
-  }
-}
-const closeRemoteAction = () => {
-  if (remoteActionDialog.value?.phase !== 'submitting') remoteActionDialog.value = null
-}
-const confirmRemoteAction = async () => {
-  const current = remoteActionDialog.value
-  if (!current || !remoteActionIsCurrent(current) || current.phase !== 'ready' || !current.preview) return
-  const preview = current.preview
-  const dialog: RemoteActionDialog = { ...current, phase: 'submitting' }
-  remoteActionDialog.value = dialog
-  try {
-    await confirmRemoteActionCurrent(dialog.accountId, preview.dispatchId, preview.currentValue)
-  } catch (error) {
-    if (!remoteActionIsCurrent(dialog)) return
-    let message = t(`${remoteConfirmPrefix}.resultUnknown`)
-    if (error instanceof RemoteActionCurrentError) {
-      message = remoteActionNotChangedText(error) || message
-      if (error.status === 409 || error.status === 400) {
-        const reason = remoteActionBlockedText(error)
-        if (error.blockedReason === 'changed') message = t(`${remoteConfirmPrefix}.changed`)
-        else if (reason) message = t(`${remoteConfirmPrefix}.noChanges`, { reason: reason.replace(/。$/, '') })
-      }
-    }
-    remoteActionDialog.value = { ...dialog, phase: 'blocked', message }
-    return
-  }
-  if (!remoteActionIsCurrent(dialog)) return
-  remoteActionDialog.value = null
-  remoteActionNotice.value = t(`${remoteConfirmPrefix}.success`)
-  await Promise.all([
-    reloadGroupsAfterMutation(),
-    runAuxiliaryRequest('priority', loadPrioritySyncStatus),
-  ])
 }
 
 // 分组启用/管理抽屉。
@@ -1846,18 +1798,34 @@ const handleDeletePolicy = async (policy: ConnectionHealthPolicy) => {
     deletingPolicyId.value = ''
   }
 }
+const summaryRisk = computed(() => disabledUpstreamAccounts.value.find(item => item.enabled) ?? disabledUpstreamAccounts.value[0])
+const priorityIsWaiting = computed(() => {
+  const status = prioritySyncStatus.value
+  return status?.actionDiagnostics?.length || status?.status === 'pending' || status?.status === 'running'
+})
+const currentIssues = computed(() => Boolean(
+  summaryRisk.value || listReadFailure.value || inventoryError.value || boundSiteRateFailureText.value ||
+  boundSiteRateRows.value.length || auxiliaryFailures.value.length || siteIssues.value.length || prioritySyncBlockers.value.length ||
+  refreshRunSnapshot.value?.issues?.some(issue => issue.groupRatesWarning)
+))
+const needsAttention = computed(() => Boolean(
+  currentIssues.value || (refreshSummaryState.value && refreshSummaryState.value !== 'success') || failedRefreshSites.value.length ||
+  refreshSummaryErrorKey.value || refreshRunSnapshot.value?.issues?.length ||
+  (priorityFailureText.value && (!statusAlsoWaiting.value.size || priorityFailedTargets.value.length || priorityFailedTargetsMore.value))
+))
+const listReadFailure = computed(() => adminGroupsReadFailure?.value?.errorKey || errorKey.value ||
+  (refreshSummaryState.value === 'failure' ? refreshSummaryErrorKey.value : ''))
 const modelAudit = useChanshuiLauncher()
 watch(() => currentAccount.value?.id ?? '', id => { void modelAudit.load(id) }, { immediate: true })
 const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ targetId: account.targetId, accountName: account.name, groupId: selectedGroup.value?.id, groupName: selectedGroup.value?.name })
 </script>
 
 <template>
-  <div class="space-y-5" @click.capture="clearGroupHighlight">
-    <header class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+  <div class="min-w-0 space-y-4" @click.capture="clearGroupHighlight">
+    <header class="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
       <div class="min-w-0">
         <h1 class="text-xl font-semibold text-foreground">{{ t('admin.connectionHealth.title') }}</h1>
-        <p class="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">{{ t('admin.connectionHealth.simplifiedSubtitle') }}</p>
-        <p v-if="currentAccount?.platform === 'sub2api'" class="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">{{ refreshGroupRegistrationHelp }}</p>
+        <p class="mt-1 text-xs leading-5 text-muted-foreground">刷新站点和分组资料，已开启自动调价的分组仍可能更新主站倍率。</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Tooltip v-if="modelAudit.enabled.value && currentAccount?.platform === 'sub2api'" text="打开检测页，选择账号或查看以前的报告；不会修改主站。">
@@ -1881,20 +1849,18 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
           {{ t('admin.connectionHealth.refreshStatus.running', { seconds: refreshWaitSeconds }) }}
         </span>
         <span v-else-if="!refreshLoading && lastRefreshMode === 'manual' && refreshSummaryState === 'success'" class="text-xs text-emerald-600 dark:text-emerald-400" aria-live="polite">
-          {{ t('admin.connectionHealth.refreshStatus.success') }}<span v-if="terminalRefreshSummary?.newAPIGroupRegistration !== undefined">（站点和分组数据；上游分组登记结果另见下方）</span>
+          {{ t('admin.connectionHealth.refreshStatus.success') }}
         </span>
         <span v-else-if="!refreshLoading && lastRefreshMode === 'manual' && refreshSummaryState" class="text-xs text-muted-foreground" aria-live="polite">
           {{ t(`admin.connectionHealth.refreshStatus.${refreshSummaryState}`) }}
         </span>
       </div>
     </header>
-    <div v-if="currentAccount?.platform === 'sub2api'" class="text-xs text-muted-foreground space-y-1" aria-live="polite">
-      <p>核对当前工作区的全部对接，不探活。{{ inventoryGroupRegistrationHelp }}对接状态和分组名单按最近读取结果显示；定时核对结果在重新打开后显示。</p>
-      <p v-if="inventoryBusy">正在核对主站账号，请稍候。</p>
-      <p v-if="inventorySummary">{{ inventorySummary }}</p>
-      <p v-for="(line, index) in inventoryRegistrationLines" :key="index" class="break-words">{{ line }}</p>
-      <p v-if="inventoryError" role="alert" class="text-warning break-words">{{ inventoryError }}</p>
-    </div>
+    <details v-if="currentAccount?.platform === 'sub2api'" class="text-xs leading-5 text-muted-foreground">
+      <summary class="w-fit cursor-pointer font-medium text-foreground">核对说明</summary>
+      <p class="mt-2 max-w-3xl">核对当前工作区的全部对接，不探活。{{ inventoryHelp }}对接状态和分组名单按最近读取结果显示，定时核对结果在重新打开后显示。</p>
+    </details>
+    <p v-if="inventoryBusy" role="status" class="text-xs">正在核对主站账号，请稍候。</p>
 
     <p
       v-if="refreshConflictText"
@@ -1933,134 +1899,181 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       </div>
     </div>
 
-    <div v-if="!refreshLoading && refreshRunSnapshot?.issues?.some(issue => issue.groupRatesWarning)" class="space-y-2 text-xs text-warning" role="status" aria-live="polite" data-group-rates-warning>
-      <p v-for="issue in refreshRunSnapshot.issues.filter(issue => issue.groupRatesWarning)" :key="`${issue.siteId}:${issue.phase}`" class="break-words">{{ issue.siteName || siteName(issue.siteId || '') }}: {{ refreshIssueLabel(issue) }}</p>
-    </div>
-
-    <div v-if="boundSiteRateFailureText || boundSiteRateRows.length > 0" class="space-y-1 rounded-xl border border-warning/20 bg-warning/10 px-3 py-2 text-xs text-warning" role="status" data-bound-site-rate-status>
-      <p v-if="boundSiteRateFailureText" class="break-words">{{ boundSiteRateFailureText }}</p>
-      <template v-else>
-        <p class="font-semibold">{{ t('admin.connectionHealth.boundSiteRateStatus.title') }}</p>
-        <p class="break-words">{{ t('admin.connectionHealth.boundSiteRateStatus.description') }}</p>
-        <p v-for="row in boundSiteRateRows" :key="row.id" class="break-words"><span class="font-semibold">{{ row.name }}</span>（{{ row.time }}）：{{ row.reason }}</p>
-      </template>
-    </div>
-
-    <div v-if="!manualRefreshLoading" class="space-y-1 text-xs text-muted-foreground" aria-live="polite">
-      <p v-for="(line, index) in groupRegistrationLines(terminalRefreshSummary?.newAPIGroupRegistration)" :key="index" class="break-words">{{ line }}</p>
-      <div v-if="failedRefreshSites.length > 0" class="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span class="font-medium text-destructive">{{ t('admin.connectionHealth.refreshStatus.failedSitesLabel') }}</span>
-        <span v-for="site in failedRefreshSites" :key="`failed:${site.siteId}`">
-          {{ siteName(site.siteId) }}: {{ refreshSiteStatusLabel(site) }}
-        </span>
-      </div>
-      <div v-if="refreshSummaryErrorKey" class="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span class="font-medium text-destructive">{{ t('admin.connectionHealth.refreshStatus.summaryFailureLabel') }}</span>
-        <span>{{ refreshSummaryErrorLabel }}</span>
-      </div>
-    </div>
-
-    <div v-if="auxiliaryFailures.length > 0" class="space-y-1 text-xs text-amber-600 dark:text-amber-400" aria-live="polite">
-      <p v-for="failure in auxiliaryFailures" :key="failure.source">
-        {{ auxiliaryFailureText(failure) }}
-      </p>
-    </div>
-
-    <div v-if="disabledUpstreamAccounts.length" class="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300" role="status" data-testid="disabled-upstream-schedulable-notice">
-      <p class="font-semibold">{{ t('admin.connectionHealth.disabledUpstream.title') }}</p>
-      <ul class="space-y-1">
-        <li v-for="account in disabledUpstreamAccounts" :key="account.targetId" class="break-words">
-          {{ t('admin.connectionHealth.disabledUpstream.account', account) }}
-        </li>
-      </ul>
-      <p class="break-words">
-        <a v-if="mainSiteAccountListUrl" :href="mainSiteAccountListUrl" class="font-medium underline" target="_blank" rel="noopener noreferrer">
-          {{ t('admin.connectionHealth.disabledUpstream.openMainAccounts') }}
-        </a>
-        {{ ' ' + t('admin.connectionHealth.disabledUpstream.next') }}
-      </p>
-    </div>
-
-    <div v-if="siteIssues.length" class="space-y-2 rounded-lg border border-warning/20 bg-warning/10 px-4 py-3 text-xs text-warning" role="status" data-testid="upstream-site-issues">
-      <p class="font-semibold">{{ t(`${siteIssuesPrefix}.title`) }}</p>
-      <ul class="space-y-2">
-        <li v-for="site in siteIssues" :key="site.id" class="break-words">
-          {{ siteIssueText(site) }}
-          <RouterLink class="ml-2 font-medium underline" to="/admin/upstream">{{ t(`${siteIssuesPrefix}.openSiteList`) }}</RouterLink>
-          <a v-if="site.href" class="ml-2 font-medium underline" :href="site.href" target="_blank" rel="noopener noreferrer">
-            {{ t(`${siteIssuesPrefix}.openSite`) }}
-          </a>
-        </li>
-      </ul>
-    </div>
-
-		<div v-if="prioritySyncStatus?.actionDiagnostics?.length" data-testid="remote-action-diagnostics" class="mb-4 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300" role="status">
-        <p v-for="diagnostic in prioritySyncStatus.actionDiagnostics" :key="diagnostic.accountId" class="whitespace-pre-wrap break-words">
-          {{ actionDiagnosticAccountLabel(diagnostic) }}：{{ actionDiagnosticReasonLabel(diagnostic.reason) }}
-          <span v-if="actionDiagnosticNameMissing(diagnostic)" class="block">{{ missingAccountNameHelp }}</span>
-          <button v-if="remoteActionCanOpen(diagnostic)" type="button" class="ml-2 font-medium underline" @click="openRemoteAction(diagnostic)">
-            {{ t(`${remoteConfirmPrefix}.open`) }}
-          </button>
+    <div data-testid="health-summary" class="flex min-w-0 items-center justify-between gap-3 text-sm"
+      :class="summaryRisk || needsAttention ? 'rounded-lg border border-warning/30 bg-warning/5 px-3 py-2' : ''">
+      <div role="status" class="min-w-0 break-words">
+        <p v-if="summaryRisk" class="[overflow-wrap:anywhere]">
+          <span class="inline-block max-w-[min(12rem,100%)] truncate align-bottom sm:max-w-md" :title="summaryRisk.name">{{ summaryRisk.name }}</span> 的上游已禁用，{{ summaryRisk.enabled ? '主站仍可派单' : '主站可调度开关仍开着' }}。请检查主站调度。
+          <span v-if="disabledUpstreamAccounts.length > 1">另有 {{ disabledUpstreamAccounts.length - 1 }} 个账号</span>
         </p>
+        <p v-else-if="needsAttention">有资料未更新</p>
+        <p v-else-if="priorityIsWaiting">有账号正在等待主站结果</p>
+        <p v-else-if="inventorySummary">主站账号已核对，详见最近结果。</p>
+        <p v-else-if="!currentAccount" class="text-muted-foreground">尚未取得工作区，请检查主站登录。</p>
+        <p v-if="listReadFailure && adminGroups.length" class="text-xs text-muted-foreground">当前显示上次读取的结果</p>
       </div>
-    <p v-if="remoteActionNotice" class="rounded-lg bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-300" role="status">{{ remoteActionNotice }}</p>
-      <div
-			v-if="prioritySyncStatus?.status === 'failed' || prioritySyncStatus?.status === 'partial'"
-			class="flex items-start gap-3 rounded-lg border px-4 py-3 text-sm"
-			:class="prioritySyncStatus.status === 'partial'
-				? 'border-amber-500/25 bg-amber-500/[0.07] text-amber-700 dark:text-amber-400'
-				: 'border-destructive/20 bg-destructive/10 text-destructive'"
-			:role="prioritySyncStatus.status === 'failed' ? 'alert' : 'status'"
-			:aria-live="prioritySyncStatus.status === 'failed' ? 'assertive' : 'polite'"
-		>
-			<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
-			<div class="min-w-0">
-				<p>{{ priorityFailureText }}</p>
-				<ul v-if="priorityFailedTargets.length > 0" class="mt-2 space-y-1 text-xs">
-					<li v-for="target in priorityFailedTargets" :key="target.accountId" class="break-words">
-						{{ t('admin.connectionHealth.prioritySync.failedTarget', {
-							account: actionDiagnosticAccountLabel(target),
-							reason: priorityFailedTargetReasonLabel(target.reason),
-						}) }}
-            <span v-if="target.reason === 'waiting_timeout' && pendingDiagnosticAccountIds.has(target.accountId)">{{ t(`${remoteConfirmPrefix}.priorityReference`) }}</span>
-            <span v-if="actionDiagnosticNameMissing(target)" class="block">{{ missingAccountNameHelp }}</span>
-					</li>
-					<li v-if="priorityFailedTargetsMore > 0" class="break-words">
-						{{ t('admin.connectionHealth.prioritySync.failedTargetsMore', { count: priorityFailedTargetsMore }) }}
-					</li>
-				</ul>
-				<ul v-if="prioritySyncBlockers.length > 0" class="mt-2 space-y-1 text-xs">
-					<li v-for="blocker in prioritySyncBlockers" :key="blocker.targetId" class="break-words">
-						{{ t('admin.connectionHealth.prioritySync.blockedTarget', {
-							account: blocker.accountName,
-							site: priorityBlockerSiteLabel(blocker.siteId),
-							reason: priorityBlockReasonLabel(blocker),
-						}) }}
-            <span v-if="isSiteLevelPriorityFailure(blocker.reason) && siteIssueIds.has(blocker.siteId)">{{ t(`${siteIssuesPrefix}.priority.siteReference`) }}</span>
-            <a
-              v-if="priorityGroupReasons.has(blocker.reason) && priorityBlockerWebsite(blocker)"
-              class="ml-2 font-medium underline" :href="priorityBlockerWebsite(blocker)" target="_blank" rel="noopener noreferrer"
+      <button ref="healthTrigger" type="button" aria-haspopup="dialog" class="ml-auto shrink-0 rounded-md px-2 py-1.5 font-medium text-primary hover:bg-primary/10 focus-visible:ring-2" @click="openHealthDetails">
+        {{ summaryRisk || needsAttention || priorityIsWaiting ? '查看详情' : '最近结果' }}
+      </button>
+    </div>
+    <button v-if="listReadFailure && !adminGroups.length" type="button" :disabled="refreshLoading" class="text-sm text-primary underline" @click="refresh">重试</button>
+    <dialog ref="healthDetails" data-health-details aria-labelledby="health-detail-title" @cancel.prevent="closeHealthDetails"
+      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-full overflow-y-auto bg-card p-0 text-card-foreground shadow-xl backdrop:bg-black/35 sm:max-w-xl">
+      <div class="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-border bg-card px-5 py-4">
+        <h2 id="health-detail-title" class="font-semibold">分组健康详情</h2>
+        <button type="button" aria-label="关闭详情" class="rounded-md px-2 py-1.5 text-sm hover:bg-muted focus-visible:ring-2" @click="closeHealthDetails">关闭详情</button>
+      </div>
+      <div class="space-y-5 break-words px-5 py-4 text-sm leading-6 [overflow-wrap:anywhere]">
+        <p class="text-xs text-muted-foreground">查看详情只展示已有结果，不会修改主站。</p>
+        <section v-if="currentIssues" class="space-y-3">
+          <h3 class="font-semibold">当前需要处理</h3>
+          <div v-if="disabledUpstreamAccounts.length" class="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300" role="status" data-testid="disabled-upstream-schedulable-notice">
+            <p class="font-semibold">{{ t('admin.connectionHealth.disabledUpstream.title') }}</p>
+            <ul class="space-y-1">
+              <li v-for="account in disabledUpstreamAccounts" :key="account.targetId" class="break-words">
+                {{ t('admin.connectionHealth.disabledUpstream.account', { name: account.name, site: account.site, groups: account.groups, status: account.status }) }}
+              </li>
+            </ul>
+            <p class="break-words">
+              <a v-if="mainSiteAccountListUrl" :href="mainSiteAccountListUrl" class="font-medium underline" target="_blank" rel="noopener noreferrer">
+                {{ t('admin.connectionHealth.disabledUpstream.openMainAccounts') }}
+              </a>
+              <span v-else>请打开主站的账号列表，按账号名检查可调度设置。</span>
+              {{ ' ' + t('admin.connectionHealth.disabledUpstream.next') }}
+            </p>
+          </div>
+          <div v-if="siteIssues.length" class="space-y-2 rounded-lg border border-warning/20 bg-warning/10 px-4 py-3 text-xs text-warning" role="status" data-testid="upstream-site-issues">
+            <p class="font-semibold">{{ t(`${siteIssuesPrefix}.title`) }}</p>
+            <ul class="space-y-2">
+              <li v-for="site in siteIssues" :key="site.id" class="break-words">
+                {{ siteIssueText(site) }}
+                <button v-if="site.count > 5" type="button" class="ml-2 font-medium underline"
+                  :aria-expanded="expandedSiteIssues.has(site.id)"
+                  @click="expandedSiteIssues.has(site.id) ? expandedSiteIssues.delete(site.id) : expandedSiteIssues.add(site.id)">
+                  {{ expandedSiteIssues.has(site.id) ? '收起账号' : '查看全部受影响账号' }}
+                </button>
+                <RouterLink class="ml-2 font-medium underline" to="/admin/upstream">{{ t(`${siteIssuesPrefix}.openSiteList`) }}</RouterLink>
+                <a v-if="site.href" class="ml-2 font-medium underline" :href="site.href" target="_blank" rel="noopener noreferrer">
+                  {{ t(`${siteIssuesPrefix}.openSite`) }}
+                </a>
+              </li>
+            </ul>
+          </div>
+          <div v-if="!refreshLoading && refreshRunSnapshot?.issues?.some(issue => issue.groupRatesWarning)" class="space-y-2 text-xs text-warning" role="status" aria-live="polite" data-group-rates-warning>
+            <p v-for="issue in refreshRunSnapshot.issues.filter(issue => issue.groupRatesWarning)" :key="`${issue.siteId}:${issue.phase}`" class="break-words">{{ issue.siteName || siteName(issue.siteId || '') }}: {{ refreshIssueLabel(issue) }}</p>
+          </div>
+          <div v-if="boundSiteRateFailureText || boundSiteRateRows.length > 0" class="space-y-1 rounded-xl border border-warning/20 bg-warning/10 px-3 py-2 text-xs text-warning" role="status" data-bound-site-rate-status>
+            <p v-if="boundSiteRateFailureText" class="break-words">{{ boundSiteRateFailureText }}</p>
+            <template v-else>
+              <p class="font-semibold">{{ t('admin.connectionHealth.boundSiteRateStatus.title') }}</p>
+              <p class="break-words">{{ t('admin.connectionHealth.boundSiteRateStatus.description') }}</p>
+              <p v-for="row in boundSiteRateRows" :key="row.id" class="break-words"><span class="font-semibold">{{ row.name }}</span>（{{ row.time }}）：{{ row.reason }}</p>
+            </template>
+          </div>
+          <div v-if="auxiliaryFailures.length > 0" class="space-y-1 text-xs text-amber-600 dark:text-amber-400" aria-live="polite">
+            <p v-for="failure in auxiliaryFailures" :key="failure.source">
+              {{ auxiliaryFailureText(failure) }}
+            </p>
+          </div>
+          <p v-if="listReadFailure" class="text-destructive">{{ listReadFailure === hiddenAccountsReadKey ? healthStatisticsReadFailure() : readableMessage(listReadFailure) }}</p>
+          <p v-if="inventoryError" role="alert" class="text-warning">{{ inventoryError }}</p>
+          <h4 v-if="prioritySyncBlockers.length" class="font-medium">当前优先级同步受阻</h4>
+          <ul v-if="prioritySyncBlockers.length > 0" class="mt-2 space-y-3 text-sm">
+            <li v-for="blocker in prioritySyncBlockers" :key="blocker.targetId" class="break-words">
+              {{ t('admin.connectionHealth.prioritySync.blockedTarget', {
+                account: blocker.accountName,
+                site: priorityBlockerSiteLabel(blocker.siteId),
+                reason: priorityBlockReasonLabel(blocker),
+              }) }}
+              <template v-if="blocker.reason === 'group_missing'">
+                <details v-if="availablePrioritySiteGroups(blocker.siteId)" class="my-1 text-xs text-muted-foreground">
+                  <summary class="cursor-pointer font-medium text-foreground">查看站点分组</summary>
+                  <p class="mt-1 max-h-36 overflow-y-auto">站点现有分组：{{ availablePrioritySiteGroups(blocker.siteId) }}</p>
+                </details>
+                <span v-else>{{ t(`${siteIssuesPrefix}.priority.groupsUnavailable`) }}</span>
+              </template>
+              <span v-if="isSiteLevelPriorityFailure(blocker.reason) && siteIssueIds.has(blocker.siteId)">{{ t(`${siteIssuesPrefix}.priority.siteReference`) }}</span>
+              <a
+                v-if="priorityGroupReasons.has(blocker.reason) && priorityBlockerWebsite(blocker)"
+                class="ml-2 font-medium underline" :href="priorityBlockerWebsite(blocker)" target="_blank" rel="noopener noreferrer"
+                >
+                {{ t(`${siteIssuesPrefix}.openSite`) }}
+              </a>
+              <RouterLink v-if="priorityBindingReasons.has(blocker.reason)" class="ml-2 font-medium underline" :to="groupRatesLink(blocker.siteId)">
+                {{ t(`${siteIssuesPrefix}.openGroupRates`) }}
+              </RouterLink>
+            </li>
+          </ul>
+        </section>
+        <section v-if="priorityIsWaiting" class="space-y-3">
+          <h3 class="font-semibold">等待主站结果</h3>
+          <div v-if="prioritySyncStatus?.actionDiagnostics?.length" data-testid="remote-action-diagnostics" class="mb-4 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300" role="status">
+            <p v-for="diagnostic in prioritySyncStatus.actionDiagnostics" :key="diagnostic.accountId" class="whitespace-pre-wrap break-words">
+              {{ actionDiagnosticAccountLabel(diagnostic) }}：{{ isUncertainStatus(diagnostic) ? t('admin.connectionHealth.automaticStatusCheck') : actionDiagnosticReasonLabel(diagnostic.reason) }}
+              <span v-if="statusAlsoWaiting.has(diagnostic.accountId)">上次优先级同步也在等待。</span>
+              <span v-if="actionDiagnosticNameMissing(diagnostic)" class="block">{{ missingAccountNameHelp }}</span>
+            </p>
+          </div>
+          <div
+            v-if="prioritySyncStatus?.status === 'pending' || prioritySyncStatus?.status === 'running'"
+            class="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+            aria-live="polite"
             >
-              {{ t(`${siteIssuesPrefix}.openSite`) }}
-            </a>
-            <RouterLink v-if="priorityBindingReasons.has(blocker.reason)" class="ml-2 font-medium underline" :to="groupRatesLink(blocker.siteId)">
-              {{ t(`${siteIssuesPrefix}.openGroupRates`) }}
-            </RouterLink>
-					</li>
-				</ul>
-				<p v-if="priorityBlockerDetailsChanged" class="mt-2 text-xs opacity-80">
-					{{ t('admin.connectionHealth.prioritySync.detailsChanged') }}
-				</p>
-			</div>
-		</div>
-		<div
-			v-else-if="prioritySyncStatus?.status === 'pending' || prioritySyncStatus?.status === 'running'"
-			class="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
-			aria-live="polite"
-		>
-			<Loader2 class="h-4 w-4 shrink-0 animate-spin" />
-			{{ t('admin.connectionHealth.prioritySync.pending', { workspace: priorityWorkspaceLabel }) }}
-		</div>
+            <Loader2 class="h-4 w-4 shrink-0 animate-spin" />
+            {{ t('admin.connectionHealth.prioritySync.pending', { workspace: priorityWorkspaceLabel }) }}
+          </div>
+        </section>
+        <section class="space-y-3">
+          <h3 class="font-semibold">最近结果</h3>
+          <template v-if="!manualRefreshLoading && refreshSummaryState">
+            <h4 class="font-medium">站点与分组刷新 <span v-if="refreshRunSnapshot?.startedAt" class="text-xs text-muted-foreground">{{ boundSiteRateTime(refreshRunSnapshot.startedAt) }} 开始</span></h4>
+            <p>{{ lastRefreshMode === 'manual' ? '手动刷新' : '自动刷新' }} · {{ { success: '已完成', partial: '部分完成', failure: '未完成', timeout: '有站点超时' }[refreshSummaryState] }}</p>
+            <div v-if="failedRefreshSites.length > 0" class="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span class="font-medium text-destructive">{{ t('admin.connectionHealth.refreshStatus.failedSitesLabel') }}</span>
+              <span v-for="site in failedRefreshSites" :key="`failed:${site.siteId}`">
+                {{ siteName(site.siteId) }}: {{ refreshSiteStatusLabel(site) }}
+              </span>
+            </div>
+            <div v-if="refreshSummaryErrorKey" class="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span class="font-medium text-destructive">{{ t('admin.connectionHealth.refreshStatus.summaryFailureLabel') }}</span>
+              <span>{{ refreshSummaryErrorLabel }}</span>
+            </div>
+          </template>
+          <p v-if="inventorySummary">主站账号核对 · {{ inventorySummary }}</p>
+          <h4 v-if="priorityFailureText" class="font-medium">上次优先级同步</h4>
+          <div
+            v-if="prioritySyncStatus?.status === 'failed' || prioritySyncStatus?.status === 'partial'"
+            class="flex items-start gap-3 rounded-lg border px-4 py-3 text-sm"
+            :class="prioritySyncStatus.status === 'partial'
+            ? 'border-amber-500/25 bg-amber-500/[0.07] text-amber-700 dark:text-amber-400'
+            : 'border-destructive/20 bg-destructive/10 text-destructive'"
+            :role="prioritySyncStatus.status === 'failed' ? 'alert' : 'status'"
+            :aria-live="prioritySyncStatus.status === 'failed' ? 'assertive' : 'polite'"
+            >
+            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
+            <div class="min-w-0">
+              <p>{{ priorityFailureText }}</p>
+              <ul v-if="priorityFailureRows.length > 0" class="mt-2 space-y-1 text-xs">
+                <li v-for="target in priorityFailedTargets" :key="target.accountId" class="break-words">
+                  {{ t('admin.connectionHealth.prioritySync.failedTarget', {
+                    account: actionDiagnosticAccountLabel(target),
+                    reason: priorityFailedTargetReasonLabel(target.reason),
+                  }) }}
+                  <span v-if="actionDiagnosticNameMissing(target)" class="block">{{ missingAccountNameHelp }}</span>
+                </li>
+                <li v-if="priorityFailedTargetsMore > 0" class="break-words">
+                  {{ t('admin.connectionHealth.prioritySync.failedTargetsMore', { count: priorityFailedTargetsMore }) }}
+                </li>
+              </ul>
+              <p v-if="priorityBlockerDetailsChanged" class="mt-2 text-xs opacity-80">
+                {{ t('admin.connectionHealth.prioritySync.detailsChanged') }}
+              </p>
+            </div>
+          </div>
+          <p v-if="!refreshSummaryState && !inventorySummary && !priorityFailureText" class="text-muted-foreground">暂无已完成的刷新或核对结果。</p>
+        </section>
+      </div>
+    </dialog>
 
     <!-- 汇总与主列表使用同一 admin target 数据源。 -->
     <section class="overflow-hidden rounded-lg border border-border/60 bg-card" :aria-label="t('admin.connectionHealth.summaryLabel')">
@@ -2092,7 +2105,7 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       </dl>
     </section>
 
-    <p v-if="errorKey" class="rounded-lg bg-destructive/10 px-4 py-3 text-sm text-destructive">{{ errorKey === hiddenAccountsReadKey ? healthStatisticsReadFailure() : readableMessage(errorKey) }}</p>
+    <p v-if="errorKey && !adminGroups.length" class="rounded-lg bg-destructive/10 px-4 py-3 text-sm text-destructive">{{ errorKey === hiddenAccountsReadKey ? healthStatisticsReadFailure() : readableMessage(errorKey) }}</p>
     <p v-if="focusNotice" role="status" data-group-focus-notice class="rounded-lg bg-warning/10 px-4 py-3 text-sm text-warning">{{ focusNotice }}</p>
     <p v-if="displayedHiddenNotice" role="status" data-testid="hidden-accounts-notice" class="break-words rounded-lg bg-surface px-4 py-3 text-sm text-foreground">{{ displayedHiddenNotice }}</p>
     <p v-if="hiddenListEnabled && hiddenAccounts.status.value === 'failed'" role="status" data-testid="hidden-accounts-never-loaded" class="break-words rounded-lg bg-warning/10 px-4 py-3 text-sm text-warning">屏蔽清单还没读到：{{ hiddenAccounts.readError.value }}。已屏蔽的账号可能暂时显示出来。请点「重新读取」，仍失败请检查后端服务和数据库连接。 <button type="button" class="underline" @click="reloadHiddenAccounts">重新读取</button></p>
@@ -2298,41 +2311,6 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       </div>
     </section>
 
-    <Teleport to="body">
-      <div v-if="remoteActionDialog" class="fixed inset-0 z-[150] flex items-center justify-center p-4">
-        <div class="absolute inset-0 bg-background/60 backdrop-blur-sm" @click="closeRemoteAction" />
-        <div role="dialog" aria-modal="true" aria-labelledby="remote-action-confirm-title" class="relative w-full max-w-lg space-y-4 rounded-2xl border border-border/60 bg-card px-5 py-4 text-sm shadow-2xl" @keydown.esc="closeRemoteAction">
-          <div>
-            <h2 id="remote-action-confirm-title" class="font-semibold text-foreground">{{ t(`${remoteConfirmPrefix}.open`) }}</h2>
-            <p class="mt-1 break-words text-muted-foreground">{{ remoteActionDialog.accountLabel }}</p>
-          </div>
-          <p v-if="remoteActionDialog.phase === 'reading'" role="status" class="text-muted-foreground">{{ t(`${remoteConfirmPrefix}.reading`) }}</p>
-          <template v-else-if="remoteActionDialog.preview && remoteActionDialog.phase !== 'blocked'">
-            <p>{{ t(`${remoteConfirmPrefix}.preview`, {
-              pending: remoteStatusLabel(remoteActionDialog.preview.pendingValue),
-              current: remoteStatusLabel(remoteActionDialog.preview.currentValue),
-              observedAt: formatConnectionHealthTime(remoteActionDialog.preview.observedAt ?? null),
-              recordedAt: formatConnectionHealthTime(remoteActionDialog.preview.recordedAt ?? null),
-            }) }}</p>
-            <p>{{ t(`${remoteConfirmPrefix}.effect`, {
-              outcome: t(`${remoteConfirmPrefix}.outcome.${remoteActionDialog.preview.willMarkAs}`),
-              note: remoteActionDialog.preview.willMarkAs === 'rejected' && remoteActionDialog.preview.source === 'health_probe'
-                ? t(`${remoteConfirmPrefix}.automaticNote`, { pending: remoteStatusLabel(remoteActionDialog.preview.pendingValue) }) : '',
-            }) }}</p>
-          </template>
-          <p v-if="remoteActionDialog.message" class="break-words text-warning" role="status">{{ remoteActionDialog.message }}</p>
-          <div class="flex justify-end gap-2">
-            <Button type="button" variant="secondary" :disabled="remoteActionDialog.phase === 'submitting'" @click="closeRemoteAction">
-              {{ t(`${remoteConfirmPrefix}.${remoteActionDialog.phase === 'blocked' ? 'close' : 'cancel'}`) }}
-            </Button>
-            <Button v-if="remoteActionDialog.phase === 'ready' || remoteActionDialog.phase === 'submitting'" type="button"
-              :disabled="remoteActionDialog.phase === 'submitting'" @click="confirmRemoteAction">
-              {{ t(`${remoteConfirmPrefix}.${remoteActionDialog.phase === 'submitting' ? 'submitting' : 'confirm'}`) }}
-            </Button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
 
     <GroupHealthSetupDrawer :account-labels="accountLabelsByTarget"
       :hidden-target-ids="hiddenTargetIds"

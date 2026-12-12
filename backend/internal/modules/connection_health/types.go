@@ -221,6 +221,7 @@ type TargetActionState struct {
 	PendingSource               string
 	PendingGroupIDs             []string
 	PendingHadAutomaticBaseline bool
+	AcceptedMainStatus          string
 	Conflict                    bool
 	UpdatedAt                   time.Time
 }

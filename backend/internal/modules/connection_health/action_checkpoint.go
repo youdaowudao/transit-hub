@@ -184,6 +184,14 @@ func claimRemoteAction(pair *RemoteActionCheckpoints, claim RemoteActionClaim) (
 		if state.UserID != claim.UserID || state.AdminAccountID != claim.AdminAccountID || state.TargetID != claim.TargetID {
 			return false, ErrRemoteActionEvidenceChanged
 		}
+		// An explicit manual command can supersede this protection only after
+		// success. Its pending row must carry the exact protected baseline.
+		if state.AcceptedMainStatus != "" || (pair.Target != nil && pair.Target.AcceptedMainStatus != "") {
+			if !manualTargetAction(&state) || pair.Target == nil || pair.Target.AcceptedMainStatus != state.AcceptedMainStatus ||
+				!pair.Target.UpdatedAt.Equal(state.UpdatedAt) || !state.Conflict || !state.PendingHadAutomaticBaseline {
+				return false, ErrRemoteActionEvidenceChanged
+			}
+		}
 		if pair.Target != nil && !manualTargetAction(&state) && (pair.Target.Conflict || pair.Target.LastAppliedStatus != state.LastAppliedStatus || pair.Target.OriginalStatus != state.OriginalStatus) {
 			return false, ErrRemoteActionEvidenceChanged
 		}
@@ -283,6 +291,9 @@ func validateTargetCheckpointUpdate(pair RemoteActionCheckpoints, state TargetAc
 	if !isSub2APIActionTarget(state.TargetID) {
 		return nil
 	}
+	if state.AcceptedMainStatus != "" || (pair.Target != nil && pair.Target.AcceptedMainStatus != "") {
+		return ErrRemoteActionEvidenceChanged
+	}
 	if targetActionPending(&state) && !targetActionPending(pair.Target) {
 		return ErrRemoteActionPending
 	}
@@ -301,7 +312,13 @@ func manualTargetAction(state *TargetActionState) bool {
 
 func finishManualTargetAction(pair *RemoteActionCheckpoints, applied bool) {
 	state := pair.Target
-	if !state.PendingHadAutomaticBaseline {
+	if state.AcceptedMainStatus != "" && applied && state.PendingActionKind == TargetMutationStatus {
+		state.AcceptedMainStatus = normalizedRemoteActionStatus(state.PendingStatus)
+		if state.AcceptedMainStatus == "active" {
+			resetMainStatusBaseline(state)
+		}
+	}
+	if !state.PendingHadAutomaticBaseline && !state.Conflict {
 		pair.Target = nil
 		return
 	}
@@ -337,6 +354,14 @@ func reconcileRemoteAction(pair *RemoteActionCheckpoints, observation RemoteActi
 			pair.Target = nil
 			pair.Priority = nil
 			return true
+		}
+		// A mismatching or unknown status belongs to the scheduled, guarded
+		// check. Do not turn it into a permanent conflict or move UpdatedAt.
+		if state.PendingActionKind == TargetMutationStatus && state.PendingDispatchPhase == DispatchConfirmedApplied {
+			observation.Status = groupedMainStatus(observation.Status)
+			if remoteActionConfirmationPhase(state.PendingStatus, observation.Status) != DispatchConfirmedApplied {
+				return false
+			}
 		}
 		if manualTargetAction(state) {
 			if state.PendingDispatchPhase != DispatchConfirmedApplied || !observation.InventoryComplete || !observation.Visible || !observation.SnapshotStartedAt.After(state.UpdatedAt) {

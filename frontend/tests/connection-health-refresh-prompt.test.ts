@@ -17,7 +17,7 @@ const localeSource = readFileSync(
 describe('connection health refresh prompt', () => {
   it('shows one total success message and hides successful site details', () => {
     expect(viewSource).toContain("refreshSummaryState === 'success'")
-    expect(localeSource).toContain('本轮刷新全部成功')
+    expect(localeSource).toContain('站点和分组已刷新')
     expect(viewSource).not.toContain('successfulRefreshSites')
   })
 

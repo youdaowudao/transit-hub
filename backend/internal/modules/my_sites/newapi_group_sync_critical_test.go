@@ -335,7 +335,7 @@ func TestNewAPIGroupRegistrationCompleteInventoryOnly(t *testing.T) {
 		changed    bool
 		wantPut    int32
 	}{
-		{"inventory", "inventory", false, 1}, {"changed-before-save", "inventory", true, 0}, {"old-manual-existing", "manual", false, 0}, {"old-automatic-existing", "automatic", false, 0},
+		{"inventory", "inventory", false, 0}, {"changed-before-save", "inventory", true, 0}, {"old-manual-existing", "manual", false, 0}, {"old-automatic-existing", "automatic", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, sites, obs, peer, main, connections, stock := newAPIGroupCriticalFixture(t, "new-real", "old", true)
@@ -381,17 +381,13 @@ func TestNewAPIGroupRegistrationCompleteInventoryOnly(t *testing.T) {
 				t.Error("unexpected main request count")
 			}
 			if tc.mode == "inventory" {
-				if accounts != 1 || details != 0 || repo.sidecars != 1 {
-					t.Error("full inventory must reuse one list and one sidecar query")
+				if accounts != 1 || details != 0 || repo.sidecars != 0 {
+					t.Error("full inventory must use one list without registration metadata")
 				}
 			} else if details != 1 || accounts != 0 || repo.sidecars != 0 {
 				t.Error("old existence path altered")
 			}
-			if tc.wantPut == 1 {
-				if repo.reads != 1 || sites.reads.Load() != 1 || peer.applied.Load() != 1 {
-					t.Error("valid candidate not sent with bounded recheck")
-				}
-			} else if repo.reads != 0 || sites.reads.Load() != 0 || peer.applied.Load() != 0 {
+			if repo.reads != 0 || sites.reads.Load() != 0 || peer.applied.Load() != 0 {
 				t.Error("no-write path incurred additional reads")
 			}
 		})

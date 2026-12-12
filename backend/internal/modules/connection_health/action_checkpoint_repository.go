@@ -13,7 +13,7 @@ import (
 )
 
 const priorityCheckpointColumns = `user_id,admin_account_id,target_id,original_priority,last_applied_priority,pending_priority,effective_multiplier,conflict,last_conflict_priority,pending_dispatch_id,pending_owner_id,pending_dispatch_phase,updated_at`
-const targetCheckpointColumns = `user_id,admin_account_id,target_id,original_status,original_weight,last_applied_status,last_applied_weight,pending_status,pending_weight,conflict,pending_dispatch_id,pending_owner_id,pending_dispatch_phase,pending_action_kind,pending_schedulable,pending_source,pending_group_ids,pending_had_automatic_baseline,updated_at`
+const targetCheckpointColumns = `user_id,admin_account_id,target_id,original_status,original_weight,last_applied_status,last_applied_weight,pending_status,pending_weight,conflict,pending_dispatch_id,pending_owner_id,pending_dispatch_phase,pending_action_kind,pending_schedulable,pending_source,pending_group_ids,pending_had_automatic_baseline,accepted_main_status,updated_at`
 
 func scanPriorityCheckpoint(row pgx.Row) (*PrioritySyncState, error) {
 	var state PrioritySyncState
@@ -26,7 +26,7 @@ func scanPriorityCheckpoint(row pgx.Row) (*PrioritySyncState, error) {
 
 func scanTargetCheckpoint(row pgx.Row) (*TargetActionState, error) {
 	var state TargetActionState
-	err := row.Scan(&state.UserID, &state.AdminAccountID, &state.TargetID, &state.OriginalStatus, &state.OriginalWeight, &state.LastAppliedStatus, &state.LastAppliedWeight, &state.PendingStatus, &state.PendingWeight, &state.Conflict, &state.PendingDispatchID, &state.PendingOwnerID, &state.PendingDispatchPhase, &state.PendingActionKind, &state.PendingSchedulable, &state.PendingSource, &state.PendingGroupIDs, &state.PendingHadAutomaticBaseline, &state.UpdatedAt)
+	err := row.Scan(&state.UserID, &state.AdminAccountID, &state.TargetID, &state.OriginalStatus, &state.OriginalWeight, &state.LastAppliedStatus, &state.LastAppliedWeight, &state.PendingStatus, &state.PendingWeight, &state.Conflict, &state.PendingDispatchID, &state.PendingOwnerID, &state.PendingDispatchPhase, &state.PendingActionKind, &state.PendingSchedulable, &state.PendingSource, &state.PendingGroupIDs, &state.PendingHadAutomaticBaseline, &state.AcceptedMainStatus, &state.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -60,12 +60,12 @@ func writeTargetCheckpointTx(ctx context.Context, tx pgx.Tx, state TargetActionS
 		state.PendingGroupIDs = []string{}
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO connection_health_target_action_states (`+targetCheckpointColumns+`)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 	ON CONFLICT(user_id,admin_account_id,target_id) DO UPDATE SET original_status=EXCLUDED.original_status,original_weight=EXCLUDED.original_weight,
 	last_applied_status=EXCLUDED.last_applied_status,last_applied_weight=EXCLUDED.last_applied_weight,
 	pending_status=EXCLUDED.pending_status,pending_weight=EXCLUDED.pending_weight,conflict=EXCLUDED.conflict,
-	pending_dispatch_id=EXCLUDED.pending_dispatch_id,pending_owner_id=EXCLUDED.pending_owner_id,pending_dispatch_phase=EXCLUDED.pending_dispatch_phase,pending_action_kind=EXCLUDED.pending_action_kind,pending_schedulable=EXCLUDED.pending_schedulable,pending_source=EXCLUDED.pending_source,pending_group_ids=EXCLUDED.pending_group_ids,pending_had_automatic_baseline=EXCLUDED.pending_had_automatic_baseline,updated_at=EXCLUDED.updated_at`,
-		state.UserID, state.AdminAccountID, state.TargetID, state.OriginalStatus, state.OriginalWeight, state.LastAppliedStatus, state.LastAppliedWeight, state.PendingStatus, state.PendingWeight, state.Conflict, state.PendingDispatchID, state.PendingOwnerID, state.PendingDispatchPhase, state.PendingActionKind, state.PendingSchedulable, state.PendingSource, state.PendingGroupIDs, state.PendingHadAutomaticBaseline, state.UpdatedAt)
+	pending_dispatch_id=EXCLUDED.pending_dispatch_id,pending_owner_id=EXCLUDED.pending_owner_id,pending_dispatch_phase=EXCLUDED.pending_dispatch_phase,pending_action_kind=EXCLUDED.pending_action_kind,pending_schedulable=EXCLUDED.pending_schedulable,pending_source=EXCLUDED.pending_source,pending_group_ids=EXCLUDED.pending_group_ids,pending_had_automatic_baseline=EXCLUDED.pending_had_automatic_baseline,accepted_main_status=EXCLUDED.accepted_main_status,updated_at=EXCLUDED.updated_at`,
+		state.UserID, state.AdminAccountID, state.TargetID, state.OriginalStatus, state.OriginalWeight, state.LastAppliedStatus, state.LastAppliedWeight, state.PendingStatus, state.PendingWeight, state.Conflict, state.PendingDispatchID, state.PendingOwnerID, state.PendingDispatchPhase, state.PendingActionKind, state.PendingSchedulable, state.PendingSource, state.PendingGroupIDs, state.PendingHadAutomaticBaseline, state.AcceptedMainStatus, state.UpdatedAt)
 	return err
 }
 
@@ -225,49 +225,7 @@ func (r *Repository) RemoteActionOwnerRunning(ctx context.Context, owner string)
 }
 
 func (r *Repository) ResolveUncertainAction(ctx context.Context, claim RemoteActionClaim, observation RemoteActionObservation) (RemoteActionCheckpoints, error) {
-	scope := claim.RemoteActionScope
-	return r.actionCheckpointTransaction(ctx, scope, &claim, true, func(tx pgx.Tx, pair *RemoteActionCheckpoints, _ time.Time) error {
-		state := pair.Target
-		accountID, valid := scopedActionAccountID(scope.TargetID, scope.AdminAccountID)
-		if !valid || scope.TargetID != buildTargetID(string(upstream.PlatformSub2API), scope.AdminAccountID, accountID) ||
-			!targetActionPending(state) || state.PendingDispatchID == "" || state.PendingDispatchID != claim.DispatchID ||
-			state.PendingActionKind != TargetMutationStatus || state.PendingDispatchPhase != DispatchUncertain {
-			return actionConfirmChanged
-		}
-		running, err := remoteActionOwnerRunning(ctx, tx, state.PendingOwnerID)
-		if err != nil {
-			return err
-		}
-		if running {
-			return actionConfirmOriginalRunning
-		}
-		aliases, err := lockActionCheckpointAliases(ctx, tx, scope)
-		if err != nil {
-			return err
-		}
-		pending := 0
-		for _, alias := range aliases {
-			pending += alias.pendingCount()
-		}
-		if pending != 1 {
-			return actionConfirmMultiple
-		}
-		if !observation.SnapshotStartedAt.After(state.UpdatedAt) {
-			return actionConfirmChanged
-		}
-		if observation.RemoteActionScope != scope || !observation.InventoryComplete || !observation.Visible {
-			return actionConfirmReconcileFailed
-		}
-		phase := remoteActionConfirmationPhase(state.PendingStatus, observation.Status)
-		if phase == "" {
-			return actionConfirmReconcileFailed
-		}
-		state.PendingDispatchPhase = phase
-		if !reconcileRemoteAction(pair, observation, func(string) bool { return running }) || pair.pendingCount() != 0 {
-			return actionConfirmReconcileFailed
-		}
-		return nil
-	})
+	return r.resolveMainStatus(ctx, claim, observation, false)
 }
 
 func validateRemoteActionHealthTx(ctx context.Context, tx pgx.Tx, claim RemoteActionClaim) error {
@@ -313,6 +271,9 @@ func validateRemoteActionHealthTx(ctx context.Context, tx pgx.Tx, claim RemoteAc
 		if state == nil || state.UserID != claim.UserID || state.AdminAccountID != claim.AdminAccountID || !healthEvidenceMatches(*state, current.Protocol) {
 			return ErrRemoteActionEvidenceChanged
 		}
+		if claim.Target != nil && claim.Target.AcceptedMainStatus != "" && !probeAfterMainStatus(*state, claim.Target.UpdatedAt) {
+			return ErrRemoteActionEvidenceChanged
+		}
 		for _, expected := range guard.ExpectedStates {
 			if expected.ModelName == model && !sameRemoteHealthDecisionState(*state, expected) {
 				return ErrRemoteActionEvidenceChanged
@@ -354,6 +315,9 @@ func (r *Repository) deleteActionCheckpoint(ctx context.Context, scope RemoteAct
 		if kind == ActionKindPriority {
 			pair.Priority = nil
 		} else {
+			if pair.Target != nil && pair.Target.AcceptedMainStatus != "" {
+				return ErrRemoteActionEvidenceChanged
+			}
 			pair.Target = nil
 		}
 		return nil

@@ -187,7 +187,8 @@ describe('maintenance scope, confirmed identity and outcomes', () => {
   it('manual status confirmation does not survive an account rebind during reread', async () => {
     const w = await open(); await click(w, '查看已有对接')
     h.check = async (body: any) => { h.records[0].connection.adminAccountId = 'changed'; return json({ workspaceAdminAccountId: body.workspaceAdminAccountId, total: 1, confirmedConnectionIds: ['101'], unconfirmedConnectionIds: [], skippedConnectionIds: [], changedConnectionIds: [], confirmedStatuses: { '101': 'active' }, issues: [], storageUncertain: false }) }
-    expect(w.text()).toContain('不登记主站上游分组')
+    expect(w.text()).toContain('使用管理 Key 核对时保留上游 Key')
+    expect(w.text()).not.toContain('不登记主站上游分组')
     expect(w.text()).not.toContain('同时补齐或更新主站的上游分组名称')
     await click(w, '核对本站账号'); expect(w.text()).toContain('本页有0条对接的账号状态已确认')
     await click(w, '处理对接'); await click(w, '确定')

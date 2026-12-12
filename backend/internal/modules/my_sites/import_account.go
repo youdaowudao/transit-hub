@@ -423,7 +423,7 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 		}
 		response.Diagnostics = append(response.Diagnostics, newImportDiagnostic(
 			"newapi_group_registration", "main", "admin.mySites.errors.newAPIGroupRegistrationUnconfirmed", nil,
-			"账号和 Key 已对接，但主站没有确认上游分组登记："+reason+"；请在分组健康刷新后核对主站账号。不要重复创建账号。"))
+			"账号已对接，主站暂未确认分组。"+reason+"。可在设置中的 New API 分组登记查看计划，不要重复创建账号。"))
 	}
 	return response, nil
 }

@@ -75,10 +75,9 @@ type AdminGroupsFreshResult struct {
 }
 
 type AdminGroupsRefreshSummary struct {
-	State                   string                                   `json:"state"`
-	ErrorKey                string                                   `json:"errorKey,omitempty"`
-	Sites                   []AdminGroupsRefreshSite                 `json:"sites"`
-	NewAPIGroupRegistration *upstream.NewAPIGroupRegistrationSummary `json:"newAPIGroupRegistration,omitempty"`
+	State    string                   `json:"state"`
+	ErrorKey string                   `json:"errorKey,omitempty"`
+	Sites    []AdminGroupsRefreshSite `json:"sites"`
 }
 
 type AdminGroupsRefreshSite struct {
@@ -301,7 +300,7 @@ func (s *Service) adminGroupsWithConnectionsProgress(ctx context.Context, userID
 	)
 }
 
-func (s *Service) adminGroupsForWorkspaceWithConnectionsProgress(ctx context.Context, userID string, adminAccountID string, waitForFresh bool, forceMultiplierRefresh bool, connections []my_sites.RealConnection, connectionsReady bool, multiplierSitesStarted func([]string), multiplierSiteComplete func(AdminGroupsRefreshSite), multiplierComplete func(AdminGroupsRefreshSummary), requestStarted time.Time, workspaceDuration time.Duration, notification ...*newAPIGroupRefreshInventory) ([]AdminGroupHealth, error) {
+func (s *Service) adminGroupsForWorkspaceWithConnectionsProgress(ctx context.Context, userID string, adminAccountID string, waitForFresh bool, forceMultiplierRefresh bool, connections []my_sites.RealConnection, connectionsReady bool, multiplierSitesStarted func([]string), multiplierSiteComplete func(AdminGroupsRefreshSite), multiplierComplete func(AdminGroupsRefreshSummary), requestStarted time.Time, workspaceDuration time.Duration) ([]AdminGroupHealth, error) {
 	if s.platformGroups == nil {
 		return nil, errors.New("connection_health: platform group reader not configured")
 	}
@@ -493,24 +492,8 @@ func (s *Service) adminGroupsForWorkspaceWithConnectionsProgress(ctx context.Con
 	inventoryComplete := true
 	accountFetchStarted := time.Now()
 	accountCount := 0
-	var groupObservationReader adminGroupObservationReader
-	var groupObservationAccumulator *newAPIGroupInventoryAccumulator
-	if len(notification) > 0 && notification[0] != nil && connectionsReady && session.Platform == upstream.PlatformSub2API {
-		if reader, ok := s.platformGroups.(adminGroupObservationReader); ok {
-			groupObservationReader = reader
-			groupObservationAccumulator = newAPIGroupInventory()
-		}
-	}
 	for _, group := range groups {
-		var accounts []upstream.AdminGroupAccountInfo
-		var accErr error
-		if groupObservationReader != nil {
-			var observed map[string]upstream.Sub2APIAccountGroupObservation
-			accounts, observed, accErr = groupObservationReader.ListAdminGroupAccountsContextWithGroupObservation(ctx, session, group)
-			groupObservationAccumulator.add(accounts, observed)
-		} else {
-			accounts, accErr = s.listAdminGroupAccounts(ctx, session, group)
-		}
+		accounts, accErr := s.listAdminGroupAccounts(ctx, session, group)
 		accountsByGroup[group.ID] = groupAccountInventory{accounts: accounts, err: accErr}
 		if accErr != nil {
 			inventoryComplete = false
@@ -1138,13 +1121,6 @@ func (s *Service) adminGroupsForWorkspaceWithConnectionsProgress(ctx context.Con
 		accountFetchDuration,
 		time.Since(assemblyStarted),
 	)
-	// This optional out-parameter is only provided by refresh runs. A later
-	// original aggregation error cannot have triggered any registration.
-	if groupObservationAccumulator != nil && inventoryComplete && ctx.Err() == nil {
-		notification[0].session = session
-		notification[0].observations = groupObservationAccumulator.observations()
-		notification[0].ready = true
-	}
 	return result, nil
 }
 

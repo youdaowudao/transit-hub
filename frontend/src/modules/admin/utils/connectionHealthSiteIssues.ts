@@ -57,7 +57,7 @@ export const collectConnectionHealthSiteIssues = (state: BoundSiteRateState, gro
       category: loginErrors.has(error) ? 'login' : networkErrors.has(error) ? 'network' : 'other',
       href: siteWebsiteLink(site),
       count: bindings.length,
-      accounts: bindings.slice(0, 5).map(binding => {
+      accounts: bindings.map(binding => {
         const account = accountsById.get(binding.adminAccountId)
         return { name: displayAccountName(account?.name, binding.adminAccountName), groups: [...(account?.groups.values() ?? [])] }
       }),

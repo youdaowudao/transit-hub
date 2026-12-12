@@ -397,23 +397,27 @@ func (s *Service) prepareMultiplierSnapshotsProgress(ctx context.Context, reader
 	if s.multiplierSnapshots == nil {
 		s.multiplierSnapshots = make(map[string]*multiplierSnapshotEntry)
 	}
-	prefix := userID + "\x00" + adminAccountID + "\x00"
-	for key, entry := range s.multiplierSnapshots {
-		if !entry.inFlight && !entry.lastAccessAt.IsZero() && now.Sub(entry.lastAccessAt) > multiplierSnapshotRetention {
-			closeMultiplierSnapshotWaiters(entry)
-			delete(s.multiplierSnapshots, key)
-			continue
-		}
-		if strings.HasPrefix(key, prefix) {
-			if _, needed := bindingKeys[entry.siteID]; !needed {
-				// A cache read failure does not prove this referenced site was
-				// unlinked. Preserve its existing retry history without refreshing it.
-				if failedSites[entry.siteID] {
-					entry.lastAccessAt = now
-					continue
-				}
+	// A registration read only describes one site. It cannot establish
+	// removal or expiry for other sites in the shared cache.
+	if !my_sites.IsNewAPIGroupRead(ctx) {
+		prefix := userID + "\x00" + adminAccountID + "\x00"
+		for key, entry := range s.multiplierSnapshots {
+			if !entry.inFlight && !entry.lastAccessAt.IsZero() && now.Sub(entry.lastAccessAt) > multiplierSnapshotRetention {
 				closeMultiplierSnapshotWaiters(entry)
 				delete(s.multiplierSnapshots, key)
+				continue
+			}
+			if strings.HasPrefix(key, prefix) {
+				if _, needed := bindingKeys[entry.siteID]; !needed {
+					// A cache read failure does not prove this referenced site was
+					// unlinked. Preserve its existing retry history without refreshing it.
+					if failedSites[entry.siteID] {
+						entry.lastAccessAt = now
+						continue
+					}
+					closeMultiplierSnapshotWaiters(entry)
+					delete(s.multiplierSnapshots, key)
+				}
 			}
 		}
 	}
@@ -537,6 +541,10 @@ func (s *Service) prepareMultiplierSnapshotsProgress(ctx context.Context, reader
 		}
 		if waitForFresh {
 			waiters = append(waiters, multiplierSnapshotWaiter{siteID: siteID, done: entry.done})
+		}
+		if my_sites.IsNewAPIGroupRead(ctx) {
+			// registerMultiplierRefreshJob supplies a separate lifecycle context.
+			refreshContext = my_sites.WithNewAPIGroupRead(refreshContext)
 		}
 		job := multiplierRefreshJob{
 			service: s, parent: refreshContext, reader: reader, captured: &captured, target: entry, lifecycle: lifecycle,
@@ -683,6 +691,10 @@ func (s *Service) fetchMultiplierSnapshot(ctx context.Context, reader UpstreamKe
 			err = errors.New("site session unavailable")
 		}
 		return nil, nil, multiplierSiteMetadata{}, entry.capability, err
+	}
+	if my_sites.IsNewAPIGroupRead(ctx) && (site.ID != entry.siteID || site.UserID != entry.userID || site.AdminAccountID != entry.adminAccountID ||
+		!site.IsEnabled() || site.Platform != upstream.PlatformNewAPI || site.Session.Platform != upstream.PlatformNewAPI) {
+		return nil, nil, multiplierSiteMetadata{}, entry.capability, errors.New("New API site changed before selective read")
 	}
 	siteMetadata := newMultiplierSiteMetadata(site)
 	confirmDeletion := site.Platform == upstream.PlatformSub2API && site.Session.Platform == upstream.PlatformSub2API

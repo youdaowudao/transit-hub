@@ -247,7 +247,7 @@ describe('connection health refresh stream transport', () => {
   })
 })
 
-describe('new optional group registration results', () => {
+describe('ignore legacy group registration results', () => {
   const groupRegistration = { updated: 1, unchanged: 2, unconfirmed: 1, issues: [{ accountId:'12', detail:'主站未确认分组更新', next:'请刷新后核对' }] }
   it.each(['manual', 'automatic', 'fallback'] as const)('preserves old successful refresh with optional summary: %s', async mode => {
     const data = { status:'success', groups:[], refresh: { state:'success', sites:[], newAPIGroupRegistration:groupRegistration } }
@@ -257,17 +257,22 @@ describe('new optional group registration results', () => {
     vi.stubGlobal('fetch', fetchMock)
     vi.stubGlobal('localStorage', {getItem:()=>null})
     const result = await (mode==='automatic' ? automaticRefresh() : manualRefresh())
-    expect(result).toMatchObject({status:'success',groups:[],refresh:{state:'success',newAPIGroupRegistration:groupRegistration}})
+    expect(result).toMatchObject({status:'success',groups:[],refresh:{state:'success',sites:[]}})
+    expect(result.refresh).not.toHaveProperty('newAPIGroupRegistration')
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
-  it.each([null,{...groupRegistration, updated:'1'},{...groupRegistration, unchanged:-1},{...groupRegistration, issues:[{detail:'bad',next:[]}] }])('marks malformed registration independently while retaining successful groups %j', async invalid => {
+  it.each([null,{...groupRegistration, updated:'1'},{...groupRegistration, unchanged:-1},{...groupRegistration, issues:[{detail:'bad',next:[]}] }])('drops malformed registration while retaining successful groups %j', async invalid => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse({event:'terminal',data:{status:'success',groups:[],refresh:{state:'success',sites:[],newAPIGroupRegistration:invalid}}})))
     vi.stubGlobal('localStorage', {getItem:()=>null})
-    await expect(manualRefresh()).resolves.toMatchObject({status:'success',groups:[],refresh:{state:'success',newAPIGroupRegistration:null}})
+    const terminal = await manualRefresh()
+    expect(terminal).toMatchObject({status:'success',groups:[],refresh:{state:'success',sites:[]}})
+    expect(terminal.refresh).not.toHaveProperty('newAPIGroupRegistration')
   })
-  it('keeps a failed terminal and its retained registration results', async () => {
+  it('keeps a failed terminal without legacy registration', async () => {
     vi.stubGlobal('fetch',vi.fn().mockResolvedValue(sseResponse({event:'terminal',data:{status:'failed',failedStage:'main_groups',refresh:{state:'failure',sites:[],newAPIGroupRegistration:groupRegistration}}})))
     vi.stubGlobal('localStorage',{getItem:()=>null})
-    await expect(manualRefresh()).resolves.toMatchObject({status:'failed',refresh:{state:'failure',newAPIGroupRegistration:groupRegistration}})
+    const terminal = await manualRefresh()
+    expect(terminal).toMatchObject({status:'failed',refresh:{state:'failure',sites:[]}})
+    expect(terminal.refresh).not.toHaveProperty('newAPIGroupRegistration')
   })
 })

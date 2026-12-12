@@ -606,6 +606,25 @@ func (s *Service) reconcileTargetRemoteActionWithFloorMode(
 		}
 	}
 	statesComplete := len(states) == len(controlledModels)
+	if stored != nil && stored.AcceptedMainStatus != "" {
+		// Never drive a remote action from evidence gathered before a main-site
+		// decision. Even a successful release only establishes a new baseline.
+		var guard RemoteActionHealthGuard
+		if healthStatesUsableForTarget(target, states, len(controlledModels)) {
+			models := make([]string, 0, len(states))
+			for _, state := range states {
+				if !probeAfterMainStatus(state, stored.UpdatedAt) {
+					break
+				}
+				models = append(models, state.ModelName)
+			}
+			if len(models) == len(controlledModels) {
+				guard = actionGuardForTarget(target, states, models)
+			}
+		}
+		err := s.reconcileMainStatus(ctx, stored, inventory, guard)
+		return targetRemoteActionResult{remoteAction: RemoteActionSkippedTargetConflict}, err
+	}
 
 	if len(states) == 0 {
 		return targetRemoteActionResult{}, nil
@@ -792,6 +811,7 @@ func (s *Service) restoreUnmanagedTargetActions(
 	groupPolicies := assignedEnabledPoliciesByGroup(policies, groupAssignments)
 	excluded := groupTargetExclusionIndex(exclusions)
 	for _, stored := range states {
+		scanned := stored
 		storedConflict := stored.Conflict
 		captured, captureErr := s.capturedWorkspaceRules(ctx, stored.UserID, stored.AdminAccountID, policies)
 		if captureErr != nil {
@@ -822,8 +842,21 @@ func (s *Service) restoreUnmanagedTargetActions(
 		if inventory.session.Platform == upstream.PlatformSub2API {
 			observedTarget, _ := findActionInventoryTarget(stored.TargetID, *inventory)
 			observedTarget.TargetID = stored.TargetID
-			pair, e := s.reconcileActionObservation(ctx, targetObservation(stored.UserID, stored.AdminAccountID, observedTarget, inventory))
-			if e != nil || pair.pendingCount() != 0 || pair.Target == nil {
+			observation := targetObservation(stored.UserID, stored.AdminAccountID, observedTarget, inventory)
+			// Matching confirmed writes keep the existing completion and
+			// unmanaged cleanup path. A changed record needs a fresh round.
+			if stored.PendingActionKind == TargetMutationStatus && (stored.PendingDispatchPhase == DispatchUncertain ||
+				(stored.PendingDispatchPhase == DispatchConfirmedApplied && remoteActionConfirmationPhase(stored.PendingStatus, observation.Status) != DispatchConfirmedApplied)) ||
+				(stored.AcceptedMainStatus != "" && !targetActionPending(&stored)) {
+				if reflect.DeepEqual(scanned, stored) {
+					if err := s.reconcileMainStatus(ctx, &stored, inventory, RemoteActionHealthGuard{}); err != nil && err != ErrRemoteActionLeaseLost {
+						log.Printf("[connection-health] main status check deferred target_id=%s err=%v", stored.TargetID, err)
+					}
+				}
+				continue
+			}
+			pair, e := s.reconcileActionObservation(ctx, observation)
+			if e != nil || pair.pendingCount() != 0 || pair.Target == nil || pair.Target.AcceptedMainStatus != "" {
 				continue
 			}
 			stored = *pair.Target
@@ -868,7 +901,7 @@ func (s *Service) restoreUnmanagedTargetActions(
 		}
 		if found && inventory.session.Platform == upstream.PlatformSub2API {
 			pair, reconcileErr := s.reconcileActionObservation(ctx, targetObservation(stored.UserID, stored.AdminAccountID, target, inventory))
-			if reconcileErr != nil || pair.pendingCount() != 0 || pair.Target == nil {
+			if reconcileErr != nil || pair.pendingCount() != 0 || pair.Target == nil || pair.Target.AcceptedMainStatus != "" {
 				continue
 			}
 			stored = *pair.Target
@@ -1091,7 +1124,7 @@ func (s *Service) restoreEmptySub2APIGroups(ctx context.Context, states []Target
 			for _, account := range groupInventory.accounts {
 				targetID := buildTargetID(string(upstream.PlatformSub2API), ws.adminAccountID, account.ID)
 				state, exists := stateByTarget[targetID]
-				if !exists || state.Conflict ||
+				if !exists || state.Conflict || state.AcceptedMainStatus != "" ||
 					normalizeTargetStatus(string(upstream.PlatformSub2API), state.OriginalStatus) != "active" ||
 					normalizeTargetStatus(string(upstream.PlatformSub2API), account.Status) != "inactive" {
 					continue

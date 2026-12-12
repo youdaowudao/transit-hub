@@ -2358,7 +2358,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </select>
           </label>
           <p class="text-xs text-muted-foreground">网站筛选只改变这里的已有对接；倍率搜索、分类和翻页不会改变此列表。</p>
-          <p class="text-xs text-muted-foreground"><template v-if="adminPlatform === 'sub2api'">核对本站账号会检查这个网站全部已有对接的主站账号，确认删除后自动清理旧对接和对应调价来源，并尝试删除本系统创建且未被其他已登记对接使用的上游 Key。本站核对不登记主站上游分组。</template>处理对接会打开仅解除本地对接的选项，不会删除主站账号或上游 Key。</p>
+          <p class="text-xs text-muted-foreground"><template v-if="adminPlatform === 'sub2api'">核对本站账号会检查这个网站全部已有对接的主站账号，确认删除后自动清理旧对接和对应调价来源。使用管理 Key 核对时保留上游 Key。使用管理员令牌登录时，系统创建且确认没有其他对接使用的上游 Key 也会尝试删除。本站核对不登记主站上游分组。</template>处理对接会打开仅解除本地对接的选项，不会删除主站账号或上游 Key。</p>
           <p v-if="attentionCheckSummary" class="break-words text-sm text-muted-foreground">{{ attentionCheckSummary }}</p>
         </div>
         <div v-if="attentionLoading" class="flex items-center justify-center p-6 text-sm text-muted-foreground"><Loader2 class="mr-2 h-4 w-4 animate-spin" />正在读取已有对接</div>
@@ -2379,7 +2379,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                     <template v-else>这个对接对应的上游分组资料暂时无法确认：{{ item.detail }}。对接和主站账号未改变，请到上游管理核查网站资料。</template>
                   </p>
                   <div class="mt-3 flex flex-wrap gap-2">
-                    <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isAnyDialogOpen || !upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" :title="adminPlatform === 'sub2api' ? '核对本站全部已有对接；确认主站账号已删除后自动清理旧对接和专用上游 Key' : '核对本站全部已有对接'" @click="checkAttentionSite(item.connection)">核对本站账号</Button>
+                    <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isAnyDialogOpen || !upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" :title="adminPlatform === 'sub2api' ? '核对本站全部已有对接；确认主站账号已删除后自动清理旧对接，管理 Key 核对保留上游 Key' : '核对本站全部已有对接'" @click="checkAttentionSite(item.connection)">核对本站账号</Button>
                     <Button variant="secondary" size="sm" :disabled="isCheckingConnections || isDisconnecting || isAnyDialogOpen" title="打开解除本地对接选项，不会删除主站账号或上游Key" @click="openAttentionDisconnect(item.connection)">处理对接</Button>
                   </div>
                   <p v-if="!upstreamSiteOptions.some(site => site.id === item.connection.upstreamSiteId)" class="mt-2 text-xs text-muted-foreground">网站资料不存在或网站选项未读取，当前不能核对本站账号；仍可解除本地对接。</p>
@@ -2487,7 +2487,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
     </div>
 
     <div class="shrink-0 space-y-1 text-sm text-muted-foreground">
-      <p>这里显示上次成功读取的可用分组倍率，并保留它们的倍率变化。要取得新倍率，请到上游管理同步对应网站。<template v-if="adminPlatform === 'sub2api'">刷新会检查对应的主站账号，确认已删除后自动清理旧对接和对应调价来源，并尝试删除由本系统创建且没有其他已登记对接使用的上游 Key；不会删除仍存在的主站账号。</template></p>
+      <p>这里显示上次成功读取的可用分组倍率，并保留它们的倍率变化。要取得新倍率，请到上游管理同步对应网站。<template v-if="adminPlatform === 'sub2api'">刷新会检查对应的主站账号，确认已删除后自动清理旧对接和对应调价来源。使用管理 Key 核对时保留上游 Key。使用管理员令牌登录时，系统创建且确认没有其他对接使用的上游 Key 也会尝试删除。不会删除仍存在的主站账号。</template></p>
       <p>“对接的主站分组”按 Hub 保存的对接记录，显示这个上游分组导入或关联的主站账号所在的分组；在主站后台直接改了账号分组，这里不会跟着变。没有对接的分组这三列留空，只标“已用于调价”的也留空。</p>
       <p>“销售倍率”是这些分组在主站上的默认倍率，可与左边的换算后成本倍率对比；不含单独给用户设置的专属倍率，上游和主站的模型标准价不同时只能粗略对比。进入本页或点“刷新数据”时从主站读取，翻页和筛选不重新读取；自动调价或调价活动改价后，请点“刷新数据”查看。读取只查看，不会修改主站。</p>
       <p>利润率按（销售倍率－换算后成本倍率）÷销售倍率估算，与调价映射的口径相同。销售倍率为0、为负数或资料不全时显示“—”，可结合旁边的销售倍率和页面提示查看原因。只查看不会修改主站；上游改价后请先同步对应网站，主站改价后请点“刷新数据”。</p>

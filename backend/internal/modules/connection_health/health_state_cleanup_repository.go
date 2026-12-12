@@ -42,7 +42,7 @@ func (r *Repository) AbandonConflictedTargetAction(ctx context.Context, scope Re
 	}
 	deleted, err := tx.Exec(ctx, `DELETE FROM connection_health_target_action_states AS target
 		WHERE target.user_id=$1 AND target.admin_account_id=$2 AND target.target_id=$3
-		AND target.conflict=true AND target.pending_dispatch_phase='' AND target.pending_status=''
+		AND target.conflict=true AND target.accepted_main_status='' AND target.pending_dispatch_phase='' AND target.pending_status=''
 		AND NOT EXISTS (SELECT 1 FROM connection_health_priority_sync_states AS priority
 			WHERE priority.user_id=$1 AND priority.admin_account_id=$2 AND priority.target_id=$3
 			AND (priority.pending_dispatch_phase<>'' OR priority.pending_priority IS NOT NULL))`, scope.UserID, scope.AdminAccountID, scope.TargetID)

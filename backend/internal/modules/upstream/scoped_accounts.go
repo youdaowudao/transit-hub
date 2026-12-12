@@ -3,12 +3,25 @@ package upstream
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strings"
 )
 
 // ReadSub2APIAdminAccountExistenceContext validates only the success envelope
 // and account identity. A 404 remains a request error, never deletion evidence.
 func (s *PlatformService) ReadSub2APIAdminAccountExistenceContext(ctx context.Context, session Session, accountID string) (bool, error) {
+	return s.readSub2APIAdminAccountExistence(ctx, session, accountID, nil)
+}
+
+// ReadSub2APIAdminAccountForCleanupContext also reports whether a direct 404
+// carried the full-visibility proof. A 404 by itself is never enough.
+func (s *PlatformService) ReadSub2APIAdminAccountForCleanupContext(ctx context.Context, session Session, accountID string) (found, visible bool, err error) {
+	found, err = s.readSub2APIAdminAccountExistence(ctx, session, accountID, &visible)
+	return found, visible, err
+}
+
+func (s *PlatformService) readSub2APIAdminAccountExistence(ctx context.Context, session Session, accountID string, visible *bool) (bool, error) {
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return false, newRequestError(ErrorAuth, PlatformSub2API)
 	}
@@ -16,8 +29,11 @@ func (s *PlatformService) ReadSub2APIAdminAccountExistenceContext(ctx context.Co
 		return false, newRequestError(ErrorInvalidResponse, PlatformSub2API)
 	}
 	options := adminAuthOptions(session)
-	response, err := s.httpClient.requestJSONWithContext(ctx, session.BaseURL+"/api/v1/admin/accounts/"+url.PathEscape(accountID), options)
+	response, err := s.scopedAccountRequest(ctx, session.BaseURL+"/api/v1/admin/accounts/"+url.PathEscape(accountID), options, visible != nil)
 	if err != nil {
+		if visible != nil && response.StatusCode == http.StatusNotFound {
+			*visible = accountVisibilityAll(response.Header)
+		}
 		return false, err
 	}
 	data, valid := strictImportSub2APIData(response.Payload)
@@ -29,6 +45,23 @@ func (s *PlatformService) ReadSub2APIAdminAccountExistenceContext(ctx context.Co
 		return false, scopedAccountEnvelopeError(response, options, "账号详情返回的ID与本次账号不一致")
 	}
 	return true, nil
+}
+
+func accountVisibilityAll(header http.Header) bool {
+	values := header.Values("X-Sub2API-Account-Visibility")
+	return len(values) == 1 && strings.TrimSpace(values[0]) == "all"
+}
+
+func (s *PlatformService) scopedAccountRequest(ctx context.Context, endpoint string, options requestOptions, proof bool) (jsonResponse, error) {
+	options.NoRedirect = proof && options.AdminAPIKey != ""
+	response, err := s.httpClient.requestJSONWithContext(ctx, endpoint, options)
+	if options.NoRedirect && ctx.Err() != nil {
+		return jsonResponse{}, ctx.Err()
+	}
+	if remote, ok := err.(*RequestError); options.NoRedirect && ok && remote.StatusCode >= 300 && remote.StatusCode < 400 {
+		remote.UpstreamMessage = "主站账号接口返回跳转，本次未跟随。请检查主站地址和代理设置"
+	}
+	return response, err
 }
 
 func scopedAccountEnvelopeError(response jsonResponse, options requestOptions, reason string) error {
@@ -45,24 +78,36 @@ func scopedAccountEnvelopeError(response jsonResponse, options requestOptions, r
 // ListSub2APIAdminAccountIDsStrictContext is separate from the shared display
 // inventory: deletion requires original IDs and every page's strict code=0.
 func (s *PlatformService) ListSub2APIAdminAccountIDsStrictContext(ctx context.Context, session Session) (map[string]struct{}, error) {
-	return s.listSub2APIAdminAccountIDsStrictContext(ctx, session, nil)
+	return s.listSub2APIAdminAccountIDsStrictContext(ctx, session, nil, nil)
 }
 
 // ListSub2APIAdminAccountsGroupObservationStrictContext reuses the strict
 // existence check. Metadata ambiguity suppresses notification, not existence.
 func (s *PlatformService) ListSub2APIAdminAccountsGroupObservationStrictContext(ctx context.Context, session Session) (map[string]struct{}, map[string]Sub2APIAccountGroupObservation, error) {
-	observation := newAccountGroupInventoryObservation()
-	ids, err := s.listSub2APIAdminAccountIDsStrictContext(ctx, session, observation)
-	if err != nil {
-		return ids, nil, err
+	return s.listScopedAccounts(ctx, session, true, nil)
+}
+
+// ListSub2APIAdminAccountsForCleanupContext checks every page in the original
+// strict read, including when registration metadata is collected alongside it.
+func (s *PlatformService) ListSub2APIAdminAccountsForCleanupContext(ctx context.Context, session Session, observeGroups bool) (map[string]struct{}, map[string]Sub2APIAccountGroupObservation, bool, error) {
+	visible := true
+	ids, groups, err := s.listScopedAccounts(ctx, session, observeGroups, &visible)
+	return ids, groups, visible && err == nil, err
+}
+
+func (s *PlatformService) listScopedAccounts(ctx context.Context, session Session, observeGroups bool, visible *bool) (map[string]struct{}, map[string]Sub2APIAccountGroupObservation, error) {
+	var observation *accountGroupInventoryObservation
+	if observeGroups {
+		observation = newAccountGroupInventoryObservation()
 	}
-	if !observation.finished {
-		return ids, nil, nil
+	ids, err := s.listSub2APIAdminAccountIDsStrictContext(ctx, session, observation, visible)
+	if err != nil || observation == nil || !observation.finished {
+		return ids, nil, err
 	}
 	return ids, observation.accounts, nil
 }
 
-func (s *PlatformService) listSub2APIAdminAccountIDsStrictContext(ctx context.Context, session Session, observation *accountGroupInventoryObservation) (map[string]struct{}, error) {
+func (s *PlatformService) listSub2APIAdminAccountIDsStrictContext(ctx context.Context, session Session, observation *accountGroupInventoryObservation, visible *bool) (map[string]struct{}, error) {
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return nil, newRequestError(ErrorAuth, PlatformSub2API)
 	}
@@ -80,9 +125,12 @@ func (s *PlatformService) listSub2APIAdminAccountIDsStrictContext(ctx context.Co
 				observation.project(page, pageSize, maxPages, data)
 			}
 		}
-		response, err := s.httpClient.requestJSONWithContext(ctx, fmt.Sprintf("%s/api/v1/admin/accounts?page=%d&page_size=%d", session.BaseURL, page, pageSize), options)
+		response, err := s.scopedAccountRequest(ctx, fmt.Sprintf("%s/api/v1/admin/accounts?page=%d&page_size=%d", session.BaseURL, page, pageSize), options, visible != nil)
 		if err != nil {
 			return nil, err
+		}
+		if visible != nil && !accountVisibilityAll(response.Header) {
+			*visible = false
 		}
 		root, valid := response.Payload.(map[string]any)
 		if !valid {

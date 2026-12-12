@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { useChanshuiLauncher } from '../composables/useChanshuiLauncher'
 import { costFailureText } from '../utils/upstream'
-import { accountLabelForTarget, accountNameText, accountReminderLabel, displayAccountName, missingAccountNameHelp, upstreamAccountStatus, type HistoryAccountLabel } from '../utils/connectionHealthAccountLabel'
-import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, watch, watchEffect } from 'vue'
+import { isUncertainStatus, accountLabelForTarget, accountNameText, accountReminderLabel, displayAccountName, missingAccountNameHelp, upstreamAccountStatus, type HistoryAccountLabel } from '../utils/connectionHealthAccountLabel'
+import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -25,17 +25,17 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { modelControlRuleRevision, modelControlSupplyWarning } from '../utils/questionAnswerModelControl'
 import {
-  confirmRemoteActionCurrent, ConnectionHealthApiError, getPrioritySyncStatus, getRemoteActionCurrent,
-  probeTargetWithProgress, refreshTargetMultiplier, RemoteActionCurrentError,
+  ConnectionHealthApiError, getPrioritySyncStatus,
+  probeTargetWithProgress, refreshTargetMultiplier,
 } from '../api/connectionHealth'
-import type { AdminGroupsRefreshSite, ProbeTargetProgressPhase, RemoteActionCurrent, TargetMultiplierRefreshSite } from '../api/connectionHealth'
+import type { AdminGroupsRefreshSite, ProbeTargetProgressPhase, TargetMultiplierRefreshSite } from '../api/connectionHealth'
 import { listUpstreamSites } from '../api/upstream'
 import { listRealConnections } from '../api/mySites'
 import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
 import { groupRegistrationLines, inventoryGroupRegistrationHelp, refreshGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
 import type { UpstreamSiteResponse } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
-import { canOpenManualProbeHistory, connectionHealthMessageKey, formatConnectionHealthTime, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
+import { canOpenManualProbeHistory, connectionHealthMessageKey, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
 import { createRefreshCoordinator } from '../utils/connectionHealthRefresh'
 import { collectConnectionHealthSiteIssues, isSiteLevelPriorityFailure, siteWebsiteLink, type BoundSiteRateState } from '../utils/connectionHealthSiteIssues'
 import { publishChanshuiCatalog } from '../composables/chanshuiCatalog'
@@ -158,27 +158,6 @@ const preferences = ref<ConnectionHealthPreferences>(createDefaultConnectionHeal
 const groupManagerOpen = ref(false)
 const prioritySyncStatus = ref<PrioritySyncStatus | null>(null)
 let priorityStatusRequestSequence = 0
-type RemoteAccountStatus = 'active' | 'inactive'
-type ConfirmableRemoteAction = RemoteActionCurrent & {
-  dispatchId: string
-  pendingValue: RemoteAccountStatus
-  currentValue: RemoteAccountStatus
-  willMarkAs: 'applied' | 'rejected'
-}
-type RemoteActionDialog = {
-  workspaceId: string
-  accountId: string
-  accountLabel: string
-  phase: 'reading' | 'ready' | 'submitting' | 'blocked'
-  preview?: ConfirmableRemoteAction
-  message?: string
-}
-const remoteActionDialog = shallowRef<RemoteActionDialog | null>(null)
-const remoteActionNotice = ref('')
-const clearRemoteAction = () => {
-  remoteActionDialog.value = null
-  remoteActionNotice.value = ''
-}
 const actionDiagnosticAccountLabel = (diagnostic: { accountId: string; accountName?: string }): string => {
   const targetId = `sub2api:${preferenceScope.value}:${diagnostic.accountId}`
   const live = adminGroups.value.flatMap(group => group.accounts).find(account => account.targetId === targetId)
@@ -213,7 +192,6 @@ const clearMultiplierRefreshResults = () => {
   multiplierRefreshResults.value.clear()
 }
 watch(preferenceScope, () => { multiplierRefreshWorkspaceRevision++ }, { flush: 'sync' })
-watch([preferenceScope, () => currentAccount.value?.platform], clearRemoteAction, { flush: 'sync' })
 // 屏蔽清单：只影响分组详情账号表、批量问答候选、计划表单候选和模型管理条目，不改健康探测与统计。
 const hiddenAccounts = useHiddenAccounts()
 const hiddenNotice = ref('')
@@ -727,23 +705,23 @@ const priorityFailureText = computed(() => {
 	)
 	return t(message.key, message.params)
 })
-const priorityFailedTargets = computed(() => prioritySyncStatus.value?.status === 'failed'
+const priorityFailureRows = computed(() => prioritySyncStatus.value?.status === 'failed'
   ? (prioritySyncStatus.value.failedTargets ?? []).slice(0, 10)
   : [])
+const statusAlsoWaiting = computed(() => {
+  const pending = new Set(prioritySyncStatus.value?.actionDiagnostics?.filter(isUncertainStatus).map(row => row.accountId))
+  return new Set(priorityFailureRows.value.filter(row => row.reason === 'waiting_timeout' && pending.has(row.accountId)).map(row => row.accountId))
+})
+const priorityFailedTargets = computed(() => priorityFailureRows.value.filter(row =>
+  row.reason !== 'waiting_timeout' || !statusAlsoWaiting.value.has(row.accountId)))
 const priorityFailedTargetsMore = computed(() => Math.max(0,
-  (prioritySyncStatus.value?.failedCount ?? 0) - priorityFailedTargets.value.length,
+  (prioritySyncStatus.value?.failedCount ?? 0) - priorityFailureRows.value.length,
 ))
 const priorityFailedTargetReasonLabel = (reason: string): string => {
   const prefix = 'admin.connectionHealth.prioritySync.failedTargetReasons'
   const key = `${prefix}.${reason}`
   return te(key) ? t(key) : t(`${prefix}.other`)
 }
-const pendingDiagnosticReasons = new Set(['pending', 'conflict', 'uncertain', 'legacy', 'dual_claim', 'overdue'])
-const pendingDiagnosticAccountIds = computed(() => new Set(
-  (prioritySyncStatus.value?.actionDiagnostics ?? [])
-    .filter(diagnostic => pendingDiagnosticReasons.has(diagnostic.reason))
-    .map(diagnostic => diagnostic.accountId),
-))
 const priorityBlockReasonLabel = (blocker: PrioritySyncBlocker): string => {
   if (blocker.reason === 'group_missing') {
     const group = blocker.groupName ? `「${blocker.groupName}」` : ''
@@ -1134,7 +1112,6 @@ onDeactivated(() => {
   mainAccountInventoryCheck.reset()
   recentSummaries.suspend()
   clearMultiplierRefreshResults()
-  clearRemoteAction()
 })
 const autoRefresh = async () => {
   if (documentVisibility.value !== 'visible' || probeDialogOpen.value || !refreshCoordinator.shouldRunAutomaticRefresh()) return
@@ -1196,7 +1173,6 @@ const refresh = async () => {
 
 onBeforeUnmount(() => {
   mainTableMounted.value = false
-  clearRemoteAction()
   recentSummaries.reset()
   clearQuestionAnswerSummaryRequests()
   invalidateQuickProbeSession(true)
@@ -1358,87 +1334,6 @@ const onRefreshTargetMultiplier = async (targetId: string) => {
   if (viewRevision === multiplierRefreshViewRevision) multiplierRefreshResults.value.set(targetId, lines)
   void refreshAdminGroupsAutomatically()
   void loadBoundSiteRateStatus()
-}
-
-const remoteConfirmPrefix = 'admin.connectionHealth.remoteActionConfirm'
-const remoteStatusLabel = (value: RemoteAccountStatus): string => t(`${remoteConfirmPrefix}.status.${value}`)
-const canConfirmRemoteAction = (preview: RemoteActionCurrent): preview is ConfirmableRemoteAction => preview?.canConfirm === true
-  && typeof preview.dispatchId === 'string' && preview.dispatchId.length > 0
-  && (preview.pendingValue === 'active' || preview.pendingValue === 'inactive')
-  && (preview.currentValue === 'active' || preview.currentValue === 'inactive')
-  && (preview.willMarkAs === 'applied' || preview.willMarkAs === 'rejected')
-const remoteActionBlockedText = (source?: Pick<RemoteActionCurrent, 'blockedReason' | 'currentValue' | 'detail'>): string => {
-  const key = `${remoteConfirmPrefix}.blocked.${source?.blockedReason ?? ''}`
-  if (!te(key)) return ''
-  return t(key, {
-    value: safeScopedErrorText(source?.currentValue) || t(`${remoteConfirmPrefix}.emptyStatus`),
-    reason: safeScopedErrorText(source?.detail) || t(`${remoteConfirmPrefix}.mainSiteReasonUnknown`),
-  })
-}
-const remoteActionNotChangedText = (error: RemoteActionCurrentError): string => {
-  if (error.status !== 500 || (error.blockedReason !== 'read_failed' && error.blockedReason !== 'prepare_failed')) return ''
-  return safeScopedErrorText(error.detail) || t(`${remoteConfirmPrefix}.notChanged.${error.blockedReason}`)
-}
-const remoteActionIsCurrent = (dialog: RemoteActionDialog): boolean =>
-  remoteActionDialog.value === dialog && dialog.workspaceId === preferenceScope.value && currentAccount.value?.platform === 'sub2api'
-const remoteActionCanOpen = (diagnostic: {action: string; reason: string}): boolean =>
-  currentAccount.value?.platform === 'sub2api' && diagnostic.action === 'status' && diagnostic.reason === 'uncertain'
-const openRemoteAction = async (diagnostic: NonNullable<PrioritySyncStatus['actionDiagnostics']>[number]) => {
-  if (!remoteActionCanOpen(diagnostic) || !diagnostic.accountId || remoteActionDialog.value) return
-  remoteActionNotice.value = ''
-  const dialog: RemoteActionDialog = {
-    workspaceId: preferenceScope.value, accountId: diagnostic.accountId,
-    accountLabel: actionDiagnosticAccountLabel(diagnostic), phase: 'reading',
-  }
-  remoteActionDialog.value = dialog
-  try {
-    const preview = await getRemoteActionCurrent(dialog.accountId)
-    if (!remoteActionIsCurrent(dialog)) return
-    remoteActionDialog.value = canConfirmRemoteAction(preview)
-      ? { ...dialog, phase: 'ready', preview }
-      : { ...dialog, phase: 'blocked', message: remoteActionBlockedText(preview) || t(`${remoteConfirmPrefix}.previewFailed`) }
-  } catch (error) {
-    if (!remoteActionIsCurrent(dialog)) return
-    const reason = error instanceof RemoteActionCurrentError
-      ? remoteActionNotChangedText(error) || remoteActionBlockedText(error)
-      : error instanceof Error && error.message === 'admin.connectionHealth.errors.network'
-        ? t(`${remoteConfirmPrefix}.previewNetworkFailed`)
-        : ''
-    remoteActionDialog.value = { ...dialog, phase: 'blocked', message: reason || t(`${remoteConfirmPrefix}.previewFailed`) }
-  }
-}
-const closeRemoteAction = () => {
-  if (remoteActionDialog.value?.phase !== 'submitting') remoteActionDialog.value = null
-}
-const confirmRemoteAction = async () => {
-  const current = remoteActionDialog.value
-  if (!current || !remoteActionIsCurrent(current) || current.phase !== 'ready' || !current.preview) return
-  const preview = current.preview
-  const dialog: RemoteActionDialog = { ...current, phase: 'submitting' }
-  remoteActionDialog.value = dialog
-  try {
-    await confirmRemoteActionCurrent(dialog.accountId, preview.dispatchId, preview.currentValue)
-  } catch (error) {
-    if (!remoteActionIsCurrent(dialog)) return
-    let message = t(`${remoteConfirmPrefix}.resultUnknown`)
-    if (error instanceof RemoteActionCurrentError) {
-      message = remoteActionNotChangedText(error) || message
-      if (error.status === 409 || error.status === 400) {
-        const reason = remoteActionBlockedText(error)
-        if (error.blockedReason === 'changed') message = t(`${remoteConfirmPrefix}.changed`)
-        else if (reason) message = t(`${remoteConfirmPrefix}.noChanges`, { reason: reason.replace(/。$/, '') })
-      }
-    }
-    remoteActionDialog.value = { ...dialog, phase: 'blocked', message }
-    return
-  }
-  if (!remoteActionIsCurrent(dialog)) return
-  remoteActionDialog.value = null
-  remoteActionNotice.value = t(`${remoteConfirmPrefix}.success`)
-  await Promise.all([
-    reloadGroupsAfterMutation(),
-    runAuxiliaryRequest('priority', loadPrioritySyncStatus),
-  ])
 }
 
 // 分组启用/管理抽屉。
@@ -1996,14 +1891,11 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
 
 		<div v-if="prioritySyncStatus?.actionDiagnostics?.length" data-testid="remote-action-diagnostics" class="mb-4 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-800 dark:text-amber-300" role="status">
         <p v-for="diagnostic in prioritySyncStatus.actionDiagnostics" :key="diagnostic.accountId" class="whitespace-pre-wrap break-words">
-          {{ actionDiagnosticAccountLabel(diagnostic) }}：{{ actionDiagnosticReasonLabel(diagnostic.reason) }}
+          {{ actionDiagnosticAccountLabel(diagnostic) }}：{{ isUncertainStatus(diagnostic) ? t('admin.connectionHealth.automaticStatusCheck') : actionDiagnosticReasonLabel(diagnostic.reason) }}
+          <span v-if="statusAlsoWaiting.has(diagnostic.accountId)">上次优先级同步也在等待。</span>
           <span v-if="actionDiagnosticNameMissing(diagnostic)" class="block">{{ missingAccountNameHelp }}</span>
-          <button v-if="remoteActionCanOpen(diagnostic)" type="button" class="ml-2 font-medium underline" @click="openRemoteAction(diagnostic)">
-            {{ t(`${remoteConfirmPrefix}.open`) }}
-          </button>
         </p>
       </div>
-    <p v-if="remoteActionNotice" class="rounded-lg bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-300" role="status">{{ remoteActionNotice }}</p>
       <div
 			v-if="prioritySyncStatus?.status === 'failed' || prioritySyncStatus?.status === 'partial'"
 			class="flex items-start gap-3 rounded-lg border px-4 py-3 text-sm"
@@ -2016,13 +1908,12 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
 			<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
 			<div class="min-w-0">
 				<p>{{ priorityFailureText }}</p>
-				<ul v-if="priorityFailedTargets.length > 0" class="mt-2 space-y-1 text-xs">
+				<ul v-if="priorityFailureRows.length > 0" class="mt-2 space-y-1 text-xs">
 					<li v-for="target in priorityFailedTargets" :key="target.accountId" class="break-words">
 						{{ t('admin.connectionHealth.prioritySync.failedTarget', {
 							account: actionDiagnosticAccountLabel(target),
 							reason: priorityFailedTargetReasonLabel(target.reason),
 						}) }}
-            <span v-if="target.reason === 'waiting_timeout' && pendingDiagnosticAccountIds.has(target.accountId)">{{ t(`${remoteConfirmPrefix}.priorityReference`) }}</span>
             <span v-if="actionDiagnosticNameMissing(target)" class="block">{{ missingAccountNameHelp }}</span>
 					</li>
 					<li v-if="priorityFailedTargetsMore > 0" class="break-words">
@@ -2298,41 +2189,6 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       </div>
     </section>
 
-    <Teleport to="body">
-      <div v-if="remoteActionDialog" class="fixed inset-0 z-[150] flex items-center justify-center p-4">
-        <div class="absolute inset-0 bg-background/60 backdrop-blur-sm" @click="closeRemoteAction" />
-        <div role="dialog" aria-modal="true" aria-labelledby="remote-action-confirm-title" class="relative w-full max-w-lg space-y-4 rounded-2xl border border-border/60 bg-card px-5 py-4 text-sm shadow-2xl" @keydown.esc="closeRemoteAction">
-          <div>
-            <h2 id="remote-action-confirm-title" class="font-semibold text-foreground">{{ t(`${remoteConfirmPrefix}.open`) }}</h2>
-            <p class="mt-1 break-words text-muted-foreground">{{ remoteActionDialog.accountLabel }}</p>
-          </div>
-          <p v-if="remoteActionDialog.phase === 'reading'" role="status" class="text-muted-foreground">{{ t(`${remoteConfirmPrefix}.reading`) }}</p>
-          <template v-else-if="remoteActionDialog.preview && remoteActionDialog.phase !== 'blocked'">
-            <p>{{ t(`${remoteConfirmPrefix}.preview`, {
-              pending: remoteStatusLabel(remoteActionDialog.preview.pendingValue),
-              current: remoteStatusLabel(remoteActionDialog.preview.currentValue),
-              observedAt: formatConnectionHealthTime(remoteActionDialog.preview.observedAt ?? null),
-              recordedAt: formatConnectionHealthTime(remoteActionDialog.preview.recordedAt ?? null),
-            }) }}</p>
-            <p>{{ t(`${remoteConfirmPrefix}.effect`, {
-              outcome: t(`${remoteConfirmPrefix}.outcome.${remoteActionDialog.preview.willMarkAs}`),
-              note: remoteActionDialog.preview.willMarkAs === 'rejected' && remoteActionDialog.preview.source === 'health_probe'
-                ? t(`${remoteConfirmPrefix}.automaticNote`, { pending: remoteStatusLabel(remoteActionDialog.preview.pendingValue) }) : '',
-            }) }}</p>
-          </template>
-          <p v-if="remoteActionDialog.message" class="break-words text-warning" role="status">{{ remoteActionDialog.message }}</p>
-          <div class="flex justify-end gap-2">
-            <Button type="button" variant="secondary" :disabled="remoteActionDialog.phase === 'submitting'" @click="closeRemoteAction">
-              {{ t(`${remoteConfirmPrefix}.${remoteActionDialog.phase === 'blocked' ? 'close' : 'cancel'}`) }}
-            </Button>
-            <Button v-if="remoteActionDialog.phase === 'ready' || remoteActionDialog.phase === 'submitting'" type="button"
-              :disabled="remoteActionDialog.phase === 'submitting'" @click="confirmRemoteAction">
-              {{ t(`${remoteConfirmPrefix}.${remoteActionDialog.phase === 'submitting' ? 'submitting' : 'confirm'}`) }}
-            </Button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
 
     <GroupHealthSetupDrawer :account-labels="accountLabelsByTarget"
       :hidden-target-ids="hiddenTargetIds"

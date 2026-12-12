@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { accountLabelForTarget, accountReminderLabel, upstreamAccountStatus, type AccountLabels } from '../../utils/connectionHealthAccountLabel'
+import { isUncertainStatus, accountLabelForTarget, accountReminderLabel, upstreamAccountStatus, type AccountLabels } from '../../utils/connectionHealthAccountLabel'
 import {
   Activity,
   AlertTriangle,
@@ -272,6 +272,7 @@ const mainSiteRestrictions = (account: AdminGroupAccount): string[] => {
 const remotePendingLabel = (account: AdminGroupAccount): string => {
   const pending = account.remoteActionPending
   if (!pending) return ''
+  if (isUncertainStatus(pending)) return t('admin.connectionHealth.automaticStatusCheck')
   const prefix = `${detailPrefix}.remoteActionPending.reasons`
   const key = `${prefix}.${pending.reason}`
   return te(key) ? t(key) : t(`${prefix}.unknown`)

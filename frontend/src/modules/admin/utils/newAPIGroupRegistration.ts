@@ -40,6 +40,6 @@ export function groupRegistrationLines(value: NewAPIGroupRegistration | null | u
   ]
 }
 
-export const inventoryGroupRegistrationHelp = '确认主站账号已删除后，自动清理调度站旧对接和对应调价来源；若上游 Key 由本系统创建且没有其他已登记对接使用，也会尝试删除。仅上游清理异常会提醒。不会删除仍存在的主站账号，也不修改它们的成本倍率和调度。如已有最近确认的 New API Key 分组资料，同时补齐或更新主站的上游分组名称；主站会关闭 New API 不支持的旧成本和名称同步开关。'
+export const inventoryGroupRegistrationHelp = '确认主站已删除账号后，自动清理对应的本地对接和调价来源，不修改主站账号状态。使用管理 Key 核对时保留上游 Key。使用管理员令牌登录时，系统创建且确认没有其他对接使用的上游 Key 也会尝试删除。如已有最近确认的 New API Key 分组资料，同时补齐或更新主站的上游分组名称；主站会关闭 New API 不支持的旧成本和名称同步开关。'
 export const refreshGroupRegistrationHelp = '刷新时会把已核对的 New API Key 上游分组名称登记到主站，仅用于公开倍率显示；不会修改实际成本倍率、账号名称、备注、调度或上游 Key。主站会关闭 New API 不支持的旧成本和名称同步开关。登记值相同时不发送更新请求。'
 export const healthNavigationGroupRegistrationHelp = '进入后自动刷新可能登记已确认的 New API 上游分组名称；只用于公开倍率显示，不修改实际成本倍率、账号名称、备注或调度。'

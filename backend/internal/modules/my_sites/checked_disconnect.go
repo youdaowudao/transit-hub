@@ -261,10 +261,8 @@ func (s *Service) requiresDisconnectRuntimeCleanup(ctx context.Context, conn Rea
 // ExpectedConnection. The callback executes after identity locks and inside the
 // same transaction as local delete and a possible exception notice.
 type checkedMissingCleanup struct {
-	scope       workspacescope.Scope
-	current     bool
-	version     string
-	mainSession upstream.Session
+	confirmedMissingEvidence
+	row         ScopedConnectionSnapshot
 	parent      context.Context
 	beforeWrite func(context.Context, context.Context, pgx.Tx, RealConnection) error
 }
@@ -276,7 +274,7 @@ func (r *Repository) DeleteRealConnectionWithPricingMappingChecked(ctx context.C
 }
 
 func (r *Repository) DeleteConfirmedMissingConnection(ctx context.Context, expected RealConnection, beforeDelete func(context.Context, RealConnection) error, cleanup checkedMissingCleanup) error {
-	if expected.Status != ConnectionStatusMissing || cleanup.version == "" || cleanup.scope.UserID != expected.UserID || cleanup.scope.AdminAccountID != expected.WorkspaceAdminAccountID || !fullAdminDeletionEvidence(cleanup.mainSession) {
+	if !cleanup.coversCommitted(cleanup.row) || !snapshotMatchesConnection(cleanup.row, expected) {
 		return checkedConnectionChanged()
 	}
 	if cleanup.parent.Err() != nil {
@@ -353,7 +351,7 @@ func (r *Repository) deleteRealConnectionChecked(ctx context.Context, expected R
 	if err != nil {
 		return &checkedDisconnectStorageError{Step: "读取并锁定这条对接", Cause: err}
 	}
-	if !sameCheckedConnection(*current, expected) || (cleanup != nil && (version != cleanup.version || current.UpstreamKey != expected.UpstreamKey)) {
+	if !sameCheckedConnection(*current, expected) || (cleanup != nil && (version != cleanup.row.Xmin || current.UpstreamKey != expected.UpstreamKey)) {
 		return checkedConnectionChanged()
 	}
 	if cleanup != nil {

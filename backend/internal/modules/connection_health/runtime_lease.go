@@ -49,8 +49,12 @@ func mutationRuntimeLeaseKey(userID, workspace string) string {
 	return "connection-health:sub2api-mutation:" + strconv.Itoa(len(userID)) + ":" + userID + workspace
 }
 func (s *Service) acquireActionMutationLease(ctx context.Context, userID, workspace string) (context.Context, func(), error) {
+	return s.acquireActionMutationLeaseMode(ctx, userID, workspace, true)
+}
+
+func (s *Service) acquireActionMutationLeaseMode(ctx context.Context, userID, workspace string, wait bool) (context.Context, func(), error) {
 	target := actionLeaseFromContext(ctx)
-	next, release, acquired, err := s.acquireActionLease(ctx, mutationRuntimeLeaseKey(userID, workspace), true)
+	next, release, acquired, err := s.acquireActionLease(ctx, mutationRuntimeLeaseKey(userID, workspace), wait)
 	if err != nil || !acquired {
 		if err == nil {
 			err = ErrRemoteActionLeaseLost

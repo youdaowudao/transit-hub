@@ -54,3 +54,6 @@ export const historicalAccountLabel = (targetId: string, batchId: string, snapsh
 }
 
 export const missingAccountNameHelp = '账号名称暂未读到。请先刷新本页；仍未读到时，到分组倍率核对这条对接，或请维护人员按提醒时间检查后台记录。'
+
+export const isUncertainStatus = (pending: { action: string; phase: string; reason: string }): boolean =>
+  pending.action === 'status' && pending.phase === 'uncertain' && pending.reason === 'uncertain'

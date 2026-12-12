@@ -22,7 +22,7 @@ import (
 // none receives client-supplied proof or marks old missing rows as deletable.
 type confirmedMissingRepository interface {
 	CaptureCleanupWorkspace(context.Context, string, string) (workspacescope.Scope, error)
-	ApplyConfirmedMissingStatuses(context.Context, workspacescope.Scope, bool, []ScopedConnectionSnapshot, map[string]string, upstream.Session) (ScopedStatusApplyResult, error)
+	ApplyConfirmedMissingStatuses(context.Context, confirmedMissingEvidence, []ScopedConnectionSnapshot, map[string]string) (ScopedStatusApplyResult, error)
 	ReadSharedCleanupKey(context.Context, RealConnection, *upstream.Site) (bool, error)
 	LockCleanupSite(context.Context, pgx.Tx, RealConnection) (*upstream.Site, error)
 	DeleteConfirmedMissingConnection(context.Context, RealConnection, func(context.Context, RealConnection) error, checkedMissingCleanup) error
@@ -38,7 +38,7 @@ func (s *Service) SetCleanupNoticeWriter(writer cleanupNoticeWriter) {
 
 // One bounded phase after the existing status transaction. The next explicit or
 // scheduled check must reconfirm any row left over; there is no retry queue.
-func (s *Service) cleanupConfirmedMissingConnections(ctx context.Context, scope workspacescope.Scope, current bool, mainSession upstream.Session, rows []ScopedConnectionSnapshot, result *ScopedCheckResult) {
+func (s *Service) cleanupConfirmedMissingConnections(ctx context.Context, evidence confirmedMissingEvidence, rows []ScopedConnectionSnapshot, result *ScopedCheckResult) {
 	repo, ok := s.connRepository.(confirmedMissingRepository)
 	if !ok {
 		return
@@ -54,7 +54,7 @@ func (s *Service) cleanupConfirmedMissingConnections(ctx context.Context, scope 
 		}
 		// No client may supply this snapshot. Require the committed missing row
 		// and its original workspace/identity on every subsequent read.
-		s.cleanupOneConfirmedMissing(phase, repo, scope, current, mainSession, row, result)
+		s.cleanupOneConfirmedMissing(phase, repo, evidence, row, result)
 	}
 }
 
@@ -85,10 +85,15 @@ func notSentCleanup(step, reason string) upstreamCleanupResult {
 const cleanupCheckNext = "请到该网站的 Key 管理核对，仅在确认仍存在且不用时删除"
 const cleanupPendingNext = "请稍后重新核对，未完成的旧对接不会继续用于日常调度"
 
-func (s *Service) cleanupOneConfirmedMissing(ctx context.Context, repo confirmedMissingRepository, scope workspacescope.Scope, current bool, mainSession upstream.Session, row ScopedConnectionSnapshot, result *ScopedCheckResult) {
+func (s *Service) cleanupOneConfirmedMissing(ctx context.Context, repo confirmedMissingRepository, evidence confirmedMissingEvidence, row ScopedConnectionSnapshot, result *ScopedCheckResult) {
 	issue := func(step, detail, next string, retry bool) {
 		result.Issues = append(result.Issues, scopedConnectionIssue(row, ScopedCheckIssue{Step: step, Detail: detail, Next: next, RetryAllowed: retry}))
 	}
+	if !evidence.coversCommitted(row) {
+		issue("cleanup_save", "旧对接资料与本次主站核对结果不一致，本次没有删除上游 Key 或本地对接。", "请重新读取对接资料并核对", true)
+		return
+	}
+	scope, mainSession := evidence.scope, evidence.mainSession
 	release, err := s.tryBeginConnectionCreation(scope.UserID, scope.AdminAccountID, row.UpstreamSiteID, row.UpstreamGroupID, "")
 	if err != nil {
 		issue("cleanup_save", "旧对接尚未清理：同一个上游分组正在处理其他操作，本次没有删除上游 Key 或本地对接。", cleanupPendingNext, true)
@@ -115,7 +120,7 @@ func (s *Service) cleanupOneConfirmedMissing(ctx context.Context, repo confirmed
 	var remoteSession upstream.Session
 	var remoteOutcome upstreamCleanupResult
 	var shouldDelete bool
-	if ownsCleanupKey(*conn) {
+	if fullAdminDeletionEvidence(mainSession) && ownsCleanupKey(*conn) {
 		// The same key may be reused in another local site/workspace. Hold the
 		// identical in-memory full-key lock as the existing-resource import.
 		keyRelease, busy := s.tryBeginConnectionKeyUse(scope.UserID, conn.UpstreamKey)
@@ -253,7 +258,7 @@ func (s *Service) cleanupOneConfirmedMissing(ctx context.Context, repo confirmed
 		defer cancel()
 		return s.runtimeCleaner.CleanupRealConnectionRuntime(cleanCtx, actual.UserID, actual.WorkspaceAdminAccountID, actual.ID)
 	}
-	err = repo.DeleteConfirmedMissingConnection(ctx, *conn, runtime, checkedMissingCleanup{scope: scope, current: current, version: row.Xmin, mainSession: mainSession, parent: ctx, beforeWrite: beforeWrite})
+	err = repo.DeleteConfirmedMissingConnection(ctx, *conn, runtime, checkedMissingCleanup{confirmedMissingEvidence: evidence, row: row, parent: ctx, beforeWrite: beforeWrite})
 	if err != nil {
 		var storage *checkedDisconnectStorageError
 		var known *scopedRequestError

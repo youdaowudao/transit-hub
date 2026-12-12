@@ -36,6 +36,7 @@ type remoteActionCurrent struct {
 	BlockedReason string     `json:"blockedReason,omitempty"`
 	Detail        string     `json:"detail,omitempty"`
 	observation   RemoteActionObservation
+	target        *TargetActionState
 }
 
 type remoteActionConfirmInput struct {
@@ -167,6 +168,7 @@ func (s *Service) readRemoteActionCurrent(ctx context.Context, userID, accountID
 		return view, nil
 	}
 
+	view.target = target
 	view.DispatchID, view.RecordedAt, view.Source = target.PendingDispatchID, &target.UpdatedAt, target.PendingSource
 	if !manualTargetAction(target) {
 		view.Source = StrategyModeHealthProbe
@@ -265,16 +267,7 @@ func (s *Service) confirmRemoteActionCurrent(ctx context.Context, userID, accoun
 		return actionConfirmProblem(http.StatusInternalServerError, "prepare_failed", "未能取得处理这个账号的权限，本次没有做任何修改。请重新打开“核对并结束”再试，仍失败时请查看 TransitHub 后端日志。")
 	}
 	defer release()
-	target := actionLeaseFromContext(ctx)
-	mutation := mutationLeaseFromContext(ctx)
-	claim := RemoteActionClaim{
-		RemoteActionScope: observation.RemoteActionScope, Kind: ActionKindTarget, DispatchID: view.DispatchID,
-		LeaseKey: target.Key, OwnerID: target.OwnerID,
-		MutationLeaseKey: mutation.Key, MutationOwnerID: mutation.OwnerID,
-	}
-	if workspace := workspacePriorityLeaseFromContext(ctx); workspace != nil {
-		claim.WorkspaceLeaseKey, claim.WorkspaceOwnerID = workspace.Key, workspace.OwnerID
-	}
+	claim := mainStatusClaim(ctx, view.target)
 	guard := s.sub2APIFloorGuardFor(observation.UserID, observation.AdminAccountID)
 	version, reserved := guard.reservationVersion(observation.TargetID)
 	repository := s.repo.(remoteActionConfirmRepository)

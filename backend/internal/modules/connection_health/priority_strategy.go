@@ -415,6 +415,9 @@ func (s *Service) priorityInventoryForSnapshot(
 					item.priorityPresent = true
 				}
 				inventory[targetID] = item
+			} else if session.Platform == upstream.PlatformSub2API && groupedMainStatus(item.target.AccountStatus) != groupedMainStatus(account.Status) {
+				// A priority refresh must not confirm an inconsistent status.
+				item.target.AccountStatus = ""
 			}
 			item.target.TestMemberships = append(item.target.TestMemberships, testConfigurationMembership(group, account))
 			item.target.InventoryComplete = inventoryComplete

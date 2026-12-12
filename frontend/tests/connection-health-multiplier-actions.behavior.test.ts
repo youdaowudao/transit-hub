@@ -421,12 +421,6 @@ const diagnosis = (accountId: string, action = 'status', reason = 'uncertain') =
 const priorityFailure = (overrides: Record<string, unknown> = {}) => {
   harness.getPriorityStatus.mockResolvedValue({ workspaceId: 'ws1', status: 'failed', failedCount: 1, ...overrides })
 }
-const pickButton = (label: string, scope: ParentNode = document.body): HTMLButtonElement => {
-  const found = [...scope.querySelectorAll('button')].find(button => button.textContent?.trim() === label)
-  if (!found) throw new Error(`Missing button ${label}`)
-  return found
-}
-const dialog = () => document.body.querySelector('[role="dialog"]')!
 const actionPreview = {
   canConfirm: true, dispatchId: 'dispatch-tested', pendingValue: 'active', currentValue: 'inactive',
   observedAt: '2031-02-03T04:05:06Z', recordedAt: '2030-10-11T12:13:14Z', willMarkAs: 'rejected', source: 'health_probe',
@@ -521,136 +515,54 @@ describe('upstream site and binding problem guidance', () => {
   })
 })
 
-describe('reconciling an unconfirmed account state change', () => {
-  it('reads the pending and current values before committing, then refreshes both read paths', async () => {
+describe('automatic reconciliation of account status changes', () => {
+  it('explains the single action condition, names the account, and never initiates confirmation', async () => {
     priorityFailure({
       errorKey: 'admin.connectionHealth.errors.priorityWaitingTimeout',
-      actionDiagnostics: [diagnosis('468')], failedTargets: [{ accountId: '468', reason: 'waiting_timeout' }],
+      actionDiagnostics: [{...diagnosis('468'), accountName: '源站甲'}],
+      failedTargets: [{ accountId: '468', reason: 'waiting_timeout' }],
     })
-    fetchMock.mockResolvedValueOnce(json(actionPreview)).mockResolvedValueOnce(json({}))
     const wrapper = await open([])
-    expect(wrapper.text()).toContain('有账号超过 5 分钟仍未能写回 Priority')
-    expect(wrapper.text()).toContain('（该账号另有待确认修改，见上方）')
-    pickButton('核对并结束').click()
+    expect(wrapper.text()).toContain('源站甲')
+    expect(wrapper.text()).toContain('只有一笔')
+    expect(wrapper.text()).toContain('20 分钟')
+    expect(wrapper.text()).toContain('不会重发')
+    expect(wrapper.text()).not.toMatch(/核对并结束|确认结束|468|请先核对主站当前值/)
+    expect(fetchMock).not.toHaveBeenCalled()
+    harness.workspace.value = { ...harness.workspace.value, id: 'ws2', platform: 'newapi' }
     await flushPromises()
+    expect(wrapper.text()).not.toContain('源站甲')
+  })
+  it.each([['schedulable','uncertain'],['priority','uncertain'],['status','conflict'],['status','legacy'],['status','dual_claim'],['status','target_not_visible']])('does not promise automatic completion of %s %s', async (action, reason) => {
+    priorityFailure({ actionDiagnostics: [diagnosis('469',action,reason)] })
+    const wrapper = await open([])
+    expect(wrapper.text()).toContain('诊断账号469')
+    expect(wrapper.text()).not.toMatch(/核对并结束|确认结束|20 分钟/)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('retains the guarded API for older clients without a daily confirmation UI', async () => {
+    const { getRemoteActionCurrent, confirmRemoteActionCurrent } = await import('@/modules/admin/api/connectionHealth')
+    fetchMock.mockResolvedValueOnce(json(actionPreview)).mockResolvedValueOnce(json({}))
+    expect(await getRemoteActionCurrent('468')).toMatchObject(actionPreview)
+    await confirmRemoteActionCurrent('468', 'dispatch-tested', 'inactive')
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/connection-health/accounts/468/remote-action/current')
-    expect(fetchMock.mock.calls[0]?.[1]?.method ?? 'GET').toBe('GET')
-    expect(dialog().textContent).toContain('改成「启用」')
-    expect(dialog().textContent).toContain('主站现在是「停用」')
-    expect(dialog().textContent).toContain('最后记录时间')
-    expect(dialog().textContent).toMatch(/203[01]/)
-    expect(dialog().textContent).toContain('健康恢复后可能被自动改回「启用」')
-    expect(dialog().textContent).toContain('本操作不会修改主站')
-    pickButton('确认结束', dialog()).click()
-    await flushPromises()
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/connection-health/accounts/468/remote-action/confirm-current')
     expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST')
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ dispatchId: 'dispatch-tested', currentValue: 'inactive' })
-    expect(wrapper.text()).toContain('已结束这条待确认记录。下一轮同步会重新检查这个账号。')
-    expect(harness.getPriorityStatus).toHaveBeenCalledTimes(2)
-    expect(harness.loadAdminGroups).toHaveBeenCalledTimes(1)
   })
-
-  it('omits the automatic management warning for a manual status change', async () => {
-    priorityFailure({ actionDiagnostics: [diagnosis('468')] })
-    fetchMock.mockResolvedValueOnce(json({ ...actionPreview, source: 'manual' }))
-    await open([])
-    pickButton('核对并结束').click()
-    await flushPromises()
-    expect(pickButton('确认结束', dialog())).toBeTruthy()
-    expect(dialog().textContent).not.toContain('健康恢复后可能被自动改回')
-  })
-
-  it('leaves a legacy record read-only and omits controls for other actions and reasons', async () => {
-    priorityFailure({ actionDiagnostics: [diagnosis('468'), diagnosis('469', 'schedulable'), diagnosis('470', 'priority'), diagnosis('471', 'status', 'conflict'), diagnosis('472', 'status', 'not_visible')],
-      failedTargets: [{ accountId: '472', reason: 'waiting_timeout' }] })
-    fetchMock.mockResolvedValueOnce(json({ canConfirm: false, blockedReason: 'legacy_alias' }))
-    const wrapper = await open([])
-    expect(wrapper.findAll('button').filter(button => button.text() === '核对并结束')).toHaveLength(1)
-    expect(wrapper.text()).not.toContain('（该账号另有待确认修改，见上方）')
-    pickButton('核对并结束').click()
-    await flushPromises()
-    expect(dialog().textContent).toContain('这条记录使用旧格式保存，本次没有修改')
-    expect(dialog().textContent).not.toContain('确认结束')
+  it.each(['none','not_uncertain','unsupported_action','multiple_pending','original_running','account_not_found','main_site_status_unknown','session_unavailable','main_site_unavailable','legacy_alias'])('retains read-only preview for %s', async blockedReason => {
+    const { getRemoteActionCurrent } = await import('@/modules/admin/api/connectionHealth')
+    const preview = {canConfirm:false, blockedReason, currentValue:'0.5', detail:'上游请求超时'}
+    fetchMock.mockResolvedValueOnce(json(preview))
+    expect(await getRemoteActionCurrent('468')).toEqual(preview)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
-
-  it.each([
-    ['none', '这条记录已经结束，刷新页面即可'],
-    ['not_uncertain', '这条记录不是“结果未知”状态'],
-    ['unsupported_action', '这类修改暂不支持在这里结束'],
-    ['multiple_pending', '这个账号有多条待确认记录'],
-    ['original_running', '原来的修改可能还在进行'],
-    ['account_not_found', '主站账号列表里找不到这个账号'],
-    ['main_site_status_unknown', '主站返回的账号状态是「0.5」'],
-    ['session_unavailable', '主站登录资料不可用'],
-    ['main_site_unavailable', '读不到主站账号列表：上游请求超时'],
-  ])('previews %s as a read-only explanation', async (blockedReason, expected) => {
-    priorityFailure({ actionDiagnostics: [diagnosis('468')] })
-    fetchMock.mockResolvedValueOnce(json({ canConfirm: false, blockedReason, currentValue: '0.5', detail: '上游请求超时' }))
-    await open([])
-    pickButton('核对并结束').click()
-    await flushPromises()
-    expect(dialog().textContent).toContain(expected)
-    expect(dialog().textContent).not.toContain('确认结束')
+  it.each(['changed','current_value_changed','original_running','multiple_pending','reconcile_failed','main_site_status_unknown','main_site_unavailable','read_failed','prepare_failed','result_unknown','unexpected'])('preserves %s without blind retry', async blockedReason => {
+    const { confirmRemoteActionCurrent } = await import('@/modules/admin/api/connectionHealth')
+    const status = ['read_failed','prepare_failed','result_unknown','unexpected'].includes(blockedReason) ? 500 : 409
+    const body = { blockedReason, currentValue:'error', detail:'上游请求超时' }
+    fetchMock.mockResolvedValueOnce(json(body,status))
+    await expect(confirmRemoteActionCurrent('468','dispatch-tested','inactive')).rejects.toMatchObject({status,...body})
     expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('drops a late preview when the workspace changes and suppresses confirmation in NewAPI', async () => {
-    priorityFailure({ actionDiagnostics: [diagnosis('468')] })
-    const request = deferred<Response>()
-    fetchMock.mockReturnValueOnce(request.promise)
-    const wrapper = await open([])
-    pickButton('核对并结束').click()
-    await nextTick()
-    expect(dialog()).not.toBeNull()
-    harness.workspace.value = { ...harness.workspace.value, id: 'ws2', platform: 'newapi' }
-    await nextTick()
-    request.resolve(json(actionPreview))
-    await flushPromises()
-    expect(dialog()).toBeNull()
-    expect(wrapper.text()).not.toContain('核对并结束')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('shows the safe backend reason when the account action could not be read', async () => {
-    priorityFailure({ actionDiagnostics: [diagnosis('468')] })
-    fetchMock.mockResolvedValueOnce(json({ blockedReason: 'read_failed', detail: '未能读取这个账号的 Priority 待确认记录，本次没有做任何修改。' }, 500))
-    await open([])
-    pickButton('核对并结束').click()
-    await flushPromises()
-    expect(dialog().textContent).toContain('未能读取这个账号的 Priority 待确认记录，本次没有做任何修改。')
-    expect(dialog().textContent).not.toContain('确认结束')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it.each([
-    [409, 'changed', '未能核对这条记录的最新状态，本次没有做任何修改'],
-    [409, 'current_value_changed', '主站当前状态已变化'],
-    [409, 'original_running', '原来的修改可能还在进行'],
-    [409, 'multiple_pending', '这个账号有多条待确认记录'],
-    [409, 'reconcile_failed', '没有核对到一致的结果'],
-    [409, 'main_site_status_unknown', '主站返回的账号状态是「error」'],
-    [409, 'main_site_unavailable', '读不到主站账号列表：上游请求超时'],
-    [500, 'read_failed', '未能查看原操作，本次没有做任何修改'],
-    [500, 'prepare_failed', '未能查看原操作，本次没有做任何修改'],
-    [500, 'result_unknown', '结果没有确认，请刷新页面查看这条记录是否已经结束'],
-    [500, 'unexpected', '结果没有确认，请刷新页面查看这条记录是否已经结束'],
-  ])('shows a specific result for HTTP %s %s without enabling another blind confirmation', async (status, blockedReason, expected) => {
-    priorityFailure({ actionDiagnostics: [diagnosis('468')] })
-    const detail = blockedReason === 'read_failed' || blockedReason === 'prepare_failed'
-      ? '未能查看原操作，本次没有做任何修改。'
-      : '上游请求超时'
-    fetchMock.mockResolvedValueOnce(json(actionPreview))
-      .mockResolvedValueOnce(json({ message: blockedReason, blockedReason, currentValue: 'error', detail }, status))
-    await open([])
-    pickButton('核对并结束').click()
-    await flushPromises()
-    pickButton('确认结束', dialog()).click()
-    await flushPromises()
-    expect(dialog().textContent).toContain(expected)
-    if (status === 409) expect(dialog().textContent).toContain('本次没有做任何修改')
-    expect([...dialog().querySelectorAll('button')].some(button => button.textContent?.trim() === '确认结束')).toBe(false)
-    expect(harness.loadAdminGroups).not.toHaveBeenCalled()
   })
 })

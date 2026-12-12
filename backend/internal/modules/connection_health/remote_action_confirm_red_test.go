@@ -150,7 +150,7 @@ func TestResolveUncertainActionHTTPPostgres(t *testing.T) {
 				if tc.wantApplied {
 					wantLastApplied = "active"
 				}
-				if targetActionPending(row) || row.OriginalStatus != "active" || row.LastAppliedStatus != wantLastApplied || reserved != tc.wantApplied {
+				if targetActionPending(row) || row.OriginalStatus != "active" || row.LastAppliedStatus != wantLastApplied || reserved != tc.wantApplied || row.Conflict == tc.wantApplied {
 					t.Fatalf("confirmation did not apply the expected reconciliation: %+v reserved=%v", row, reserved)
 				}
 			}

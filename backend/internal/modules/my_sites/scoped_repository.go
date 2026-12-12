@@ -212,11 +212,11 @@ func (r *Repository) CaptureCleanupWorkspace(ctx context.Context, user, workspac
 	return workspacescope.Scope{UserID: user, AdminAccountID: workspace, CreatedAt: created.Format(time.RFC3339Nano)}, nil
 }
 
-func (r *Repository) ApplyConfirmedMissingStatuses(ctx context.Context, scope workspacescope.Scope, current bool, snapshots []ScopedConnectionSnapshot, determined map[string]string, session upstream.Session) (ScopedStatusApplyResult, error) {
-	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, &scope, current, &session)
+func (r *Repository) ApplyConfirmedMissingStatuses(ctx context.Context, evidence confirmedMissingEvidence, snapshots []ScopedConnectionSnapshot, determined map[string]string) (ScopedStatusApplyResult, error) {
+	return r.applyScopedConnectionStatuses(ctx, snapshots, determined, &evidence.scope, evidence.current, &evidence)
 }
 
-func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshots []ScopedConnectionSnapshot, determined map[string]string, scope *workspacescope.Scope, current bool, expectedSession *upstream.Session) (ScopedStatusApplyResult, error) {
+func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshots []ScopedConnectionSnapshot, determined map[string]string, scope *workspacescope.Scope, current bool, evidence *confirmedMissingEvidence) (ScopedStatusApplyResult, error) {
 	result := ScopedStatusApplyResult{ConfirmedConnectionIDs: make([]string, 0), ChangedConnectionIDs: make([]string, 0)}
 	if len(determined) == 0 {
 		return result, nil
@@ -237,14 +237,14 @@ func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshot
 			return result, &ScopedStorageError{Cause: err}
 		}
 	}
-	if expectedSession != nil {
+	if evidence != nil {
 		// Deletion evidence is bound to the verified main login. Lock the
 		// existing state in the same order as checked unlink and imports.
 		state, stateErr := scanState(tx.QueryRow(ctx, `SELECT user_id,admin_account_id,base_url,email,session,mappings,own_groups FROM my_site_states WHERE user_id=$1 AND admin_account_id=$2 FOR UPDATE`, scope.UserID, scope.AdminAccountID), r.box)
 		if stateErr != nil {
 			return result, &ScopedStorageError{Cause: stateErr}
 		}
-		if state == nil || !reflect.DeepEqual(state.Session, *expectedSession) || !fullAdminDeletionEvidence(state.Session) {
+		if state == nil || !reflect.DeepEqual(state.Session, evidence.mainSession) {
 			return result, &ScopedStorageError{Cause: workspacescope.ErrChanged}
 		}
 	}
@@ -255,6 +255,10 @@ func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshot
 		}
 		if status != ConnectionStatusActive && status != ConnectionStatusMissing {
 			return ScopedStatusApplyResult{}, &ScopedStorageError{Cause: fmt.Errorf("invalid scoped connection status")}
+		}
+		if evidence != nil && (snapshot.UserID != scope.UserID || snapshot.WorkspaceAdminAccountID != scope.AdminAccountID ||
+			(status == ConnectionStatusMissing && !evidence.covers(snapshot))) {
+			return ScopedStatusApplyResult{}, &ScopedStorageError{Cause: workspacescope.ErrChanged}
 		}
 		var current ScopedConnectionSnapshot
 		err = tx.QueryRow(ctx, `SELECT id,user_id,workspace_admin_account_id,upstream_site_id,upstream_group_id,upstream_group_name,admin_account_id,admin_account_name,admin_platform,status,xmin::text FROM real_connections WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3 FOR UPDATE`, snapshot.ID, snapshot.UserID, snapshot.WorkspaceAdminAccountID).Scan(&current.ID, &current.UserID, &current.WorkspaceAdminAccountID, &current.UpstreamSiteID, &current.UpstreamGroupID, &current.UpstreamGroupName, &current.AdminAccountID, &current.AdminAccountName, &current.AdminPlatform, &current.Status, &current.Xmin)
@@ -271,7 +275,7 @@ func (r *Repository) applyScopedConnectionStatuses(ctx context.Context, snapshot
 		}
 		const updateStatusSQL = `UPDATE real_connections SET status=$11 WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3 AND upstream_site_id=$4 AND upstream_group_id=$5 AND upstream_group_name=$6 AND admin_account_id=$7 AND admin_platform=$8 AND status=$9 AND xmin::text=$10`
 		args := []any{snapshot.ID, snapshot.UserID, snapshot.WorkspaceAdminAccountID, snapshot.UpstreamSiteID, snapshot.UpstreamGroupID, snapshot.UpstreamGroupName, snapshot.AdminAccountID, snapshot.AdminPlatform, snapshot.Status, snapshot.Xmin, status}
-		if expectedSession != nil && status == ConnectionStatusMissing {
+		if evidence != nil && status == ConnectionStatusMissing {
 			var version string
 			err = tx.QueryRow(ctx, updateStatusSQL+" RETURNING xmin::text", args...).Scan(&version)
 			if errors.Is(err, pgx.ErrNoRows) {

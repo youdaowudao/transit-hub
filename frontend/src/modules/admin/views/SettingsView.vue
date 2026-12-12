@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import EmailTemplatesPanel from '../components/settings/EmailTemplatesPanel.vue'
 import DailyReportPanel from '../components/settings/DailyReportPanel.vue'
+import NewAPIGroupRegistrationSettings from '../components/settings/NewAPIGroupRegistrationSettings.vue'
 import MainAccountCheckSettings from '../components/settings/MainAccountCheckSettings.vue'
 import { saveStrategyWithDailyReport } from '../api/reports'
 import type { DailyReportBot, DailyReportScope } from '../types/reports'
@@ -47,7 +48,7 @@ import type { NotificationChannel, NotificationChannelSettings, NotificationTemp
 
 import { t } from '@/locales'
 // Tab Settings
-const activeTab = ref<'strategy' | 'questions' | 'channels' | 'email' | 'system'>('strategy')
+const activeTab = ref<'strategy' | 'registration' | 'questions' | 'channels' | 'email' | 'system'>('strategy')
 const notifications = inject(NotificationControllerKey, null)
 const { currentAccount: notificationAccount, isSwitching: notificationSwitching } = useAdminAccounts()
 const notificationInterval = ref(String((notifications?.intervalSeconds.value ?? 300) / 60))
@@ -74,6 +75,11 @@ const savedReportStrategy = ref<StrategySettings | null>(null)
 const savedReportBots = ref<DailyReportBot[]>([])
 const dailyReportPanel = ref<InstanceType<typeof DailyReportPanel> | null>(null)
 const reportScope = computed<DailyReportScope | null>(() => notificationAccount.value ? { workspaceAdminAccountId: notificationAccount.value.id, workspaceCreatedAt: notificationAccount.value.createdAt } : null)
+const supportsRegistration = computed(() => notificationAccount.value?.platform === 'sub2api')
+watch(supportsRegistration, supported => {
+  if (!supported && activeTab.value === 'registration') activeTab.value = 'strategy'
+})
+
 let strategyGeneration = 0
 let strategyReadSequence = 0
 let channelsReadSequence = 0
@@ -1144,6 +1150,22 @@ onBeforeUnmount(() => {
             {{ t('admin.settings.tabs.strategy') }}
           </div>
         </button>
+        <button v-if="supportsRegistration"
+          id="settings-tab-registration"
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'registration'"
+          aria-controls="settings-panel-registration"
+          @click="activeTab = 'registration'"
+          class="relative whitespace-nowrap rounded-md px-4 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:px-6"
+          :class="activeTab === 'registration' ? 'text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground hover:bg-surface/50'"
+        >
+          <div v-if="activeTab === 'registration'" class="absolute inset-0 -z-10 rounded-md border border-border/50 bg-background shadow-sm"></div>
+          <div class="flex items-center gap-2">
+            <Timer class="w-4 h-4" />
+            New API 分组登记
+          </div>
+        </button>
         <button
           id="settings-tab-questions"
           type="button"
@@ -1396,6 +1418,11 @@ onBeforeUnmount(() => {
         </div>
 
       <div v-show="activeTab !== 'strategy'">
+        <section v-if="activeTab === 'registration' && supportsRegistration && reportScope"
+          id="settings-panel-registration" role="tabpanel" aria-labelledby="settings-tab-registration">
+          <NewAPIGroupRegistrationSettings :scope="reportScope" :switching="notificationSwitching" />
+        </section>
+
         <!-- ============================================ -->
         <!-- Test Questions Tab                           -->
         <!-- ============================================ -->

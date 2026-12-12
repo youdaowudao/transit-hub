@@ -3,7 +3,8 @@ import { checkScopedRealConnections, ScopedCheckApiError } from '../api/mySites'
 import type { ScopedCheckResult } from '../types/mySites'
 import { t, te } from '@/locales'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
-import { groupRegistrationLines } from '../utils/newAPIGroupRegistration'
+export const inventoryHelp = '确认主站已删除账号后，自动清理对应的本地对接和调价来源，不修改主站。使用管理 Key 核对时保留上游 Key。使用管理员令牌登录时，系统创建且确认没有其他对接使用的上游 Key 也会尝试删除。'
+export const healthNavigationHelp = '进入后会自动刷新，已开启自动调价的分组仍可能更新主站倍率。'
 
 type Account = { id: string; createdAt?: string; platform?: string } | null | undefined
 const safe = (value: unknown) => { const text = typeof value === 'string' ? value : ''; return safeScopedErrorText(te(text) ? t(text) : text) }
@@ -26,12 +27,11 @@ export const accountInventorySummary = (result: ScopedCheckResult) => {
 }
 
 /** The same explicit inventory operation is used on all three buttons; no polling. */
-export function useMainAccountInventoryCheck(account: () => Account, reload: (current: () => boolean) => Promise<boolean>, registrationName?: (id: string) => string) {
+export function useMainAccountInventoryCheck(account: () => Account, reload: (current: () => boolean) => Promise<boolean>) {
   const busy = ref(false)
   const site = ref('')
   const summary = ref('')
   const error = ref('')
-  const registrationLines = ref<string[]>([])
   let controller: AbortController | null = null
   let generation = 0
   function reset() {
@@ -41,7 +41,6 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
     busy.value = false
     site.value = ''
     summary.value = ''
-    registrationLines.value = []
     error.value = ''
   }
   watch(() => [account()?.id, account()?.createdAt, account()?.platform], reset, { flush: 'sync' })
@@ -56,7 +55,6 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
     busy.value = true
     site.value = siteId
     summary.value = ''
-    registrationLines.value = []
     error.value = ''
     let result: ScopedCheckResult | undefined
     let failure = ''
@@ -73,7 +71,6 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
       if (!current()) return
       if (result) {
         summary.value = accountInventorySummary(result)
-        registrationLines.value = groupRegistrationLines(result.newAPIGroupRegistration, registrationName)
         const details = result.issues.map(issue => [issue.accountName, issue.detail, issue.next].map(safe).filter(Boolean).join('：'))
         failure = [failure, ...new Set(details)].filter(Boolean).join('；')
       }
@@ -101,5 +98,5 @@ export function useMainAccountInventoryCheck(account: () => Account, reload: (cu
       }
     }
   }
-  return { busy, site, summary, error, registrationLines, run, reset }
+  return { busy, site, summary, error, run, reset }
 }

@@ -83,7 +83,7 @@ func (s *PlatformService) UpdateSub2APINewAPIGroupContext(ctx context.Context, s
 	if !receiptConfirmed {
 		err := newRequestErrorWithStatus(ErrorInvalidResponse, PlatformSub2API, response.StatusCode)
 		err.MutationOutcome = MutationUncertain
-		err.UpstreamMessage = "主站没有返回可确认的账号编号、分组和更新结果，请检查主站是否支持新合同，再刷新核对"
+		err.UpstreamMessage = "主站没有返回可确认的账号编号、分组和更新结果，请检查主站是否支持分组登记接口"
 		if response.SafeImportMessage != "" {
 			err.UpstreamMessage += "；主站提示：" + response.SafeImportMessage
 		}

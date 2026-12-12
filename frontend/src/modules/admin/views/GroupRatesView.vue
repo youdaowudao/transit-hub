@@ -8,12 +8,11 @@ import { listUpstreamSiteOptions } from '../api/upstream'
 import { getUpstreamKeyUsageToday, getUpstreamKeyRecordedTotals, type UpstreamKeyUsageTodayResponse, type UpstreamKeyRecordedTotalsResponse } from '../api/dashboardAdmin'
 import type { UpstreamSiteOption } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
-import { groupRegistrationLines, healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
 import { costFailureText, upstreamWebsiteLink } from '../utils/upstream'
 import { formatDateTime as formatSnapshotTime } from '../utils/dashboard'
 import { useGroupRates } from '../composables/useGroupRates'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
-import { accountInventorySummary, confirmedMissingConnectionIds, missingCheckSummary } from '../composables/useMainAccountInventoryCheck'
+import { accountInventorySummary, confirmedMissingConnectionIds, healthNavigationHelp, missingCheckSummary } from '../composables/useMainAccountInventoryCheck'
 import type { GroupRate, GroupRateHistoryRow } from '../types/groupRates'
 import type { ConnectionMainSiteGroups, MainSiteGroupMutationResult, OwnGroupRate, AdminResourceOption, ConnectionCapabilities, ImportAccountSettings, ImportConfiguration, ImportDiagnostic, ImportFailure, MySiteMapping, MySiteMappingOwnGroupOption, RealConnectRequest, RealConnectResponse, RealConnection, ConnectionNeedingAttention, ExpectedRealConnection, ScopedCheckIssue, ScopedCheckRequest, ScopedCheckResult, ScopedGroupRef, UpstreamKeyItem } from '../types/mySites'
 import type { ImportApiError } from '../api/mySites'
@@ -30,7 +29,7 @@ const siteMenuPosition = ref({ left: 8, top: 8, maxHeight: 0 })
 const siteMenuRef = ref<HTMLElement | null>(null)
 let siteMenuTrigger: HTMLElement | null = null
 const siteNameMenuHelp = computed(() => currentAccount.value?.platform === 'sub2api'
-  ? `点击去分组健康查看对应主站分组。${healthNavigationGroupRegistrationHelp}打开上游网站只跳转，不会修改主站。`
+  ? `点击去分组健康查看对应主站分组。${healthNavigationHelp}打开上游网站只跳转，不会修改主站。`
   : '点击选择：去分组健康查看对接的主站分组，或在新标签页打开上游网站；只跳转，不会修改主站。')
 const closeSiteMenu = (restoreFocus = false) => {
   siteMenuRate.value = null
@@ -239,7 +238,6 @@ type StaleCleanupDialog = {
   progress: string
   error: string
   summary: string
-  registrationLines: string[]
 }
 const staleCleanup = ref<StaleCleanupDialog | null>(null)
 let staleCleanupCheckController: AbortController | null = null
@@ -395,7 +393,7 @@ const importReasonLabel = (reason: string | undefined, target?: ImportDiagnostic
   return te(reason) ? t(reason) : ''
 }
 const diagnosticGuide = (diagnostic: ImportDiagnostic): string => {
-  if (diagnostic.stage === 'newapi_group_registration' && diagnostic.message === 'admin.mySites.errors.newAPIGroupRegistrationUnconfirmed') return '请在分组健康刷新后核对主站账号，不要重复创建账号。'
+  if (diagnostic.stage === 'newapi_group_registration' && diagnostic.message === 'admin.mySites.errors.newAPIGroupRegistrationUnconfirmed') return '请在设置的“New API 分组登记”中查看后续结果，不要重复创建账号。'
   const object = t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`)
   const prefix = 'admin.groupRates.connect.importResult.guides.'
   const reason = diagnostic.reason ?? ''
@@ -2182,7 +2180,7 @@ const resetStaleCleanup = () => {
 const openStaleCleanup = () => {
   const account = currentAccount.value
   if (!account?.id || !account.createdAt || adminPlatform.value !== 'sub2api' || isAnyDialogOpen.value || isCheckingConnections.value) return
-  staleCleanup.value = { workspace: account.id, workspaceCreatedAt: account.createdAt, phase: 'intro', progress: '', error: '', summary: '', registrationLines: [] }
+  staleCleanup.value = { workspace: account.id, workspaceCreatedAt: account.createdAt, phase: 'intro', progress: '', error: '', summary: '' }
 }
 const dismissStaleCleanup = () => {
   const dialog = staleCleanup.value
@@ -2222,7 +2220,6 @@ const startStaleCleanup = async () => {
   if (!isCurrentStaleCleanup(dialog)) return
   if (result) {
     dialog.summary = accountInventorySummary(result)
-    dialog.registrationLines = groupRegistrationLines(result.newAPIGroupRegistration)
     failure = [failure, ...new Set(result.issues.map(issue => connectionCheckIssueText(issue, realConnectionsData.value)))].filter(Boolean).join('；')
   }
   dialog.progress = '正在读取最新本地对接和分组倍率。'
@@ -2297,7 +2294,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
       </div>
       <button v-for="item in siteMenuHealthItems" :key="item.key" type="button" role="menuitem" :disabled="Boolean(item.disabledReason) || siteMenuNavigating" :aria-disabled="item.disabledReason ? 'true' : undefined" class="block w-full px-3 py-2.5 text-left text-sm text-muted-foreground" :class="item.disabledReason ? 'cursor-not-allowed opacity-60' : 'hover:bg-surface-line hover:text-foreground'" @click="goToHealthGroup(item)">
         <span class="block">{{ item.label }}</span>
-        <span class="mt-1 block text-xs leading-5">{{ item.disabledReason || `在分组健康选中这个主站分组，并标出对应账号。${adminPlatform === 'sub2api' ? healthNavigationGroupRegistrationHelp : ''}` }}</span>
+        <span class="mt-1 block text-xs leading-5">{{ item.disabledReason || `在分组健康选中这个主站分组，并标出对应账号。${adminPlatform === 'sub2api' ? healthNavigationHelp : ''}` }}</span>
       </button>
       <div v-if="siteMenuWebsite.disabledReason" role="menuitem" aria-disabled="true" class="px-3 py-2.5 text-sm text-muted-foreground cursor-not-allowed opacity-60">
         <span class="block">打开上游网站</span><span class="mt-1 block text-xs leading-5">{{ siteMenuWebsite.disabledReason }}</span>
@@ -2358,7 +2355,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </select>
           </label>
           <p class="text-xs text-muted-foreground">网站筛选只改变这里的已有对接；倍率搜索、分类和翻页不会改变此列表。</p>
-          <p class="text-xs text-muted-foreground"><template v-if="adminPlatform === 'sub2api'">核对本站账号会检查这个网站全部已有对接的主站账号，确认删除后自动清理旧对接和对应调价来源。使用管理 Key 核对时保留上游 Key。使用管理员令牌登录时，系统创建且确认没有其他对接使用的上游 Key 也会尝试删除。本站核对不登记主站上游分组。</template>处理对接会打开仅解除本地对接的选项，不会删除主站账号或上游 Key。</p>
+          <p class="text-xs text-muted-foreground"><template v-if="adminPlatform === 'sub2api'">核对本站账号会检查这个网站全部已有对接的主站账号，确认删除后自动清理旧对接和对应调价来源。使用管理 Key 核对时保留上游 Key。使用管理员令牌登录时，系统创建且确认没有其他对接使用的上游 Key 也会尝试删除。</template>处理对接会打开仅解除本地对接的选项，不会删除主站账号或上游 Key。</p>
           <p v-if="attentionCheckSummary" class="break-words text-sm text-muted-foreground">{{ attentionCheckSummary }}</p>
         </div>
         <div v-if="attentionLoading" class="flex items-center justify-center p-6 text-sm text-muted-foreground"><Loader2 class="mr-2 h-4 w-4 animate-spin" />正在读取已有对接</div>
@@ -2917,7 +2914,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           </div>
 
           <p v-if="adminPlatform === 'sub2api' && connectingRate?.platform === 'newapi' && (usingExistingAccount || !connectCatalogBlocked)" class="text-xs leading-5 text-muted-foreground">
-            {{ !usingExistingAccount ? '新建主站账号时会同时登记这个上游 Key 的分组（只在 Key 指定固定分组时），只供主站读取公开倍率和显示，不会修改成本倍率或调度。' : '已有账号的上游分组将在后续分组健康刷新或主站账号核对时确认补齐。' }}
+            {{ !usingExistingAccount ? '新建主站账号时会同时登记这个上游 Key 的分组（只在 Key 指定固定分组时），只供主站读取公开倍率和显示，不会修改成本倍率或调度。' : '开启定时登记后，已有账号的上游分组将在下一次任务中核对。' }}
           </p>
 
           <p v-if="!isAdminReady" class="text-sm text-warning" data-import-admin-unavailable>{{ t('admin.groupRates.connect.adminUnavailable') }}</p>
@@ -3326,7 +3323,6 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           <p v-if="staleCleanup.error" role="alert" class="break-words rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning">{{ staleCleanup.error }}</p>
           <p v-if="staleCleanup.phase === 'checking'" role="status" class="text-sm text-muted-foreground">{{ staleCleanup.progress }}</p>
           <p v-if="staleCleanup.phase === 'complete' && staleCleanup.summary" role="status" class="break-words text-sm text-foreground">{{ staleCleanup.summary }}</p>
-          <p v-for="(line, index) in staleCleanup.registrationLines" :key="index" class="break-words text-sm text-muted-foreground">{{ line }}</p>
           <div class="flex justify-end gap-2">
             <Button variant="secondary" @click="dismissStaleCleanup">{{ t(staleCleanupCopy + (staleCleanup.phase === 'complete' ? 'close' : 'cancel')) }}</Button>
             <Button v-if="staleCleanup.phase === 'intro'" @click="startStaleCleanup">{{ t(staleCleanupCopy + 'start') }}</Button>

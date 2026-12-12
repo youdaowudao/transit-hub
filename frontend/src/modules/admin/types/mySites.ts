@@ -368,7 +368,7 @@ export interface NewAPIGroupRegistration {
   updated: number
   unchanged: number
   unconfirmed: number
-  issues?: { accountId?: string; accountName?: string; detail: string; next: string }[]
+  issues?: { detail: string; next: string }[]
 }
 export interface ScopedCheckResult {
   workspaceAdminAccountId: string
@@ -383,7 +383,6 @@ export interface ScopedCheckResult {
   /** Both absent in pre-cleanup responses. */
   cleanedConnectionIds?: string[]
   upstreamCleanupFailedCount?: number
-  newAPIGroupRegistration?: NewAPIGroupRegistration | null
 }
 
 export interface OwnGroupRate {

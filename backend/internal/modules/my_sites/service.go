@@ -745,6 +745,11 @@ func (s *Service) listUpstreamKeysForWorkspace(ctx context.Context, userID strin
 	if keyIDs != nil && session.Platform == upstream.PlatformNewAPI {
 		groupSource = newAPIGroupSource(upstreamSite)
 	}
+	// A scheduled group read must never follow a platform change into
+	// the ordinary Sub2API Key listing path.
+	if IsNewAPIGroupRead(ctx) && (groupSource == "" || upstreamSite.ID != siteID) {
+		return nil, requestError(ErrorRequest)
+	}
 	var keys []upstream.Sub2APIKeyItem
 	switch session.Platform {
 	case upstream.PlatformNewAPI:

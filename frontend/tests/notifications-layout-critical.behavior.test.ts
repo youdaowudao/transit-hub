@@ -674,7 +674,7 @@ it.each([['connection_health',true],['group_rates',true],['connection_health',fa
   await wrapper.findAll('button').find(b=>b.text().includes('隔离提醒 route-side-effect'))!.trigger('click');await flushPromises()
   const check=button(wrapper,'查看对应分组')
   expect(check.element).toHaveProperty('disabled',!available)
-  expect(wrapper.text().includes('进入后自动刷新可能登记已确认的 New API 上游分组名称')).toBe(available&&kind==='connection_health')
+  expect(wrapper.text().includes('进入后会自动刷新，已开启自动调价的分组仍可能更新主站倍率')).toBe(available&&kind==='connection_health')
   expect(wrapper.text().includes('打开现有页面检查，不会自动修改主站')).toBe(available&&kind==='group_rates')
 })
 

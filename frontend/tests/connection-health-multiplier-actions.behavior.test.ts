@@ -89,7 +89,7 @@ vi.mock('@/modules/admin/api/mySites', async importOriginal => ({
   listRealConnections: harness.listRealConnections,
 }))
 
-const refreshLabel = '更新这个账号的倍率。先同步这个账号对接的启用中上游站点，再由原自动刷新读取倍率。刷新可能登记已确认的 New API 上游分组名称，仅供公开倍率显示，不修改主站账号实际成本倍率、名称、备注、调度或上游 Key。原已开启自动调价的主站分组仍可能按原规则调整倍率。'
+const refreshLabel = '更新这个账号的倍率。先同步这个账号对接的启用中上游站点，再由原自动刷新读取倍率。原已开启自动调价的主站分组仍可能按原规则调整倍率。'
 const manualDisabledLabel = '整页刷新进行中，完成后再试'
 const disabledRowText = '上游站点已禁用，主站“可调度”开关仍开着'
 const successText = '已同步上游站点，倍率会在之后的自动刷新中更新；若仍未变化可稍后再点'
@@ -453,6 +453,12 @@ describe('upstream site and binding problem guidance', () => {
     expect(box.text()).toContain('测试账号101（主站分组 主力分组、后备分组）')
     expect(box.text()).toContain('等 6 个')
     expect(box.text()).not.toContain('绑定账号106')
+    const reads = harness.listRealConnections.mock.calls.length
+    await box.get('button').trigger('click')
+    expect(box.text()).toContain('绑定账号106')
+    await box.get('button').trigger('click')
+    expect(box.text()).not.toContain('绑定账号106')
+    expect(harness.listRealConnections).toHaveBeenCalledTimes(reads)
     expect(box.text()).not.toContain('绑定账号999')
     expect(box.text()).toContain('先打开上游网站确认是否还能访问')
     expect(box.findAll('a').map(a => [a.text(), a.attributes('href')])).toEqual([
@@ -611,4 +617,17 @@ describe('health overview and details', () => {
     expect(harness.automatic).toHaveBeenCalledTimes(1)
     expect(w.get('[data-testid="health-summary"]').text()).toContain('等待主站结果')
   })
+})
+
+it('distinguishes identical account names in pending and failed actions by site and group', async () => {
+  harness.listRealConnections.mockResolvedValue([bound('1','sa','93841'), bound('2','sb','93842')])
+  harness.listUpstreamSites.mockResolvedValue([{id:'sa',name:'南站'}, {id:'sb',name:'北站'}])
+  priorityFailure({actionDiagnostics:[diagnosis('93841')],failedTargets:[{accountId:'93842',reason:'waiting_timeout'}]})
+  const w=await open([group('a','日间',[account('93841',{name:'同名'})]), group('b','晚间',[account('93842',{name:'同名'})])])
+  const drawer = w.get('[data-health-details]')
+  const waiting = drawer.get('[data-testid="remote-action-diagnostics"]')
+  expect(waiting.text()).toMatch(/同名.*南站.*日间/)
+  expect(waiting.text()).not.toContain('北站')
+  expect(drawer.text()).toMatch(/同名.*北站.*晚间/)
+  expect(drawer.text()).not.toMatch(/93841|93842/)
 })

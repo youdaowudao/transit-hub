@@ -33,7 +33,7 @@ func (s *NewAPIGroupRegistrationSummary) ScheduledSummary() *NewAPIGroupRegistra
 	}
 	out := *s
 	out.Issues = nil
-	if len(s.Issues) > 0 {
+	if s.Unconfirmed > 0 && len(s.Issues) > 0 {
 		out.Issues = []NewAPIGroupRegistrationIssue{{Detail: s.Issues[0].Detail, Next: s.Issues[0].Next}}
 	}
 	return &out

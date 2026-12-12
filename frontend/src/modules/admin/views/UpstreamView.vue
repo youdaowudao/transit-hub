@@ -10,8 +10,7 @@ import { getConnectionHealthAdminGroups } from '../api/connectionHealth'
 import { listRealConnections } from '../api/mySites'
 import { useUpstreamSites } from '../composables/useUpstreamSites'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
-import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
-import { inventoryGroupRegistrationHelp, healthNavigationGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
+import { healthNavigationHelp, inventoryHelp, useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
 import GroupMarginPopover from '../components/upstream/GroupMarginPopover.vue'
 import { useGroupMarginToday } from '../composables/useGroupMarginToday'
 import { buildMarginPreview, type GroupCardState } from '../utils/groupMargin'
@@ -524,7 +523,7 @@ const loadGroupNavigationData = async () => {
   })()])
 }
 const inventoryCheck = useMainAccountInventoryCheck(() => currentAccount.value, readNavigationConnections)
-const { busy: inventoryBusy, site: inventorySite, summary: inventorySummary, error: inventoryError, registrationLines: inventoryRegistrationLines } = inventoryCheck
+const { busy: inventoryBusy, site: inventorySite, summary: inventorySummary, error: inventoryError } = inventoryCheck
 const checkAllMainAccounts = () => inventoryCheck.run()
 const checkSiteMainAccounts = () => {
   const siteId = selectedGroupSiteId.value
@@ -1007,10 +1006,9 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="isSub2APIMain" class="text-xs text-muted-foreground space-y-1" aria-live="polite">
-      <p>{{ inventoryGroupRegistrationHelp }}</p>
+      <p>{{ inventoryHelp }}</p>
       <p v-if="inventoryBusy && !inventorySite">正在核对主站账号，请稍候。</p>
       <p v-if="!inventorySite && inventorySummary">{{ inventorySummary }}</p>
-      <template v-if="!inventorySite"><p v-for="(line, index) in inventoryRegistrationLines" :key="index" class="break-words">{{ line }}</p></template>
       <p v-if="!inventorySite && inventoryError" role="alert" class="text-warning break-words">{{ inventoryError }}</p>
     </div>
 
@@ -1454,12 +1452,11 @@ onBeforeUnmount(() => {
                 <p v-if="marginError" role="alert" class="break-words text-warning">读取{{ selectedSiteForGroups?.name }}今日毛利失败，{{ marginError }}。仍可看预估，请重试读取。</p>
               </div>
               <Button variant="secondary" size="sm" data-testid="check-site-main-accounts" :disabled="inventoryBusy || navigationClickBusy || !currentAccount?.createdAt" @click="checkSiteMainAccounts">核对本站主站账号</Button>
-              <p>仅核对这个上游站点关联的账号。{{ inventoryGroupRegistrationHelp }}</p>
+              <p>仅核对这个上游站点关联的账号。{{ inventoryHelp }}</p>
               <p>对接状态按最近读取结果显示。主站刚有改动，请点击核对；本地定时核对结果在重新打开后显示。</p>
-              <p>点击分组若打开分组健康，{{ healthNavigationGroupRegistrationHelp }}若打开分组倍率，只查看原对接状态，不会自动修改主站。</p>
+              <p>点击分组若打开分组健康，{{ healthNavigationHelp }}若打开分组倍率，只查看原对接状态，不会自动修改主站。</p>
               <p v-if="inventoryBusy" role="status">正在核对主站账号，请稍候。</p>
               <p v-if="inventorySite === selectedGroupSiteId && inventorySummary" role="status">{{ inventorySummary }}</p>
-              <template v-if="inventorySite === selectedGroupSiteId"><p v-for="(line, index) in inventoryRegistrationLines" :key="index" class="break-words">{{ line }}</p></template>
               <p v-if="inventorySite === selectedGroupSiteId && inventoryError" role="alert" class="text-warning break-words">{{ inventoryError }}</p>
               <p v-if="navigationError" role="alert" class="text-warning break-words">{{ navigationError }}</p>
             </div>

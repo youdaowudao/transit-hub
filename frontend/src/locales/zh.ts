@@ -1229,7 +1229,7 @@ export default {
       groupListLabel: '上游分组列表',
       refresh: '刷新',
       targetMultiplierRefresh: {
-        label: '更新这个账号的倍率。先同步这个账号对接的启用中上游站点，再由原自动刷新读取倍率。刷新可能登记已确认的 New API 上游分组名称，仅供公开倍率显示，不修改主站账号实际成本倍率、名称、备注、调度或上游 Key。原已开启自动调价的主站分组仍可能按原规则调整倍率。',
+        label: '更新这个账号的倍率。先同步这个账号对接的启用中上游站点，再由原自动刷新读取倍率。原已开启自动调价的主站分组仍可能按原规则调整倍率。',
         manualInProgress: '整页刷新进行中，完成后再试',
         synced: '已同步上游站点，倍率会在之后的自动刷新中更新；若仍未变化可稍后再点',
         siteWarning: '上游站点「{site}」已同步：{warning}',
@@ -1340,7 +1340,7 @@ export default {
           unknown: '刷新阶段未知',
         },
         failureReason: {
-          internal: '程序内部出错，本轮已结束并保留原列表；分组登记以本轮已确认结果为准，请再点“刷新”后核对主站账号，仍失败请查看服务日志',
+          internal: '程序内部出错，本轮已结束并保留原列表；请再点“刷新”，仍失败请查看服务日志',
           auth: '鉴权失败',
           network: '网络不可达',
           invalidResponse: '响应无效',
@@ -3316,7 +3316,7 @@ export default {
         importSettingsUnsupported: '当前主站不支持此账号设置。',
         importUpstreamKeyFailed: '上游 Key 创建或读取失败。',
         importModelSyncWarning: '模型同步未完成，本次未建立模型白名单。',
-        newAPIGroupRegistrationUnconfirmed: '账号和 Key 已对接，但主站没有确认上游分组登记；请在分组健康刷新后核对主站账号。不要重复创建账号。',
+        newAPIGroupRegistrationUnconfirmed: '账号和 Key 已对接，但主站没有确认上游分组登记；请在设置的“New API 分组登记”中查看后续结果。不要重复创建账号。',
         importCancelled: '导入请求已取消或到期，请先检查资源结果。',
         importModelListEmpty: '主站返回了空模型列表，本次未建立模型白名单。',
         importModelListInvalid: '模型列表格式无效，或包含空模型、非字符串或通配符，本次未建立模型白名单。',

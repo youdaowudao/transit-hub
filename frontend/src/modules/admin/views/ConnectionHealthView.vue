@@ -32,7 +32,7 @@ import type { AdminGroupsRefreshSite, ProbeTargetProgressPhase, TargetMultiplier
 import { listUpstreamSites } from '../api/upstream'
 import { listRealConnections } from '../api/mySites'
 import { useMainAccountInventoryCheck } from '../composables/useMainAccountInventoryCheck'
-import { groupRegistrationLines, inventoryGroupRegistrationHelp, refreshGroupRegistrationHelp } from '../utils/newAPIGroupRegistration'
+import { inventoryHelp } from '../composables/useMainAccountInventoryCheck'
 import type { UpstreamSiteResponse } from '../types/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { canOpenManualProbeHistory, connectionHealthMessageKey, testProtocolName, useConnectionHealth } from '../composables/useConnectionHealth'
@@ -144,6 +144,7 @@ const selectedConnectionId = ref('')
 const eventsDialogOpen = ref(false)
 let eventsOpenRequestSequence = 0
 const siteNameMap = ref<Map<string, string>>(new Map())
+const expandedSiteIssues = ref(new Set<string>())
 // 常驻提示区：已对接站点最近一次分组倍率读取未确认。独立于站点名称读取和"辅助读取失败"。
 const boundSiteRateState = ref<BoundSiteRateState>({ kind: 'idle' })
 let boundSiteRateSeq = 0
@@ -179,7 +180,7 @@ const actionDiagnosticAccountLabel = (diagnostic: { accountId: string; accountNa
   const label = accountLabelForTarget(accountLabelsByTarget.value, targetId)
   const name = accountNameText(live?.name, diagnostic.accountName, label.name)
   if (!name) return label.siteNames.length === 1 ? `${label.siteNames[0]} 的未命名账号` : '未命名账号'
-  return accountReminderLabel({ name })
+  return accountReminderLabel({ name }) + duplicateAccountContext(targetId, name)
 }
 const actionDiagnosticNameMissing = (diagnostic: { accountId: string; accountName?: string }): boolean => {
   const targetId = `sub2api:${preferenceScope.value}:${diagnostic.accountId}`
@@ -229,6 +230,22 @@ const accountLabelsByTarget = computed<Record<string, AccountFocusLabel>>(() => 
   }
   return labels
 })
+const duplicateAccountNames = computed(() => {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const { name } of Object.values(accountLabelsByTarget.value)) {
+    if (name && seen.has(name)) duplicates.add(name)
+    seen.add(name)
+  }
+  return duplicates
+})
+const duplicateAccountContext = (targetId: string, name: string, withSite = true) => {
+  if (!duplicateAccountNames.value.has(name)) return ''
+  const groups = adminGroups.value.filter(group => group.accounts.some(account => account.targetId === targetId))
+  const sites = accountLabelsByTarget.value[targetId]?.siteNames ?? []
+  const context = [withSite && sites.join('、'), groups.length && `主站分组 ${groups.map(group => group.name).join('、')}`].filter(Boolean)
+  return context.length ? `（${context.join('，')}）` : ''
+}
 const documentVisibility = useDocumentVisibility()
 const mainTableMounted = ref(false)
 const displayedQuestionAnswerTargetIds = ref<string[]>([])
@@ -480,6 +497,7 @@ watch(preferenceScope, (scope, previous) => {
   closeHealthDetails()
   auxiliaryFailures.value = []
   siteNameMap.value.clear()
+  expandedSiteIssues.value.clear()
   prioritySyncStatus.value = null
   priorityStatusRequestSequence++
   historyAccountLabel.value = null
@@ -710,10 +728,10 @@ const priorityFailureTime = computed(() => {
 		? t('admin.connectionHealth.prioritySync.unknownTime')
 		: parsed.toLocaleString(locale, { hour12: false, timeZone: 'Asia/Singapore' })
 })
-const prioritySyncBlockers = computed(() => collectPrioritySyncBlockers(adminGroups.value).map(blocker => ({
-  ...blocker,
-  accountName: accountNameText(accountLabelsByTarget.value[blocker.targetId]?.name, blocker.accountName) || '未命名账号',
-})))
+const prioritySyncBlockers = computed(() => collectPrioritySyncBlockers(adminGroups.value).map(blocker => {
+  const name = accountNameText(accountLabelsByTarget.value[blocker.targetId]?.name, blocker.accountName) || '未命名账号'
+  return { ...blocker, accountName: name + duplicateAccountContext(blocker.targetId, name, false) }
+}))
 const priorityWorkspaceLabel = computed(() => resolvePriorityWorkspaceLabel(
   currentAccount.value?.displayName,
   '当前工作区',
@@ -801,16 +819,21 @@ const applySavedGroupConfiguration = (configuration?: AdminGroupPolicyConfigurat
 	}
 }
 
+const applySiteNames = (sites: UpstreamSiteResponse[]) => {
+  siteNameMap.value = new Map(sites.filter(site => site?.id && site.name).map(site => [site.id, site.name]))
+  clearAuxiliaryFailure('siteNames')
+}
 const loadSiteNames = async (): Promise<boolean> => {
+  const previous = siteNameMap.value
   const revision = multiplierRefreshWorkspaceRevision
   try {
     const sites = await listUpstreamSites()
     if (revision !== multiplierRefreshWorkspaceRevision) return false
-    siteNameMap.value = new Map(sites.map((site) => [site.id, site.name]))
+    if (previous === siteNameMap.value) applySiteNames(sites)
     return true
   } catch {
-    // 站点名称仅用于事件展示，失败时保留 ID，不阻塞健康主流程。
-    return false
+    // A later bound-site read may already have supplied the same names.
+    return previous !== siteNameMap.value
   }
 }
 
@@ -834,6 +857,7 @@ const loadBoundSiteRateStatus = async (owner: () => boolean = () => true): Promi
   // 较早发出的读取（含切换工作区前发出的）成功、失败都丢弃。
   if (seq !== boundSiteRateSeq || !owner()) return false
   const sites = sitesResult.status === 'fulfilled' && Array.isArray(sitesResult.value) ? sitesResult.value : null
+  if (sites) applySiteNames(sites)
   const connections = connectionsResult.status === 'fulfilled' && Array.isArray(connectionsResult.value) ? connectionsResult.value : null
   const accountLabels: Record<string, AccountFocusLabel> = Object.create(null)
   for (const connection of connections ?? []) {
@@ -866,12 +890,8 @@ const loadBoundSiteRateStatus = async (owner: () => boolean = () => true): Promi
   boundSiteRateState.value = { kind: 'failed', failedSites: !sites, failedConnections: !connections, reasons, accountLabels }
   return false
 }
-const registrationAccountName = (id: string) => accountNameText(
-  adminGroups.value.flatMap(group => group.accounts).find(account => account.id === id)?.name,
-  accountLabelsByTarget.value[`sub2api:${preferenceScope.value}:${id}`]?.name,
-) || '未命名账号'
-const mainAccountInventoryCheck = useMainAccountInventoryCheck(() => currentAccount.value, loadBoundSiteRateStatus, registrationAccountName)
-const { busy: inventoryBusy, summary: inventorySummary, error: inventoryError, registrationLines: inventoryRegistrationLines } = mainAccountInventoryCheck
+const mainAccountInventoryCheck = useMainAccountInventoryCheck(() => currentAccount.value, loadBoundSiteRateStatus)
+const { busy: inventoryBusy, summary: inventorySummary, error: inventoryError } = mainAccountInventoryCheck
 const checkMainAccountInventory = () => mainAccountInventoryCheck.run()
 
 const boundSiteRateTime = (value: unknown): string => {
@@ -913,12 +933,13 @@ const siteIssueIds = computed(() => new Set(siteIssues.value.map(site => site.id
 const siteIssuesPrefix = 'admin.connectionHealth.siteIssues'
 const siteIssueText = (site: (typeof siteIssues.value)[number]): string => {
   const reason = (te(site.issueKey) ? t(site.issueKey) : t(`${siteIssuesPrefix}.${site.issueKey ? 'unknownError' : 'noErrorRecorded'}`)).replace(/。$/, '')
-  const accounts = site.accounts.map(account => account.groups.length
+  const visible = expandedSiteIssues.value.has(site.id) ? site.accounts : site.accounts.slice(0, 5)
+  const accounts = visible.map(account => account.groups.length
     ? t(`${siteIssuesPrefix}.accountInGroups`, { account: account.name, groups: account.groups.join('、') })
     : account.name).join('、')
   return t(`${siteIssuesPrefix}.site`, {
     site: site.name, reason, count: site.count,
-    accounts: site.count > site.accounts.length ? accounts + t(`${siteIssuesPrefix}.moreAccounts`, { count: site.count }) : accounts,
+    accounts: site.count > visible.length ? accounts + t(`${siteIssuesPrefix}.moreAccounts`, { count: site.count }) : accounts,
     advice: t(`${siteIssuesPrefix}.advice.${site.category}`),
   })
 }
@@ -1777,10 +1798,6 @@ const handleDeletePolicy = async (policy: ConnectionHealthPolicy) => {
     deletingPolicyId.value = ''
   }
 }
-const registrationResults = computed(() => [
-  { source: '站点与分组刷新', lines: manualRefreshLoading.value ? [] : groupRegistrationLines(terminalRefreshSummary.value?.newAPIGroupRegistration, registrationAccountName) },
-  { source: '主站账号核对', lines: inventoryRegistrationLines.value },
-].filter(entry => entry.lines.length))
 const summaryRisk = computed(() => disabledUpstreamAccounts.value.find(item => item.enabled) ?? disabledUpstreamAccounts.value[0])
 const priorityIsWaiting = computed(() => {
   const status = prioritySyncStatus.value
@@ -1809,7 +1826,6 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
       <div class="min-w-0">
         <h1 class="text-xl font-semibold text-foreground">{{ t('admin.connectionHealth.title') }}</h1>
         <p class="mt-1 text-xs leading-5 text-muted-foreground">刷新站点和分组资料，已开启自动调价的分组仍可能更新主站倍率。</p>
-        <p v-if="currentAccount?.platform === 'sub2api'" class="text-xs leading-5 text-muted-foreground">刷新和核对可能向主站登记上游分组，用于公开倍率显示。</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Tooltip v-if="modelAudit.enabled.value && currentAccount?.platform === 'sub2api'" text="打开检测页，选择账号或查看以前的报告；不会修改主站。">
@@ -1842,7 +1858,7 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
     </header>
     <details v-if="currentAccount?.platform === 'sub2api'" class="text-xs leading-5 text-muted-foreground">
       <summary class="w-fit cursor-pointer font-medium text-foreground">核对说明</summary>
-      <p class="mt-2 max-w-3xl">核对当前工作区的全部对接，不探活。{{ inventoryGroupRegistrationHelp }}对接状态和分组名单按最近读取结果显示，定时核对结果在重新打开后显示。{{ refreshGroupRegistrationHelp }}</p>
+      <p class="mt-2 max-w-3xl">核对当前工作区的全部对接，不探活。{{ inventoryHelp }}对接状态和分组名单按最近读取结果显示，定时核对结果在重新打开后显示。</p>
     </details>
     <p v-if="inventoryBusy" role="status" class="text-xs">正在核对主站账号，请稍候。</p>
 
@@ -1931,6 +1947,11 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
             <ul class="space-y-2">
               <li v-for="site in siteIssues" :key="site.id" class="break-words">
                 {{ siteIssueText(site) }}
+                <button v-if="site.count > 5" type="button" class="ml-2 font-medium underline"
+                  :aria-expanded="expandedSiteIssues.has(site.id)"
+                  @click="expandedSiteIssues.has(site.id) ? expandedSiteIssues.delete(site.id) : expandedSiteIssues.add(site.id)">
+                  {{ expandedSiteIssues.has(site.id) ? '收起账号' : '查看全部受影响账号' }}
+                </button>
                 <RouterLink class="ml-2 font-medium underline" to="/admin/upstream">{{ t(`${siteIssuesPrefix}.openSiteList`) }}</RouterLink>
                 <a v-if="site.href" class="ml-2 font-medium underline" :href="site.href" target="_blank" rel="noopener noreferrer">
                   {{ t(`${siteIssuesPrefix}.openSite`) }}
@@ -2019,14 +2040,6 @@ const openModelAuditAccount = (account: AdminGroupAccount) => modelAudit.open({ 
             </div>
           </template>
           <p v-if="inventorySummary">主站账号核对 · {{ inventorySummary }}</p>
-          <details v-if="registrationResults.length" class="text-xs leading-5">
-            <summary class="cursor-pointer font-medium">查看上游分组登记结果</summary>
-            <p>登记只用于公开倍率显示，主站会关闭不适用的旧同步开关。</p>
-            <div v-for="entry in registrationResults" :key="entry.source" class="mt-2">
-              <h4 class="font-medium">{{ entry.source }}</h4>
-              <p v-for="(line, index) in entry.lines" :key="index">{{ line }}</p>
-            </div>
-          </details>
           <h4 v-if="priorityFailureText" class="font-medium">上次优先级同步</h4>
           <div
             v-if="prioritySyncStatus?.status === 'failed' || prioritySyncStatus?.status === 'partial'"

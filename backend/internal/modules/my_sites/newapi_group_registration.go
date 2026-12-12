@@ -140,12 +140,16 @@ func (s *Service) admitGroupRegistration(userID, workspaceID string) (func(), bo
 	}, true
 }
 
-const groupRefreshNext = "请先在分组健康刷新上游 Key 分组资料，再核对主站账号。"
+const groupRefreshNext = "计划开启时，下次执行会重新检查分组。"
 
 func groupIssue(accountID, detail, next string) upstream.NewAPIGroupRegistrationIssue {
 	// Display account IDs only. Names are not needed to identify a main-site
 	// account and can include credentials/user-supplied text.
 	return upstream.NewAPIGroupRegistrationIssue{AccountID: accountID, Detail: detail, Next: next}
+}
+
+func unsentGroupIssue(accountID, detail, next string) upstream.NewAPIGroupRegistrationIssue {
+	return groupIssue(accountID, "未发送。"+detail, next)
 }
 
 func groupValidInventory(accountID string, info upstream.Sub2APIAccountGroupObservation) bool {
@@ -163,7 +167,7 @@ func groupValidInventory(accountID string, info upstream.Sub2APIAccountGroupObse
 // groupCandidates only peeks already-completed in-process observations.
 // It does not prove full binding signatures or current identity; those are
 // checked after acquiring the round permit, on actual differences only.
-func (s *Service) groupCandidates(userID, workspaceID string, connections []RealConnection, inventory map[string]upstream.Sub2APIAccountGroupObservation) ([]newAPIGroupCandidate, upstream.NewAPIGroupRegistrationSummary) {
+func (s *Service) groupCandidates(userID, workspaceID string, connections []RealConnection, inventory map[string]upstream.Sub2APIAccountGroupObservation, run *scheduledGroupRun) ([]newAPIGroupCandidate, upstream.NewAPIGroupRegistrationSummary) {
 	byAccount := make(map[string][]RealConnection)
 	for _, conn := range connections {
 		// Keep even ambiguous same-account bindings for the initial check.
@@ -181,7 +185,7 @@ func (s *Service) groupCandidates(userID, workspaceID string, connections []Real
 	for _, accountID := range accountIDs {
 		bindings := byAccount[accountID]
 		var candidate *newAPIGroupCandidate
-		newAPI := false
+		newAPI := run != nil && run.sources[accountID] != ""
 		unavailableReason := ""
 		for _, conn := range bindings {
 			if !groupMainBinding(conn, userID, workspaceID) ||
@@ -201,7 +205,8 @@ func (s *Service) groupCandidates(userID, workspaceID string, connections []Real
 				unavailableReason = observation.UnavailableReason
 			}
 			if !ok || !validGroup || observation.UserID != userID || observation.WorkspaceID != workspaceID ||
-				observation.SiteID != conn.UpstreamSiteID || observation.KeyID != conn.UpstreamKeyID || observation.Source == "" {
+				observation.SiteID != conn.UpstreamSiteID || observation.KeyID != conn.UpstreamKeyID || observation.Source == "" ||
+				(run != nil && run.sources[accountID] != observation.Source) {
 				continue
 			}
 			newAPI = true
@@ -230,7 +235,7 @@ func (s *Service) groupCandidates(userID, workspaceID string, connections []Real
 		}
 		if detail != "" {
 			summary.Unconfirmed++
-			summary.Issues = append(summary.Issues, groupIssue(accountID, detail, groupRefreshNext))
+			summary.Issues = append(summary.Issues, unsentGroupIssue(accountID, detail, groupRefreshNext))
 			continue
 		}
 		if candidate.inventory.GroupPresent && candidate.inventory.Group == candidate.group {
@@ -241,9 +246,9 @@ func (s *Service) groupCandidates(userID, workspaceID string, connections []Real
 			summary.Unconfirmed++
 			detail := candidate.observation.UnavailableReason
 			if detail == "" {
-				detail = "依据这次 Key 分组资料已尝试登记；本次不会再次发送。请在分组健康手动刷新后核对。"
+				detail = "依据这次 Key 分组资料已尝试登记；本次不会再次发送。"
 			}
-			summary.Issues = append(summary.Issues, groupIssue(accountID, detail, groupRefreshNext))
+			summary.Issues = append(summary.Issues, unsentGroupIssue(accountID, detail, groupRefreshNext))
 			continue
 		}
 		candidates = append(candidates, *candidate)
@@ -314,18 +319,19 @@ func groupCurrentConnection(candidate newAPIGroupCandidate, bindings []RealConne
 	return current, true
 }
 
-// NotifyNewAPIGroupRegistration is shared only by successful full account
-// inventory checks and the existing group-health refresh run. The ordinary
-// GET and older per-account existence checks never call it. No read outside
-// memory occurs until an actual difference survives round admission and a
-// second peek; all writes are narrowly conditional and serial.
+// NotifyNewAPIGroupRegistration compares already available observations.
+// The scheduler supplies the additional identity checks in the shared sender.
 func (s *Service) NotifyNewAPIGroupRegistration(ctx context.Context, userID, workspaceID string, session upstream.Session, connections []RealConnection, inventory map[string]upstream.Sub2APIAccountGroupObservation, progress func(upstream.NewAPIGroupRegistrationSummary)) *upstream.NewAPIGroupRegistrationSummary {
+	return s.notifyNewAPIGroupRegistration(ctx, userID, workspaceID, session, connections, inventory, progress, nil)
+}
+
+func (s *Service) notifyNewAPIGroupRegistration(ctx context.Context, userID, workspaceID string, session upstream.Session, connections []RealConnection, inventory map[string]upstream.Sub2APIAccountGroupObservation, progress func(upstream.NewAPIGroupRegistrationSummary), run *scheduledGroupRun) *upstream.NewAPIGroupRegistrationSummary {
 	if s.groupObservations == nil || s.platformService == nil || s.upstreamLookup == nil ||
 		s.connRepository == nil || session.Platform != upstream.PlatformSub2API || !session.IsAuthenticated() ||
 		userID == "" || workspaceID == "" {
 		return nil
 	}
-	candidates, summary := s.groupCandidates(userID, workspaceID, connections, inventory)
+	candidates, summary := s.groupCandidates(userID, workspaceID, connections, inventory, run)
 	var pending, successNotes []upstream.NewAPIGroupRegistrationIssue
 	snapshot := func() *upstream.NewAPIGroupRegistrationSummary {
 		out := summary.Clone()
@@ -351,7 +357,7 @@ func (s *Service) NotifyNewAPIGroupRegistration(ctx context.Context, userID, wor
 	}
 	addUnconfirmed := func(candidate newAPIGroupCandidate, detail, next string) {
 		summary.Unconfirmed++
-		summary.Issues = append(summary.Issues, groupIssue(candidate.connection.AdminAccountID, detail, next))
+		summary.Issues = append(summary.Issues, unsentGroupIssue(candidate.connection.AdminAccountID, detail, next))
 	}
 	if len(candidates) == 0 {
 		return result()
@@ -359,42 +365,50 @@ func (s *Service) NotifyNewAPIGroupRegistration(ctx context.Context, userID, wor
 	release, admitted := s.admitGroupRegistration(userID, workspaceID)
 	if !admitted {
 		for _, item := range candidates {
-			addUnconfirmed(item, "另一轮正在登记主站上游分组；本次只完成原核对或刷新，请稍后查看。", "请等待本轮刷新结束后再核对。")
+			addUnconfirmed(item, "另一轮正在登记主站上游分组。", groupRefreshNext)
 		}
 		return result()
 	}
 	defer release()
 	// Another round may have completed between the first peek and admission.
-	candidates, summary = s.groupCandidates(userID, workspaceID, connections, inventory)
+	candidates, summary = s.groupCandidates(userID, workspaceID, connections, inventory, run)
 	if len(candidates) == 0 {
 		return result()
 	}
 	// Count every actual candidate before the first revalidation read. If
-	// the refresh terminates in the middle of a PUT, the current attempt
+	// the run terminates in the middle of a PUT, the current attempt
 	// remains unknown and the remaining accounts are visibly not yet sent.
 	pending = make([]upstream.NewAPIGroupRegistrationIssue, len(candidates))
 	summary.Unconfirmed += len(candidates)
 	for i, item := range candidates {
-		pending[i] = groupIssue(item.connection.AdminAccountID, "等待本轮复查；尚未发送分组登记请求。", groupRefreshNext)
+		pending[i] = unsentGroupIssue(item.connection.AdminAccountID, "等待本轮复查；尚未发送分组登记请求。", groupRefreshNext)
 	}
 	updatePending := func(i int, detail, next string) {
-		pending[i] = groupIssue(candidates[i].connection.AdminAccountID, detail, next)
+		pending[i] = unsentGroupIssue(candidates[i].connection.AdminAccountID, detail, next)
 	}
 	emit()
 	roundCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if roundCtx.Err() != nil {
 		for i := range candidates {
-			updatePending(i, "本次分组登记未处理完，剩余账号未发送更新；请稍后刷新。", groupRefreshNext)
+			updatePending(i, "本次分组登记已取消或超时，剩余账号未发送更新。", groupRefreshNext)
 		}
 		return result()
 	}
 	currentConnections, err := s.ListRealConnectionsForWorkspace(roundCtx, userID, workspaceID)
 	if err != nil {
 		for i := range candidates {
-			updatePending(i, "Hub无法复查当前对接资料，没有发送登记请求。", "请检查Hub后端对接资料读取记录后再核对。")
+			updatePending(i, "Hub无法复查当前对接资料，没有发送登记请求。", "请检查 Hub 后端对接资料读取记录。")
 		}
 		return result()
+	}
+	if run != nil {
+		if reason := s.groupRegistrationIdentityFailure(roundCtx, run.scope, session); reason != "" {
+			for i := range candidates {
+				updatePending(i, reason, "请检查工作区及主站登录资料。")
+			}
+			return result()
+		}
 	}
 	byAccount := make(map[string][]RealConnection)
 	for _, conn := range currentConnections {
@@ -409,7 +423,7 @@ func (s *Service) NotifyNewAPIGroupRegistration(ctx context.Context, userID, wor
 	sites := make(map[string]siteCheck)
 	for i, item := range candidates {
 		if roundCtx.Err() != nil {
-			updatePending(i, "本次分组登记未处理完，剩余账号未发送更新；请稍后刷新。", groupRefreshNext)
+			updatePending(i, "本次分组登记已取消或超时，剩余账号未发送更新。", groupRefreshNext)
 			continue
 		}
 		accountID := item.connection.AdminAccountID
@@ -433,19 +447,19 @@ func (s *Service) NotifyNewAPIGroupRegistration(ctx context.Context, userID, wor
 			continue
 		}
 		if strings.TrimSpace(check.baseURL) == "" || strings.TrimSpace(check.baseURL) != strings.TrimSpace(item.inventory.BaseURL) {
-			updatePending(i, "主站账号当前地址与对接的上游地址不一致，没有发送登记请求。", "请核对主站账号和Hub对接资料的当前地址后再刷新。")
+			updatePending(i, "主站账号当前地址与对接的上游地址不一致，没有发送登记请求。", "请核对主站账号和 Hub 对接资料的当前地址。")
 			continue
 		}
 		keySHA := sha256.Sum256([]byte(strings.TrimSpace(current.UpstreamKey)))
 		// Publish the pending attempt before issuing any remote mutation.
-		// If the refresh run is cancelled during the call, its terminal report
+		// If the run is cancelled during the call, its terminal report
 		// must retain this unknown outcome instead of reporting zero attempts.
-		updatePending(i, "正在发送主站分组登记，尚未确认结果。", groupRefreshNext)
+		pending[i] = groupIssue(accountID, "发送后结果未知。正在发送主站分组登记，尚未确认结果。", groupRefreshNext)
 		emit()
 		// Guard the snapshot immediately before the actual network request,
 		// after computing the key digest and publishing the pending result.
 		if roundCtx.Err() != nil {
-			updatePending(i, "本次分组登记未处理完，剩余账号未发送更新；请稍后刷新。", groupRefreshNext)
+			updatePending(i, "本次分组登记已取消或超时，剩余账号未发送更新。", groupRefreshNext)
 			emit()
 			continue
 		}
@@ -475,7 +489,14 @@ func (s *Service) NotifyNewAPIGroupRegistration(ctx context.Context, userID, wor
 			}
 		} else {
 			detail, next := groupRegistrationFailure(putErr, session, current.UpstreamKey)
-			updatePending(i, detail, next)
+			outcome := "发送后结果未知。"
+			switch upstream.RemoteMutationOutcome(putErr) {
+			case upstream.MutationNotSent:
+				outcome = "未发送。"
+			case upstream.MutationConfirmedRejected:
+				outcome = "主站未接受。"
+			}
+			pending[i] = groupIssue(accountID, outcome+detail, next)
 		}
 		emit()
 	}
@@ -500,12 +521,12 @@ func groupRegistrationFailure(err error, session upstream.Session, key string) (
 		detail, status := scopedRemoteCause(err, session)
 		next := groupRefreshNext
 		if remote.MessageKey == upstream.ErrorAuth || status == http.StatusUnauthorized {
-			next = "请在主站管理更新登录后，手动刷新分组健康，再核对主站账号。"
+			next = "请在主站管理更新登录资料。"
 		} else if remote.MessageKey == upstream.ErrorNetworkTimeout || remote.Reason == upstream.ErrorNetworkTimeout ||
 			remote.Reason == upstream.ErrorNetworkUnreachable || remote.Reason == upstream.ErrorTLSFailed {
-			next = "请检查 Hub 与主站的服务连接，确认恢复后刷新核对，不要重复创建账号。"
+			next = "请检查 Hub 与主站的服务连接。"
 		} else if status == http.StatusNotFound || status == http.StatusBadRequest || remote.MessageKey == upstream.ErrorInvalidResponse {
-			next = "请核对主站账号是否仍存在并确认主站支持新的 New API 分组登记接口，再刷新核对。"
+			next = "请核对主站账号是否仍存在并确认主站支持 New API 分组登记接口。"
 		}
 		if upstream.ImportDiagnosticHint(remote.UpstreamMessage) == "" {
 			// The shared read helper's fallback refers to reading. In this
@@ -543,7 +564,7 @@ func groupRegistrationFailure(err error, session upstream.Session, key string) (
 			detail += "（HTTP " + strconv.Itoa(status) + "）"
 		}
 		if status == http.StatusConflict {
-			return "主站报告本次分组登记存在冲突，未确认分组更新：" + detail, "请先核对主站账号与Hub对接资料，再刷新上游 Key 分组后核对。"
+			return "主站报告本次分组登记存在冲突，未确认分组更新：" + detail, "请核对主站账号与 Hub 对接资料。"
 		}
 		if outcome == upstream.MutationConfirmedRejected {
 			return "主站已拒绝分组登记，本次未保存分组更新：" + detail, next

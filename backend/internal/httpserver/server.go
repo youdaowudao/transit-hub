@@ -329,6 +329,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	settings.RegisterRoutes(server.mux, settingsService)
 	mainAccountCheckSchedule := my_sites.NewInventorySchedule(settingsService, mySitesService, redisClient)
 	settings.RegisterMainAccountCheckRoutes(server.mux, settingsService, mainAccountCheckSchedule)
+	settings.RegisterNewAPIGroupRegistrationRoutes(server.mux, settingsService, mainAccountCheckSchedule)
 	if !cfg.APIOnly {
 		mainAccountCheckSchedule.Start()
 		server.mainAccountCheckSchedule = mainAccountCheckSchedule

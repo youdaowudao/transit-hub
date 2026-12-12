@@ -13,6 +13,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"transithub/backend/internal/modules/settings"
+	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/businesstime"
 	"transithub/backend/internal/shared/workspacescope"
 )
@@ -57,33 +58,47 @@ func (s redisAccountCheckMarkers) read(ctx context.Context, keys []string) ([]an
 }
 
 type scheduledAccountCheck struct {
-	scope     workspacescope.Scope
-	scheduled time.Time
-	slot      int
+	scope        workspacescope.Scope
+	scheduled    time.Time
+	slot         int
+	registration bool
+}
+
+func scheduleScopeKey(scope workspacescope.Scope) string {
+	raw, _ := json.Marshal([]string{scope.UserID, scope.AdminAccountID, scope.CreatedAt})
+	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
 func accountCheckKey(scope workspacescope.Scope, day string, slot int) string {
-	raw, _ := json.Marshal([]string{scope.UserID, scope.AdminAccountID, scope.CreatedAt})
-	return fmt.Sprintf("my-sites:account-check:%s:%s:%d", base64.RawURLEncoding.EncodeToString(raw), day, slot+1)
+	return fmt.Sprintf("my-sites:account-check:%s:%s:%d", scheduleScopeKey(scope), day, slot+1)
+}
+
+func registrationKey(scope workspacescope.Scope, day string) string {
+	return "my-sites:newapi-group-registration:" + scheduleScopeKey(scope) + ":" + day
 }
 
 // InventorySchedule keeps minute collection separate from serial dispatch. It
 // holds only slots observed by the running service, never historical backlog.
 // The backend DB remains the sole source of the configuration and connection state.
 type InventorySchedule struct {
-	configs accountCheckConfigReader
-	markers accountCheckMarkers
-	check   func(context.Context, workspacescope.Scope, bool, string) (ScopedCheckResult, error)
-	now     func() time.Time
-	mu      sync.Mutex
-	queue   []scheduledAccountCheck
-	wake    chan struct{}
-	cancel  context.CancelFunc
-	done    chan struct{}
+	configs  accountCheckConfigReader
+	markers  accountCheckMarkers
+	check    func(context.Context, workspacescope.Scope, bool, string) (ScopedCheckResult, error)
+	register func(context.Context, workspacescope.Scope) (*upstream.NewAPIGroupRegistrationSummary, string, string)
+	now      func() time.Time
+	mu       sync.Mutex
+	queue    []scheduledAccountCheck
+	wake     chan struct{}
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 func NewInventorySchedule(configs *settings.Service, sites *Service, redisClient *redis.Client) *InventorySchedule {
-	return &InventorySchedule{configs: configs, markers: redisAccountCheckMarkers{redisClient}, check: sites.checkConnectionInventoryForWorkspace, now: time.Now, wake: make(chan struct{}, 1)}
+	return &InventorySchedule{
+		configs: configs, markers: redisAccountCheckMarkers{redisClient},
+		check: sites.checkConnectionInventoryForWorkspace, register: sites.RunScheduledNewAPIGroupRegistration,
+		now: time.Now, wake: make(chan struct{}, 1),
+	}
 }
 func (s *InventorySchedule) collect(ctx context.Context, minute time.Time) {
 	minute = minute.In(businesstime.Location()).Truncate(time.Minute)
@@ -92,22 +107,29 @@ func (s *InventorySchedule) collect(ctx context.Context, minute time.Time) {
 	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Print("[main-account-check] 未能读取定时核对设置，请检查本地数据库；本分钟未请求主站")
+			log.Print("[main-account-check] 未能读取定时核对和分组登记设置，请检查本地数据库；本分钟未请求主站")
 		}
 		return
 	}
 	if ctx.Err() != nil {
 		return
 	}
+	at := minute.Format("15:04")
 	var due []scheduledAccountCheck
 	for _, item := range items {
 		if item.ConfigError != "" || !item.Config.Enabled {
 			continue
 		}
 		for slot, v := range item.Config.Times {
-			if v == minute.Format("15:04") {
-				due = append(due, scheduledAccountCheck{item.Scope, minute, slot})
+			if v == at {
+				due = append(due, scheduledAccountCheck{scope: item.Scope, scheduled: minute, slot: slot})
 			}
+		}
+	}
+	// Keep all account checks ahead of registrations due in this minute.
+	for _, item := range items {
+		if item.HasRegistrationCandidates && item.RegistrationError == "" && item.Registration.Enabled && item.Registration.Time == at {
+			due = append(due, scheduledAccountCheck{scope: item.Scope, scheduled: minute, registration: true})
 		}
 	}
 	if len(due) == 0 {
@@ -145,29 +167,56 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 		}
 		return
 	}
-	if item.ConfigError != "" || !item.Config.Enabled || job.slot >= len(item.Config.Times) || item.Config.Times[job.slot] != job.scheduled.In(businesstime.Location()).Format("15:04") || ctx.Err() != nil || s.now().Before(job.scheduled) || businesstime.DateAt(s.now()) != businesstime.DateAt(job.scheduled) {
+	day := businesstime.DateAt(job.scheduled)
+	if item.Scope != job.scope || ctx.Err() != nil || s.now().Before(job.scheduled) || businesstime.DateAt(s.now()) != day {
 		return
 	}
-	key := accountCheckKey(job.scope, businesstime.DateAt(job.scheduled), job.slot)
-	record := settings.MainAccountCheckRecord{ScheduledAt: job.scheduled, StartedAt: s.now(), Status: "running"}
-	original, _ := json.Marshal(record)
+	at := job.scheduled.In(businesstime.Location()).Format("15:04")
+	var key string
+	var original []byte
+	started := s.now()
+	if job.registration {
+		if item.RegistrationError != "" || !item.Registration.Enabled || item.Registration.Time != at {
+			return
+		}
+		key = registrationKey(job.scope, day)
+		original, _ = json.Marshal(settings.NewAPIGroupRegistrationRecord{ScheduledAt: job.scheduled, StartedAt: started, Status: "running"})
+	} else {
+		if item.ConfigError != "" || !item.Config.Enabled || job.slot >= len(item.Config.Times) || item.Config.Times[job.slot] != at {
+			return
+		}
+		key = accountCheckKey(job.scope, day, job.slot)
+		original, _ = json.Marshal(settings.MainAccountCheckRecord{ScheduledAt: job.scheduled, StartedAt: started, Status: "running"})
+	}
 	claimCtx, claimCancel := context.WithTimeout(ctx, 5*time.Second)
 	claimed, err := s.markers.claim(claimCtx, key, original)
 	claimCancel()
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Print("[main-account-check] Redis登记定时核对失败，本次未请求主站，请检查Redis连接")
+			log.Print("[main-account-check] Redis 未能记录定时任务开始时间，本次未请求主站，请检查Redis连接")
 		}
 		return
 	}
-	if !claimed {
+	if !claimed || ctx.Err() != nil || businesstime.DateAt(s.now()) != day {
 		return
 	}
-	if ctx.Err() != nil {
-		return
+	var raw []byte
+	if job.registration {
+		raw, _ = json.Marshal(s.runRegistration(ctx, job, started))
+	} else {
+		raw, _ = json.Marshal(s.runAccountCheck(ctx, job, started))
 	}
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	err = s.markers.complete(saveCtx, key, original, raw)
+	saveCancel()
+	if err != nil {
+		log.Print("[main-account-check] 本次定时任务记录未能保存，执行结果尚未确认；不会自动重跑")
+	}
+}
+
+func (s *InventorySchedule) runAccountCheck(ctx context.Context, job scheduledAccountCheck, started time.Time) settings.MainAccountCheckRecord {
+	record := settings.MainAccountCheckRecord{ScheduledAt: job.scheduled, StartedAt: started}
 	result, checkErr := s.check(ctx, job.scope, false, "")
-	record.NewAPIGroupRegistration = result.NewAPIGroupRegistration.ScheduledSummary()
 	finished := s.now()
 	record.FinishedAt = &finished
 	for _, status := range result.ConfirmedStatuses {
@@ -233,13 +282,7 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 		record.Reason = "部分已确认的失效对接尚未清理完成。"
 		record.Next = "下次定时核对会继续处理，或现在手动核对。"
 	}
-	raw, _ := json.Marshal(record)
-	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	err = s.markers.complete(saveCtx, key, original, raw)
-	saveCancel()
-	if err != nil {
-		log.Print("[main-account-check] 本次定时核对记录未能保存，执行结果尚未确认；不会自动重跑")
-	}
+	return record
 }
 func (s *InventorySchedule) Start() {
 	s.mu.Lock()

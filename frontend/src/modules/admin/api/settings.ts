@@ -152,7 +152,6 @@ export const testSmtpEmail = async (payload: TestSmtpEmailPayload): Promise<Test
 
 export interface MainAccountCheckScope { workspaceAdminAccountId: string; workspaceCreatedAt: string }
 export interface MainAccountCheckRecord {
-  newAPIGroupRegistration?: NewAPIGroupRegistration | null
   scheduledAt: string; startedAt: string; finishedAt?: string
   status: 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'unknown'
   confirmedActive: number; confirmedMissing: number; unconfirmed: number; skipped: number
@@ -163,16 +162,46 @@ export interface MainAccountCheckSettings extends MainAccountCheckScope {
   enabled: boolean; times: string[]; configError?: string; recentScheduled: MainAccountCheckRecord | null; recentReadError?: string
 }
 const accountCheckSettingsPath = '/settings/main-account-check'
-const normalizeMainAccountCheckSettings = (data: MainAccountCheckSettings): MainAccountCheckSettings => ({
-  ...data,
-  ...(data.recentScheduled?.newAPIGroupRegistration !== undefined ? {
-    recentScheduled: {
-      ...data.recentScheduled,
-      newAPIGroupRegistration: parseNewAPIGroupRegistration(data.recentScheduled.newAPIGroupRegistration, true),
-    },
-  } : {}),
-})
+// Older check records may contain a registration from a different schedule.
+const normalizeMainAccountCheckSettings = (data: MainAccountCheckSettings) => {
+  if (!data.recentScheduled) return data
+  const { newAPIGroupRegistration: _legacy, ...recentScheduled } = data.recentScheduled as MainAccountCheckRecord & { newAPIGroupRegistration?: unknown }
+  return { ...data, recentScheduled }
+}
 export const readMainAccountCheckSettings = (scope: MainAccountCheckScope, signal?: AbortSignal) =>
   requestJson<MainAccountCheckSettings>(`${accountCheckSettingsPath}?${new URLSearchParams({ ...scope })}`, { signal }).then(normalizeMainAccountCheckSettings)
 export const saveMainAccountCheckSettings = (scope: MainAccountCheckScope, config: { enabled: boolean; times: string[] }, signal?: AbortSignal) =>
   requestJson<MainAccountCheckSettings>(accountCheckSettingsPath, { method: 'PUT', body: JSON.stringify({ ...scope, ...config }), signal }).then(normalizeMainAccountCheckSettings)
+
+export interface RegistrationConfig { enabled: boolean; time: string }
+export interface RegistrationRun {
+  scheduledAt: string
+  startedAt: string
+  finishedAt?: string
+  status: 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'unknown'
+  reason?: string
+  next?: string
+  newAPIGroupRegistration?: NewAPIGroupRegistration | null
+}
+export interface RegistrationSettings extends MainAccountCheckScope, RegistrationConfig {
+  configError?: string
+  recentScheduled?: RegistrationRun | null
+  recentReadError?: string
+}
+
+const registrationPath = '/settings/newapi-group-registration'
+export const validRegistrationTime = (value: string) => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value)
+
+export async function readRegistrationSettings(scope: MainAccountCheckScope, signal: AbortSignal) {
+  const data = await requestJson<RegistrationSettings>(`${registrationPath}?${new URLSearchParams({ ...scope })}`, { signal })
+  const recent = data.recentScheduled
+  if (recent) {
+    recent.newAPIGroupRegistration = parseNewAPIGroupRegistration(recent.newAPIGroupRegistration)
+  }
+  return data
+}
+
+export const saveRegistrationSettings = (scope: MainAccountCheckScope, config: RegistrationConfig, signal: AbortSignal) =>
+  requestJson<RegistrationSettings>(registrationPath, {
+    method: 'PUT', signal, body: JSON.stringify({ ...scope, ...config }),
+  })

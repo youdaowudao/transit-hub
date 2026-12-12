@@ -26,7 +26,7 @@ type InventoryConnectionStatusRepository interface {
 	ApplyInventoryConnectionStatuses(context.Context, workspacescope.Scope, bool, []ScopedConnectionSnapshot, map[string]string) (ScopedStatusApplyResult, error)
 }
 
-// Optional: legacy repositories keep their original single snapshot query.
+// Only the independent registration run needs the source columns.
 type inventoryGroupBindingReader interface {
 	ReadInventoryConnectionSnapshots(context.Context, string, string, ScopedConnectionScope) ([]ScopedConnectionSnapshot, map[string]InventoryGroupBindingMetadata, error)
 }
@@ -242,13 +242,7 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 		return ScopedCheckResult{}, scopedReadFailure("本批账号对接资料", nil)
 	}
 	scope := ScopedConnectionScope{WorkspaceAdminAccountID: workspace, SiteID: req.SiteID, GroupRefs: refs, WorkspaceWide: req.WorkspaceWide}
-	var snapshots []ScopedConnectionSnapshot
-	var groupBindings map[string]InventoryGroupBindingMetadata
-	if groupReader, ok := repo.(inventoryGroupBindingReader); inventoryScope != nil && s.groupObservations != nil && ok {
-		snapshots, groupBindings, err = groupReader.ReadInventoryConnectionSnapshots(ctx, userID, workspace, scope)
-	} else {
-		snapshots, err = repo.ReadScopedConnectionSnapshots(ctx, userID, workspace, scope)
-	}
+	snapshots, err := repo.ReadScopedConnectionSnapshots(ctx, userID, workspace, scope)
 	if err != nil {
 		var known *scopedRequestError
 		if errors.As(err, &known) {
@@ -359,10 +353,8 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 			determined[row.ID] = ConnectionStatusMissing
 		}
 	}
-	var groupInventory map[string]upstream.Sub2APIAccountGroupObservation
 	if inventoryScope != nil {
-		ids, groups, listVisible, listErr := s.platformService.ListSub2APIAdminAccountsForCleanupContext(batchCtx, session, groupBindings != nil)
-		groupInventory = groups
+		ids, _, listVisible, listErr := s.platformService.ListSub2APIAdminAccountsForCleanupContext(batchCtx, session, false)
 		if listErr == nil {
 			listErr = batchCtx.Err()
 		}
@@ -524,25 +516,6 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 	for _, id := range applied.ConfirmedConnectionIDs {
 		categories[id] = "confirmed"
 		result.ConfirmedStatuses[id] = determined[id]
-	}
-	if inventoryScope != nil && groupBindings != nil {
-		// Only use this same inventory's rows confirmed by the original
-		// successful xmin-checked state transaction. Retired, missing or
-		// changed rows must not become notification candidates.
-		var bindings []RealConnection
-		for _, row := range snapshots {
-			meta, ok := groupBindings[row.ID]
-			if !ok || categories[row.ID] != "confirmed" || result.ConfirmedStatuses[row.ID] != ConnectionStatusActive ||
-				(row.Status != "" && row.Status != ConnectionStatusActive) {
-				continue
-			}
-			bindings = append(bindings, RealConnection{
-				ID: row.ID, UserID: row.UserID, WorkspaceAdminAccountID: row.WorkspaceAdminAccountID,
-				UpstreamSiteID: row.UpstreamSiteID, UpstreamKeyID: meta.UpstreamKeyID, UpstreamPlatform: meta.UpstreamPlatform,
-				AdminAccountID: row.AdminAccountID, AdminPlatform: row.AdminPlatform, AdminAccountName: row.AdminAccountName, Status: ConnectionStatusActive,
-			})
-		}
-		result.NewAPIGroupRegistration = s.NotifyNewAPIGroupRegistration(batchCtx, userID, workspace, session, bindings, groupInventory, nil)
 	}
 	if cleanupScope != nil && len(applied.ConfirmedMissingSnapshots) > 0 {
 		s.cleanupConfirmedMissingConnections(cleanupParent, evidence, applied.ConfirmedMissingSnapshots, &result)

@@ -1,6 +1,5 @@
 import { t, te } from '@/locales'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
-import { parseNewAPIGroupRegistration } from '../utils/newAPIGroupRegistration'
 import type {
   OwnGroupRatesResponse,
   RunAutoPricingRequest,
@@ -571,7 +570,7 @@ const parseScopedCheckResult = (value: unknown, workspace: string): import('../t
     issues.push({ step: issue.step, detail: scopedSafeText(issue.detail), next: scopedSafeText(issue.next), retryAllowed: issue.retryAllowed,
       ...(typeof issue.connectionId === 'string' ? { connectionId: issue.connectionId } : {}), ...(typeof issue.accountId === 'string' ? { accountId: issue.accountId } : {}), ...(hasAccountName ? { accountName: scopedAccountNameText(issue.accountName) } : {}), ...(typeof issue.httpStatus === 'number' ? { httpStatus: issue.httpStatus } : {}) })
   }
-  return { workspaceAdminAccountId: workspace, total: Number(value.total), confirmedConnectionIds: [...confirmed], unconfirmedConnectionIds: [...value.unconfirmedConnectionIds as string[]], skippedConnectionIds: [...value.skippedConnectionIds as string[]], changedConnectionIds: [...value.changedConnectionIds as string[]], confirmedStatuses: Object.fromEntries(confirmed.map(id => [id, (value.confirmedStatuses as Record<string, 'active' | 'missing'>)[id]])), issues, storageUncertain: value.storageUncertain, ...cleanupInfo, ...(value.newAPIGroupRegistration !== undefined ? { newAPIGroupRegistration: parseNewAPIGroupRegistration(value.newAPIGroupRegistration) } : {}) }
+  return { workspaceAdminAccountId: workspace, total: Number(value.total), confirmedConnectionIds: [...confirmed], unconfirmedConnectionIds: [...value.unconfirmedConnectionIds as string[]], skippedConnectionIds: [...value.skippedConnectionIds as string[]], changedConnectionIds: [...value.changedConnectionIds as string[]], confirmedStatuses: Object.fromEntries(confirmed.map(id => [id, (value.confirmedStatuses as Record<string, 'active' | 'missing'>)[id]])), issues, storageUncertain: value.storageUncertain, ...cleanupInfo }
 }
 export const checkScopedRealConnections = async (request: import('../types/mySites').ScopedCheckRequest, signal?: AbortSignal): Promise<import('../types/mySites').ScopedCheckResult> => {
   let response: Response

@@ -85,49 +85,6 @@ func TestNewAPIGroupSnapshotReadEvidenceAndAttemptLifecycle(t *testing.T) {
 	}
 }
 
-func TestNewAPIGroupRefreshInventoryMergesOnlyCompleteConsistentObservations(t *testing.T) {
-	a := newAPIGroupInventory()
-	first := upstream.Sub2APIAccountGroupObservation{AccountID: "1", Group: "a", GroupPresent: true, Platform: "openai"}
-	second := upstream.Sub2APIAccountGroupObservation{AccountID: "2", Group: "b", GroupPresent: true, Platform: "openai"}
-	a.add([]upstream.AdminGroupAccountInfo{{ID: "1"}, {ID: "2"}}, map[string]upstream.Sub2APIAccountGroupObservation{"1": first, "2": second})
-	a.add([]upstream.AdminGroupAccountInfo{{ID: "1"}}, map[string]upstream.Sub2APIAccountGroupObservation{"1": first})
-	if got := a.observations(); len(got) != 2 || got["1"] != first {
-		t.Fatal("consistent duplicate account lost its existing observation")
-	}
-	conflict := first
-	conflict.Group = "renamed"
-	a.add([]upstream.AdminGroupAccountInfo{{ID: "1"}, {ID: "2"}}, map[string]upstream.Sub2APIAccountGroupObservation{"1": conflict})
-	a.add([]upstream.AdminGroupAccountInfo{{ID: "1"}, {ID: "2"}}, map[string]upstream.Sub2APIAccountGroupObservation{"1": first, "2": second})
-	if got := a.observations(); len(got) != 0 {
-		t.Fatal("conflicting or malformed duplicate account re-entered eligible inventory")
-	}
-	a.add(nil, nil)
-	if a.observations() != nil {
-		t.Fatal("incomplete strict inventory must disable all group writes")
-	}
-}
-
-func TestNewAPIGroupRefreshFailureTerminalKeepsLatestKnownProgress(t *testing.T) {
-	run := newUnitRefreshRun(t)
-	defer run.cancel()
-	run.setRefreshSummary(AdminGroupsRefreshSummary{State: "success", NewAPIGroupRegistration: &upstream.NewAPIGroupRegistrationSummary{Unconfirmed: 2}})
-	terminal := run.failureTerminal("service_shutdown")
-	// One callback may have completed between selecting shutdown and
-	// terminal publication. The most recent independent result wins.
-	pending := &upstream.NewAPIGroupRegistrationSummary{Updated: 1, Unconfirmed: 1, Issues: []upstream.NewAPIGroupRegistrationIssue{{AccountID: "102", Detail: "尚未确认", Next: "刷新后核对"}}}
-	run.setRefreshSummary(AdminGroupsRefreshSummary{State: "success", NewAPIGroupRegistration: pending})
-	if !run.publishTerminal(terminal) {
-		t.Fatal("terminal rejected")
-	}
-	pending.Issues[0].Detail = "mutated outside runtime"
-	run.setRefreshSummary(AdminGroupsRefreshSummary{State: "success", NewAPIGroupRegistration: &upstream.NewAPIGroupRegistrationSummary{Updated: 2}})
-	out := run.latest()
-	got := out.Terminal.Refresh.NewAPIGroupRegistration
-	if out.Terminal.Status != "failed" || got == nil || got.Updated != 1 || got.Unconfirmed != 1 || got.Issues[0].Detail != "尚未确认" {
-		t.Fatal("failure terminal lost progress or was overwritten after publication")
-	}
-}
-
 type newAPIGroupRefreshReader struct {
 	fakePlatformGroupReader
 	ordinaryReads, observationReads int
@@ -172,7 +129,7 @@ func (r *newAPIGroupRefreshSites) NotifyNewAPIGroupRegistration(_ context.Contex
 	return &summary
 }
 
-func TestNewAPIGroupRefreshRunOnlyNotifiesAfterCompleteExistingAggregation(t *testing.T) {
+func TestNewAPIGroupRefreshNeverRegisters(t *testing.T) {
 	for _, mode := range []adminGroupsRefreshMode{adminGroupsRefreshModeAutomatic, adminGroupsRefreshModeManual} {
 		for _, partial := range []bool{false, true} {
 			name := string(mode)
@@ -208,15 +165,11 @@ func TestNewAPIGroupRefreshRunOnlyNotifiesAfterCompleteExistingAggregation(t *te
 				run.runMode = mode
 				defer run.cancel()
 				result, err := svc.adminGroupsRefreshResultWithRun(run.ctx, "user1", run)
-				if err != nil || len(result.Groups) != 2 || reader.observationReads != 2 || reader.ordinaryReads != 4 || sites.sessionReads != readsBefore+1 {
+				if err != nil || len(result.Groups) != 2 || reader.observationReads != 0 || reader.ordinaryReads != 6 || sites.sessionReads != readsBefore+1 {
 					t.Fatalf("refresh changed original group reads or re-read session: err=%v, ordinary=%d, observed=%d, session=%d", err, reader.ordinaryReads, reader.observationReads, sites.sessionReads-readsBefore)
 				}
-				if partial {
-					if sites.notifications != 0 || result.Refresh.NewAPIGroupRegistration != nil {
-						t.Fatal("partially read inventory triggered new group notification")
-					}
-				} else if sites.notifications != 1 || result.Refresh.NewAPIGroupRegistration == nil || result.Refresh.NewAPIGroupRegistration.Updated != 1 {
-					t.Fatal("complete refresh run did not preserve independent group registration result")
+				if sites.notifications != 0 {
+					t.Fatal("health refresh triggered registration")
 				}
 			})
 		}

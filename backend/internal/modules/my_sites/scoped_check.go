@@ -129,9 +129,8 @@ func scopedRemoteCause(err error, session upstream.Session) (string, int) {
 }
 
 type scopedAccountObservation struct {
-	found   bool
-	visible bool
-	err     error
+	found bool
+	err   error
 }
 
 // Keep the existing two-worker limit; only absent inventory candidates take this path.
@@ -159,7 +158,7 @@ func (s *Service) observeScopedAccounts(batchCtx context.Context, session upstre
 				itemCtx, itemCancel := context.WithTimeout(batchCtx, itemLimit)
 				var observed scopedAccountObservation
 				if cleanup {
-					observed.found, observed.visible, observed.err = s.platformService.ReadSub2APIAdminAccountForCleanupContext(itemCtx, session, accountID)
+					observed.found, observed.err = s.platformService.ReadSub2APIAdminAccountForCleanupContext(itemCtx, session, accountID)
 				} else {
 					observed.found, observed.err = s.platformService.ReadSub2APIAdminAccountExistenceContext(itemCtx, session, accountID)
 				}
@@ -337,11 +336,12 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 	cleanupRepo, capable := repo.(confirmedMissingRepository)
 	evidence := confirmedMissingEvidence{mainSession: session, rows: make(map[string]ScopedConnectionSnapshot)}
 	token := fullAdminDeletionEvidence(session)
-	noVisibility := 0
+	unconfirmed404 := 0
 	// Both traversal orders converge here only for a detail 404 and absence from a complete list.
-	confirmAbsent := func(accountID string, listVisible bool, observed scopedAccountObservation) {
-		if !token && (!listVisible || !observed.visible) {
-			noVisibility += len(accounts[accountID])
+	confirmAbsent := func(accountID string, detailErr error) {
+		var remote *upstream.RequestError
+		if !token && (strings.TrimSpace(session.AdminAPIKey) == "" || !errors.As(detailErr, &remote) || remote.RemoteReason != "ACCOUNT_NOT_FOUND") {
+			unconfirmed404 += len(accounts[accountID])
 			return
 		}
 		for _, row := range accounts[accountID] {
@@ -354,7 +354,7 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 		}
 	}
 	if inventoryScope != nil {
-		ids, _, listVisible, listErr := s.platformService.ListSub2APIAdminAccountsForCleanupContext(batchCtx, session, false)
+		ids, listErr := s.platformService.ListSub2APIAdminAccountsForCleanupContext(batchCtx, session)
 		if listErr == nil {
 			listErr = batchCtx.Err()
 		}
@@ -370,17 +370,15 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 				for _, row := range accounts[accountID] {
 					determined[row.ID] = ConnectionStatusActive
 				}
-			} else if token || listVisible {
-				pendingMissing = append(pendingMissing, accountID)
 			} else {
-				noVisibility += len(accounts[accountID])
+				pendingMissing = append(pendingMissing, accountID)
 			}
 		}
 		observations := s.observeScopedAccounts(batchCtx, session, pendingMissing, itemLimit, true)
 		for _, accountID := range pendingMissing {
 			observation, completed := observations[accountID]
 			if completed && scopedAccountNotFound(observation.err) {
-				confirmAbsent(accountID, listVisible, observation)
+				confirmAbsent(accountID, observation.err)
 				continue
 			}
 			detail, status := scopedRemoteCause(observation.err, session)
@@ -427,14 +425,14 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 			}
 		}
 		if len(pendingMissing) > 0 {
-			ids, _, listVisible, listErr := s.platformService.ListSub2APIAdminAccountsForCleanupContext(batchCtx, session, false)
+			ids, listErr := s.platformService.ListSub2APIAdminAccountsForCleanupContext(batchCtx, session)
 			if listErr == nil {
 				listErr = batchCtx.Err()
 			}
 			for _, accountID := range pendingMissing {
 				if listErr == nil {
 					if _, exists := ids[accountID]; !exists {
-						confirmAbsent(accountID, listVisible, observations[accountID])
+						confirmAbsent(accountID, observations[accountID].err)
 						continue
 					}
 					for _, row := range accounts[accountID] {
@@ -449,8 +447,12 @@ func (s *Service) checkScopedForWorkspaceWithCleanup(ctx, cleanupParent context.
 			}
 		}
 	}
-	if noVisibility > 0 {
-		result.Issues = append(result.Issues, ScopedCheckIssue{Step: "inventory", Detail: "主站没有提供完整的账号可见范围证明，已保留 " + strconv.Itoa(noVisibility) + " 条对接。", Next: "请维护人员检查主站版本和代理设置，下次核对会重试。", RetryAllowed: true})
+	if unconfirmed404 > 0 {
+		result.Issues = append(result.Issues, ScopedCheckIssue{
+			Step: "detail", HTTPStatus: http.StatusNotFound, RetryAllowed: true,
+			Detail: "主站账号详情返回 404，但无法确认账号已删除，已保留 " + strconv.Itoa(unconfirmed404) + " 条对接。",
+			Next:   "若仅有“账号管理全权”等受限权限，主站可能不说明账号是否已删除。使用全权访问时请检查主站详情接口和代理返回内容，后续核对时会重试。",
+		})
 	}
 	// The batch deadline can retain established results; a canceled client cannot.
 	if ctx.Err() != nil || len(determined) == 0 {

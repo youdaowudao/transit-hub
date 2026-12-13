@@ -10,6 +10,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/kimicheck"
+	"slices"
 
 	"context"
 	"encoding/base64"
@@ -156,6 +157,7 @@ func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []think
 }
 
 func (a thinkAdapter) UseV12SignatureRules() bool { return a.g.UseV12ProbeRules }
+func (a thinkAdapter) UseV15SignatureRules() bool { return a.g.UseV15ProbeRules }
 
 func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) (thinking.Metrics, error) {
 	req := gateway.CallRequest{
@@ -1019,6 +1021,13 @@ func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) (bl
 		timeout = 20
 	}
 	m, err := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true})
+	if g.UseV15ProbeRules && (gateway.IsClientGateReply(m.Answer) || gateway.IsClaudeCodeClientGateText(m.Err) || gateway.IsCodexClientGateText(m.Err)) {
+		detail := m.Err
+		if detail == "" {
+			detail = m.Answer
+		}
+		return "预检时上游明确限制了客户端，后续检测未发送。请核对账号支持的客户端后补测。上游提示为“" + gateway.UpstreamErrorDetail(detail, g.Key) + "”。", ""
+	}
 	if err != nil {
 		return "", ""
 	}
@@ -1458,7 +1467,7 @@ func conversationCache(report conversationReport, protocol string) cachecheck.Re
 }
 
 // askQuestion runs one IQ or vision item. It is shared so the standalone
-// vision section never forks the judging and self-score path.
+// vision section uses the same local judging path.
 func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, item iq.Question, allowQ4Equivalent ...bool) (QuestionResult, error) {
 	prompt := item.Prompt
 	if item.ID == "vision" {
@@ -1576,7 +1585,7 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 	}
 	m.SSEFrames = nil
 	v := QuestionResult{ID: item.ID, Title: item.Title, Max: item.MaxScore, Prompt: item.Prompt, Expected: item.Answer, Answer: m.Answer, ThinkingText: m.ThinkingText, Signature: m.Signature, Ms: m.Ms, Tags: []string{}, Metrics: m}
-	if len(item.ImagePNG) > 0 {
+	if len(item.ImagePNG) > 0 && !g.UseV15ProbeRules { // V15 serves the image from the Hub item endpoint.
 		v.Image = "data:image/png;base64," + base64.StdEncoding.EncodeToString(item.ImagePNG)
 	}
 	// Text evidence already lives on the question, not twice in metrics.
@@ -1588,58 +1597,11 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 			v.Error = "该模型不接受图片输入，识图项记 0 分"
 		}
 	} else {
-		earned, half, tags := iq.Judge(item, text)
-		// The chart answer is an exact integer; a self-grade would only make
-		// the correctness half of the vision score softer.
-		if item.ID != "vision" && earned == 0 {
-			gradeRequest := gateway.CallRequest{
-				Model: q.Model,
-				History: []gateway.ConversationMessage{
-					{Role: "user", Content: item.Prompt},
-					{Role: "assistant", Content: text},
-				},
-				Prompt:         fmt.Sprintf("评分开始。标准答案是：%s。本题满分 %d。对照你上一轮的回答，完全符合只返回 %d，部分符合返回中间的整数，完全不对返回最低分。返回的是本题得分，不要把标准答案再写一遍。只返回一个整数。", item.Answer, item.MaxScore, item.MaxScore),
-				System:         []gateway.SystemBlock{{Text: "沿用上一轮对话。现在只给自己的上一轮回答打分，只返回一个整数。"}},
-				Thinking:       gradeThinking(q.Model),
-				MaxTokens:      256,
-				Stream:         true,
-				TimeoutSeconds: q.Timeout,
-			}
-			parseGrade := func(grade gateway.Metrics) (int, bool) {
-				scored, ok := iq.ParseSelfScore(grade.Answer, item.MaxScore)
-				if !ok && gateway.IsClaude(q.Model) {
-					scored, ok = iq.ParseSelfScore(grade.ThinkingText, item.MaxScore)
-				}
-				return scored, ok
-			}
-			if gateway.UsesLogicalRetryPolicy(ctx) {
-				gradeRequest.Validate = func(grade gateway.Metrics) error {
-					if _, ok := parseGrade(grade); !ok {
-						return fmt.Errorf("上游自评未返回可解析的整数")
-					}
-					return nil
-				}
-			}
-			grade, ge := g.CallMessages(ctx, gradeRequest)
-			if ge == nil && grade.Err == "" {
-				scored, ok := parseGrade(grade)
-				if ok {
-					earned = scored
-					half = false
-					if scored > 0 {
-						tags = []string{"自评"}
-					} else {
-						tags = nil
-					}
-				}
-			} else if gateway.UsesLogicalRetryPolicy(ctx) {
-				reason := grade.Err
-				if ge != nil {
-					reason = ge.Error()
-				}
-				tags = append(tags, "自评未完成，保留首次判分："+redact(reason, q.Key))
-			}
+		judge := iq.JudgeLegacy
+		if g.UseV15ProbeRules {
+			judge = iq.Judge
 		}
+		earned, half, tags := judge(item, text)
 		v.Earned = earned
 		v.Half = half
 		if tags == nil {
@@ -1682,6 +1644,10 @@ func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 		"half":    v.Half, "earned": v.Earned, "question_max": item.MaxScore,
 		"skipped": v.Skipped, "question": v,
 		"note": "识图 50 分看图片是否被接受并读出一个整数；答对 50 分按 40 根 K 线收盘价的个位数字之和判分，误差 ±2 记一半。",
+	}
+	if slices.Contains(item.Tags, iq.VisionChartV2Tag) {
+		out["note"] = "识图 50 分看是否读出整数。精读 50 分按 20 根 K 线的收盘价之和判分，答对得 50 分，误差 1～2 得 40 分，误差 3～5 得 25 分。"
+		out["chart_version"] = "v2-20bar-sum"
 	}
 	if v.Error != "" {
 		out["error"] = v.Error
@@ -1761,26 +1727,27 @@ func iqThinking(model string) *gateway.ThinkingConfig {
 	return nil
 }
 
-// gradeThinking 给“自评打分”这一步挑 thinking 配置。
-//
-// 以前这里固定发 thinking.type=disabled，但 claude-opus-5-5 明确拒绝该值
-// （400: "thinking.type.disabled" is not supported for this model），导致该题
-// 自评环节报错、分数拿不回来。实测 claude-sonnet-5 / sonnet-4-5 / opus-4-6 /
-// haiku-4-5 都接受 disabled，唯独 opus-5-5 不行。
-//
-// 打分只要一个整数，不需要思考。统一不传 thinking 字段，让上游用默认行为：
-// 实测五个模型“不传”全部 200，是最稳的一档。
-func gradeThinking(model string) *gateway.ThinkingConfig {
-	return nil
-}
-
 func buildTotal(v Verdict, model string) integrity.Total {
 	return buildTotalFor(v, model, nil)
 }
 
 func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.Total {
 	fpPoints, fpKnown := 0, false
-	if m, ok := v.Fingerprint.(map[string]any); ok {
+	fpApplicable := selected == nil || selected["fingerprint"]
+	if v.ScoringVersion == HubScoringVersionV15 {
+		evidence, _ := v.Fingerprint.(map[string]any)
+		switch evidence["match_state"] {
+		case "unavailable":
+			fpApplicable = false
+		case "match", "mismatch":
+			if detail, _ := evidence["error"].(string); detail == "" && evidence["basis"] == "numeric" {
+				fpKnown = true
+				if evidence["match_state"] == "match" {
+					fpPoints = 10
+				}
+			}
+		}
+	} else if m, ok := v.Fingerprint.(map[string]any); ok {
 		errText, _ := m["error"].(string)
 		if errText == "" {
 			fpKnown = true
@@ -1901,7 +1868,7 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	}
 	if penalized := antiCheatPenalizedParts(v.AntiCheat); len(penalized) > 0 {
 		if penalized["fingerprint"] && want("fingerprint") {
-			fpKnown, fpPoints = true, 0
+			fpApplicable, fpKnown, fpPoints = true, true, 0
 		}
 		if penalized["iq"] && want("iq") {
 			iqKnown, iqPoints = true, 0
@@ -1926,7 +1893,7 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		}
 	}
 	parts := []integrity.Part{
-		{Key: "fingerprint", Label: "模型指纹归因", Applicable: want("fingerprint"), Known: fpKnown, Points: fpPoints, MaxPoints: 10},
+		{Key: "fingerprint", Label: "模型指纹归因", Applicable: fpApplicable, Known: fpKnown, Points: fpPoints, MaxPoints: 10},
 		{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100},
 		{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100},
 		{Key: "injection", Label: "注入大小", Applicable: injApply, Known: injKnown, Points: injPoints, MaxPoints: 10},
@@ -1938,6 +1905,9 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	parts = append(parts, claudeChannelParts(v, model, want("thinking"))...)
 	parts = append(parts, deepseekChannelParts(v, model, selected)...)
 	parts = append(parts, kimiChannelParts(v, model, selected)...)
+	if v.ScoringVersion == HubScoringVersionV15 && want("gpt_official") && gateway.IsGPTCacheModel(model) {
+		parts = append(parts, v14CheckedPart("gpt_official", "GPT 协议核对", v.GPTOfficial, "checks"))
+	}
 	return integrity.Compose(parts)
 }
 

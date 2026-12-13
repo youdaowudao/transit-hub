@@ -8,6 +8,7 @@ import Hint from "./Hint";
 import ScoreHero from "./ScoreHero";
 import {
   HUB_SCORING_VERSION_V13,
+  HUB_SCORING_VERSION_V15, usageConcern, gptSummaryText,
   isHubV14, hubV14CheckState, hubV14ChannelHasFailure, visibleHubV14Score,
   effectiveClaudeDeepChecks,
   effectiveInjection,
@@ -23,6 +24,7 @@ import {
 import { DeepSeekOfficialCheck, DetectVerdict, Probe, TokenInflationVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
 import { formatLocaleDate, useI18n } from "../lib/i18n";
+import { GPT_PROTOCOL_NOTE, USAGE_COMPARISON_NOTE } from "../lib/hub-policy";
 
 type Translator = (source: string, vars?: Record<string, string | number>) => string;
 
@@ -387,6 +389,91 @@ function knowledgeLabel(k: { label?: string; cutoff?: string; correct?: number; 
   if (k.cutoff) return tr("知识≈{cutoff}", { cutoff: k.cutoff });
   return tr("知识≈未知");
 }
+function GPTChecks({ verdict, finished }: { verdict: DetectVerdict; finished: boolean }) {
+  const { t: tr } = useI18n();
+  const gpt = verdict.gpt_official;
+  if (!gpt) return null;
+  const saved = verdict.total?.parts?.find(p => p.key === "gpt_official" && p.applicable);
+  const additionalFailure = gpt.checks?.some(check => check.soft && check.skipped && !check.not_applicable);
+  const skipped = gpt.status === "not_applicable";
+  return <section className="result-card">
+    <div className="rc-head">
+      <CardTitle title="GPT 协议核对" text={tr(GPT_PROTOCOL_NOTE)} />
+      {!skipped && <ScoreShare verdict={verdict} part="gpt_official" finished={finished} />}
+    </div>
+    {skipped ? <span className="basis-chip">{tr("不适用")}</span> : saved && <div className="metric-line">
+      <strong>{saved.points} / {saved.max_points}</strong><span>{tr("本项得分")}</span>
+    </div>}
+    <p className="muted">{gptSummaryText(gpt.summary, tr)}</p>
+    {additionalFailure && <p className="tone-warn">{tr("已保留核心检查得分。部分附加请求未完成，请查看各项提示，可补测本项。")}</p>}
+    {gpt.checks?.map(check => {
+      const state = hubV14CheckState(check, "gpt_official");
+      return <details className="fold" key={check.name}>
+        <summary><span className="check-item"><i>{tr(check.title || check.name)}</i><b className={state.cls}>{tr(state.label)}</b></span></summary>
+        {check.detail && <p>{translateError(check.detail, tr)}</p>}
+      </details>;
+    })}
+    {gpt.error && gpt.error !== gpt.summary && <ErrorFold text={gpt.error} compact />}
+  </section>;
+}
+
+const usageRoles: Record<string, string> = {
+  anchor: "固定开销", generate: "生成文本", echo: "核对输出", payload: "核对输入", confirm: "复核输入",
+};
+const usageStates: Record<string, string> = {
+  normal: "在参考范围内", elevated: "偏高", inflated: "明显偏高",
+  pool_hop: "跨轮用量不一致", unattributed_reasoning: "含未拆分思考",
+};
+
+function MultiTurnUsage({ usage }: { usage: TokenInflationVerdict }) {
+  const { t: tr, locale } = useI18n();
+  const rounds = usage.rounds ?? [];
+  const concern = usageConcern(usage);
+  const fmt = (value?: number) => typeof value === "number" ? value.toLocaleString(locale) : "—";
+  const metrics = [
+    {label:"输入增量偏差", status:usage.payload_status, pct:usage.input_inflation_pct, reported:usage.payload_reported_delta, estimated:usage.payload_expected_input},
+    {label:"可见输出偏差", status:usage.echo_status, pct:usage.output_inflation_pct, reported:usage.echo_effective_output, estimated:usage.echo_visible_tokens},
+  ];
+  return <>
+    <div className="mini-stats">
+      <span>{tr("已记录 {n} 轮", { n:rounds.length })}</span>
+      <span>{tr("固定开销")} <b>{fmt(usage.fixed_overhead)}</b> Token</span>
+    </div>
+    <div className="inflation-kpis">
+      {metrics.map(metric => <div key={metric.label}>
+        <span>{tr(metric.label)} · {tr(usageStates[metric.status || ""] || "无法判断")}</span>
+        <strong>{fmtSignedPct(metric.pct)}</strong>
+        <small className="inflation-kpi-sub">{tr("实报 {rep} / 估算 {est}", { rep:fmt(metric.reported), est:fmt(metric.estimated) })}</small>
+      </div>)}
+    </div>
+    {concern && <p className="tone-warn">{tr(concern)}</p>}
+    {usage.echo_status === "unattributed_reasoning" && <p className="muted">{tr("上游未拆分思考用量，本次不判断这部分输出是否偏高。")}</p>}
+    {usage.pool_hop_detected && <p className="muted">{tr("相邻轮次的输入或缓存用量不一致，无法确认是否切换了上游账号。")}</p>}
+    {usage.status === "unknown" && <p className="muted">{tr(usage.reason)}</p>}
+    {usage.error && <ErrorFold text={usage.error} compact />}
+    {rounds.length > 0 && <>
+      <p className="inflation-scroll-hint">{tr("左右滑动查看完整表格")}</p>
+      <div className="table-wrap inflation-table-wrap">
+        <table className="cache-table inflation-table">
+          <thead><tr>{["轮次","实报输入","新增输入 / 估算","实报输出","思考用量","状态"].map(label => <th key={label}>{tr(label)}</th>)}</tr></thead>
+          <tbody>{rounds.map(row => <tr key={row.index}>
+            <td>{row.index} · {tr(usageRoles[row.role || row.range] || row.range)}</td>
+            <td>{row.input_reported ? fmt(row.reported_input) : "—"}</td>
+            <td>{row.input_reported && row.delta_estimated_input != null ? fmt(row.delta_reported_input) + " / " + fmt(row.delta_estimated_input) : "—"}</td>
+            <td>{row.output_reported ? fmt(row.reported_output) : "—"}</td>
+            <td>{row.reasoning_unattributed ? tr("含未拆分思考") : row.thinking_tokens_reported ? fmt(row.thinking_tokens ?? 0) : "—"}</td>
+            <td className={row.error ? "inflation-row-err" : ""}>{row.error ? translateError(row.error, tr) :
+              tr(row.pool_hop ? "跨轮用量不一致" : !row.input_reported || !row.output_reported ? "未提供完整用量" : row.reasoning_unattributed ? "含未拆分思考" : "已记录")}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </>}
+    {usage.formula && <p className="muted inflation-formula">{tr(usage.formula)}</p>}
+    <p className="muted">{tr("估算只供核对，实际计费请向上游核实。本项不计分，不会改主站。")}</p>
+    <Details label="查看轮次原始计量" value={usage} />
+  </>;
+}
+
 export default function HubSpecialCards({verdict:v,model,loading=false,finished=false}:{verdict:DetectVerdict;model?:string;loading?:boolean;finished?:boolean}){
  const probes:Probe[]=[];
   const { t: tr, locale } = useI18n();
@@ -799,13 +886,14 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
           )}
         </section>
       )}
+      {v.gpt_official && <GPTChecks verdict={v} finished={finished} />}
       {showTokenInflation && (
         <section className="result-card inflation-card">
           <div className="rc-head">
             <CardTitle
               title="Token 用量对比"
               label="Token 用量对比说明"
-              text="用可见文本估算三轮对话的 Token 用量，与上游报告对比。分词方式、额外上下文、缓存读写和隐藏思考都可能影响差异。差值仅供核对用量，本项不计分。"
+              text={tr(v.scoring_version === HUB_SCORING_VERSION_V15 ? USAGE_COMPARISON_NOTE : "用可见文本估算三轮对话的 Token 用量，与上游报告对比。分词方式、额外上下文、缓存读写和隐藏思考都可能影响差异。差值仅供核对用量，本项不计分。")}
             />
             <span className="rc-score">
               <span className="basis-chip">{tr("仅供参考，不计分")}</span>
@@ -813,6 +901,8 @@ export default function HubSpecialCards({verdict:v,model,loading=false,finished=
           </div>
           {!inflation ? (
             <ResultSkeleton label={loading ? tr("正在比较 Token 用量…") : tr("暂无结果")} />
+          ) : inflation.method === "multiturn_conservation_v2" ? (
+            <MultiTurnUsage usage={inflation} />
           ) : inflation.error && !(inflation.rounds?.length) ? (
             <ErrorFold text={inflation.error} />
           ) : (

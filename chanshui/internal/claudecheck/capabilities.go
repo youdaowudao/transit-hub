@@ -23,7 +23,7 @@ const structuredFormatField = `(?:body\.)?(?:output_config(?:\.format(?:\.\w+)*)
 const optionalFieldQuote = `[\x22\x27\x60]?`
 
 var structuredRejectionBeforeField = regexp.MustCompile(
-	`\b(?:unknown|unrecognized|unsupported|does not support)(?:\s+(?:field|parameter|option))?(?:\s*:\s*|\s+)` +
+	`\b(?:unknown|unrecognized|unsupported|does not support|doesn't support)(?:\s+(?:field|parameter|option))?(?:\s*:\s*|\s+)` +
 		optionalFieldQuote + structuredFormatField + optionalFieldQuote + `(?:$|[^\w.\[\x22\x27\x60])`)
 var structuredRejectionAfterField = regexp.MustCompile(
 	`(?:^|[^\w.])` + optionalFieldQuote + structuredFormatField + optionalFieldQuote +

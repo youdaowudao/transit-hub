@@ -102,7 +102,7 @@ var topicPrompts = []string{
 	"a hillside observatory watching clear winter skies",
 }
 
-// Round records one turn in the continuous 3-request token inflation probe.
+// Round records one turn in the continuous multi-turn token conservation probe.
 type Round struct {
 	Index                  int      `json:"index"`
 	Range                  string   `json:"range"`
@@ -129,6 +129,14 @@ type Round struct {
 	CacheWrite             int      `json:"cache_write,omitempty"`
 	Ms                     int64    `json:"ms"`
 	Error                  string   `json:"error,omitempty"`
+
+	// v2 fields (omitempty so legacy v1 reports stay untouched).
+	Role                   string `json:"role,omitempty"`
+	ThinkingTokensReported bool   `json:"thinking_tokens_reported,omitempty"`
+	HasReasoningBlock      bool   `json:"has_reasoning_block,omitempty"`
+	ReasoningUnattributed  bool   `json:"reasoning_unattributed,omitempty"`
+	PoolHop                bool   `json:"pool_hop,omitempty"`
+	FirstByteMs            int64  `json:"first_byte_ms,omitempty"`
 }
 
 // Result is the verdict stored under verdict.token_inflation (non-scoring).
@@ -150,6 +158,24 @@ type Result struct {
 	Rounds                 []Round  `json:"rounds"`
 	Note                   string   `json:"note"`
 	Error                  string   `json:"error,omitempty"`
+
+	// v2 structured multi-turn conservation fields.
+	TokenizerFamily          string   `json:"tokenizer_family,omitempty"`
+	CalibratedRate           float64  `json:"calibrated_rate,omitempty"`
+	FixedOverhead            *int     `json:"fixed_overhead,omitempty"`
+	EchoVisibleTokens        *int     `json:"echo_visible_tokens,omitempty"`
+	EchoReportedOutput       *int     `json:"echo_reported_output,omitempty"`
+	EchoThinkingTokens       *int     `json:"echo_thinking_tokens,omitempty"`
+	EchoEffectiveOutput      *int     `json:"echo_effective_output,omitempty"`
+	EchoOutputInflationPct   *float64 `json:"echo_output_inflation_pct,omitempty"`
+	EchoStatus               string   `json:"echo_status,omitempty"`
+	PayloadExpectedInput     *int     `json:"payload_expected_input,omitempty"`
+	PayloadReportedDelta     *int     `json:"payload_reported_delta,omitempty"`
+	PayloadInputInflationPct *float64 `json:"payload_input_inflation_pct,omitempty"`
+	PayloadStatus            string   `json:"payload_status,omitempty"`
+	PoolHopDetected          bool     `json:"pool_hop_detected,omitempty"`
+	ConfirmTurnUsed          bool     `json:"confirm_turn_used,omitempty"`
+	EffortUsed               string   `json:"effort_used,omitempty"`
 }
 
 // EstimateTokens estimates token count following DeepSeek's documented rule:
@@ -299,6 +325,9 @@ func Run(ctx context.Context, gw gateway.Client, model string, timeout ...int) (
 func RunWithRand(ctx context.Context, gw gateway.Client, model string, timeoutSeconds int, rng *mathrand.Rand) (Result, error) {
 	if rng == nil {
 		rng = mathrand.New(mathrand.NewSource(1))
+	}
+	if gw.UseV15ProbeRules {
+		return runConservation(ctx, gw, model, timeoutSeconds, rng)
 	}
 	res := Result{
 		Status:  "unknown",

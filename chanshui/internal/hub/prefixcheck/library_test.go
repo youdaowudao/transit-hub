@@ -9,8 +9,8 @@ import (
 
 func TestPromptLibrary(t *testing.T) {
 	prompts := Prompts()
-	if len(prompts) != 10 {
-		t.Fatalf("prompt count = %d; want 10", len(prompts))
+	if len(prompts) != 11 {
+		t.Fatalf("prompt count = %d; want 11", len(prompts))
 	}
 	for i, prompt := range prompts {
 		t.Run(prompt.ID, func(t *testing.T) {
@@ -54,6 +54,8 @@ func TestMatchPrefixBoundaries(t *testing.T) {
 		{0, "", 0, false},
 		{-5, "", 0, false},
 		{7, "sub2api-placeholder", 0, true},
+		{3471, "codex-gpt-6.3-astra", 0, true},
+		{5359, "codex-gpt-6.2-astra", 0, true},
 		{5410, "codex-gpt-6.2-sol", 0, true},
 		{4378, "codex-gpt-5.5", 2, true},
 		{4381, "codex-gpt-5.5", 5, false},
@@ -83,6 +85,7 @@ func TestMatchPrefixBoundaries(t *testing.T) {
 
 func TestCanonAndExpectedFor(t *testing.T) {
 	for _, tc := range []struct{ model, canon, id string }{
+		{"openai/GPT-6.3-Astra-high", "gpt-6.3-astra", "codex-gpt-6.3-astra"},
 		{"gpt-6.2-sol", "gpt-6.2-sol", "codex-gpt-6.2-sol"},
 		{"openai/GPT-6.2-SOL-high", "gpt-6.2-sol", "codex-gpt-6.2-sol"},
 		{"gpt-6.2_sol", "gpt-6.2-sol", "codex-gpt-6.2-sol"},

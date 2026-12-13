@@ -5,20 +5,20 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import HubApp from '../../chanshui/web/components/HubApp'
 import HubStats from '../../chanshui/web/components/HubStats'
 import { I18nProvider, translate, type Lang } from '../../chanshui/web/lib/i18n'
-import { reportPollDecision } from '../../chanshui/web/lib/hub-policy'
+import { reportPollDecision, GPT_PROTOCOL_NOTE, USAGE_COMPARISON_NOTE, CHART_NOTE, GPT_INJECTION_NOTE, NUMERIC_BUDGET_NOTE } from '../../chanshui/web/lib/hub-policy'
 import { isWritableHubReport } from '../../chanshui/web/lib/hub-report-view'
 import { restorationReport, restorationItems } from './fixtures/chanshui-report-restoration'
 import { resultCell, memberTimes, validBatchCounts } from '../../chanshui/web/lib/hub-batch-view'
 import type { HubCatalog, HubBatchDetail, HubBatchMember } from '../../chanshui/web/lib/hub-types'
 
-const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存。V14 正常结束时适用项目按实际结果计算总分，验证失败项计0；total.complete=false 表示证据并未全部取得，不阻止已保存的总分。取消、中断或执行中不发布最终分。知识与 Token 用量对比不计分。旧报告保留原题和原分数。'
-const retryNote = 'V11、V12、V13、V14 普通报告和 v0.1.99、v0.1.100、v0.1.106 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
-const judgeNote = '已结束的 V11、V12、V13、V14 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'
+const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存。V15 正常结束时适用项目按实际结果计算总分，验证失败项计0；total.complete=false 表示证据并未全部取得，不阻止已保存的总分。取消、中断或执行中不发布最终分。知识与 Token 用量对比不计分。旧报告保留原题和原分数。'
+const retryNote = 'V11、V12、V13、V14、V15 普通报告和 v0.1.99、v0.1.100、v0.1.106、v0.1.110 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
+const judgeNote = '已结束的 V11、V12、V13、V14、V15 普通报告可按 itemId 人工判定符合条件的模型自报或证据完整的缓存。单问不计分，无人工判定。名单报告和版本不受支持的报告可查看已保存结果，不能人工判定。'
 const singleAskNote = '这是当前账号的一次独立问答，不计推理或总分。展开可查看原问题、完整回答和用量。符合条件的记录可在原报告补测。'
-const ordinaryVersion = '2026-12-10-v14-hub'
+const ordinaryVersion = '2026-12-13-v15-hub'
 
-it('V14 batch result uses the stored contribution with incomplete evidence; pending/cancelled members never show a final score',()=>{
- const saved={totalScore:38,verdict:{scoring_version:ordinaryVersion},total:{complete:false,parts:[
+it.each(['2026-12-10-v14-hub',ordinaryVersion])('%s batch result uses the stored contribution with incomplete evidence; pending/cancelled members never show a final score',version=>{
+ const saved={totalScore:38,verdict:{scoring_version:version},total:{complete:false,parts:[
   {key:'thinking',applicable:true,known:true,points:3,max_points:12,contribution:10},
   {key:'strictness',applicable:true,known:false,points:7,max_points:15,contribution:28},
  ]},usage:{total_tokens:399131,requests:85,known_requests:81}};
@@ -166,6 +166,20 @@ async function selectBatch() {
   expect(container.textContent).toContain('本批将创建2份报告')
   expect(sent).toHaveLength(0)
 }
+it('GPT 专项由用户明确勾选，单次与批量复用选择，Chat 的清单不增加适用报告', async () => {
+  await boot()
+  const stored = () => JSON.parse(localStorage.getItem('transithub.chanshui.sections.v11:batch-fixture') ?? '[]')
+  expect(container.querySelector('.hub-section-picker')?.textContent).not.toContain('最多另发 4 次请求')
+  await check('GPT 协议核对')
+  expect(stored()).toContain('gpt_official')
+  expect(container.querySelector('.hub-section-picker')?.textContent).toContain('最多另发 4 次请求')
+  await selectBatch()
+  const frozen = container.querySelector('[aria-label="本批冻结清单"]')!
+  expect(frozen.textContent).toContain('0/2 份报告适用')
+  expect(frozen.textContent).toContain('最多另发 4 次请求')
+  await click('开始本批检测')
+  expect(sent[0].selectedSectionIds).toContain('gpt_official')
+})
 it('批量组合确认前只读取选中账号，单问仍可进入；未知受理查询404不换号且重试为冻结原清单', async () => {
   await boot(); await selectBatch()
   expect(calls.filter(c => c.op === 'context')).toHaveLength(2)
@@ -173,6 +187,7 @@ it('批量组合确认前只读取选中账号，单问仍可进入；未知受�
   expect(container.textContent).toContain('单问单答')
   await click('开始本批检测'); expect(sent).toHaveLength(1)
   const frozen = sent[0]
+  expect(frozen.selectedSectionIds).not.toContain('gpt_official')
   expect(frozen).toMatchObject({ conversation: false, settingsRevision: 3, tasks: [{ targetId: 'a', groupId: 'g', model: 'Model-X' }, { targetId: 'b', groupId: 'g', model: 'model-y' }] })
   expect(frozen.batchId).toMatch(/^[0-9a-f]{32}$/)
   expect(new Set(frozen.tasks.map((t: any) => t.reportId)).size).toBe(2)
@@ -314,9 +329,11 @@ it('复用单次已读模型，跨组同账号同模型先选组，后页已选�
   await check('Model-X', container.querySelectorAll('[data-batch-account]')[1]);
   expect(button('核对检测清单').disabled).toBe(true); expect(container.textContent).toContain('请指定使用哪个组');
   await click('只使用 分组甲');
+  await check('GPT 协议核对')
   await check('选择部分题目'); await click('推理题 · 读取题目'); await click('下一页题目'); await check('后页题目');
   await click('推理题 · 读取题目'); expect(container.textContent).toContain('已勾选题目（包含其他页）');
   await click('核对检测清单'); expect(container.textContent).toContain('已选择1题：后页题目');
+  expect(container.querySelector('[aria-label="本批冻结清单"]')?.textContent).not.toMatch(/GPT 协议核对|最多另发|16384 Token/)
   await click('开始本批检测'); expect(sent[0].selectedQuestionIds).toEqual(['q2']); expect(sent[0].tasks).toHaveLength(1); expect(sent[0].tasks[0].groupId).toBe('g');
 });
 it('显示未知、暂计0和原分项，不以0分判错；补测旧timing不造本轮倒计时', () => {
@@ -466,9 +483,12 @@ it('shows localized batch confirmation and recovery actions and localized authen
   expect(container.textContent).toContain('Authorization: Bearer <Transit Hub access token>')
   expect(container.textContent).toContain('X-Chanshui-Workspace')
   expect(container.textContent).toContain('pass the returned expectedContext unchanged')
-  expect(container.textContent).toContain('New standard audit reports use scoring_version 2026-12-10-v14-hub.')
+  expect(container.textContent).toContain('New standard audit reports use scoring_version 2026-12-13-v15-hub.')
   expect(container.textContent).not.toContain('{version}')
   expect(container.textContent).not.toContain('2026-12-05-v11-hub')
+  expect(container.textContent).not.toContain('V15 and V15')
+  expect(container.textContent).toContain('gpt_official is off by default')
+  expect(container.textContent).toContain('16384 tokens')
   const endpointNote = (endpoint: string) =>
     [...container.querySelectorAll('tr')].find(row => row.querySelector('code')?.textContent === endpoint)?.lastElementChild?.textContent
   expect(endpointNote('POST /reports/{reportId}/retry')).toBe(translate('en', retryNote))
@@ -479,6 +499,8 @@ it('shows localized batch confirmation and recovery actions and localized authen
 
 it('has translations for core batch and API guidance in all six supported languages', () => {
   const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
+    'GPT 协议核对', GPT_PROTOCOL_NOTE, USAGE_COMPARISON_NOTE, CHART_NOTE, GPT_INJECTION_NOTE, NUMERIC_BUDGET_NOTE,
+    '渠道表现','能力实测','推理得分较低，数字指纹也未确认，请复测。','行为相似度只供参考，不参与数字排名和计分。',
     '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数', '检测怎么执行与等待', '完整多轮对话（可选）',
     '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。']
   for (const key of keys) {

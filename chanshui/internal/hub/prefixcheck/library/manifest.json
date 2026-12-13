@@ -68,7 +68,7 @@
     "name": "Codex GPT-6.2 Sol 版提示词",
     "identity": "GPT-6",
     "tokens": 5410,
-    "source": "openai/codex 官方提示词，经 Sub2API 仓库提交 be00b83e3 取得",
+    "source": "本机 Codex 0.177.3、0.177.4 默认模板",
     "file": "codex-gpt-6.2-sol.txt"
   },
   {
@@ -76,7 +76,15 @@
     "name": "Codex GPT-6.2 Astra 版提示词",
     "identity": "GPT-6",
     "tokens": 5359,
-    "source": "openai/codex 官方提示词，经 Sub2API 仓库提交 be00b83e3 取得",
+    "source": "本机 Codex 0.177.3、0.177.4 默认模板",
     "file": "codex-gpt-6.2-astra.txt"
+  },
+  {
+    "id": "codex-gpt-6.3-astra",
+    "name": "Codex GPT-6.3 Astra 版提示词",
+    "identity": "GPT-6",
+    "tokens": 3471,
+    "source": "本机 Codex 0.177.3、0.177.4 默认模板，与 OpenAI Codex 0.177.3 公开版本一致",
+    "file": "codex-gpt-6.3-astra.txt"
   }
 ]

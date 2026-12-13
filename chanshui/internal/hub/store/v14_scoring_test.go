@@ -14,6 +14,8 @@ func TestV14RetryNonScoringItemClearsFinalScoreButKeepsOtherPart(t *testing.T) {
 		version string
 		stop    string
 	}{
+		{api.HubScoringVersionV15, "cancelled"},
+		{api.HubScoringVersionV15, "interrupted"},
 		{api.HubScoringVersionV14, "cancelled"},
 		{api.HubScoringVersionV14, "interrupted"},
 		{api.HubScoringVersionV13, "cancelled"},
@@ -40,6 +42,10 @@ func TestV14RetryNonScoringItemClearsFinalScoreButKeepsOtherPart(t *testing.T) {
 			parts := []map[string]any{{"key": "iq", "known": true, "points": 100, "max_points": 100, "contribution": 100, "applicable": true}}
 			total := map[string]any{"score": 100, "max": 100, "complete": true, "parts": parts}
 			summary := map[string]any{"complete": false, "totalScore": 100, "total": total, "parts": parts, "verdict": map[string]any{"scoring_version": tc.version, "total": total}}
+			if tc.version == api.HubScoringVersionV15 {
+				v := summary["verdict"].(map[string]any)
+				v["channel"], v["capability"] = map[string]any{"score": 100}, map[string]any{"score": 100}
+			}
 			if err := s.Finish(ctx, testOwner, id, "partial", summary, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -62,10 +68,14 @@ func TestV14RetryNonScoringItemClearsFinalScoreButKeepsOtherPart(t *testing.T) {
 				if m["totalScore"] != want || m["complete"] != false {
 					t.Fatalf("%s: incorrect summary: %v", stage, m)
 				}
+				v := m["verdict"].(map[string]any)
+				if v["channel"] != nil || v["capability"] != nil {
+					t.Fatalf("stale scores at %s", stage)
+				}
 				for _, parent := range []map[string]any{m, m["verdict"].(map[string]any)} {
 					total := parent["total"].(map[string]any)
 					part := total["parts"].([]any)[0].(map[string]any)
-					if total["score"] != want || part["known"] != true || part["contribution"] != float64(100) || (tc.version == api.HubScoringVersionV14 && total["complete"] != false) {
+					if total["score"] != want || part["known"] != true || part["contribution"] != float64(100) || (api.UsesHubV14Scoring(tc.version) && total["complete"] != false) {
 						t.Fatalf("%s: previous earned points or final clearing wrong: %v", stage, total)
 					}
 				}

@@ -284,7 +284,7 @@ func TestReportV7CacheRetryKeepsOriginalIQAndLegacyVersion(t *testing.T) {
 
 func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 	s, owner, report, cred := scoringReport(t, "Q2")
-	cred.Key = "v14"
+	cred.Key = "v15"
 	id := report.Summary.ReportID
 	checkVersion := func(stage string) {
 		current, err := s.Report(t.Context(), owner, id)
@@ -292,7 +292,7 @@ func TestReportV7KeepsRuleWhenCredentialOverlapsMarker(t *testing.T) {
 			t.Errorf("%s: %v", stage, err)
 			return
 		}
-		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV14 {
+		if version := asMap(asMap(current.Summary.Summary)["verdict"])["scoring_version"]; version != api.HubScoringVersionV15 {
 			t.Errorf("%s scoring version changed: %v", stage, version)
 		}
 	}

@@ -3,13 +3,14 @@ package inject
 import (
 	"context"
 	"fmt"
-	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 type Point struct {
@@ -17,6 +18,7 @@ type Point struct {
 	Input int `json:"input"`
 	Total int `json:"total"`
 	Write int `json:"write,omitempty"`
+	Read  int `json:"read,omitempty"`
 }
 
 type ProbeDiag struct {
@@ -26,21 +28,22 @@ type ProbeDiag struct {
 }
 
 type Result struct {
-	Inj         int        `json:"inj"`
-	Slope       float64    `json:"slope"`
-	Points      []Point    `json:"points"`
-	CacheHeader string     `json:"cache_header"`
-	Via         string     `json:"via"`
-	Probe       *ProbeDiag `json:"probe,omitempty"`
-	R2          *float64   `json:"r2"`
-	MaxResidual *float64   `json:"max_residual"`
-	Reliable    bool       `json:"reliable"`
-	Score       *int       `json:"score"`
-	MaxScore    int        `json:"max_score"`
-	Note        string     `json:"note"`
-	Mode        string     `json:"mode,omitempty"`
-	Threshold   int        `json:"threshold,omitempty"`
-	Nominal     int        `json:"nominal,omitempty"`
+	Inj            int        `json:"inj"`
+	Slope          float64    `json:"slope"`
+	Points         []Point    `json:"points"`
+	CacheHeader    string     `json:"cache_header"`
+	Via            string     `json:"via"`
+	Probe          *ProbeDiag `json:"probe,omitempty"`
+	R2             *float64   `json:"r2"`
+	MaxResidual    *float64   `json:"max_residual"`
+	Reliable       bool       `json:"reliable"`
+	Score          *int       `json:"score"`
+	MaxScore       int        `json:"max_score"`
+	Note           string     `json:"note"`
+	Mode           string     `json:"mode,omitempty"`
+	Threshold      int        `json:"threshold,omitempty"`
+	Nominal        int        `json:"nominal,omitempty"`
+	ThresholdProbe *Result    `json:"threshold_probe,omitempty"`
 }
 
 var BackoffDelay = 2 * time.Second
@@ -77,6 +80,7 @@ func MeasureWithTemplate(ctx context.Context, gw gateway.Client, model, template
 	if gateway.IsClaude(model) {
 		return measureClaudeThreshold(ctx, gw, model, seconds)
 	}
+	gptThreshold := gw.UseV15ProbeRules && template == "{{sample}}" && gateway.IsGPTCacheModel(model)
 	points := make([]Point, 0, 2)
 	var lastErr error
 	for _, units := range []int{1, 800} {
@@ -85,7 +89,7 @@ func MeasureWithTemplate(ctx context.Context, gw gateway.Client, model, template
 		sample := strings.TrimSpace(strings.Repeat("x ", units))
 		prompt := strings.ReplaceAll(template, "{{sample}}", sample)
 		m, err := gw.CallMessages(ctx, gateway.CallRequest{
-			Model: model, Prompt: prompt,
+			Model: model, Prompt: prompt, Stream: gptThreshold,
 			MaxTokens: 64, TimeoutSeconds: seconds, Validate: func(m gateway.Metrics) error {
 				total := m.InputTokens + m.CacheCreation5m + m.CacheCreation1h + m.CacheRead
 				if !m.UsagePresent || m.UsageInvalid || m.InputTokens < 0 || total <= 0 {
@@ -107,6 +111,9 @@ func MeasureWithTemplate(ctx context.Context, gw gateway.Client, model, template
 	}
 	r := Result{Points: points, MaxScore: 10, Note: "两次独立采样估计固定开销。"}
 	if len(points) != 2 {
+		if gptThreshold && ctx.Err() != nil {
+			return r, ctx.Err()
+		}
 		return r, fmt.Errorf("注入采样不足：%d/2 有效；%v", len(points), lastErr)
 	}
 	if points[0].Input+points[0].Write == 0 && points[1].Input+points[1].Write == 0 {
@@ -121,6 +128,30 @@ func MeasureWithTemplate(ctx context.Context, gw gateway.Client, model, template
 		r.Inj = raw
 		score := InjectionScore(r.Inj)
 		r.Score = &score
+		if gptThreshold {
+			// Prefix comparison uses the original two points and reliability.
+			// The cache scan has its own points and can only replace scoring.
+			probe, err := measureGPTThreshold(ctx, gw, model, seconds)
+			r.ThresholdProbe = &probe
+			if ctx.Err() != nil {
+				return r, ctx.Err()
+			}
+			if err != nil {
+				// The two valid measurements already give this item a score.
+				// The gateway's ordinary retry instructions don't apply here.
+				detail := gateway.Redact(gateway.RedactSecret(err.Error(), gw.Key))
+				detail = strings.TrimSuffix(detail, "；可查看响应记录后选择补测")
+				detail = strings.ReplaceAll(detail, "”。请核对账号支持的客户端后补测", "”。请核对账号支持的客户端")
+				probe.Note = fmt.Sprintf("GPT 缓存门槛检查未完成。%s。已保留两次前缀测量，不能在原报告补测。请核查上游后新建检测，只选“注入大小”重试。", detail)
+			}
+			if probe.Reliable {
+				r.Inj, r.Score = probe.Inj, probe.Score
+				r.Mode, r.Threshold, r.Nominal = probe.Mode, probe.Threshold, probe.Nominal
+				r.Note = probe.Note + " 本项按缓存门槛检查结果计分，原两次测量仍供前缀对照。"
+			} else {
+				r.Note = probe.Note + " 本项仍按原两次测量估算。"
+			}
+		}
 	} else {
 		r.Note += " 两次用量不能可靠拟合固定开销，注入大小尚未确认；请核查上游用量后补测。"
 	}
@@ -199,7 +230,7 @@ func measureClaudeThreshold(ctx context.Context, gw gateway.Client, model string
 	if hidden < 8 {
 		hidden = 0
 	}
-	if visible, ok := estimateClaudeVisibleInjection(points, nominal, lo == 0); ok && visible > hidden {
+	if visible, ok := estimateVisibleInjection(points, nominal, lo == 0, 0.27); ok && visible > hidden {
 		r.Mode = "visible_injection"
 		r.Inj = visible
 		score := InjectionScore(visible)
@@ -217,12 +248,12 @@ func measureClaudeThreshold(ctx context.Context, gw gateway.Client, model string
 	return r, nil
 }
 
-// estimateClaudeVisibleInjection detects relays that prepend a large billed
+// estimateVisibleInjection detects relays that prepend a large billed
 // system/context prefix (counted inside input + cache_read + cache_write),
 // where cache_threshold alone would compute nominal - threshold < 0 and clamp
 // to 0. Clean routes have ~15-50 tokens of protocol overhead, so a 200-token
 // threshold avoids false positives while reliably catching visible injection.
-func estimateClaudeVisibleInjection(points []Point, nominal int, hitFloor bool) (int, bool) {
+func estimateVisibleInjection(points []Point, nominal int, hitFloor bool, fallbackSlope float64) (int, bool) {
 	if len(points) == 0 {
 		return 0, false
 	}
@@ -240,7 +271,7 @@ func estimateClaudeVisibleInjection(points []Point, nominal int, hitFloor bool) 
 	if !fitted {
 		minEst := -1
 		for _, p := range points {
-			expected := int(math.Round(float64(p.N)*0.27)) + 20
+			expected := int(math.Round(float64(p.N)*fallbackSlope)) + 20
 			est := p.Total - expected
 			if minEst < 0 || est < minEst {
 				minEst = est

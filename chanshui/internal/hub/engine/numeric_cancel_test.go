@@ -8,14 +8,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
 
 func TestNumericBehaviorCancellationPersistsChineseInHub(t *testing.T) {
+	for _, version := range []string{api.HubScoringVersionV14, api.HubScoringVersionV15} {
+		t.Run(version, func(t *testing.T) { testNumericBehaviorCancellation(t, version) })
+	}
+}
+
+func testNumericBehaviorCancellation(t *testing.T, version string) {
+	t.Helper()
 	q, _ := questions.Preset("fingerprint:numeric")
 	s, o, id, cred := configuredReport(t, []questions.Definition{q}, "gpt-6-astra")
+	freezeScoringVersion(t, s, id, version)
+	// V14 uses the cached calibration below. V15 must get an actual low
+	// confidence ranking from its embedded detector to reach the same path.
+	numericAnswer := strings.Repeat("247,83,319,", 105)
+	if version == api.HubScoringVersionV15 {
+		numericAnswer = strings.Repeat("11,302,78,223,110,", 54)
+	}
 	bank, err := fingerprint.LoadBank()
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +63,7 @@ func TestNumericBehaviorCancellationPersistsChineseInHub(t *testing.T) {
 			cancel()
 			return nil, context.Canceled
 		}
-		return fixtureResponse(r, strings.Repeat("247,83,319,", 105)), nil
+		return fixtureResponse(r, numericAnswer), nil
 	})
 	if err = RunOne(ctx, s, o, id, cred, Config{DisableBankSync: true, Transport: transport}); err != nil {
 		t.Fatal(err)
@@ -75,6 +90,9 @@ func TestNumericBehaviorCancellationPersistsChineseInHub(t *testing.T) {
 		t.Fatal("lost Chinese error", result)
 	}
 	ev := asMap(result.Evidence)
+	if version == api.HubScoringVersionV15 && (ev["top_model"] != "gpt-4o" || ev["match_state"] != "unconfirmed") {
+		t.Fatalf("cached model IDs replaced the V15 ranking or cancellation left a confirmed match: %v %v", ev["top_model"], ev["match_state"])
+	}
 	if !strings.Contains(fmt.Sprint(ev["error"]), "数字指纹检测已中止") || strings.Contains(fmt.Sprint(ev["note"]), "这两款暂时分不开") {
 		t.Fatal(ev)
 	}

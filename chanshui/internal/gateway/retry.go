@@ -101,6 +101,22 @@ func IsKimi(model string) bool {
 	return strings.HasPrefix(m, "kimi") || strings.HasPrefix(m, "moonshot-") || strings.HasPrefix(m, "moonshot.")
 }
 
+// IsGPTCacheModel reports whether model belongs to the OpenAI/Codex families
+// that support the 1,024-token prompt-caching threshold.
+func IsGPTCacheModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = m[strings.LastIndexByte(m, '/')+1:]
+	if m == "codex" {
+		return true
+	}
+	for _, prefix := range []string{"gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "gpt-6", "o1", "o3", "o4", "codex-"} {
+		if strings.HasPrefix(m, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func Protocol(model string) string {
 	m := modelWithoutProvider(model)
 	if IsClaude(m) {
@@ -207,6 +223,14 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			}
 		}
 		effortUsed = q.Effort
+		if c.UseV15ProbeRules {
+			if gate := c.clientGateError(m.Status, m.Answer, m.Err); gate != nil {
+				m.Err, err = gate.Error(), gate
+				m.Answer = Redact(redactKey(m.Answer, c.Key))
+				RecordLogicalFailure(ctx, m.Err)
+				break
+			}
+		}
 		if err == nil && m.Err == "" && q.Validate != nil {
 			if validationErr := q.Validate(m); validationErr != nil {
 				m.Err = validationErr.Error()
@@ -253,8 +277,8 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			break
 		}
 		adapted := false
-		if limited {
-			adapted, effortFallback = adaptLogicalRequest(c.Mode, protocol, &q, m, autoEffort, effortFallback)
+		if limited || c.UseV15ProbeRules {
+			adapted, effortFallback = c.adaptLogicalRequest(protocol, &q, m, autoEffort, effortFallback)
 		} else if (m.Status == 400 || m.Status == 422) && !q.Stream && requiresStream(m.Err) {
 			q.Stream = true
 			adapted = true
@@ -271,13 +295,13 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// 只回退一次，后续仍按普通参数错误处理。
 		// "none" is only sent to switch thinking off; an upstream that does not
 		// know it should get the same no-effort retry as the host default.
-		if !limited && !adapted && (autoEffort || q.Effort == "none" || q.Effort == "high") && q.Effort != "" && (m.Status == 400 || m.Status == 422) {
+		if !limited && !c.UseV15ProbeRules && !adapted && (autoEffort || q.Effort == "none" || q.Effort == "high") && q.Effort != "" && (m.Status == 400 || m.Status == 422) {
 			q.Effort = ""
 			effortFallback = true
 			adapted = true
 		}
 		// 老 Claude（如 opus-4-5）不接受 adaptive thinking；丢掉该字段再试一次。
-		if !limited && !adapted && q.Thinking != nil && (m.Status == 400 || m.Status == 422) && strings.Contains(strings.ToLower(m.Err), "thinking") {
+		if !limited && !c.UseV15ProbeRules && !adapted && q.Thinking != nil && (m.Status == 400 || m.Status == 422) && strings.Contains(strings.ToLower(m.Err), "thinking") {
 			q.Thinking = nil
 			adapted = true
 		}
@@ -285,7 +309,7 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// declared tool. One retry may proceed without the selector; this avoids
 		// spending all four attempts on identical deterministic parameter errors.
 		forceWasSet := q.ForceTool != ""
-		if !limited && (m.Status == 400 || m.Status == 422) && forceWasSet && !adapted {
+		if !limited && !c.UseV15ProbeRules && (m.Status == 400 || m.Status == 422) && forceWasSet && !adapted {
 			q.ForceTool = ""
 			adapted = true
 		}
@@ -341,12 +365,12 @@ func (c *Client) callMessages(ctx context.Context, q CallRequest) (Metrics, erro
 	return m, nil
 }
 
-func adaptLogicalRequest(mode, protocol string, q *CallRequest, m Metrics, autoEffort, effortFallback bool) (bool, bool) {
+func (c *Client) adaptLogicalRequest(protocol string, q *CallRequest, m Metrics, autoEffort, effortFallback bool) (bool, bool) {
 	reason := strings.ToLower(m.Err)
 	if RejectsCredentialsOrModel(reason) {
 		return false, effortFallback
 	}
-	autoChat := (mode == "" || mode == "auto") && q.protocolOverride == "" && (protocol == "responses" || protocol == "messages")
+	autoChat := (c.Mode == "" || c.Mode == "auto") && q.protocolOverride == "" && (protocol == "responses" || protocol == "messages")
 	if autoChat && protocol == "responses" && (m.Status == 404 || m.Status == 405) {
 		if RejectsRequestOption(reason, "endpoint", "route", "path", "/v1/responses") ||
 			strings.Contains(reason, "missing endpoint") || strings.Contains(reason, "404 page not found") ||
@@ -361,6 +385,25 @@ func adaptLogicalRequest(mode, protocol string, q *CallRequest, m Metrics, autoE
 	if !q.Stream && requiresStream(reason) {
 		q.Stream = true
 		return true, effortFallback
+	}
+	// Only change a specifically rejected option. Keep the selected protocol
+	// and forced tool intact when the rejection concerns another parameter.
+	if c.UseV15ProbeRules {
+		switch {
+		case q.Thinking != nil && q.Thinking.Type == "adaptive" && RejectsAdaptiveThinking(m.Status, reason):
+			q.Thinking = &ThinkingConfig{Type: "enabled", BudgetTokens: 1024}
+			q.MaxTokens = max(q.MaxTokens, 2048)
+			return true, effortFallback
+		case q.Thinking != nil && !strings.Contains(reason, "signature") && !strings.Contains(reason, "签名") && RejectsRequestOption(reason, "thinking"):
+			q.Thinking = nil
+			return true, effortFallback
+		case protocol == "responses" && q.PromptCacheKey != "" && RejectsRequestOption(reason, "prompt_cache_key"):
+			q.PromptCacheKey = ""
+			return true, effortFallback
+		case q.Effort != "" && RejectsRequestOption(reason, "effort", "reasoning", "output_config"):
+			q.Effort = ""
+			return true, true
+		}
 	}
 	switch {
 	case q.ForceTool != "" && RejectsRequestOption(reason, "tool_choice", "tool choice", "forced tool"):
@@ -455,7 +498,7 @@ func MatchesRejectedRequestOption(reason string, matches func(string) bool) bool
 		if !matches(clause) {
 			continue
 		}
-		for _, rejection := range []string{"unsupported", "not supported", "does not support", "unknown", "unrecognized", "not allowed", "not permitted", "not found", "not available", "extra fields", "extra inputs", "was rejected", "不支持"} {
+		for _, rejection := range []string{"unsupported", "not supported", "does not support", "doesn't support", "unknown", "unrecognized", "not allowed", "not permitted", "not found", "not available", "extra fields", "extra inputs", "was rejected", "不支持"} {
 			if strings.Contains(clause, rejection) {
 				return true
 			}

@@ -28,6 +28,9 @@ func (c *Client) ProtocolFor(model string) string {
 	case "openai":
 		return "responses"
 	default:
+		if c.UseV15ProbeRules && IsGPTCacheModel(model) {
+			return "responses"
+		}
 		return Protocol(model)
 	}
 }

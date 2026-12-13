@@ -246,8 +246,8 @@ func TestFullAbsorbV8MigrationReplacesDefaultsAndPreservesOwnQuestionsAndHistory
 	}
 	assertFullAbsorbCatalogue(t, s)
 	var version int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
-		t.Errorf("需要v9迁移，实际%d，错误%v", version, err)
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Errorf("需要完整迁移至当前版本，实际%d，错误%v", version, err)
 	}
 	for id, want := range preserved {
 		var got string
@@ -379,5 +379,62 @@ func TestFullAbsorbOldReportWritesRejectedWithoutChangingRows(t *testing.T) {
 				t.Fatal(fmt.Sprintf("拒绝旧报告%s时改动了原记录", operation))
 			}
 		})
+	}
+}
+
+func TestAstraV9DefaultUpgradeIsAtomicAndPreservesUserPreferences(t *testing.T) {
+	s := memoryStore(t)
+	ctx := t.Context()
+	if err := s.EnsureScope(ctx, testOwner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("DELETE FROM hub_questions WHERE question_id='gpt_official'; PRAGMA user_version=9"); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"Q9", "vision"}
+	for _, id := range ids {
+		def, ok := questions.PreviousPreset(id)
+		if !ok {
+			t.Fatal(id)
+		}
+		def.Enabled, def.Order = false, def.Order+1000
+		raw, err := json.Marshal(def)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.db.Exec("UPDATE hub_questions SET definition_json=?, revision=7 WHERE question_id=?", string(raw), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("CREATE TRIGGER fail_upgrade BEFORE UPDATE ON hub_questions WHEN OLD.question_id='vision' BEGIN SELECT RAISE(ABORT,'fixture'); END;"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(ctx); err == nil {
+		t.Fatal("migration skipped the original vision preset")
+	}
+	var version, changed int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 9 {
+		t.Fatal("version advanced after rollback", version, err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM hub_questions WHERE question_id='gpt_official' OR (question_id IN ('Q9','vision') AND revision<>7)").Scan(&changed); err != nil || changed != 0 {
+		t.Fatal("partial migration", changed, err)
+	}
+	if _, err := s.db.Exec("DROP TRIGGER fail_upgrade"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids {
+			want, _ := questions.Preset(id)
+			want.Enabled, want.Order, want.Revision = false, want.Order+1000, 8
+			got, err := s.Question(ctx, testOwner, id)
+			a, e1 := json.Marshal(want)
+			b, e2 := json.Marshal(got)
+			if err != nil || e1 != nil || e2 != nil || string(a) != string(b) {
+				t.Fatalf("upgraded %s: want %s, got %s, errors %v %v %v", id, a, b, err, e1, e2)
+			}
+		}
 	}
 }

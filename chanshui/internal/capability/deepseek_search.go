@@ -80,6 +80,9 @@ func deepSeekSearchOnce(ctx context.Context, c gateway.Client, endpoint string, 
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Key)
 	req.Header.Set("Content-Type", "application/json")
+	if c.UseV15ProbeRules && strings.TrimSpace(c.UA) != "" {
+		req.Header.Set("User-Agent", c.UA)
+	}
 	client := c.HTTP
 	if client == nil {
 		client = http.DefaultClient

@@ -106,16 +106,21 @@ func ClearV14FinalScore(summary map[string]any) {
 	}
 	switch verdict := summary["verdict"].(type) {
 	case api.Verdict:
-		if verdict.ScoringVersion != api.HubScoringVersionV14 {
+		if !api.UsesHubV14Scoring(verdict.ScoringVersion) {
 			return
 		}
 		verdict.Total = clearTotal(verdict.Total)
 		summary["verdict"] = verdict
 	case map[string]any:
-		if verdict["scoring_version"] != api.HubScoringVersionV14 {
+		version, _ := verdict["scoring_version"].(string)
+		if !api.UsesHubV14Scoring(version) {
 			return
 		}
 		verdict["total"] = clearTotal(verdict["total"])
+		if version == api.HubScoringVersionV15 {
+			delete(verdict, "channel")
+			delete(verdict, "capability")
+		}
 	default:
 		return
 	}

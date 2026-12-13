@@ -138,9 +138,11 @@ export default function ProbeTimeline({
       <div className="probe-grid" id={probeListId} hidden={!expanded}>
         {probes.map((p, i) => {
           const savedLabel = progress?.statusTexts[p.id];
+          const neutral = p.status === 'done' && (p.id === 'gpt_official' && savedLabel === '不适用' ||
+            savedLabel === '需核实' || savedLabel === '未通过' || savedLabel === '仅供参考');
           const pending = pendingLabel && (['queued', 'running', 'cancelled'].includes(p.status) || savedLabel === '未完成' || savedLabel === '本次未执行') && !['本次未提问', '不适用', '未发送请求'].includes(savedLabel ?? '');
           return (
-          <div key={p.id} className={"probe probe-" + (pending ? 'queued' : p.status)}>
+          <div key={p.id} className={"probe probe-" + (pending ? 'queued' : neutral ? 'neutral' : p.status)}>
             <span className="probe-index">
               {String(i + 1).padStart(2, "0")}
             </span>

@@ -23,15 +23,22 @@ type HubAntiCheatEvidence struct {
 	IQ      *IQObservation    `json:"iq,omitempty"`
 }
 
-func ObserveHubAntiCheat(kind string, evidence any, answer, thinking, signature string, m *gateway.Metrics, model string, completeNumericSamples []int) HubAntiCheatEvidence {
+func ObserveHubAntiCheat(kind string, evidence any, answer, thinking, signature string, m *gateway.Metrics, model string, completeNumericSamples []int, version ...string) HubAntiCheatEvidence {
+	v15 := len(version) > 0 && version[0] == HubScoringVersionV15
 	out := HubAntiCheatEvidence{}
 	if kind == "iq" && m != nil {
+		if v15 && gateway.IsClientGateReply(answer) {
+			return out
+		}
 		out.IQ = &IQObservation{AnswerPresent: strings.TrimSpace(answer) != "", ThinkingPresent: strings.TrimSpace(thinking) != "", SignaturePresent: strings.TrimSpace(signature) != "", ZeroTokenConfirmed: gateway.ZeroTokenConfirmed(*m), Ms: m.Ms, FirstByteMs: m.FirstByteMs}
 		return out
 	}
 	v := Verdict{}
 	switch kind {
 	case "fingerprint_numeric":
+		if v15 && completeNumericSamples == nil {
+			completeNumericSamples = []int{}
+		}
 		v.Fingerprint = evidence
 	case "thinking":
 		v.Thinking = evidence
@@ -45,7 +52,8 @@ func ObserveHubAntiCheat(kind string, evidence any, answer, thinking, signature 
 	}
 	return out
 }
-func AssembleHubAntiCheat(observations map[string]HubAntiCheatEvidence, earned map[string]int, model string) *AntiCheatVerdict {
+func AssembleHubAntiCheat(observations map[string]HubAntiCheatEvidence, earned map[string]int, model string, version ...string) *AntiCheatVerdict {
+	v15 := len(version) > 0 && version[0] == HubScoringVersionV15
 	signals := map[string]AntiCheatSignal{}
 	suspects := []string{}
 	for id, ev := range observations {
@@ -54,7 +62,7 @@ func AssembleHubAntiCheat(observations map[string]HubAntiCheatEvidence, earned m
 			signals[sig.Code+"/"+sig.Section] = sig
 		}
 		q := ev.IQ
-		if q == nil || !q.AnswerPresent || !q.ZeroTokenConfirmed {
+		if q == nil || !q.AnswerPresent || !q.ZeroTokenConfirmed || (v15 && earned[id] <= 0) {
 			continue
 		}
 		delta := q.Ms - q.FirstByteMs

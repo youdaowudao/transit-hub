@@ -1,4 +1,4 @@
-import { HUB_KINDS } from './hub-policy';
+import { DEFAULT_HUB_SECTIONS, HUB_KINDS } from './hub-policy';
 import type { HubCatalog, HubContext, HubProtocol } from './hub-types';
 
 const allSections = HUB_KINDS.map(section => section.value);
@@ -13,14 +13,14 @@ export function readSections(workspaceId: string): { sections: string[]; warning
     const raw = localStorage.getItem(sectionsStorageKey(workspaceId));
     if (raw !== null) {
       let parsed: unknown;
-      try { parsed = JSON.parse(raw); } catch { return { sections: [...allSections], warning: '' }; }
+      try { parsed = JSON.parse(raw); } catch { return { sections: [...DEFAULT_HUB_SECTIONS], warning: '' }; }
       if (Array.isArray(parsed) && parsed.every(value => typeof value === 'string')) {
         return { sections: allSections.filter(value => parsed.includes(value)), warning: '' };
       }
     }
-    return { sections: [...allSections], warning: '' };
+    return { sections: [...DEFAULT_HUB_SECTIONS], warning: '' };
   } catch {
-    return { sections: [...allSections], warning: storageWarning };
+    return { sections: [...DEFAULT_HUB_SECTIONS], warning: storageWarning };
   }
 }
 

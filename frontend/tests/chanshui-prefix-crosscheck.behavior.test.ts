@@ -111,12 +111,19 @@ afterEach(async () => {
 
 describe('判读文案合同', () => {
   it('新旧报告的 28 组检查项逐字匹配代码、分组、选择与文字', () => {
+    // The shared backend fixture predates the local Codex source for 6.2 Sol.
+    const localText: Record<string, string> = {
+      '上游加的内容：注入检测请求 A 配的是「Codex GPT-5.5 版提示词」，按本程序参照 Sub2API 配置整理的对照表，这不是 gpt-6.2-sol 应配的提示词。': '上游加的内容：注入检测请求 A 长度接近「Codex GPT-5.5 版提示词」，与 gpt-6.2-sol 的本机 Codex 默认模板有差异。',
+      '上游加的内容：注入检测请求 A 配的是「Codex 早期默认提示词（写明基于 GPT-5）」，按本程序参照 Sub2API 配置整理的对照表，这不是 gpt-6.2-sol 应配的提示词。': '上游加的内容：注入检测请求 A 长度接近「Codex 早期默认提示词（写明基于 GPT-5）」，与 gpt-6.2-sol 的本机 Codex 默认模板有差异。',
+      '上游加的内容：注入检测请求 A 配的是「Codex GPT-6.2 Sol 版提示词」，与 gpt-6.2-sol 应配的提示词一致。': '上游加的内容：注入检测请求 A 长度接近「Codex GPT-6.2 Sol 版提示词」，与 gpt-6.2-sol 的本机 Codex 默认模板相符。',
+    }
     for (const expected of [fixture.expected, fixture.expectedWithoutPerItem]) {
       const entries = Object.entries(expected)
       expect(entries).toHaveLength(14)
       for (const [id, row] of entries) {
         const cross = row.crossCheck as HubCrossCheck
-        expect(checkLines(cross).map(line => ({ ...line, text: lineText(line, cross) })), id).toEqual(row.lines)
+        const lines = row.lines.map(line => ({ ...line, text: localText[line.text] ?? line.text }))
+        expect(checkLines(cross).map(line => ({ ...line, text: lineText(line, cross) })), id).toEqual(lines)
       }
     }
   })

@@ -1,7 +1,7 @@
 import type { DetectVerdict, Probe, TotalPart } from './api';
 import type { HubItem, HubReport } from './hub-types';
 import { hubItemTitle, isHubTerminal, reportFinishConfirmed, reportStatus } from './hub-policy';
-import { hasUnconfirmedIQ, isVerifiedHubScoringVersion, isHubV14, visibleHubV14Score, hubV14CheckState } from './report-view';
+import { hasUnconfirmedIQ, isVerifiedHubScoringVersion, isHubV14, visibleHubV14Score, hubV14CheckState, usageConcern, HUB_SCORING_VERSION_V15 } from './report-view';
 
 export const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -15,6 +15,7 @@ const HUB_SINGLE_ASK_VERSIONS = new Set([
   '2023b9ea39b9b10f965d32f236d8a8d461164956',
   '360b505a4f4e35473288371e04592206db391d22',
   '5322846049ec9c41f93c42f069223a2b73a85281',
+  'e24ff8b01c1aa16863575766c8fceb5e36c8406e',
 ]);
 
 export function isCurrentHubReport(report: HubReport): boolean {
@@ -30,7 +31,7 @@ export function isWritableHubReport(report: HubReport): boolean {
 export const isBlockedHubItem = (item: HubItem): boolean => object(item.result?.evidence).status === 'blocked';
 const blockedMessage = '命中上游作假名单，本次没有向该地址发送检测请求；展开题目可查看名单来源和原因。';
 // A policy decision has no ordinary probe DTO, even though the item is done.
-const probeKeys = ['fingerprint','injection','hidden','tools','web','cache','thinking','vision','iq','knowledge','conversation','integrity','claude_deep','force_cache','deepseek_official','kimi_kvv','token_inflation'] as const;
+const probeKeys = ['fingerprint','injection','hidden','tools','web','cache','thinking','vision','iq','knowledge','conversation','integrity','claude_deep','force_cache','deepseek_official','kimi_kvv','gpt_official','token_inflation'] as const;
 export function itemJudgment(item: HubItem) {
   return typeof item.result?.judgment === 'string' ? { status: item.result.judgment } : item.result?.judgment ?? {};
 }
@@ -233,6 +234,10 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
  const cacheView = verified ? verifiedCacheView(view.verdict, view.groups.cache ?? [], complete && !readFailed) : undefined;
  if (!Object.keys(saved).length || verified && !Object.keys(saved).some(key => key !== 'scoring_version')) return {...view,native:false,cacheView};
  const v={...saved} as DetectVerdict;
+ if (blocked || !normalFinish || saved.scoring_version !== HUB_SCORING_VERSION_V15) {
+  delete v.channel;
+  delete v.capability;
+ }
  for (const key of probeKeys) {
   const status = object(v[key]).status;
   if (blocked || status === 'blocked' ||
@@ -254,7 +259,7 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
  for (const item of items) {
   const e=object(item.result?.evidence);
   if (blocked || isBlockedHubItem(item)) continue;
-  if (report.retry?.itemIds.includes(item.itemId) && ['queued','running'].includes(item.status) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','token_inflation'].includes(item.definition.kind)) continue;
+  if (report.retry?.itemIds.includes(item.itemId) && ['queued','running'].includes(item.status) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','gpt_official','token_inflation'].includes(item.definition.kind)) continue;
   if (!Object.keys(e).length) continue;
   switch(item.definition.kind) {
    case 'iq': if(typeof e.id==='string' && typeof e.metrics==='object') lines.push(e); break;
@@ -276,6 +281,7 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
    case 'cache_force':v.force_cache=e as any;break;
    case 'deepseek_official':v.deepseek_official=e as any;break;
    case 'kimi_kvv':v.kimi_kvv=e as any;break;
+   case 'gpt_official':v.gpt_official={ ...e, summary:e.summary || itemJudgment(item).reason || '', status:itemJudgment(item).status === 'not_applicable' ? 'not_applicable' : e.status, error:item.result?.error || e.error };break;
    case 'token_inflation':v.token_inflation=e as any;break;
   }
  }
@@ -311,9 +317,16 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
   const observed=rows.some(x=>['done','error'].includes(x.status) && !(kind === 'knowledge' && modelBank && ['not_asked','not_applicable'].includes(itemJudgment(x).status ?? '')));
   const failed=rows.some(x=>x.status==='error'||x.result?.error || v14 && itemJudgment(x).status === 'unknown') || kind==='knowledge' && object(v.knowledge).status==='error';
   if (blocked || rows.every(isBlockedHubItem)) statusTexts[individual?item.itemId:kind] = '未发送请求';
+  else if (kind === 'gpt_official' && rows.every(row=>itemJudgment(row).status === 'not_applicable')) statusTexts[kind] = '不适用';
   else if (ended && pending) statusTexts[individual ? item.itemId : kind] = rows.every(row => row.status === 'queued') ? '本次未执行' : '未完成';
   else if (isUnconfirmedSelfReport(item)) statusTexts[item.itemId] = v14 ? '验证失败' : '尚未确认';
   else if (v14 && failed) statusTexts[individual ? item.itemId : kind] = '验证失败';
+  else if (saved.scoring_version === HUB_SCORING_VERSION_V15 && !pending) {
+    if (kind === 'token_inflation' && usageConcern(v.token_inflation)) statusTexts[kind] = '需核实';
+    if (kind === 'gpt_official' && v.gpt_official && v.gpt_official.status !== 'official') statusTexts[kind] = '未通过';
+    if (kind === 'fingerprint' && v.fingerprint?.match_state === 'unavailable') statusTexts[kind] = '仅供参考';
+    if (kind === 'fingerprint' && v.fingerprint?.match_state === 'mismatch') statusTexts[kind] = '未通过';
+  }
   const status=pending&&!ended?(observed||rows.some(x=>x.status==='running')?'running':'queued'):failed?'error':pending?'cancelled':'done';
   nativeProbes.push({id:individual?item.itemId:kind,name:individual?item.definition.title:(sectionNames[kind]??hubItemTitle(kind,item.definition.title)),status,ms:rows.reduce((sum,x)=>sum+(Number(x.result?.ms)||0),0),error:failed?rows.find(x=>x.result?.error)?.result?.error:undefined});
  }
@@ -328,6 +341,15 @@ export function hubV14Losses(items: HubItem[]) {
   for (const item of items) {
     if (isBlockedHubItem(item) || item.status === 'queued' || item.status === 'running') continue;
     const j = itemJudgment(item), e = object(item.result?.evidence);
+    if (item.definition.kind === 'token_inflation' && e.method === 'multiturn_conservation_v2') {
+      const concern = usageConcern(e);
+      if (concern) entries.push({item, label: j.status === 'unknown' ? '验证失败' : '需核实', reason: item.result?.error || e.error || (j.status === 'unknown' && j.reason) || concern});
+      continue;
+    }
+    if (item.definition.kind === 'fingerprint_numeric' && e.match_state === 'mismatch') {
+      entries.push({item, label:'未通过', reason:e.note});
+      continue;
+    }
     if (['not_applicable','not_asked','unreviewed'].includes(j.status ?? '') || item.definition.kind === 'token_inflation' || item.definition.kind === 'fingerprint_behavior' && item.status!=='error' && !item.result?.error && j.status!=='unknown' || item.definition.kind === 'knowledge' && item.status !== 'error' && !item.result?.error && j.status !== 'unknown' || item.definition.judge.type === 'manual' && ['iq','vision'].includes(item.definition.kind)) continue;
     const checks = Array.isArray(e.strictness) ? e.strictness : Array.isArray(e.checks) ? e.checks : [];
     const badChecks = checks.map(object).flatMap(c => {

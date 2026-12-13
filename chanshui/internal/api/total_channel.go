@@ -124,7 +124,10 @@ func v14CheckedPart(key, label string, value any, listKey string) integrity.Part
 		// The DeepSeek fingerprint comparison is evaluated from already
 		// collected evidence, not from a separate HTTP request.
 		local := key == "deepseek_official" && check["name"] == "system_fingerprint"
-		networkFailure := !local && (status == 401 || status == 403 || (!pass &&
+		// An explicit Responses 404/405 is a verified failure. The auto
+		// protocol path marks the same endpoint not_applicable above.
+		closedResponses := key == "gpt_official" && check["name"] == "responses_wire" && (status == 404 || status == 405)
+		networkFailure := !local && !closedResponses && (status == 401 || status == 403 || (!pass &&
 			(status == 0 || status == 404 || status == 408 || status == 409 ||
 				status == 425 || status == 429 || status >= 500)))
 		if check["skipped"] == true || networkFailure {
@@ -145,7 +148,7 @@ func v14CheckedPart(key, label string, value any, listKey string) integrity.Part
 }
 
 func checkedPartForVersion(version, key, label string, value any, listKey string, hard bool) integrity.Part {
-	if version == HubScoringVersionV14 {
+	if UsesHubV14Scoring(version) {
 		return v14CheckedPart(key, label, value, listKey)
 	}
 	return checkedPart(key, label, value, listKey, hard)
@@ -164,7 +167,7 @@ func claudeChannelParts(v Verdict, model string, thinkingSelected bool) []integr
 	}
 	if v.ForceCache != nil {
 		points, max, ok := forceCachePoints(v.ForceCache)
-		if v.ScoringVersion == HubScoringVersionV14 {
+		if UsesHubV14Scoring(v.ScoringVersion) {
 			points, max, ok = forceCachePointsV14(v.ForceCache)
 		}
 		parts = append(parts, integrity.Part{Key: "forcecache", Label: "强制缓存", Applicable: true, Known: ok, Points: points, MaxPoints: max})
@@ -197,13 +200,13 @@ func HubSpecialUnknownForVersion(kind string, evidence any, model, version strin
 	switch kind {
 	case "cache_force":
 		_, _, known := forceCachePoints(m)
-		if version == HubScoringVersionV14 {
+		if UsesHubV14Scoring(version) {
 			_, _, known = forceCachePointsV14(m)
 		}
 		return !known
 	case "claude_deep":
 		p = checkedPartForVersion(version, "deep", "", m, "checks", false)
-	case "deepseek_official", "kimi_kvv":
+	case "deepseek_official", "kimi_kvv", "gpt_official":
 		p = checkedPartForVersion(version, kind, "", m, "checks", true)
 	case "thinking":
 		p = checkedPartForVersion(version, "strictness", "", m, "strictness", false)

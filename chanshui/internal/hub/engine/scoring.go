@@ -32,7 +32,7 @@ func RescoreSummary(defs []questions.Generated, items map[string]store.Item, mod
 		}
 		if item.Status != "done" {
 			r.Judgment.Status = "unknown"
-			r.scoringPending = scoringVersion != api.HubScoringVersionV14 || item.Status != "error"
+			r.scoringPending = !api.UsesHubV14Scoring(scoringVersion) || item.Status != "error"
 		}
 		results[id] = compactResult(q.Definition.Kind, r)
 	}
@@ -66,7 +66,7 @@ func boolJudgment(pass *bool, reason string) questions.Judgment {
 	return j
 }
 
-// Keep public score identifiers at the three service-generated paths when
+// Keep public score identifiers at the service-generated paths when
 // a short credential matches part of an identifier. Other text stays redacted.
 func restoreScorePartKeys(source, cleaned map[string]any) {
 	sourceTotal, _ := source["total"].(map[string]any)
@@ -74,8 +74,10 @@ func restoreScorePartKeys(source, cleaned map[string]any) {
 	sourceVerdict, _ := source["verdict"].(map[string]any)
 	cleanVerdict, _ := cleaned["verdict"].(map[string]any)
 	sourceVerdictTotal, _ := sourceVerdict["total"].(map[string]any)
+	sourceChannel, _ := sourceVerdict["channel"].(map[string]any)
+	cleanChannel, _ := cleanVerdict["channel"].(map[string]any)
 	cleanVerdictTotal, _ := cleanVerdict["total"].(map[string]any)
-	for _, pair := range [][2]map[string]any{{source, cleaned}, {sourceTotal, cleanTotal}, {sourceVerdictTotal, cleanVerdictTotal}} {
+	for _, pair := range [][2]map[string]any{{source, cleaned}, {sourceTotal, cleanTotal}, {sourceVerdictTotal, cleanVerdictTotal}, {sourceChannel, cleanChannel}} {
 		original, _ := pair[0]["parts"].([]any)
 		redacted, _ := pair[1]["parts"].([]any)
 		if len(original) != len(redacted) {
@@ -88,7 +90,7 @@ func restoreScorePartKeys(source, cleaned map[string]any) {
 				continue
 			}
 			switch key, _ := before["key"].(string); key {
-			case "fingerprint", "iq", "vision", "injection", "tools", "web", "thinking", "cache", "strictness", "deep", "forcecache", "deepseek_official", "kimi_kvv":
+			case "fingerprint", "iq", "vision", "injection", "tools", "web", "thinking", "cache", "strictness", "deep", "forcecache", "deepseek_official", "kimi_kvv", "gpt_official":
 				after["key"] = key
 			}
 		}
@@ -141,7 +143,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	v := api.Verdict{ScoringVersion: scoringVersion}
 	verifiedCache := api.SupportsHubScoringVersion(scoringVersion)
 	currentScoring := scoringVersion == api.HubScoringVersionV13
-	v14 := scoringVersion == api.HubScoringVersionV14
+	v14 := api.UsesHubV14Scoring(scoringVersion)
 	selected := map[string]bool{}
 	paper := []iq.Question{}
 	answers := map[string]api.QuestionResult{}
@@ -190,7 +192,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			}
 		}
 
-		if r.Error == "" && (scoringStatus != "unknown" || (v14 && kind == "thinking")) {
+		if (r.Error == "" && (scoringStatus != "unknown" || (v14 && kind == "thinking"))) || (scoringVersion == api.HubScoringVersionV15 && kind == "fingerprint_numeric" && len(r.AntiCheat.Signals) > 0) {
 			observations[q.Definition.ID] = r.AntiCheat
 			if r.Judgment.Earned != nil {
 				earned[q.Definition.ID] = *r.Judgment.Earned
@@ -209,6 +211,10 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			identityPending = identityPending || r.Error != "" || r.Judgment.Status != "known" || r.Judgment.Earned == nil
 		}
 		if kind == "fingerprint_behavior" || kind == "knowledge" {
+			continue
+		}
+		if scoringVersion == api.HubScoringVersionV15 && kind == "fingerprint_numeric" && r.Error != "" && !questions.Compatible(q.Definition) {
+			// Edited prompts are sample-only even when collection fails.
 			continue
 		}
 		if (kind == "iq" || kind == "vision") && q.Definition.Judge.Type == "manual" {
@@ -315,6 +321,8 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 			v.ForceCache = ev
 		case "deepseek_official":
 			v.DeepSeekOfficial = ev
+		case "gpt_official":
+			v.GPTOfficial = ev
 		case "kimi_kvv":
 			v.KimiKVV = ev
 		case "token_inflation":
@@ -339,7 +347,7 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	original := v
 	assemble := func() api.Verdict {
 		value := original
-		antiCheat := api.AssembleHubAntiCheat(observations, earned, model)
+		antiCheat := api.AssembleHubAntiCheat(observations, earned, model, scoringVersion)
 		if api.UsesHubV12ProbeRules(scoringVersion) && antiCheat != nil {
 			antiCheat.Summary = hubV12AntiCheatSummary
 		}
@@ -488,7 +496,7 @@ func summarizeV14(v api.Verdict, selected, failed map[string]bool, identityPendi
 					status == 409 || status == 425 || status == 429 || status >= 500) {
 				p.Known = false
 			}
-		case "strictness", "deep", "forcecache", "deepseek_official", "kimi_kvv":
+		case "strictness", "deep", "forcecache", "deepseek_official", "kimi_kvv", "gpt_official":
 			// Already assembled from the independent applicable subchecks.
 			// A failed sibling check must not erase earned subpoints.
 		case "iq":
@@ -524,6 +532,10 @@ func summarizeV14(v api.Verdict, selected, failed map[string]bool, identityPendi
 		}
 	}
 	total.Reason = "本次得分按实际取得的结果计算；验证失败的适用项本次计0，不代表已证明模型不具备该能力。"
+	var channel, capability map[string]any
+	if v.ScoringVersion == api.HubScoringVersionV15 && normalFinish {
+		channel, capability = diagnosticScores(v, total)
+	}
 	v.Total = total
 	if m, ok := v.IQ.(map[string]any); ok {
 		delete(m, "per_question")
@@ -537,6 +549,15 @@ func summarizeV14(v api.Verdict, selected, failed map[string]bool, identityPendi
 		verdict[key] = nil
 	}
 	iqMap := asMap(v.IQ)
+	if v.ScoringVersion == api.HubScoringVersionV15 {
+		delete(verdict, "gpt_official")
+		if channel != nil {
+			verdict["channel"] = channel
+		}
+		if capability != nil {
+			verdict["capability"] = capability
+		}
+	}
 	totalMap := asMap(total)
 	totalMap["complete"] = complete
 	if !hasApplicable {

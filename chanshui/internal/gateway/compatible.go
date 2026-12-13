@@ -41,6 +41,9 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 		path = "/responses"
 		body["input"] = messages
 		body["max_output_tokens"] = q.MaxTokens
+		if q.PromptCacheKey != "" {
+			body["prompt_cache_key"] = q.PromptCacheKey
+		}
 		if q.Effort != "" {
 			body["reasoning"] = map[string]string{"effort": q.Effort}
 		}
@@ -110,12 +113,13 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	m := Metrics{Status: resp.StatusCode, Protocol: protocol, Via: "direct", FirstByteMs: time.Since(start).Milliseconds()}
 	m.logicalErrors = UsesLogicalRetryPolicy(ctx)
 	m.hubV14Completion = UsesHubV14RetryPolicy(ctx)
+	m.checkClientGate = c.UseV15ProbeRules
 	defer func() {
 		c.recordMetrics(finishUsage(m))
 	}()
 	if resp.StatusCode != 200 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
+		if !c.UseV15ProbeRules && resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
 			m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
 			return finishUsage(m), nil
 		}
@@ -184,6 +188,9 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	}
 	if err != nil {
 		m.Err = Redact(redactKey(err.Error(), c.Key))
+		if c.UseV15ProbeRules && isGatePayload(raw) {
+			m.Err = UpstreamResponseDetail(raw, c.Key)
+		}
 		if UsesLogicalRetryPolicy(ctx) && isFinalRequestError(err) {
 			return finishUsage(m), safeRequestError(err, m.Err)
 		}
@@ -203,14 +210,48 @@ func compatibleUsage(u map[string]json.RawMessage, m *Metrics) {
 	if compatibleNestedWrite(inputDetails, promptDetails).State == CacheCountMissing {
 		split = u["cache_creation"]
 	}
+	// A relay may report both an aggregate and its TTL breakdown. Use the
+	// larger observation once, so the billed input remains inclusive.
+	for _, details := range []map[string]json.RawMessage{inputDetails, promptDetails} {
+		if tiers := details["cache_write_tokens_details"]; tiers != nil {
+			split = tiers
+			next.Write = cacheCreationCount(next.Write, tiers)
+			break
+		}
+	}
 	m.applyUsage(u, next, split, true, false, false)
 }
 
 type compatibleContent struct {
 	Content          string
 	Role             string
-	ReasoningContent string          `json:"reasoning_content"`
+	ReasoningContent string `json:"reasoning_content"`
+	Reasoning        json.RawMessage
 	ToolCalls        json.RawMessage `json:"tool_calls"`
+}
+
+func (c compatibleContent) hasReasoning() bool {
+	switch strings.TrimSpace(string(c.Reasoning)) {
+	case "", "null", `""`, "[]", "{}":
+		return c.ReasoningContent != ""
+	default:
+		return true
+	}
+}
+
+// Some Gemini-compatible replies report thoughts separately from usage.
+func (m *Metrics) observeThoughts(metadata map[string]json.RawMessage) {
+	count := cacheCount(metadata["thoughtsTokenCount"])
+	if count.State == CacheCountMissing {
+		return
+	}
+	if count.State == CacheCountInvalid {
+		m.UsageInvalid = true
+		return
+	}
+	if m.CacheUsage == nil || m.CacheUsage.Thinking.State == CacheCountMissing || count.Value > m.ThinkingTokens {
+		compatibleUsage(map[string]json.RawMessage{"thoughtsTokenCount": metadata["thoughtsTokenCount"]}, m)
+	}
 }
 
 type compatibleChoice struct {
@@ -274,6 +315,7 @@ type compatibleReply struct {
 	Fingerprint       string                  `json:"system_fingerprint"`
 	Results           json.RawMessage
 	Usage             map[string]json.RawMessage
+	UsageMetadata     map[string]json.RawMessage
 	Output            []struct {
 		Type    string
 		Content []struct{ Type, Text string }
@@ -293,6 +335,7 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 		usage = d.Choices[0].Usage
 	}
 	compatibleUsage(usage, m)
+	m.observeThoughts(d.UsageMetadata)
 	failed := d.Type == "error" || len(d.Error) > 0 && string(d.Error) != "null"
 	reason := ""
 	if m.logicalErrors && (m.Status >= 400 || hasAPIError(d.Type, d.Code, d.Error)) {
@@ -322,13 +365,18 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 	}
 	extractToolEvidence(raw, protocol, m)
 	if protocol == "responses" {
-		if d.Output == nil && !(m.hubV14Completion && d.Status == "incomplete") {
+		if rawPath != "/responses" && d.Output == nil && !(m.hubV14Completion && d.Status == "incomplete") {
 			return fmt.Errorf("missing response output")
 		}
 		for _, o := range d.Output {
+			if o.Type == "reasoning" {
+				m.HasReasoningBlock = true
+			}
 			for _, b := range o.Content {
 				if b.Type == "output_text" {
 					m.Answer += b.Text
+				} else if b.Type == "reasoning_text" || b.Type == "summary_text" {
+					m.HasReasoningBlock = true
 				}
 			}
 		}
@@ -375,6 +423,7 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 			return fmt.Errorf("missing choices")
 		}
 		m.Answer = d.Choices[0].Message.Content
+		m.HasReasoningBlock = m.HasReasoningBlock || d.Choices[0].Message.hasReasoning()
 		if reason := d.Choices[0].FinishReason; reason != nil {
 			m.StopReason = *reason
 		}
@@ -428,6 +477,8 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 	scanner := bufio.NewScanner(boundedResponseReader(body))
 	scanner.Buffer(make([]byte, 65536), 4<<20)
 	var lines []string
+	var eventName string
+	rawResponses := protocol == "responses" && onFrame != nil
 	sampleSeen := false
 	var answerBuilder strings.Builder
 	appendText := func(text string) {
@@ -439,11 +490,23 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 		}
 	}
 	flush := func() error {
+		name := eventName
+		eventName = ""
 		if len(lines) == 0 {
 			return nil
 		}
 		raw := strings.Join(lines, "\n")
 		lines = nil
+		// A relay can put the event type only in the SSE event line.
+		// Keep the wire and accounting projections on the same event.
+		if rawResponses && name != "" && raw != "[DONE]" {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal([]byte(raw), &fields) == nil && fields != nil && fields["type"] == nil {
+				fields["type"], _ = json.Marshal(name)
+				typed, _ := json.Marshal(fields)
+				raw = string(typed)
+			}
+		}
 		if onFrame != nil {
 			onFrame(raw)
 		}
@@ -455,14 +518,16 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 			return nil
 		}
 		var d struct {
-			Type        string
-			Delta       string
-			Response    json.RawMessage
-			Usage       map[string]json.RawMessage
-			Code        json.RawMessage
-			Error       json.RawMessage
-			Fingerprint string `json:"system_fingerprint"`
-			Choices     []compatibleChoice
+			Type          string
+			Delta         string
+			Response      json.RawMessage
+			Usage         map[string]json.RawMessage
+			UsageMetadata map[string]json.RawMessage
+			Item          struct{ Type string }
+			Code          json.RawMessage
+			Error         json.RawMessage
+			Fingerprint   string `json:"system_fingerprint"`
+			Choices       []compatibleChoice
 		}
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			if m.logicalErrors {
@@ -518,12 +583,19 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 			}
 			return compatibleStreamError(detail)
 		}
+		m.observeThoughts(d.UsageMetadata)
 		if protocol == "responses" {
+			if d.Item.Type == "reasoning" {
+				m.HasReasoningBlock = true
+			}
 			switch d.Type {
+			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+				m.HasReasoningBlock = true
 			case "response.output_text.delta":
 				sampleSeen = sampleSeen || d.Delta != ""
 				appendText(d.Delta)
 			case "response.completed", "response.incomplete":
+				streamed := m.Answer
 				m.Answer = ""
 				reply := d.Response
 				if m.hubV14Completion && d.Type == "response.incomplete" {
@@ -533,7 +605,17 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 						reply, _ = json.Marshal(fields)
 					}
 				}
-				if err := parseCompatibleReply(reply, protocol, m, key, ""); err != nil {
+				rawPath := ""
+				if rawResponses {
+					rawPath = "/responses"
+				}
+				err := parseCompatibleReply(reply, protocol, m, key, rawPath)
+				// A terminal event can omit the refusal already streamed in
+				// deltas. Do not promote ordinary unfinished text to an answer.
+				if m.checkClientGate && m.Answer == "" && IsClientGateReply(streamed) {
+					m.Answer = streamed
+				}
+				if err != nil {
 					if m.logicalErrors {
 						visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
 					}
@@ -544,6 +626,7 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 		} else {
 			for _, c := range d.Choices {
 				sampleSeen = sampleSeen || c.hasSample()
+				m.HasReasoningBlock = m.HasReasoningBlock || c.Delta.hasReasoning()
 				appendText(c.Delta.Content)
 				if c.FinishReason != nil {
 					m.StopReason = *c.FinishReason
@@ -564,7 +647,18 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 			if m.StreamComplete {
 				return nil
 			}
+		} else if rawResponses && strings.HasPrefix(line, "event:") {
+			if err := flush(); err != nil || m.StreamComplete {
+				return err
+			}
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		} else if strings.HasPrefix(line, "data:") {
+			// Detect adjacent complete frames without breaking multi-line JSON.
+			if rawResponses && len(lines) == 1 && json.Valid([]byte(lines[0])) {
+				if err := flush(); err != nil || m.StreamComplete {
+					return err
+				}
+			}
 			lines = append(lines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}

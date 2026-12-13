@@ -926,6 +926,9 @@ func (c *Client) strictPostPath(ctx context.Context, path string, body map[strin
 	}
 	probe, err := RetryRawRequest(ctx, countTokens, func(attemptCtx context.Context) (strictProbe, int, error) {
 		result, err := c.strictPostOnce(attemptCtx, path, body, beta, timeoutSeconds)
+		if c.UseV15ProbeRules && err == nil {
+			err = c.rawClientGate(attemptCtx, body, result.status, result.answer, result.errorMessage())
+		}
 		if err == nil && UsesLogicalRetryPolicy(attemptCtx) {
 			successProtocol := protocol
 			if countTokens && result.inputTokens <= 0 {

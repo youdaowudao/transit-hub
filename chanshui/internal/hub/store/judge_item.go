@@ -82,7 +82,7 @@ func (s *Store) JudgeItem(ctx context.Context, o Owner, req JudgeRequest, rescor
 		if err != nil {
 			return err
 		}
-		if status != "cancelled" && !((scoringVersion == api.HubScoringVersionV13 || scoringVersion == api.HubScoringVersionV14) && status == "interrupted") {
+		if status != "cancelled" && !((scoringVersion == api.HubScoringVersionV13 || api.UsesHubV14Scoring(scoringVersion)) && status == "interrupted") {
 			status = "partial"
 			if string(summary["complete"]) == "true" {
 				status = "done"
@@ -224,12 +224,14 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 	if verdict == nil {
 		verdict = map[string]json.RawMessage{}
 	}
-	for _, key := range []string{"scoring_version", "total", "integrity", "iq", "anticheat"} {
+	for _, key := range []string{"scoring_version", "total", "integrity", "iq", "anticheat", "channel", "capability"} {
 		if value, ok := newVerdict[key]; ok {
 			verdict[key], err = json.Marshal(value)
 			if err != nil {
 				return nil, err
 			}
+		} else if version == api.HubScoringVersionV15 && (key == "channel" || key == "capability" || key == "anticheat") {
+			delete(verdict, key)
 		}
 	}
 	summary["verdict"], err = json.Marshal(verdict)
@@ -237,7 +239,7 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 		return nil, err
 	}
 	for _, key := range []string{"complete", "total", "totalScore", "parts", "iqMax", "iqScore"} {
-		if key == "complete" && version != api.HubScoringVersionV14 && (status == "cancelled" || (version == api.HubScoringVersionV13 && status == "interrupted")) {
+		if key == "complete" && !api.UsesHubV14Scoring(version) && (status == "cancelled" || (version == api.HubScoringVersionV13 && status == "interrupted")) {
 			continue
 		}
 		if value, ok := calculated[key]; ok {

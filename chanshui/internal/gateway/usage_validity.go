@@ -24,7 +24,7 @@ func markUsageValidity(m *Metrics, u map[string]json.RawMessage) {
 			m.UsageInvalid = true
 			continue
 		}
-		for _, key := range []string{"cached_tokens", "cache_write_tokens", "cache_creation_tokens", "thinking_tokens", "reasoning_tokens", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
+		for _, key := range []string{"cached_tokens", "cache_write_tokens", "cache_creation_tokens", "cached_creation_tokens", "thinking_tokens", "reasoning_tokens", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
 			if cacheCount(fields[key]).State == CacheCountInvalid {
 				m.UsageInvalid = true
 			}

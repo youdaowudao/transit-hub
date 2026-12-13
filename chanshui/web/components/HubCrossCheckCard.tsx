@@ -2,6 +2,7 @@
 
 import {
   CROSS_CHECK_TEXT as text,
+  LOCAL_PROMPT_NOTE, usesLocalPrompt,
   checkLines,
   conclusionTitle,
   crossError,
@@ -12,6 +13,7 @@ import {
   routeDetail,
   type CrossView,
 } from '../lib/hub-crosscheck';
+import { useI18n } from '../lib/i18n';
 import type { HubItem } from '../lib/hub-types';
 
 export default function HubCrossCheckCard({ cross, items, onRetry, onRefresh, refreshing }: {
@@ -21,6 +23,7 @@ export default function HubCrossCheckCard({ cross, items, onRetry, onRefresh, re
   onRefresh: () => void;
   refreshing: boolean;
 }) {
+  const {t:tr} = useI18n();
   const data = cross.phase === 'ok' ? cross.data : undefined;
   const route = data && routeDetail(data, items);
   const peers = data && peerRows(data);
@@ -43,6 +46,7 @@ export default function HubCrossCheckCard({ cross, items, onRetry, onRefresh, re
       <p className="muted">{gradeText(data.grade, data.model)}</p>
       <h4>{text.evidenceTitle}</h4>
       <ul>{checkLines(data).map(line => <li key={`${line.code}:${line.group}`}>{lineText(line, data)}</li>)}</ul>
+      {usesLocalPrompt(data) && <p className="muted">{tr(LOCAL_PROMPT_NOTE)}</p>}
       <p className="muted">{text.explanation}</p>
       <details className="fold">
         <summary>{route.title}</summary>

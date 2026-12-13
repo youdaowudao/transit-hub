@@ -53,7 +53,7 @@ func Generate(q Definition, seed int64) (Generated, error) {
 		}
 		return g, nil
 	}
-	if description, ok := map[string]string{"claude_deep": "检查Claude的签名、提示词透传和高级能力；使用Messages，会发送额外请求。", "cache_force": "分别不带缓存参数、指定5分钟和1小时，检查缓存参数处理，会发送额外请求。", "token_inflation": "比较三档三轮用量与文本估算；估算有误差且不计总分。", "deepseek_official": "检查DeepSeek系列接口行为与渠道特征；不适用时不发送专项请求。", "kimi_kvv": "检查Kimi系列接口行为与渠道特征；按代数和部署方式跳过不适用项。"}[q.Kind]; ok {
+	if description, ok := map[string]string{"claude_deep": "检查Claude的签名、提示词透传和高级能力；使用Messages，会发送额外请求。", "cache_force": "分别不带缓存参数、指定5分钟和1小时，检查缓存参数处理，会发送额外请求。", "gpt_official": "核对 Responses 接口的五种表现，最多另发 4 次请求，失败补试另计。只测所选账号，不改主站。通过也不能验明型号。", "token_inflation": "连续四轮核对输入和输出，必要时再测一轮。缺少用量时无法判断，本项不单独计分。", "deepseek_official": "检查DeepSeek系列接口行为与渠道特征；不适用时不发送专项请求。", "kimi_kvv": "检查Kimi系列接口行为与渠道特征；按代数和部署方式跳过不适用项。"}[q.Kind]; ok {
 		g.Prompt = description
 		return g, nil
 	}
@@ -141,13 +141,18 @@ func Generate(q Definition, seed int64) (Generated, error) {
 		if !found {
 			return Generated{}, fmt.Errorf("袜子参数在50次以内无法生成可行且可区分的题目，请扩大范围")
 		}
-	case "chart_v1":
+	case "chart_v1", "chart_v2":
+		v2 := Text(q.Parameters, "generator") == "chart_v2"
+		bars := "40"
+		if v2 {
+			bars = "20"
+		}
 		lines := Strings(q.Parameters["lines"])
 		expanded := make([]string, 6)
 		for i, line := range lines {
-			expanded[i] = Expand(line, map[string]string{"bar_count": "40", "last_bar_id": "D40"})
+			expanded[i] = Expand(line, map[string]string{"bar_count": bars, "last_bar_id": "D" + bars})
 		}
-		q2, e := iq.HubChart(seed, expanded)
+		q2, e := iq.HubChart(seed, expanded, v2)
 		if e != nil {
 			return Generated{}, e
 		}
@@ -198,7 +203,24 @@ func Generate(q Definition, seed int64) (Generated, error) {
 	}
 	return g, nil
 }
+func previousGenerator(q Definition) (string, bool) {
+	var id string
+	switch Text(q.Parameters, "generator") {
+	case "chart_v1":
+		id = "vision"
+	case "native_iq_v11":
+		id = "Q9"
+	default:
+		return "", false
+	}
+	previous, ok := PreviousPreset(id)
+	return id, ok && previous.Kind == q.Kind && sameGeneratorInput(q, previous)
+}
+
 func Compatible(q Definition) bool {
+	if _, ok := previousGenerator(q); ok {
+		return true
+	}
 	for _, p := range Presets() {
 		if p.Kind != q.Kind || Text(p.Parameters, "generator") != Text(q.Parameters, "generator") {
 			continue
@@ -237,7 +259,7 @@ func OriginalQuestion(q Definition, seed int64) (iq.Question, bool) {
 	if !IsOriginalQuestion(q) {
 		return iq.Question{}, false
 	}
-	return iq.PaperQuestion(rand.New(rand.NewSource(seed)), q.ID)
+	return originalGeneration(q, seed)
 }
 func OriginalKnowledge(q Definition) (knowledge.Probe, bool) {
 	if q.Kind != "knowledge" || !strings.HasPrefix(q.ID, "knowledge:") {
@@ -310,8 +332,11 @@ func IsOriginalQuestion(q Definition) bool {
 }
 
 func originalGeneration(q Definition, seed int64) (iq.Question, bool) {
-	if (q.Kind != "iq" && q.Kind != "vision") || !Compatible(q) {
+	if q.Kind != "iq" && q.Kind != "vision" {
 		return iq.Question{}, false
+	}
+	if id, ok := previousGenerator(q); ok {
+		return iq.LegacyPaperQuestion(rand.New(rand.NewSource(seed)), id)
 	}
 	for _, preset := range Presets() {
 		if preset.Kind == q.Kind && sameGeneratorInput(q, preset) {

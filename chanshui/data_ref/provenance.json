@@ -1,9 +1,13 @@
 {
-  "repository": "Ikaleio/lm-detector",
-  "commit": "70159b7536a2ceb55c478c8c9472da81d3627e59",
+  "repository": "Ikaleio/dubias",
+  "commit": "dbd87fdc57e20a7f4409e54f24009154968ee680",
   "path": "data/unified_bank.json",
-  "upstream_sha256": "81d96a68404e2c394731d482f0e261f02b1a9c12e3bcfb4ccb677f8f0c715048",
+  "upstream_sha256": "b0b76b0c7b192b7e8a3fea3becb1245fd321e0f2c7c5e90215a7861d90690845",
   "trimmed": "models[].frequency_references removed; all other fields verbatim",
-  "synced_at": "2026-11-20T09:39:20Z",
-  "built_at": "2026-11-19T05:26:09.347356+00:00"
+  "trimmed_sha256": "5ad83493ecaa7555ac2dce1c51ac111ffa084903cb8c1ea50ca0fa0e15d2a6a6",
+  "detector_path": "data/shared_detector.bin",
+  "detector_sha256": "0dd5c242c23eeda1b936e200faaf665e54fca95e2787065127c005e6dd346236",
+  "reference_sha256": "c447ce39c38479082a890d59f14cbec2b7a816a5fc42c27c4f374bb86e7eb3cb",
+  "synced_at": "2026-12-13T09:55:29.260Z",
+  "built_at": "2026-12-11T19:13:40.366Z"
 }

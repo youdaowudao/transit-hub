@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	UpstreamVersion    = "5322846049ec9c41f93c42f069223a2b73a85281"
+	UpstreamVersion    = "e24ff8b01c1aa16863575766c8fceb5e36c8406e"
+	upstreamVersion106 = "5322846049ec9c41f93c42f069223a2b73a85281"
 	upstreamVersion100 = "360b505a4f4e35473288371e04592206db391d22"
 	upstreamVersion99  = "2023b9ea39b9b10f965d32f236d8a8d461164956"
 )
 
 func SingleAskVersions() []string {
-	return []string{upstreamVersion99, upstreamVersion100, UpstreamVersion}
+	return []string{upstreamVersion99, upstreamVersion100, upstreamVersion106, UpstreamVersion}
 }
 
 func SupportsSingleAskVersion(version string) bool {
@@ -33,12 +34,13 @@ const (
 	HubScoringVersionV12      = "2026-12-09-v12-hub"
 	HubScoringVersionV13      = "2026-12-09-v13-hub"
 	HubScoringVersionV14      = "2026-12-10-v14-hub"
+	HubScoringVersionV15      = "2026-12-13-v15-hub"
 	HubCachePendingReason     = "缓存尚未确认。可以展开本项查看缺少的回包字段或未完成的轮次，本次报告的总分也暂未确认。"
 	HubCacheUnconfirmedReason = "缓存读写尚未确认，总分暂不公布；详情见下方「缓存读写验证」，确认后总分会更新。"
 )
 
 func HubScoringVersions() []string {
-	return []string{HubScoringVersion, HubScoringVersionV12, HubScoringVersionV13, HubScoringVersionV14}
+	return []string{HubScoringVersion, HubScoringVersionV12, HubScoringVersionV13, HubScoringVersionV14, HubScoringVersionV15}
 }
 
 func SupportsHubScoringVersion(version string) bool {
@@ -46,7 +48,12 @@ func SupportsHubScoringVersion(version string) bool {
 }
 
 func UsesHubV12ProbeRules(version string) bool {
-	return version == HubScoringVersionV12 || version == HubScoringVersionV13 || version == HubScoringVersionV14
+	return version == HubScoringVersionV12 || version == HubScoringVersionV13 || UsesHubV14Scoring(version)
+}
+
+// UsesHubV14Scoring includes reports retaining partial points and clearing unfinished scores.
+func UsesHubV14Scoring(version string) bool {
+	return version == HubScoringVersionV14 || version == HubScoringVersionV15
 }
 
 // ProbeRunner exposes the original probes without starting Server's HTTP API,
@@ -102,7 +109,7 @@ func AssembleVerdict(v Verdict, paper []iq.Question, answers map[string]Question
 	}
 	var lines []QuestionResult
 	v.IQ, lines = aggregateIQ(paper, answers, SupportsHubScoringVersion(v.ScoringVersion))
-	if v.ScoringVersion == HubScoringVersionV14 {
+	if UsesHubV14Scoring(v.ScoringVersion) {
 		// A failed applicable question still occupies its original share of the paper.
 		if m, ok := v.IQ.(map[string]any); ok && m["score"] == nil {
 			m["score"] = 0

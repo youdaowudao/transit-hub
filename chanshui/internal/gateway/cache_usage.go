@@ -62,8 +62,7 @@ func cacheCreationCount(aggregate CacheCount, raw json.RawMessage) CacheCount {
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return CacheCount{State: CacheCountInvalid}
 	}
-	five := cacheCount(fields["ephemeral_5m_input_tokens"])
-	hour := cacheCount(fields["ephemeral_1h_input_tokens"])
+	five, hour := writeCounts(fields)
 	if aggregate.State == CacheCountInvalid || five.State == CacheCountInvalid || hour.State == CacheCountInvalid {
 		return CacheCount{State: CacheCountInvalid}
 	}
@@ -102,18 +101,22 @@ func compatibleCacheUsage(usage, inputDetails, promptDetails map[string]json.Raw
 
 func compatibleNestedWrite(inputDetails, promptDetails map[string]json.RawMessage) CacheCount {
 	return firstCacheCount(inputDetails["cache_write_tokens"], promptDetails["cache_write_tokens"],
-		inputDetails["cache_creation_tokens"], promptDetails["cache_creation_tokens"])
+		inputDetails["cache_creation_tokens"], promptDetails["cache_creation_tokens"],
+		inputDetails["cached_creation_tokens"], promptDetails["cached_creation_tokens"])
 }
 
 func thinkingCount(usage map[string]json.RawMessage) CacheCount {
-	thinking := cacheCount(usage["thinking_tokens"])
-	if thinking.State == CacheCountInvalid {
-		return thinking
-	}
-	for _, key := range [...]string{"output_tokens_details", "completion_tokens_details"} {
-		var details map[string]json.RawMessage
-		json.Unmarshal(usage[key], &details)
-		for _, name := range [...]string{"thinking_tokens", "reasoning_tokens"} {
+	var thinking CacheCount
+	for _, key := range [...]string{"", "output_tokens_details", "completion_tokens_details"} {
+		details := usage
+		if key != "" {
+			if usage[key] == nil {
+				continue
+			}
+			details = nil
+			json.Unmarshal(usage[key], &details)
+		}
+		for _, name := range [...]string{"thinking_tokens", "reasoning_tokens", "thoughtsTokenCount", "thoughts_token_count"} {
 			count := cacheCount(details[name])
 			if count.State == CacheCountInvalid {
 				return count
@@ -179,6 +182,9 @@ func (m *Metrics) applyUsage(raw map[string]json.RawMessage, next CacheUsage, sp
 			}
 		}
 	}
+	if next.Write.State == CacheCountInvalid || next.Thinking.State == CacheCountInvalid {
+		m.UsageInvalid = true
+	}
 	if keepValid {
 		if usage.Write.State == CacheCountValid && next.Write.State == CacheCountInvalid {
 			m.cacheWriteFive, m.cacheWriteHour = previousFive, previousHour
@@ -196,7 +202,12 @@ func (m *Metrics) applyUsage(raw map[string]json.RawMessage, next CacheUsage, sp
 func cacheWriteTiers(split json.RawMessage) (CacheCount, CacheCount) {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(split, &fields)
-	return cacheCount(fields["ephemeral_5m_input_tokens"]), cacheCount(fields["ephemeral_1h_input_tokens"])
+	return writeCounts(fields)
+}
+
+func writeCounts(fields map[string]json.RawMessage) (CacheCount, CacheCount) {
+	return firstCacheCount(fields["ephemeral_5m_input_tokens"], fields["ttl_30m_tokens"]),
+		firstCacheCount(fields["ephemeral_1h_input_tokens"], fields["ttl_12h_tokens"])
 }
 
 func (m *Metrics) projectUsage(inclusive bool) {

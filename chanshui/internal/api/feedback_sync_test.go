@@ -68,7 +68,7 @@ func TestReviewedBankIgnoresModelTraceSyncAndCache(t *testing.T) {
 	}
 	defer s.Close()
 	old := s.currentBank()
-	if old.Source["repository"] != "Ikaleio/lm-detector" {
+	if old.Source["repository"] != "Ikaleio/dubias" {
 		t.Fatalf("embedded bank source %v", old.Source)
 	}
 	count := 0

@@ -88,7 +88,7 @@ func fetchSyncJSON(ctx context.Context, c *http.Client, url string, out any) err
 }
 func (s *Server) syncBank(ctx context.Context, c *http.Client) error {
 	current := s.currentBank()
-	// The embedded bank is a reviewed lm-detector snapshot, updated by hand via
+	// The embedded bank is a reviewed Dubias snapshot, updated by hand via
 	// scripts/sync-bank.cjs and scripts/convert_bank.py. Syncing the frozen
 	// ModelTrace head here would silently swap it back to the old bank.
 	if current.Source["repository"] != modelTraceRepository {

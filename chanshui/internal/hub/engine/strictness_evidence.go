@@ -3,6 +3,7 @@ package engine
 import (
 	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/gptcheck"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
 
@@ -45,6 +46,35 @@ func restoreV14LocalCheckIdentity(evidence, cleaned any) {
 		}
 		if saved, ok := checks[index].(map[string]any); ok {
 			saved["name"], saved["title"] = check.Name, check.Title
+		}
+	}
+}
+
+// Keep only fixed identifiers used for re-scoring. Upstream text and sample
+// values stay redacted even if a credential resembles an identifier.
+func restoreV15Evidence(original any, root map[string]any) {
+	ev, _ := root["evidence"].(map[string]any)
+	if ev == nil {
+		return
+	}
+	switch v := original.(type) {
+	case map[string]any:
+		switch v["match_state"] {
+		case "match", "mismatch", "unavailable", "unconfirmed":
+			ev["match_state"] = v["match_state"]
+			if v["basis"] == "numeric" || v["basis"] == "behavioral" {
+				ev["basis"] = v["basis"]
+			}
+		}
+	case gptcheck.Verdict:
+		checks := slice(ev["checks"])
+		for i, check := range v.Checks {
+			if i >= len(checks) {
+				break
+			}
+			if saved, ok := checks[i].(map[string]any); ok && check.Name == "responses_wire" {
+				saved["name"] = check.Name
+			}
 		}
 	}
 }

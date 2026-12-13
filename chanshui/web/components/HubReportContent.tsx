@@ -16,9 +16,9 @@ import HubQuestionDetails from './HubQuestionDetails';
 import { HubProbeEvidence } from './ProbeEvidence';
 import { hubReportView, hubV14Losses, isV14HubReport, itemJudgment, canRetryHubItem, hasOriginalItemDTO, isVerifiedHubReport, isCurrentHubReport, isWritableHubReport, isBlockedHubItem, reportVersion } from '../lib/hub-report-view';
 import { useI18n } from '../lib/i18n';
-import { isHubTerminal, reportFinishConfirmed } from '../lib/hub-policy';
+import { GPT_INJECTION_NOTE, isHubTerminal, reportFinishConfirmed } from '../lib/hub-policy';
 import { CROSS_UNKNOWN_ERROR, INJECTION_NOTE, usablePoints, type CrossView } from '../lib/hub-crosscheck';
-import { fingerprintState, hasSavedPartialHubScore, isHubPartialScorePart } from '../lib/report-view';
+import { HUB_SCORING_VERSION_V15, fingerprintState, hasSavedPartialHubScore, isHubPartialScorePart } from '../lib/report-view';
 import { boundaryReviewText, knowledgeDateComparison } from '../lib/knowledge-dates';
 import type { HubCall, HubCrossCheck, HubItem, HubReport } from '../lib/hub-types';
 
@@ -48,6 +48,7 @@ export default function HubReportContent({
   const retryRunning = collecting || displayPhase === 'queued' || displayPhase === 'preparing' || !displayPhase && report.status === 'queued';
   const verified = isVerifiedHubReport(report);
   const v14 = isV14HubReport(report);
+  const v15 = view.verdict.scoring_version === HUB_SCORING_VERSION_V15;
   const [openLoss, setOpenLoss] = useState("");
   const currentReport = isCurrentHubReport(report);
   const blocked = Boolean(view.verdict.blacklist);
@@ -165,7 +166,7 @@ export default function HubReportContent({
     : effective.state === 'stale' ? { phase: 'stale' }
     : { phase: 'loading' };
   const injections = itemsReady ? items.filter(item => item.definition.kind === 'injection') : [];
-  const injection = injections.length === 1 && (['cache_threshold','visible_injection'].includes(object(injections[0].result?.evidence).mode) || usablePoints(injections[0]).a) ? injections[0] : undefined;
+  const injection = injections.length === 1 && (object(injections[0].result?.evidence).threshold_probe || ['cache_threshold','visible_injection'].includes(object(injections[0].result?.evidence).mode) || usablePoints(injections[0]).a) ? injections[0] : undefined;
 
   const [images,setImages]=useState<Record<string,string>>({}), [imageErrors,setImageErrors]=useState<Record<string,string>>({});
   const [loadingImages,setLoadingImages]=useState<Record<string,boolean>>({});
@@ -231,7 +232,7 @@ export default function HubReportContent({
   const sharedDate = !modelGroup && overlap && knowledge && !['not_selected','not_applicable'].includes(knowledge.status)
     ? 'GPT-6 Astra 和 GPT-6.1 Sol 的公开知识截止日期均为 2026-04-30，知识日期无法区分两款。' : '';
   const knowledgeComparison = complete && (report.status === 'done' || report.status === 'partial') && knowledge
-    ? knowledgeDateComparison(report.model, knowledge)
+    ? knowledgeDateComparison(report.model, knowledge, tr)
     : undefined;
  let customIQ:ReactNode;
   for (const [kind, rows] of Object.entries(view.groups)) {
@@ -289,9 +290,13 @@ export default function HubReportContent({
     }
 
     if(view.native && !['iq','vision','knowledge'].includes(kind)) {
-      const compatible=rows.filter(item=>!hasOriginalItemDTO(item)&&!['not_asked','not_applicable'].includes(itemJudgment(item).status??''));
+      const compatible=rows.filter(item=>!hasOriginalItemDTO(item) && (
+        !['not_asked','not_applicable'].includes(itemJudgment(item).status??'') ||
+        item.definition.kind==='fingerprint_numeric' && object(item.result?.evidence).compatible===false
+      ));
       const failed=rows.filter(item=>hasOriginalItemDTO(item)&&canRetryHubItem(item));
       questions[kind]=compatible.length > 0 || (onRetry && failed.length > 0) ? <div className="question-list">
+        {v15 && compatible.some(item=>item.definition.kind==='fingerprint_behavior') && <p className="muted">{tr('行为相似度只供参考，不参与数字排名和计分。')}</p>}
         {compatible.map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} readOnly={readOnly} previous={Boolean(report.retry?.itemIds.includes(item.itemId)&&['queued','running'].includes(item.status))}/>)}
         {onRetry && failed.map(item=><div key={item.itemId}><button type="button" className="btn-secondary" disabled={retryDisabled} onClick={()=>onRetry([item.itemId])}>{tr('补测此项')}</button><p className="muted">{tr('只补测此失败项，成功结果保留；可能产生费用，结果更新到本报告，不修改主站。')}</p></div>)}
       </div> : null;
@@ -360,17 +365,17 @@ export default function HubReportContent({
           <strong>{tr('未通过或验证失败项目')}</strong>
           <p>{tr('可以按需补测或人工判定；不影响已生成的本次报告。补测可能产生费用、不修改主站。')}</p>
           {losses.map(({item,label,reason})=><details key={item.itemId} className="question" onToggle={event=>{if(event.currentTarget.open)setOpenLoss(item.itemId);}}>
-            <summary><span>{tr(item.definition.title)}：{tr(label)} — {reason}{/HTTP\s*429|限流|请求限制/.test(reason) && report.settings?.concurrency!=null ? ' · '+tr('本次并发：{n}',{n:report.settings.concurrency}) : ''}</span><b>{typeof item.attempts==='number' ? tr('{n} 次请求',{n:item.attempts}) : ''}</b></summary>
+            <summary><span>{tr(item.definition.title)}：{tr(label)} — {tr(reason)}{/HTTP\s*429|限流|请求限制/.test(reason) && report.settings?.concurrency!=null ? ' · '+tr('本次并发：{n}',{n:report.settings.concurrency}) : ''}</span><b>{typeof item.attempts==='number' ? tr('{n} 次请求',{n:item.attempts}) : ''}</b></summary>
             {openLoss===item.itemId && <HubQuestionDetails item={item} call={call} reportId={report.reportId} {...questionState} bodyOnly verifiedScoring={verified} readOnly={readOnly} onJudged={refreshReport} onRetry={onRetry} retryDisabled={retryDisabled} />}
           </details>)}</>;
       })()}
     </section>}
     {verified && originalVerdict.conversation && <ConversationPanel data={originalVerdict.conversation}/>}
     {verified && <HubSpecialCards verdict={originalVerdict} model={report.model} loading={collecting} finished={finishedScore}/>}
-    {(verified || blocked) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','token_inflation'].flatMap(kind=>(view.groups[kind]??[]).map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} verifiedScoring readOnly={readOnly}/>))}
+    {(verified || blocked) && ['claude_deep','cache_force','deepseek_official','kimi_kvv','gpt_official','token_inflation'].flatMap(kind=>(view.groups[kind]??[]).map(item=><HubQuestionDetails key={item.itemId} item={item} call={call} reportId={report.reportId} {...questionState} onRetry={onRetry} retryDisabled={retryDisabled} verifiedScoring readOnly={readOnly}/>))}
     {!blocked && <HubCrossCheckCard cross={crossView} items={items} onRetry={retryCross} onRefresh={() => void refreshCross()} refreshing={manualRefresh} />}
     <ResultCards hideTotal={verified} verdict={view.native ? originalVerdict : view.verdict} model={report.model} loading={collecting} showCache={view.cacheView?.visible ?? Boolean(view.groups.cache)} showThinking={showThinkingResult} savedScore={!currentReport || !view.native} preserveTotalScore={!currentReport || preserveTotalScore} totalLabel={view.totalLabel === '补测中' && !retryRunning ? v14 ? '本轮不公布最终分' : '总分尚未确认' : view.totalLabel} questions={questions} sectionContent={sectionContent} questionExtra={view.native ? extras : undefined} onQuestionOpen={view.native ? id=>void openQuestion(id) : undefined} collapseVision={view.native} questionTail={customIQ} knowledgeExtra={knowledgeDetail} knowledgeAskLimit={knowledgeAskLimit}
-      injectionNote={injection ? ['cache_threshold','visible_injection'].includes(object(injection.result?.evidence).mode) ? (v14 ? '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本为验证失败，不套用旧的两个样本说明。' : '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本保持未确认，不套用旧的两个样本说明。') : INJECTION_NOTE : undefined} injectionDetail={injection ? <HubInjectionDetail item={injection} cross={crossView} model={report.model} call={call} /> : undefined} />
+      injectionNote={injection ? object(injection.result?.evidence).threshold_probe ? tr(GPT_INJECTION_NOTE) : ['cache_threshold','visible_injection'].includes(object(injection.result?.evidence).mode) ? (v14 ? '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本为验证失败，不套用旧的两个样本说明。' : '本项按Claude首写门槛或可见计费用量扫描；缺字段和异常样本保持未确认，不套用旧的两个样本说明。') : INJECTION_NOTE : undefined} injectionDetail={injection ? <HubInjectionDetail item={injection} cross={crossView} model={report.model} call={call} /> : undefined} />
     {!showThinkingResult && (ended || blocked) && questions.thinking && <section className="result-card">
       <h3>{tr("思维题明细")}</h3>{questions.thinking}
     </section>}

@@ -22,7 +22,7 @@ func TestPythonReferenceOracle(t *testing.T) {
 		t.Fatal(e)
 	}
 	// The oracle was computed by ModelTrace fingerprint.py on its own 18-model
-	// bank. The embedded bank now comes from lm-detector, so the math is checked
+	// bank. The embedded bank now comes from Dubias, so the math is checked
 	// against that original bank kept as test data.
 	raw, e := os.ReadFile("testdata/modeltrace-unified-bank.json")
 	if e != nil {

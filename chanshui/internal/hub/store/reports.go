@@ -171,6 +171,9 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 		if strings.HasPrefix(section, "fingerprint_") {
 			section = "fingerprint"
 		}
+		if q.Kind == "gpt_official" && !sections[q.Kind] && !ids[q.ID] {
+			continue
+		}
 		if len(sections) > 0 && !sections[q.Kind] && !sections[section] {
 			continue
 		}
@@ -301,7 +304,7 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 			return err
 		}
 	} else {
-		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV14}
+		verdict := api.Verdict{ScoringVersion: api.HubScoringVersionV15}
 		initial := map[string]any{}
 		if group, ok := knowledge.GroupForModel(r.Model); ok && questions.MatchesModelKnowledge(snap.Questions) {
 			initialKnowledge := knowledge.ModelGroupVerdict(group, nil, "", 0)

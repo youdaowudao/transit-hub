@@ -186,6 +186,15 @@ func weatherTool(name string) map[string]any {
 //
 // 10. k3_dynamic_tools    (tests/k3_features/test_dynamic_tools: system messages[].tools callable on K3)
 func Run(ctx context.Context, client Client, model string, timeoutSeconds int) Verdict {
+	return run(ctx, client, model, timeoutSeconds, false)
+}
+
+// RunHub also lets the two immutable parameter probes share the available slots.
+func RunHub(ctx context.Context, client Client, model string, timeoutSeconds int) Verdict {
+	return run(ctx, client, model, timeoutSeconds, true)
+}
+
+func run(ctx context.Context, client Client, model string, timeoutSeconds int, parallelParams bool) Verdict {
 	gen := DetectGeneration(model)
 	sem := make(chan struct{}, 4)
 
@@ -216,7 +225,7 @@ func Run(ctx context.Context, client Client, model string, timeoutSeconds int) V
 	}()
 	go func() {
 		defer wg.Done()
-		immutableCheck, immutMode = runImmutableParams(ctx, client, sem, model, probeTimeout(timeoutSeconds, 35))
+		immutableCheck, immutMode = runImmutableParams(ctx, client, sem, model, probeTimeout(timeoutSeconds, 35), parallelParams)
 	}()
 	go func() {
 		defer wg.Done()
@@ -464,41 +473,56 @@ func runParamBounds(ctx context.Context, client Client, sem chan struct{}, model
 	return c, false
 }
 
-func runImmutableParams(ctx context.Context, client Client, sem chan struct{}, model string, timeout int) (Check, string) {
+func runImmutableParams(ctx context.Context, client Client, sem chan struct{}, model string, timeout int, parallel bool) (Check, string) {
 	// Official KVV verify_params.py / tests/params/test_params.py immutable checks:
 	// Moonshot 1P enforces fixed top_p=0.95 and presence_penalty=0; open-source
 	// 3P deployments (vLLM/SGLang) accept custom values. Always Soft=true so 3P
 	// KVV vendors are never penalized.
 	user := []map[string]any{{"role": "user", "content": "Say 'OK' and nothing else."}}
 	probes := []struct {
-		name string
-		body map[string]any
+		name   string
+		body   map[string]any
+		status int
+		err    error
 	}{
 		{name: "top_p=0.8", body: map[string]any{"model": model, "messages": user, "top_p": 0.8, "max_tokens": 8}},
 		{name: "presence_penalty=0.5", body: map[string]any{"model": model, "messages": user, "presence_penalty": 0.5, "max_tokens": 8}},
 	}
+	var wg sync.WaitGroup
+	for i := range probes {
+		p := &probes[i]
+		ask := func() {
+			r, err := postChat(ctx, client, sem, p.body, timeout)
+			p.status, p.err = r.Status, err
+		}
+		if parallel {
+			wg.Go(ask)
+		} else {
+			ask()
+		}
+	}
+	wg.Wait()
 	c := Check{Name: "immutable_params", Title: "1P 不可变参数锁", Soft: true}
 	answered, rejected, accepted := 0, 0, 0
 	notes := make([]string, 0, len(probes))
 	for _, p := range probes {
-		r, e := postChat(ctx, client, sem, p.body, timeout)
-		if isTransient(r.Status, e) {
-			note := fmt.Sprintf("%s:不定(%d)", p.name, r.Status)
-			if gateway.UsesHubV14RetryPolicy(ctx) && e != nil {
-				note += "：" + e.Error()
+		if isTransient(p.status, p.err) {
+			note := fmt.Sprintf("%s:不定(%d)", p.name, p.status)
+			if gateway.UsesHubV14RetryPolicy(ctx) && p.err != nil {
+				note += "：" + p.err.Error()
 			}
 			notes = append(notes, note)
 			continue
 		}
 		answered++
-		if r.Status == 400 || r.Status == 422 {
+		if p.status == 400 || p.status == 422 {
 			rejected++
-			notes = append(notes, fmt.Sprintf("%s:%d(锁定)", p.name, r.Status))
-		} else if r.Status == 200 {
+			notes = append(notes, fmt.Sprintf("%s:%d(锁定)", p.name, p.status))
+		} else if p.status == 200 {
 			accepted++
 			notes = append(notes, fmt.Sprintf("%s:200(放行)", p.name))
 		} else {
-			notes = append(notes, fmt.Sprintf("%s:HTTP %d", p.name, r.Status))
+			notes = append(notes, fmt.Sprintf("%s:HTTP %d", p.name, p.status))
 		}
 	}
 	if answered == 0 {

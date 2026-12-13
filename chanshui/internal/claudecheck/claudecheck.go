@@ -92,6 +92,15 @@ func Run(ctx context.Context, c Caller, model, signature, priorUser string, time
 // RunWithOptions executes all deep Claude checks with bounded concurrency while
 // preserving deterministic check order.
 func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) (Verdict, error) {
+	return runWithOptions(ctx, c, model, opts, timeoutSeconds, false)
+}
+
+// RunHubWithOptions schedules both signature samples alongside other deep checks.
+func RunHubWithOptions(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) (Verdict, error) {
+	return runWithOptions(ctx, c, model, opts, timeoutSeconds, true)
+}
+
+func runWithOptions(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int, parallelSignatures bool) (Verdict, error) {
 	v := Verdict{Note: "深度体检跑渠道指纹（hi 用量、行为注入、现签/复签、system 透传）加高级能力与 beta 项（结构化输出、effort 实效、上下文清理、PDF 按页计费、thinking 绑定、上下文压缩）。签名解码和协议严格性在常规检测里。"}
 	tasks := []func() Check{
 		func() Check { return hiUsageWithRules(ctx, c, model, timeoutSeconds, opts.UseV15ProbeRules) },
@@ -108,16 +117,29 @@ func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, t
 	checks := make([]Check, len(tasks))
 	sem := make(chan struct{}, deepConcurrency)
 	var wg sync.WaitGroup
-	for i, fn := range tasks {
-		wg.Add(1)
-		go func(idx int, run func() Check) {
-			defer wg.Done()
+	schedule := func(fn func()) {
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			checks[idx] = run()
-		}(i, fn)
+			fn()
+		})
+	}
+	const signatureIndex = 2
+	var replies [len(signaturePrompts)]signatureReply
+	for i, fn := range tasks {
+		if parallelSignatures && i == signatureIndex {
+			// Each sample occupies one slot. No slot is held while waiting for both.
+			for j, prompt := range signaturePrompts {
+				schedule(func() { replies[j] = askSignature(ctx, c, model, prompt, timeoutSeconds) })
+			}
+			continue
+		}
+		schedule(func() { checks[i] = fn() })
 	}
 	wg.Wait()
+	if parallelSignatures {
+		checks[signatureIndex] = signatureFreshResult(ctx, opts, replies[0], replies[1])
+	}
 	v.Checks = checks
 	return v, nil
 }

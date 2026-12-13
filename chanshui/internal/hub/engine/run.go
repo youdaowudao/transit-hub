@@ -1043,7 +1043,7 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 			return out, e
 		}
 		g.Mode = "anthropic"
-		v, e := thinking.CheckWithPrompt(ctx, thinkAdapter{g: g, timeout: timeout}, model, def.Template)
+		v, e := thinking.CheckHubWithPrompt(ctx, thinkAdapter{g: g, timeout: timeout}, model, def.Template)
 		out.Evidence = v
 		out.Judgment = questions.Judgment{Status: "known", Max: 5, Earned: &v.Score, Reason: v.Reason}
 		if e == nil && api.UsesHubV14Scoring(scoringVersion) && api.HubSpecialUnknownForVersion("thinking", v, model, scoringVersion) {

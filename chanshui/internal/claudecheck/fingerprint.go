@@ -318,54 +318,68 @@ type sigSample struct {
 	info thinking.SignatureInfo
 }
 
+var signaturePrompts = [...]string{"17*19 等于多少？直接给结果。", "41*43 等于多少？直接给结果。"}
+
+type signatureReply struct {
+	Result
+	at    time.Time
+	issue string
+}
+
 func signatureFresh(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) Check {
-	check := Check{Name: "signature_fresh", Title: "现签 / 复签"}
+	first := askSignature(ctx, c, model, signaturePrompts[0], timeoutSeconds)
+	second := askSignature(ctx, c, model, signaturePrompts[1], timeoutSeconds)
+	return signatureFreshResult(ctx, opts, first, second)
+}
+
+func askSignature(ctx context.Context, c Caller, model, prompt string, timeoutSeconds int) signatureReply {
 	const beta = "interleaved-thinking-2025-05-14"
 	v13 := gateway.UsesLogicalRetryPolicy(ctx)
-	ask := func(prompt string) (Result, time.Time, string) {
-		ctx := gateway.WithLogicalRequest(ctx)
-		body := map[string]any{
-			"model": model, "max_tokens": 900,
-			"thinking":      map[string]any{"type": "adaptive"},
-			"output_config": map[string]string{"effort": "high"},
-			"messages":      []any{map[string]any{"role": "user", "content": prompt}},
-		}
-		res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
-		fallback := res.Status == 400
-		if v13 {
-			fallback = err == nil && gateway.RejectsAdaptiveThinking(res.Status, res.Err)
-		}
-		if fallback && gateway.LogicalRequestAllowed(ctx) {
-			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": 1024}
-			delete(body, "output_config")
-			body["max_tokens"] = 2048
-			res, err = c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
-		}
-		at := time.Now()
-		if v13 {
-			attempts := gateway.LogicalRequestAttempts(ctx)
-			if err != nil {
-				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, err)
-			}
-			if res.Status != 200 {
-				detail := res.httpFailure()
-				if gateway.UsesHubV14RetryPolicy(ctx) {
-					detail = gateway.LogicalFailureDetail(ctx, detail, "")
-				}
-				return res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, detail)
-			}
-			res.Signature = strings.TrimSpace(res.Signature)
-		}
-		return res, at, ""
+	ctx = gateway.WithLogicalRequest(ctx)
+	body := map[string]any{
+		"model": model, "max_tokens": 900,
+		"thinking":      map[string]any{"type": "adaptive"},
+		"output_config": map[string]string{"effort": "high"},
+		"messages":      []any{map[string]any{"role": "user", "content": prompt}},
 	}
-	first, firstAt, firstIssue := ask("17*19 等于多少？直接给结果。")
-	second, secondAt, secondIssue := ask("41*43 等于多少？直接给结果。")
+	res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	fallback := res.Status == 400
+	if v13 {
+		fallback = err == nil && gateway.RejectsAdaptiveThinking(res.Status, res.Err)
+	}
+	if fallback && gateway.LogicalRequestAllowed(ctx) {
+		body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": 1024}
+		delete(body, "output_config")
+		body["max_tokens"] = 2048
+		res, err = c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	}
+	at := time.Now()
+	if v13 {
+		attempts := gateway.LogicalRequestAttempts(ctx)
+		if err != nil {
+			return signatureReply{res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, err)}
+		}
+		if res.Status != 200 {
+			detail := res.httpFailure()
+			if gateway.UsesHubV14RetryPolicy(ctx) {
+				detail = gateway.LogicalFailureDetail(ctx, detail, "")
+			}
+			return signatureReply{res, at, fmt.Sprintf("已尝试 %d 次，最后原因：%s", attempts, detail)}
+		}
+		res.Signature = strings.TrimSpace(res.Signature)
+	}
+	return signatureReply{res, at, ""}
+}
+
+func signatureFreshResult(ctx context.Context, opts Options, first, second signatureReply) Check {
+	check := Check{Name: "signature_fresh", Title: "现签 / 复签"}
+	v13 := gateway.UsesLogicalRetryPolicy(ctx)
 	issues := make([]string, 0, 2)
-	if firstIssue != "" {
-		issues = append(issues, "第一个签名样本请求失败，"+firstIssue)
+	if first.issue != "" {
+		issues = append(issues, "第一个签名样本请求失败，"+first.issue)
 	}
-	if secondIssue != "" {
-		issues = append(issues, "第二个签名样本请求失败，"+secondIssue)
+	if second.issue != "" {
+		issues = append(issues, "第二个签名样本请求失败，"+second.issue)
 	}
 	requestFailure := ""
 	if len(issues) > 0 {
@@ -376,7 +390,7 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 		check.Status = first.Status
 	}
 	confirmedFailure := func() Check {
-		if v13 && firstIssue == "" && first.Status == 200 {
+		if v13 && first.issue == "" && first.Status == 200 {
 			check.Status = first.Status
 		}
 		if requestFailure != "" {
@@ -387,15 +401,15 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 
 	samples := make([]sigSample, 0, 3)
 	if s := strings.TrimSpace(first.Signature); s != "" {
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureForProbe(s, firstAt, opts.UseV12ProbeRules, opts.UseV15ProbeRules)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureForProbe(s, first.at, opts.UseV12ProbeRules, opts.UseV15ProbeRules)})
 	}
 	if s := strings.TrimSpace(second.Signature); s != "" {
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureForProbe(s, secondAt, opts.UseV12ProbeRules, opts.UseV15ProbeRules)})
+		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureForProbe(s, second.at, opts.UseV12ProbeRules, opts.UseV15ProbeRules)})
 	}
 	if s := strings.TrimSpace(opts.Signature); s != "" {
 		at := opts.SignatureCapturedAt
 		if at.IsZero() {
-			at = firstAt
+			at = first.at
 		}
 		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignatureForProbe(s, at, opts.UseV12ProbeRules, opts.UseV15ProbeRules)})
 	}

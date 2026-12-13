@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
@@ -51,9 +52,9 @@ func TestExplicitCustomKnowledgeUsesSelectedItemsWithoutInventingOriginalBoundar
 		t.Run(tc.name, func(t *testing.T) {
 			defs := eventDefinitions(tc.dates)
 			s, o, id, c := configuredReport(t, defs, "fixture")
-			calls := 0
+			var calls atomic.Int32
 			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
-				calls++
+				calls.Add(1)
 				raw, _ := io.ReadAll(r.Body)
 				var chosen *questions.Definition
 				for i := range defs {
@@ -63,10 +64,11 @@ func TestExplicitCustomKnowledgeUsesSelectedItemsWithoutInventingOriginalBoundar
 					}
 				}
 				if chosen == nil {
-					t.Fatal("unconfigured knowledge question sent")
+					t.Error("unconfigured knowledge question sent")
+					return nil, fmt.Errorf("unexpected knowledge question")
 				}
 				if questions.Text(chosen.Parameters, "date") == "2100-01-01" {
-					t.Fatal("future event was sent")
+					t.Error("future event was sent")
 				}
 				if tc.failure {
 					return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"isolated knowledge unavailable"}}`)), Request: r}, nil
@@ -89,7 +91,7 @@ func TestExplicitCustomKnowledgeUsesSelectedItemsWithoutInventingOriginalBoundar
 					eligible++
 				}
 			}
-			if calls != eligible {
+			if calls := int(calls.Load()); calls != eligible {
 				t.Fatalf("selected custom items were skipped or repeated: got %d want %d", calls, eligible)
 			}
 			if k["lower"] != nil || k["upper"] != nil {

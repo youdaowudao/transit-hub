@@ -10,7 +10,7 @@ import ThemeMenu from './ThemeMenu';
  import LanguageMenu from './LanguageMenu';
  import Feedback from './Feedback';
  import HubStats from './HubStats';
- import {HubEstimate,HubExecutionNotes,hubUsageText,useVideoSelection,VideoOption,VideoProtocolNotice} from './HubUsage';
+ import {HubEstimate,HubExecutionNotes,HubQuestionMode,hubUsageText,useVideoSelection,VideoOption,VideoProtocolNotice} from './HubUsage';
  import {useI18n} from '../lib/i18n';
 import KnowledgeDates from './KnowledgeDates';
 import GitHubLink from './GitHubLink';
@@ -1035,7 +1035,6 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           <p className="muted">{tr('提交时按型号核对检测项目，不适用的项目不会发送检测请求。')}</p>
           <p className="muted">模型自报检查位于推理题中，默认5分，只对GPT-6系列执行；可在设置里禁用或删除，不修改主站。</p>
           <p className="muted">{tr('GPT 协议核对默认不选，仅适用于支持 Responses 的 GPT、Codex 和 o 系列。明确选择 Chat 或 Messages 时跳过。')}</p>
-          <label className="hub-checkbox"><input type="checkbox" checked={conversation} onChange={e=>setConversation(e.target.checked)} />{tr('完整多轮对话（可选）')}</label><p className="muted">{tr('默认逐题独立并行。如果勾选，推理题将在同一段对话中依次询问，检查上下文延续和缓存衔接，耗时可能更长；两种方式的证据不完全相同。勾选不会开始检测或修改主站。')}</p>
           <button type="button" className="btn-secondary" onClick={()=>{clearVideo();const next=['iq','vision'];sectionsRef.current=next;setSections(next);setConversation(false);if(boot)try{localStorage.setItem(sectionsStorageKey(boot.workspaceId),JSON.stringify(next))}catch{setSectionWarning(storageWarning)}}}>{tr('仅测识图与推理')}</button>
           <p className="muted">{tr('普通题使用所选测试接口；Claude专项会调用Messages，DeepSeek和Kimi专项会调用Chat等原生接口。不支持的项目会说明原因。')}</p>
           <p className="muted">{tr('Claude 深度体检会发送额外请求；强制缓存分别检查无参数、5分钟和1小时。DeepSeek和Kimi专项只在适用型号运行，Token 用量对比仅供参考，不计总分。')}</p>
@@ -1102,7 +1101,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       {view === 'new' && boot && <div className="actions hub-wrap hub-create-mode"><button type="button" className={mode === 'single' ? 'btn-primary' : 'btn-secondary'} onClick={() => switchMode('single')}>{tr('单次检测')}</button><button type="button" className={mode === 'batch' ? 'btn-primary' : 'btn-secondary'} onClick={() => switchMode('batch')}>{tr('批量检测')}</button></div>}
       {view === 'new' && boot && concurrencyEditor}
       {view === 'batch' && boot && <HubBatchView batch={batch} filter={batchFilter} loading={statusLoading} message={batchMessage} stopIntent={stopIntent} onFilter={changeBatchFilter} onReport={openBatchReport} onStop={row => void stop(row)} onRefresh={() => void checkRuntime()} />}
-      {boot && batchOpened && <div hidden={view !== 'new' || mode !== 'batch'}><HubBatchCreate key={boot.generation} call={call} catalog={catalog} catalogNow={() => catalogRef.current} workspaceId={boot.workspaceId} active={view === 'new' && mode === 'batch' && visible && !settingsOpen} sections={sections} conversation={conversation} defaultIQCount={iqCount} settings={settings} settingsReady={concurrencyReady} onSubmissionLock={setBatchSubmissionLocked} available={runtime?.available === true && !runtime.queueBlocked} sectionPicker={sectionPicker} modelsCache={batchModelCache} approvalToken={() => batchApprovalEpoch.current} canApprove={canBatchApprove} onAccepted={handleBatchAccepted} /></div>}
+      {boot && batchOpened && <div hidden={view !== 'new' || mode !== 'batch'}><HubBatchCreate key={boot.generation} call={call} catalog={catalog} catalogNow={() => catalogRef.current} workspaceId={boot.workspaceId} active={view === 'new' && mode === 'batch' && visible && !settingsOpen} sections={sections} conversation={conversation} onConversationChange={setConversation} defaultIQCount={iqCount} settings={settings} settingsReady={concurrencyReady} onSubmissionLock={setBatchSubmissionLocked} available={runtime?.available === true && !runtime.queueBlocked} sectionPicker={sectionPicker} modelsCache={batchModelCache} approvalToken={() => batchApprovalEpoch.current} canApprove={canBatchApprove} onAccepted={handleBatchAccepted} /></div>}
       {view === 'new' && boot && <div className={"opening" + (mode === 'batch' ? " hub-batch-single-controls" : "")}>{mode === 'single' && <AuditHero />}<section className="hero-card connection-card hub-card">
         <div className="section-heading"><h1>{mode === 'single' ? '新建账号检测' : '单问单答账号'}</h1><span className="muted">只预填，不自动检测</span></div>
         <p className="muted">分组和账号优先使用上次名单。选中账号后会向该账号的上游读取模型列表，不会修改主站，也不会开始检测。</p>
@@ -1143,6 +1142,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
             </div>
           </div>
         </>}
+        {mode === 'single' && <HubQuestionMode conversation={conversation} onChange={setConversation} />}
         {mode === 'single' && sectionPicker(<>
           {videoProtocol === 'Responses' && <VideoOption {...video} />}
           <HubEstimate sections={sections} targets={[{model:draft.model,protocol:settings?.protocol || account?.protocol}]} conversation={conversation} iqCount={iqCount}

@@ -1,5 +1,5 @@
 "use client";
-import {useEffect, useState} from 'react';
+import {useEffect, useId, useState} from 'react';
 import {useI18n} from '../lib/i18n';
 import {hubV14UsageText, isHubV14} from '../lib/report-view';
 import {GPT_INJECTION_NOTE, GPT_PROTOCOL_NOTE, NUMERIC_BUDGET_NOTE, USAGE_COMPARISON_NOTE} from '../lib/hub-policy';
@@ -67,6 +67,36 @@ export function HubEstimate({sections,targets,conversation,iqCount,video}:{secti
    {sections.includes('token_inflation') && <p>{tr(USAGE_COMPARISON_NOTE)}</p>}
  </div>
 }
+const cacheMethod = '勾选「缓存读写」后，只测一次。在同一段聊天里一问一答，看后面读到了多少缓存。';
+const cacheSeparate = '缓存用自己的对话，连续问 6 次。';
+const cacheShared = '首次检测有推理对话时，直接看这段对话的缓存记录，不再另问。没有推理对话或补测缓存时，才单独连续问 6 次。';
+
+export function HubQuestionMode({conversation, onChange}: {conversation: boolean; onChange: (value: boolean) => void}) {
+  const {t: tr} = useI18n();
+  // A confirmed batch may remain mounted while the single form is being edited.
+  const group = useId();
+  return <fieldset className="hub-question-mode" aria-describedby={group + '-help'}>
+    <legend>{tr('推理题怎么问')}</legend>
+    <div className="hub-question-switch" data-mode={conversation ? 'shared' : 'separate'}>
+      <label>
+        <input type="radio" name={group} checked={conversation} onChange={() => onChange(true)} />
+        <span>{tr('同一对话，逐题问')}</span>
+      </label>
+      <label>
+        <input type="radio" name={group} checked={!conversation} onChange={() => onChange(false)} />
+        <span>{tr('每题独立，并行问（默认）')}</span>
+      </label>
+    </div>
+    <div aria-live="polite" aria-atomic="true">
+      <p className="hub-question-summary">{conversation
+        ? tr('所有推理题在同一段对话里问。等上一题答完再问下一题。开场会先聊一句，问完 Q3 或 Q6 后还会各聊两句，用来看换话题后对话能否接上，通常更慢。')
+        : tr('每道题单独开一段对话。有空位就能同时问，不用等上一题回答，也不穿插闲聊。')}</p>
+      <p className="muted">{tr(cacheMethod)} {tr(conversation ? cacheShared : cacheSeparate)}</p>
+    </div>
+    <p className="muted" id={group + '-help'}>{tr('两种方式测的题一样。只对选中的推理题生效。切换不会开始检测或修改主站，选好后再开始检测。')}</p>
+  </fieldset>;
+}
+
 export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
  const {t:tr}=useI18n();
  return <details className="fold hub-card">
@@ -76,11 +106,15 @@ export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
      ?tr('当前已保存：上游并发 {N}，单请求超时 {S} 秒，任务总时长 {T} 秒，检测任务内存 {M} MiB，普通推理输出预算 {O} Token，总请求尝试上限 {A}，失败重试设置 {R}。未保存的修改尚未生效。',{N:settings.concurrency,S:settings.timeoutSeconds,T:settings.totalTimeoutSeconds,M:settings.memoryLimitMiB,O:settings.maxOutputTokens,A:settings.maxAttempts===0?tr('不限'):settings.maxAttempts,R:settings.retries})
      :tr('尚未读到已保存的运行设置，请先重试读取；下方是执行规则，不代表当前实际数值。')}</p>
    <p className="muted">{tr('并发是同一份报告同时发送的上游请求上限（可设1～100，新工作区默认50），包含缓存、专项及补试等请求；有多少独立请求需要执行就发多少，不能保证一直达到上限。批量仍按顺序一次处理一份报告。')}</p>
-   <p className="muted">{tr('默认普通推理题分别并行；完整多轮打开后，后一题必须等前一题回答。固定型号知识题并行；根据前一题答案继续选题的知识检测、自选或自定义知识题沿原顺序执行。')}</p>
-   <p className="muted">{tr('缓存默认选中：普通模式独立连续六轮，可与其他检查同时进行；首次完整多轮且本次有实际适用推理题时复用该会话，等会话完成；没有适用推理会话或补测缓存时仍独立六轮。模型数字指纹每批最多三个样本，按原结果决定是否继续。')}</p>
+   <p className="muted">{tr('V14 和 V15 都支持这两种问法。选同一对话时，推理题必须等上题答完。选每题独立时，能同时问几题取决于上游并发设置。')}</p>
+   <p className="muted">{tr('固定型号题组和已选定的独立知识题可以同时问。需要根据回答选下一题时，仍然逐题问。')}</p>
+   <p className="muted">{tr(cacheMethod)}</p>
+   <p className="muted"><strong>{tr('每题独立，并行问（默认）')}</strong> · {tr(cacheSeparate)}</p>
+   <p className="muted"><strong>{tr('同一对话，逐题问')}</strong> · {tr(cacheShared)}</p>
+   <p className="muted">{tr('模型数字指纹每批最多三个样本，按原结果决定是否继续。')}</p>
    <p className="muted">{tr('Token 用量对比')} · {tr(USAGE_COMPARISON_NOTE)}</p>
    <p className="muted">{tr('Claude 协议检查内部最多同时处理四项，深度体检内部最多同时处理三项，其他模型按适用性跳过。部分检查需先取得相应回答、协议结果或缓存证据；这些内部限制不等于实际同时发送的 HTTP 请求数，不是页面可调设置。')}</p>
-   <p className="muted">{tr('首次混合检测中，符合原预检条件的项目（包括适用的独立推理题）共同等待一次预检，不因关闭多轮而跳过。总请求尝试次数不限时按依赖就绪执行；有限时仍按原阶段执行，同阶段请求先到先取得剩余次数。本次发送次数用完后，未完成项可在报告结束后补测。')}</p>
+   <p className="muted">{tr('首次混合检测时，适用的项目共用一次连通检查，两种问法都一样。总请求尝试次数不限时，各项在所需回答齐备后就能开始。设了上限时，仍按原来的阶段执行，同一阶段先发出的请求先用剩余次数。次数用完后，可在报告结束时补测未完成项。')}</p>
    <p className="muted">{tr('运行中与已排队的新报告使用受理时保存的设置，不受后来编辑影响。补测保留原报告题目、对话选择和接口模式，其他运行设置使用补测受理时已保存的值。新版普通报告每个逻辑请求最多补试一次（重试设为0则不补试）；上游可恢复限流间隔30秒，可能增加用量与耗时。超时或达到内存限制可能中止，已保存回答保留。')}</p>
  </details>;
 }

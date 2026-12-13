@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
@@ -101,6 +102,12 @@ func TestConcurrencyRefillsSlotBeforeSlowAnswerCompletes(t *testing.T) {
 // The actual built-in reasoning prompts must be simultaneously in flight, not
 // just independent custom-question fixtures or separate item statuses.
 func TestIndependentBuiltInReasoningPaperReachesAllQuestions(t *testing.T) {
+	t.Run("current", func(t *testing.T) { checkIndependentPaper(t, "") })
+	t.Run("V14", func(t *testing.T) { checkIndependentPaper(t, api.HubScoringVersionV14) })
+}
+
+func checkIndependentPaper(t *testing.T, savedVersion string) {
+	t.Helper()
 	var defs []questions.Definition
 	for _, q := range questions.Presets() {
 		if q.Kind == "iq" {
@@ -108,6 +115,9 @@ func TestIndependentBuiltInReasoningPaperReachesAllQuestions(t *testing.T) {
 		}
 	}
 	s, owner, id, credential := configuredReport(t, defs, "gpt-6.2-sol")
+	if savedVersion != "" {
+		freezeScoringVersion(t, s, id, savedVersion)
+	}
 	if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET snapshot_json=json_set(snapshot_json,'$.settings.concurrency',32) WHERE report_id=?`, id); err != nil {
 		t.Fatal(err)
 	}
@@ -218,5 +228,57 @@ func TestSelectedMultiTurnWithoutApplicableReasoningKeepsIndependentCache(t *tes
 				t.Fatalf("勾选多轮但无适用推理会话应独立运行六轮：实际=%d 保存=%d", calls.Load(), attempts)
 			}
 		})
+	}
+}
+
+// The editor bypasses ProbeRunner. A slow temperature check must not delay
+// the independent protocol checks after the edited prompt has been answered.
+func TestEditedThinkingPromptReleasesIndependentProtocolChecks(t *testing.T) {
+	q, _ := questions.Preset("thinking")
+	q.Template = "Fixture edited thinking question."
+	s, owner, id, cred := configuredReport(t, []questions.Definition{q}, "claude-opus-5-5")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var prompt, temp, protocol atomic.Int32
+	temperatureStarted, protocolStarted := make(chan struct{}), make(chan struct{})
+	transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		var fields map[string]any
+		if err = json.Unmarshal(body, &fields); err != nil {
+			return nil, err
+		}
+		var wait <-chan struct{}
+		switch {
+		case strings.Contains(string(body), q.Template):
+			prompt.Add(1)
+		case fields["max_tokens"] == float64(8) && strings.Contains(string(body), `"Reply OK"`):
+			if temp.Add(1) == 1 {
+				close(temperatureStarted)
+			}
+			wait = protocolStarted
+		case fields["foo_unknown_field"] != nil:
+			if protocol.Add(1) == 1 {
+				close(protocolStarted)
+			}
+			wait = temperatureStarted
+		}
+		if wait != nil {
+			if prompt.Load() != 1 {
+				t.Error("edited prompt must be answered before the independent checks")
+			}
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return fixtureResponse(r, "OK"), nil
+	})
+	err := RunOne(ctx, s, owner, id, cred, Config{DisableBankSync: true, Transport: transport})
+	if err != nil || ctx.Err() != nil || prompt.Load() != 1 || temp.Load() != 1 || protocol.Load() != 1 {
+		t.Fatalf("edited prompt=%d, temperature=%d, protocol=%d, run=%v, context=%v", prompt.Load(), temp.Load(), protocol.Load(), err, ctx.Err())
 	}
 }

@@ -413,6 +413,7 @@ it('GPT 专项由用户明确勾选，单次与批量复用选择，Chat 的清�
   await selectBatch()
   const frozen = container.querySelector('[aria-label="本批冻结清单"]')!
   expect(frozen.textContent).toContain('0/2 份报告适用')
+  expect(frozen.textContent).toContain('本批推理题每题独立，可以同时问。')
   expect(frozen.textContent).toContain('最多另发 4 次请求')
   await click('开始本批检测')
   expect(sent[0].selectedSectionIds).toContain('gpt_official')
@@ -433,14 +434,65 @@ it('批量组合确认前只读取选中账号，单问仍可进入；未知受�
   await click('用原编号重试受理'); expect(sent).toEqual([frozen, frozen])
   expect(calls.filter(c => c.op === 'context')).toHaveLength(2)
 })
+function questionMode() {
+  const field = [...container.querySelectorAll('fieldset')].find(item =>
+    !item.closest('[hidden]') && item.querySelector(':scope > legend')?.textContent === '推理题怎么问')
+  expect(field?.closest('.hub-section-picker')).toBeNull()
+  const buttons = [...field!.querySelectorAll<HTMLInputElement>('input[type=radio]')]
+  expect(buttons.map(input => input.closest('label')?.textContent?.trim())).toEqual(['同一对话，逐题问', '每题独立，并行问（默认）'])
+  expect(buttons[0].name).toBeTruthy()
+  expect(buttons[0].name).toBe(buttons[1].name)
+  return { field: field!, shared: buttons[0], separate: buttons[1] }
+}
+
+it('选全检测项目不会改问法，两边题目相同，切换和快捷预设不发请求', async () => {
+  await boot()
+  expect(container.textContent).not.toContain('完整多轮对话（可选）')
+  expect(questionMode().separate.checked).toBe(true)
+  const boxes = () => [...container.querySelectorAll<HTMLInputElement>('.hub-section-picker input[type=checkbox]')]
+  for (const box of boxes()) if (!box.checked) await act(() => box.click())
+  expect(boxes().length).toBeGreaterThan(5)
+  expect(boxes().every(box => box.checked)).toBe(true)
+  const {field,shared,separate} = questionMode()
+  expect(field.textContent).toContain('两种方式测的题一样')
+  expect(field.textContent).toContain('缓存用自己的对话，连续问 6 次')
+  const before = calls.length
+  await act(() => shared.click())
+  expect([shared.checked,separate.checked]).toEqual([true,false])
+  expect(field.textContent).toContain('等上一题答完再问下一题')
+  expect(field.textContent).toContain('问完 Q3 或 Q6 后还会各聊两句')
+  expect(field.textContent).toContain('直接看这段对话的缓存记录，不再另问')
+  expect(field.textContent).not.toContain('缓存用自己的对话')
+  expect(boxes().every(box => box.checked)).toBe(true)
+  await act(() => separate.click())
+  expect([shared.checked,separate.checked]).toEqual([false,true])
+  expect(field.textContent).toContain('不用等上一题回答，也不穿插闲聊')
+  expect(field.textContent).not.toContain('还会各聊两句')
+  await act(() => shared.click())
+  await click('仅测识图与推理')
+  expect(separate.checked).toBe(true)
+  expect(boxes().filter(box => box.checked).map(box => box.closest('label')?.textContent)).toEqual(['推理题','识图'])
+  expect(calls.length).toBe(before)
+})
+
+it('未选推理题的批量清单不承诺询问推理题', async () => {
+  await boot()
+  await check('推理题')
+  await selectBatch()
+  const summary = container.querySelector('[aria-label="本批冻结清单"]')!
+  expect(summary.textContent).not.toContain('本批推理题')
+  expect(summary.textContent).not.toContain('每份报告中的推理题')
+})
+
 it('新建单次和批量共享底部执行说明，默认独立并行，显示已保存而不是草稿值',async()=>{
   await boot()
   const hint=()=>[...container.querySelectorAll('details')].find(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')!
-  const mode=()=>[...container.querySelectorAll('label')].find(l=>l.textContent?.includes('完整多轮对话（可选）'))?.querySelector<HTMLInputElement>('input')!
-  expect(mode()?.checked).toBe(false)
+  expect(questionMode().separate.checked).toBe(true)
   expect(hint()?.open).toBe(false)
   expect(hint().textContent).toContain('当前已保存：上游并发 32')
-  expect(hint().textContent).toContain('没有适用推理会话或补测缓存时仍独立六轮')
+  expect(hint().textContent).toContain('V14 和 V15 都支持这两种问法')
+  expect(hint().textContent).toContain('没有推理对话或补测缓存时，才单独连续问 6 次')
+  expect(hint().textContent).toContain('固定型号题组和已选定的独立知识题可以同时问')
   expect(hint().textContent).toContain('深度体检内部最多同时处理三项')
   const before=calls.length
   await act(()=>{hint().querySelector('summary')!.click()})
@@ -455,13 +507,28 @@ it('新建单次和批量共享底部执行说明，默认独立并行，显示�
   await click('批量检测')
   expect(container.querySelectorAll('details').length).toBeGreaterThan(0)
   expect([...container.querySelectorAll('details')].filter(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')).toHaveLength(1)
-  expect(mode()?.checked).toBe(false)
-  await check('完整多轮对话（可选）')
-  expect(mode()?.checked).toBe(true)
+  expect(questionMode().separate.checked).toBe(true)
+  await act(() => questionMode().shared.click())
+  expect(questionMode().shared.checked).toBe(true)
   await choose('批量分组','g'); await check('账号甲 #a')
   await check('Model-X',container.querySelector('[data-batch-account]')!)
-  await click('核对检测清单'); await click('开始本批检测')
+  await click('核对检测清单')
+  const locked = questionMode().shared
+  const summary = container.querySelector('[aria-label="本批冻结清单"]')!
+  expect(locked.matches(':disabled')).toBe(true)
+  expect(summary.textContent).toContain('本批每份报告中的推理题都在同一段对话里逐题问。')
+  await click('单次检测')
+  expect(questionMode().shared.name).not.toBe(locked.name)
+  expect(questionMode().shared.checked).toBe(true)
+  await act(() => questionMode().separate.click())
+  expect(questionMode().separate.checked).toBe(true)
+  await click('批量检测')
+  expect(questionMode().shared.checked).toBe(true)
+  expect(summary.textContent).not.toContain('本批推理题每题独立')
+  await click('开始本批检测')
   expect(sent[0]).toMatchObject({conversation:true})
+  await click('用原编号重试受理')
+  expect(sent[1]).toEqual(sent[0])
 })
 it('新建页执行说明在已保存设置读取失败时不猜测当前值',async()=>{
   settingsUnavailable=true
@@ -738,7 +805,15 @@ it('has translations for core batch and API guidance in all six supported langua
   const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
     'GPT 协议核对', GPT_PROTOCOL_NOTE, USAGE_COMPARISON_NOTE, CHART_NOTE, GPT_INJECTION_NOTE, NUMERIC_BUDGET_NOTE,
     '渠道表现','能力实测','推理得分较低，数字指纹也未确认，请复测。','行为相似度只供参考，不参与数字排名和计分。',
-    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数', '检测怎么执行与等待', '完整多轮对话（可选）',
+    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数', '检测怎么执行与等待', '推理题怎么问', '同一对话，逐题问', '每题独立，并行问（默认）',
+    '两种方式测的题一样。只对选中的推理题生效。切换不会开始检测或修改主站，选好后再开始检测。',
+    '每道题单独开一段对话。有空位就能同时问，不用等上一题回答，也不穿插闲聊。',
+    '所有推理题在同一段对话里问。等上一题答完再问下一题。开场会先聊一句，问完 Q3 或 Q6 后还会各聊两句，用来看换话题后对话能否接上，通常更慢。',
+    '勾选「缓存读写」后，只测一次。在同一段聊天里一问一答，看后面读到了多少缓存。',
+    '缓存用自己的对话，连续问 6 次。', '首次检测有推理对话时，直接看这段对话的缓存记录，不再另问。没有推理对话或补测缓存时，才单独连续问 6 次。',
+    '本批每份报告中的推理题都在同一段对话里逐题问。', '本批推理题每题独立，可以同时问。',
+    'V14 和 V15 都支持这两种问法。选同一对话时，推理题必须等上题答完。选每题独立时，能同时问几题取决于上游并发设置。',
+    '固定型号题组和已选定的独立知识题可以同时问。需要根据回答选下一题时，仍然逐题问。',
     '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。']
   for (const key of keys) {
     const labels = (['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const).map(lang => translate(lang, key))

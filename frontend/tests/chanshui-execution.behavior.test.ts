@@ -136,6 +136,8 @@ describe('检测执行入口与停止后的结果保持', () => {
   it.each([false, true])('单次适用范围确定拒绝后允许重新选择，原号重放=%s', async replay => {
     const s = await boot({ targetId: 'account-a', groupId: 'group-a' })
     s.setStartIssue(replay ? 'unknown' : 'selection')
+    const askInOneChat = [...container.querySelectorAll('label')].find(l => l.textContent?.trim() === '同一对话，逐题问')!
+    await act(() => askInOneChat.click())
     await act(() => button('开始检测').click()); await settle()
     if (replay) {
       s.setStartIssue('selection')
@@ -143,6 +145,7 @@ describe('检测执行入口与停止后的结果保持', () => {
       const starts = s.calls.filter(c => c.op === 'start')
       expect(starts).toHaveLength(2)
       expect(starts[1].params.reportId).toBe(starts[0].params.reportId)
+      expect(starts.map(call => call.params.conversation)).toEqual([true, true])
     }
     expect(container.textContent).toContain('服务器拒绝了本次受理，检测没有开始。')
     expect(container.textContent).toContain('所选型号没有适用项目。')

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -80,7 +81,17 @@ type Seed struct {
 func Check(ctx context.Context, c Caller, model string) (Verdict, error) {
 	return CheckWithPrompt(ctx, c, model, probePrompt)
 }
+
 func CheckWithPrompt(ctx context.Context, c Caller, model, prompt string) (Verdict, error) {
+	return checkWithPrompt(ctx, c, model, prompt, false)
+}
+
+// CheckHubWithPrompt starts independent checks once the prompt has succeeded.
+func CheckHubWithPrompt(ctx context.Context, c Caller, model, prompt string) (Verdict, error) {
+	return checkWithPrompt(ctx, c, model, prompt, true)
+}
+
+func checkWithPrompt(ctx context.Context, c Caller, model, prompt string, parallel bool) (Verdict, error) {
 	if c == nil {
 		return Verdict{}, ErrNoCaller
 	}
@@ -96,7 +107,7 @@ func CheckWithPrompt(ctx context.Context, c Caller, model, prompt string) (Verdi
 	if m.Err != "" || m.Status != 200 {
 		return Verdict{Err: m.Err}, fmt.Errorf("thinking request failed: HTTP %d %s", m.Status, m.Err)
 	}
-	return audit(ctx, c, model, "", prompt, m)
+	return audit(ctx, c, model, "", prompt, m, parallel)
 }
 
 // CheckWithSeed audits a thinking response that an IQ question already returned.
@@ -105,16 +116,28 @@ func CheckWithPrompt(ctx context.Context, c Caller, model, prompt string) (Verdi
 // thinking summary, runs opus-5-5 temperature checks and protocol strictness
 // without firing an extra standalone thinking prompt.
 func CheckWithSeed(ctx context.Context, c Caller, model string, seed Seed) (Verdict, error) {
+	return checkWithSeed(ctx, c, model, seed, false)
+}
+
+// CheckHubWithSeed reuses a saved answer or asks the default question if absent.
+func CheckHubWithSeed(ctx context.Context, c Caller, model string, seed *Seed) (Verdict, error) {
+	if seed == nil {
+		return CheckHubWithPrompt(ctx, c, model, probePrompt)
+	}
+	return checkWithSeed(ctx, c, model, *seed, true)
+}
+
+func checkWithSeed(ctx context.Context, c Caller, model string, seed Seed, parallel bool) (Verdict, error) {
 	if c == nil {
 		return Verdict{}, ErrNoCaller
 	}
 	if seed.ID == "" && strings.TrimSpace(seed.Metrics.Signature) == "" && strings.TrimSpace(seed.Metrics.ThinkingText) == "" {
 		return Verdict{}, fmt.Errorf("thinking: seed has no signature")
 	}
-	return audit(ctx, c, model, seed.ID, seed.Prompt, seed.Metrics)
+	return audit(ctx, c, model, seed.ID, seed.Prompt, seed.Metrics, parallel)
 }
 
-func audit(ctx context.Context, c Caller, model, source, priorUser string, m Metrics) (Verdict, error) {
+func audit(ctx context.Context, c Caller, model, source, priorUser string, m Metrics, parallel bool) (Verdict, error) {
 	v := Verdict{
 		ThinkingText: m.ThinkingText, Signature: m.Signature, Answer: m.Answer,
 		ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, Ms: m.Ms,
@@ -129,6 +152,16 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 	if strings.TrimSpace(m.ThinkingText) != "" {
 		v.SummaryScore = 5
 	}
+
+	var wg sync.WaitGroup
+	run := func(fn func()) { fn() }
+	if parallel {
+		run = wg.Go
+	}
+	var anatomy sigAnatomy
+	var original, tampered, tr Metrics
+	var origErr, tamperErr, tempErr error
+	var checks []StrictnessCheck
 	if m.Signature != "" {
 		v.SignaturePresent = true
 		reference := time.Now()
@@ -136,7 +169,8 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			reference = time.UnixMilli(m.ReceivedAtMs)
 		}
 		rules, hasRules := c.(interface{ UseV12SignatureRules() bool })
-		anatomy, class := signatureAnatomyWithRules(m.Signature, reference, hasRules && rules.UseV12SignatureRules(), useV15)
+		var class string
+		anatomy, class = signatureAnatomyWithRules(m.Signature, reference, hasRules && rules.UseV12SignatureRules(), useV15)
 		if class != "" {
 			v.SigClass = class
 			v.SigFieldCount = anatomy.Fields
@@ -160,11 +194,32 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			match := signatureModelMatches(model, v.SignedModel)
 			v.SignedModelMatch = &match
 		}
-		original, origErr := c.CallMessages(ctx, CallRequest{
-			Model: model, MaxTokens: 2048,
-			Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: m.Signature, FollowUp: identityPrompt},
-			StopOnInvalidSignature: true,
+		replay := func(signature string) (Metrics, error) {
+			return c.CallMessages(ctx, CallRequest{
+				Model: model, MaxTokens: 2048,
+				Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: signature, FollowUp: identityPrompt},
+				StopOnInvalidSignature: true,
+			})
+		}
+		run(func() { original, origErr = replay(m.Signature) })
+		run(func() { tampered, tamperErr = replay(tamperSignature(m.Signature)) })
+	}
+	if opus55 {
+		run(func() {
+			temp := 0.1
+			tr, tempErr = c.CallMessages(ctx, CallRequest{
+				Model: model, MaxTokens: 8, Temperature: &temp,
+				Messages: []Message{{Role: "user", Content: "Reply OK"}},
+			})
 		})
+	}
+	if p, ok := c.(StrictnessProber); ok {
+		run(func() { checks = p.ProbeStrictness(ctx, model) })
+	}
+	wg.Wait()
+
+	// Scoring the tampered reply depends on the original replay verdict.
+	if m.Signature != "" {
 		if origErr == nil && original.Status == 200 && original.Err == "" {
 			v.OriginalReplay = true
 			v.SelfReport = clipText(original.Answer, 200)
@@ -178,11 +233,6 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 				}
 			}
 		}
-		tampered, tamperErr := c.CallMessages(ctx, CallRequest{
-			Model: model, MaxTokens: 2048,
-			Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: tamperSignature(m.Signature), FollowUp: identityPrompt},
-			StopOnInvalidSignature: true,
-		})
 		v.TamperStatus = tampered.Status
 		v.TamperError = clipText(tampered.Err, 300)
 		localFakeTamper := IsLocalReplayTamperError(tampered.Err)
@@ -205,11 +255,6 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 		}
 	}
 	if opus55 {
-		temp := 0.1
-		tr, tempErr := c.CallMessages(ctx, CallRequest{
-			Model: model, MaxTokens: 8, Temperature: &temp,
-			Messages: []Message{{Role: "user", Content: "Reply OK"}},
-		})
 		v.TemperatureError = clipText(tr.Err, 200)
 		lower := strings.ToLower(tr.Err)
 		rejected := strings.Contains(lower, "deprecated")
@@ -228,10 +273,8 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			}
 		}
 	}
-	if p, ok := c.(StrictnessProber); ok {
-		if checks := p.ProbeStrictness(ctx, model); len(checks) > 0 {
-			v.Strictness = checks
-		}
+	if len(checks) > 0 {
+		v.Strictness = checks
 	}
 	if v.SigForged || v.ReplayConfessed {
 		v.SummaryScore = 0

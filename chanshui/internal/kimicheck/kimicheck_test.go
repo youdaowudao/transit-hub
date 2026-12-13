@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
@@ -449,6 +450,32 @@ func TestReviewK3ServerErrorIsMissingBaselineEvidence(t *testing.T) {
 
 // This fixture records admission just as the existing gateway transport does.
 type admittedKimiFixture func(context.Context, map[string]any) (RawResponse, error)
+
+func TestHubFixedParametersOwnTheirCompatibilityAttempts(t *testing.T) {
+	var calls atomic.Int32
+	client := admittedKimiFixture(func(ctx context.Context, body map[string]any) (RawResponse, error) {
+		calls.Add(1)
+		previous := gateway.LogicalRequestAttempts(ctx)
+		gateway.RecordLogicalAttempt(ctx)
+		if body["max_completion_tokens"] != nil {
+			if previous != 1 || body["top_p"] != 0.8 {
+				t.Error("unexpected fallback or new budget")
+			}
+			return RawResponse{Status: 200}, nil
+		}
+		if previous != 0 {
+			t.Error("parameter probes shared a budget")
+		}
+		if body["top_p"] != nil {
+			return RawResponse{Status: 400, Err: "Unsupported parameter: max_tokens. Use max_completion_tokens instead."}, nil
+		}
+		return RawResponse{Status: 422}, nil
+	})
+	check, mode := runImmutableParams(gateway.WithHubV14RetryPolicy(t.Context(), 1), client, make(chan struct{}, 4), "kimi-k2.5", 1, true)
+	if calls.Load() != 3 || !check.Pass || !check.Soft || mode != "official_1p" || !strings.Contains(check.Detail, "top_p=0.8:200(放行)；presence_penalty=0.5:422(锁定)") {
+		t.Fatalf("attempts %d, mode %s, result %+v", calls.Load(), mode, check)
+	}
+}
 
 func (f admittedKimiFixture) PostChatRaw(ctx context.Context, _ string, body map[string]any, _ int) (RawResponse, error) {
 	return f(ctx, body)

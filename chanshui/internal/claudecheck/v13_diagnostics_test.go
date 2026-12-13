@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -348,6 +349,45 @@ func TestV13SignatureLimitsCompatibilityFallbackAndReportsActualFailure(t *testi
 				t.Fatalf("lost confirmed stale signature: %+v", check)
 			}
 		})
+	}
+}
+
+func TestHubSignatureSamplesOwnTheirCompatibilityAttempts(t *testing.T) {
+	var calls atomic.Int32
+	caller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeout int) (Result, error) {
+		switch prompt := content(body); {
+		case strings.HasPrefix(prompt, "17*19"):
+			calls.Add(1)
+			previous := gateway.LogicalRequestAttempts(ctx)
+			gateway.RecordLogicalAttempt(ctx)
+			if body["thinking"].(map[string]any)["type"] == "adaptive" {
+				if previous != 0 {
+					t.Error("first sample inherited another budget")
+				}
+				return Result{Status: 400, Err: "不支持 adaptive thinking"}, nil
+			}
+			if previous != 1 {
+				t.Error("the fallback did not share the first sample's budget")
+			}
+			return Result{Status: 200, Signature: buildTestAnthropicSig(2, "claude-opus-5-5", time.Now().Add(-time.Hour).Unix(), 1)}, nil
+		case strings.HasPrefix(prompt, "41*43"):
+			calls.Add(1)
+			if gateway.LogicalRequestAttempts(ctx) != 0 {
+				t.Error("second sample inherited another budget")
+			}
+			gateway.RecordLogicalAttempt(ctx)
+			return Result{}, errors.New("fixture second sample unavailable")
+		default:
+			return scriptedCaller{}.PostMessagesRaw(ctx, body, beta, timeout)
+		}
+	})
+	v, err := RunHubWithOptions(gateway.WithHubV14RetryPolicy(t.Context(), 1), caller, "claude-opus-5-5", Options{UseV12ProbeRules: true}, 1)
+	if err != nil || len(v.Checks) != 10 {
+		t.Fatal(err, len(v.Checks))
+	}
+	check := v.Checks[2]
+	if calls.Load() != 3 || check.Pass || check.Skipped || check.Status != 200 || !strings.Contains(check.Detail, "历史/缓存复签") || !strings.Contains(check.Detail, "第二个签名样本请求失败") || !strings.Contains(check.Detail, "fixture second sample unavailable") {
+		t.Fatalf("attempts %d, signature result %+v", calls.Load(), check)
 	}
 }
 

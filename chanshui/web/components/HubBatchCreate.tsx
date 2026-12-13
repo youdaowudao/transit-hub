@@ -4,7 +4,7 @@ import Select from './Select';
 import { astraVideoProtocol, catalogAccount, catalogGroup, upstreamModelIds, verifiedContext, modelReadReason } from '../lib/hub-draft';
 import { ASTRA_VIDEO } from '../lib/report-view';
 import { HUB_KINDS, hubItemTitle, newHubID } from '../lib/hub-policy';
-import {HubEstimate, useVideoSelection, VideoOption, VideoProtocolNotice} from './HubUsage';
+import {HubEstimate, HubQuestionMode, useVideoSelection, VideoOption, VideoProtocolNotice} from './HubUsage';
 import type { HubBatchAccepted, HubBatchDetail, HubBatchRequest, HubCall, HubCatalog, HubContext, HubPage, HubProtocol, HubQuestionSummary, HubSettings } from '../lib/hub-types';
 import { HubRequestError } from '../lib/hub-bridge';
 import { useI18n } from '../lib/i18n';
@@ -16,8 +16,8 @@ const reason = (e: unknown) => e instanceof Error ? e.message : '原因尚未确
 const newRow = (targetId: string, groupId: string): Chosen => ({ key: batchAccountKey(targetId, groupId), targetId, groupId, models: [], manual: '' });
 const copyNumber = (id: string) => navigator.clipboard ? navigator.clipboard.writeText(id) : Promise.reject(new Error('浏览器未开放剪贴板'));
 
-export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId, active, sections, conversation=true,defaultIQCount,settings, settingsReady=true, onSubmissionLock, available, sectionPicker, modelsCache, approvalToken, canApprove, onAccepted }: {
-  call: HubCall; catalog: HubCatalog | null; catalogNow: () => HubCatalog | null; workspaceId: string; active: boolean; sections: string[]; conversation?:boolean;defaultIQCount?:number;
+export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId, active, sections, conversation, onConversationChange, defaultIQCount,settings, settingsReady=true, onSubmissionLock, available, sectionPicker, modelsCache, approvalToken, canApprove, onAccepted }: {
+  call: HubCall; catalog: HubCatalog | null; catalogNow: () => HubCatalog | null; workspaceId: string; active: boolean; sections: string[]; conversation: boolean; onConversationChange: (value: boolean) => void; defaultIQCount?: number;
   settings: HubSettings | null; settingsReady?: boolean; onSubmissionLock?: (value: boolean) => void; available: boolean; sectionPicker: (extra: ReactNode, clearVideo: () => void, offersVideo: boolean) => ReactNode; modelsCache: MutableRefObject<Map<string, BatchModelRead>>;
   approvalToken: () => number; canApprove: (token: number) => boolean; onAccepted: (id: string, known?: HubBatchDetail) => void;
 }) {
@@ -217,6 +217,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
         <button type="button" className="btn-secondary hub-small" disabled={!row.models.length} onClick={() => applyModels(row)}>{tr('将所选模型应用到同组其他账号')}</button>
       </div>; })}
       {conflicts.map(({row, model}) => <p key={`${row.key}:${model}`} className="hub-error">{tr('同一账号的模型 {model} 在不同分组重复选择，请指定使用哪个组：', { model })}{tasks.filter(t => t.row.targetId === row.targetId && t.model === model).map(t => <button key={t.row.key} type="button" className="btn-secondary hub-small" onClick={() => setChosen(old => old.map(other => other.targetId === row.targetId && other.key !== t.row.key ? { ...other, models: other.models.filter(m => m !== model) } : other))}>{tr('只使用 {group}', { group: catalogGroup(catalog, t.row.groupId)?.name || t.row.groupId })}</button>)}</p>)}
+      <HubQuestionMode conversation={frozen ? frozen.conversation ?? true : conversation} onChange={onConversationChange} />
       {sectionPicker(active && !frozen && videoCount > 0 && settings && <>
         <VideoOption {...video} />
         {video.checked && <HubEstimate sections={selectedKinds} conversation={conversation}
@@ -230,7 +231,11 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       {tasks.length > 32 && <p role="alert" className="hub-error">{tr('本批最多32份，请减少组合或分开提交；本次没有创建报告或发送检测请求。')}</p>}
       <button type="button" className="btn-primary" disabled={!canPrepare} onClick={prepare}>{tr('核对检测清单')}</button>
     </fieldset>
-    {frozen && preview && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate
+    {frozen && preview && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3>
+      {frozenKinds.includes('iq') && <p>{(frozen.conversation ?? true)
+        ? tr('本批每份报告中的推理题都在同一段对话里逐题问。')
+        : tr('本批推理题每题独立，可以同时问。')}</p>}
+      <HubEstimate
         sections={frozenKinds}
         targets={frozen.tasks.map(t => ({ model: t.model, protocol: preview.settings.protocol || t.expectedContext.protocol }))}
         conversation={frozen.conversation ?? true}

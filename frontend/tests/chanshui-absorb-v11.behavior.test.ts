@@ -18,15 +18,25 @@ let root:any,container:HTMLDivElement
 ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT=true
 afterEach(async()=>{if(root)await React.act(()=>root.unmount());container?.remove();root=undefined;localStorage.clear();vi.useRealTimers()})
 describe('新版模型检测选择与真实用量',()=>{
- it('升级首次全选新项，随后明确取消保持，旧浏览器key不能漏掉新板块',()=>{
+ it('首次保留已有默认项目，GPT 协议核对只按明确选择恢复',()=>{
   localStorage.setItem('transithub.chanshui.sections.v1:w',JSON.stringify(['iq']))
-  expect(readSections('w').sections).toEqual(HUB_KINDS.map(k=>k.value))
+  expect(readSections('w').sections).toEqual(HUB_KINDS.filter(k=>k.value!=='gpt_official').map(k=>k.value))
   localStorage.setItem(sectionsStorageKey('w'),JSON.stringify(['iq','vision']))
   expect(readSections('w').sections).toEqual(['iq','vision'])
  })
  it('原认证stats是只读请求，选择题数会改变预估',()=>{
   expect(chanshuiRequestSpec('stats',{})).toEqual({path:'/stats',method:'GET'})
   expect(estimateHubUsage(['iq'],'fixture',false,3).max).toBeLessThan(estimateHubUsage(['iq'],'fixture',false,12).max)
+ })
+ it('按接口和型号预估核对请求，GPT 门槛核对仍按默认模板增加范围',()=>{
+  const estimate=(model:string,protocol:string)=>estimateHubUsage(['gpt_official'],model,false,0,protocol).max
+  for(const model of ['openai/gpt-6.3-astra','gpt-6.2-astra','o3','codex']) {
+   expect(estimate(model,'openai')).toBeGreaterThan(0)
+   expect(estimate(model,'auto')).toBeGreaterThan(0)
+   for(const mode of ['chat','anthropic'])expect(estimate(model,mode)).toBe(0)
+  }
+  expect(estimate('deepseek-v4','openai')).toBe(0)
+  expect(estimateHubUsage(['injection'],'gpt-6.3-astra',false).max).toBeGreaterThan(estimateHubUsage(['injection'],'other',false).max)
  })
  it('缺回包只展示已知合计，明确0请求仍可正确展示',async()=>{
   container=document.createElement('div');document.body.append(container);root=createRoot(container)

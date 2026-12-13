@@ -1,7 +1,12 @@
-export type HubKind = 'iq' | 'vision' | 'knowledge' | 'tools' | 'cache' | 'injection' | 'web' | 'thinking' | 'fingerprint_numeric' | 'fingerprint_behavior' | 'claude_deep' | 'cache_force' | 'deepseek_official' | 'kimi_kvv' | 'token_inflation';
+export type HubKind = 'iq' | 'vision' | 'knowledge' | 'tools' | 'cache' | 'injection' | 'web' | 'thinking' | 'fingerprint_numeric' | 'fingerprint_behavior' | 'claude_deep' | 'cache_force' | 'deepseek_official' | 'kimi_kvv' | 'gpt_official' | 'token_inflation';
 export const validHubConcurrency = (value: number) => Number.isInteger(value) && value >= 1 && value <= 100;
 export const HUB_MAX_TOTAL_SECONDS = 9223371976;
 export const TOKEN_USAGE_LABEL = 'Token 用量对比';
+export const GPT_PROTOCOL_NOTE = '核对 Responses 接口的五种表现，最多另发 4 次请求，失败补试另计。只测所选账号，不改主站。通过也不能验明型号。';
+export const GPT_INJECTION_NOTE = '保留两次前缀测量。GPT 还会按 1,024 Token 的缓存门槛多次核对，可能增加用量和等待。未命中时看两次测量结果。';
+export const USAGE_COMPARISON_NOTE = '连续四轮核对输入和输出，必要时再测一轮。缺少用量时无法判断，本项不单独计分。';
+export const NUMERIC_BUDGET_NOTE = '数字指纹最多发送 10 次数字题。库内型号每次最多输出 16384 Token，实际用量以回包为准。';
+export const CHART_NOTE = '新版图直接加 20 个收盘价，旧图仍按图中说明计算。推理题由本地判分，可查看答案并人工判定。';
 export function hubItemTitle(kind: string, title: string) {
   return kind === 'token_inflation' && ['Token 膨胀', 'Token 膨胀检测'].includes(title) ? TOKEN_USAGE_LABEL : title;
 }
@@ -9,9 +14,11 @@ export const HUB_KINDS: { value: HubKind; label: string }[] = [
   { value: 'iq', label: '推理题' }, { value: 'vision', label: '识图' }, { value: 'knowledge', label: '知识事件' },
   { value: 'tools', label: '工具调用' }, { value: 'cache', label: '缓存读写' }, { value: 'injection', label: '注入大小' },
   {value:'claude_deep',label:'Claude 深度体检'}, {value:'cache_force',label:'强制缓存'}, {value:'deepseek_official',label:'DeepSeek 渠道校验'}, {value:'kimi_kvv',label:'Kimi 渠道校验'}, {value:'token_inflation',label:TOKEN_USAGE_LABEL},
+  { value: 'gpt_official', label: 'GPT 协议核对' },
   { value: 'web', label: '联网' }, { value: 'thinking', label: '思维摘要' },
   { value: 'fingerprint_numeric', label: '数字指纹' }, { value: 'fingerprint_behavior', label: '行为指纹' },
 ];
+export const DEFAULT_HUB_SECTIONS = HUB_KINDS.map(section => section.value).filter(kind => kind !== 'gpt_official');
 export function selectHubDefaultModel(models: string[], group: string): { model: string; notice: string } {
   if (!models.length) return { model: '', notice: '此账号没有返回可选择的模型，请检查上游模型列表后重新读取。' };
   const normalized = (value: string) => value.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g, '');

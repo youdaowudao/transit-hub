@@ -620,7 +620,8 @@ func TestRunOneDeepSeekReusesSavedToolAndSearchWhileUnrelatedQuestionWaits(t *te
 		}
 		var body struct {
 			Messages []struct{ Role, Content string } `json:"messages"`
-			Query    string                           `json:"query"`
+			Tools    []struct{ Function struct{ Name string } }
+			Query    string `json:"query"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			return nil, err
@@ -657,15 +658,17 @@ func TestRunOneDeepSeekReusesSavedToolAndSearchWhileUnrelatedQuestionWaits(t *te
 				return nil, fmt.Errorf("missing tool messages")
 			}
 			last := body.Messages[len(body.Messages)-1]
-			if last.Role == "tool" && strings.HasPrefix(last.Content, "tool-confirm-") {
+			if last.Role == "tool" && len(last.Content) >= 25 && !strings.HasPrefix(last.Content, "tool-confirm-") {
 				return fixtureResponse(r, last.Content), nil
 			}
-			var nonce string
-			if _, err := fmt.Sscanf(prompt, "Call audit_echo exactly once with nonce %s", &nonce); err != nil || len(nonce) != 16 {
+			var nonce, name string
+			var lhs, rhs int
+			_, err := fmt.Sscanf(prompt, "Call %s exactly once with nonce %s and sum equal to %d+%d.", &name, &nonce, &lhs, &rhs)
+			if err != nil || len(nonce) != 16 || len(body.Tools) != 1 || name == "audit_echo" || name != body.Tools[0].Function.Name || lhs < 11 || lhs > 49 || rhs < 11 || rhs > 49 {
 				return nil, fmt.Errorf("wrong tool prompt")
 			}
-			arguments := fmt.Sprintf(`{"nonce":%q,"sum":42}`, nonce)
-			return jsonReply(fmt.Sprintf(`{"choices":[{"message":{"tool_calls":[{"id":%q,"type":"function","function":{"name":"audit_echo","arguments":%q}}]},"finish_reason":"tool_calls"}]}`, toolID, arguments)), nil
+			arguments := fmt.Sprintf(`{"nonce":%q,"sum":%d}`, nonce, lhs+rhs)
+			return jsonReply(fmt.Sprintf(`{"choices":[{"message":{"tool_calls":[{"id":%q,"type":"function","function":{"name":%q,"arguments":%q}}]},"finish_reason":"tool_calls"}]}`, toolID, name, arguments)), nil
 		case "web":
 			webCalls.Add(1)
 			if r.URL.Path != "/v1/tools/search" || body.Query == "" {

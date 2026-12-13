@@ -11,7 +11,7 @@ import (
 
 func TestEveryUpstreamPresetIsEditableDefinitionAndGenerates(t *testing.T) {
 	defs := Presets()
-	want := 10 + 1 + len(knowledge.ModelAnchors()) + 10 + 1 + len(fingerprint.BehaviorProbes)
+	want := 10 + 1 + len(knowledge.ModelAnchors()) + 11 + 1 + len(fingerprint.BehaviorProbes)
 	if len(defs) != want {
 		t.Fatalf("preset coverage %d want %d", len(defs), want)
 	}
@@ -40,7 +40,7 @@ func TestEveryUpstreamPresetIsEditableDefinitionAndGenerates(t *testing.T) {
 			}
 		})
 	}
-	for _, id := range []string{"Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "vision", "tools", "cache", "injection", "web", "thinking", "fingerprint:numeric"} {
+	for _, id := range []string{"Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "vision", "tools", "cache", "injection", "web", "thinking", "gpt_official", "fingerprint:numeric"} {
 		if !seen[id] {
 			t.Errorf("missing %s", id)
 		}
@@ -369,5 +369,48 @@ func TestAllParameterGeneratorsRespectExplicitJudgeAnswerSource(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestV15EditedAndPreviousChartTemplates(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		base, _ := Preset("vision")
+		if legacy {
+			base, _ = PreviousPreset("vision")
+		}
+		base.Title = "我保存的图题"
+		for _, edited := range []bool{false, true} {
+			q := Clone(base)
+			if edited {
+				lines := Strings(q.Parameters["lines"])
+				lines[0] = "ONE INTEGER / {{last_bar_id}}"
+				q.Parameters["lines"] = lines
+				if Validate(q) == nil {
+					t.Fatal("custom panel accepted the built-in judge")
+				}
+				q.Judge = Judge{Type: "number", ExpectedFrom: "generator"}
+			}
+			g, e := Generate(q, 82)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if len(g.Image) == 0 || strings.Contains(strings.Join(g.Tags, ","), iq.VisionChartV2Tag) == legacy {
+				t.Fatalf("wrong layout legacy=%v edited=%v tags=%v", legacy, edited, g.Tags)
+			}
+			j := Grade(g, g.Expected)
+			if j.Earned == nil || *j.Earned != q.MaxScore {
+				t.Fatalf("legacy=%v edited=%v judgment=%#v", legacy, edited, j)
+			}
+		}
+	}
+	old, _ := PreviousPreset("Q9")
+	old.Title = "修改的过桥题标题"
+	g, err := Generate(old, 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := iq.DecodePrompt(g.Prompt)
+	if err != nil || strings.Contains(decoded, "no pairing needed") {
+		t.Error("old bridge changed", err)
 	}
 }

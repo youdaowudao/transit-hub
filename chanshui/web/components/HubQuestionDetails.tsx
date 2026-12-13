@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { useI18n } from '../lib/i18n';
 import { HubProbeEvidence } from './ProbeEvidence';
 import { hubItemTitle } from '../lib/hub-policy';
+import { gptSummaryText } from '../lib/report-view';
 import { HubRequestError } from '../lib/hub-bridge';
 import type { HubCall, HubItem } from '../lib/hub-types';
 import { canRetryHubItem, itemJudgment, itemLabel, itemPoints, object, isBlockedHubItem } from '../lib/hub-report-view';
@@ -65,7 +66,7 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
     {v14 && typeof item.attempts === "number" && <p className="muted">{tr("{n} 次请求", {n:item.attempts})}</p>}
     {previous && <p className="muted">{tr(detectionActive && !pendingLabel ? '正在补测；下面保留的是上次结果，当前结果尚未确认。' : '下面保留的是上次回答。')}</p>}
     {!canJudge && retry}
-    <h4>{blocked ? '本次保存的题目（未发送）' : '本次实际题目'}</h4><pre>{(result.evidence && typeof result.evidence==='object' && 'prompt' in result.evidence ? String((result.evidence as {prompt:string}).prompt) : item.prompt) || (item.imageAvailable ? '题面在图片中' : '使用本项固定检测流程')}</pre>
+    <h4>{tr(blocked || item.definition.kind === 'gpt_official' && judgment.status === 'not_applicable' && item.attempts === 0 ? '本次保存的题目（未发送）' : '本次实际题目')}</h4><pre>{(result.evidence && typeof result.evidence==='object' && 'prompt' in result.evidence ? String((result.evidence as {prompt:string}).prompt) : item.prompt) || (item.imageAvailable ? '题面在图片中' : '使用本项固定检测流程')}</pre>
     {item.imageAvailable && <><button type="button" className="btn-secondary" onClick={async () => { try { const data = await call<{ dataURL: string }>('image', { reportId, itemId: item.itemId }); setImage(data.dataURL); setError(''); } catch (e) { setError(e instanceof Error ? e.message : '读取已保存图片时中断，请重试读取；不会重新检测。'); } }}>查看题目图片</button><p className="muted">只读取本次已保存图片，不重新检测。</p>{image && <img className="question-image" src={image} alt="本次检测实际使用的题目图片" />}</>}
     {showKnowledgeAnswer && <>
       <h4>模型原始回答</h4>
@@ -73,12 +74,12 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
       {!hasAnswer && extract && <><h4>已保存的判定摘录</h4><pre>{extract}</pre></>}
     </>}
     {!blocked && !knowledge && typeof result.answer === 'string' && <><h4>模型回答</h4><pre>{result.answer || '尚未返回正文'}</pre></>}
-    {!blocked && item.expected && <><h4>检测端参考答案</h4><p className="muted">{item.definition.judge.type === 'model_identity' ? '本题按检测端规则计分，不调用模型自评。' : knowledge ? modelGroup ? '这道事件题用于核对型号表现，不计入总分。' : '这道知识事件题用于判断日期范围，不计入总分。' : '原版推理题先按本地规则判分，零分时可能调用被测模型自评；识图和自定义题按各自规则处理。'}</p><pre>{item.expected}</pre></>}
+    {!blocked && item.expected && <><h4>检测端参考答案</h4><p className="muted">{item.definition.judge.type === 'model_identity' ? '本题按检测端规则计分，不调用模型自评。' : knowledge ? modelGroup ? '这道事件题用于核对型号表现，不计入总分。' : '这道知识事件题用于判断日期范围，不计入总分。' : tr('新检测和补测都在本地判分，参考答案不会发给被测模型自评。')}</p><pre>{item.expected}</pre></>}
     {(label === '待人工查看' || label === '仅供参考') && <p className="muted">此题只供人工查看，不参与自动得分。</p>}
     {(result.half || judgment.half) && <p className="muted">{verifiedScoring && item.definition.kind === 'iq' ? '本题实际获得的分数计入推理百分制。' : '本题半分只展示卷面，不进入推理通过分子。'}</p>}
-    {judgment.reason && <p className="muted">{item.definition.kind === 'token_inflation' &&
+    {judgment.reason && <p className="muted">{item.definition.kind === 'gpt_official' ? gptSummaryText(judgment.reason, tr) : item.definition.kind === 'token_inflation' &&
       judgment.reason === '检查结果保存在本项明细中；暂时失败或证据不足时总分未确认，可补测此项。'
-      ? tr('本项用量对比仅供参考，不计总分。') : v14 && judgment.reason.includes('总分未确认') ? tr('检查结果保存在本项明细中；验证失败的适用项本次计0，可以按需补测。') : judgment.reason}</p>}
+      ? tr('本项用量对比仅供参考，不计总分。') : v14 && judgment.reason.includes('总分未确认') ? tr('检查结果保存在本项明细中；验证失败的适用项本次计0，可以按需补测。') : tr(judgment.reason)}</p>}
     {canJudge && <>
       <button type="button" className="btn-secondary" disabled={detectionActive || judgeDisabled || judging || currentVerdict === 'pass'} onClick={() => void judgeItem('pass')}>人工判为通过</button>
       <button type="button" className="btn-secondary" disabled={detectionActive || judgeDisabled || judging || currentVerdict === 'fail'} onClick={() => void judgeItem('fail')}>人工判为不通过</button>
@@ -101,7 +102,7 @@ export default function HubQuestionDetails({ item, call, reportId, reportStatus 
   </>;
   if(bodyOnly)return body;
   return <details className="question" data-item-id={item.itemId}>
-    <summary><span>{number === undefined ? '' : `Q${number} · `}{eventDate && eventDate + ' · '}{tr(hubItemTitle(item.definition.kind, item.definition.title))}</span><b className={['请求失败','验证失败'].includes(label) ? 'bad' : full ? 'good' : 'warn'}>{pending ? displayedLabel : manual ? '人工判定' : points || displayedLabel}</b></summary>
+    <summary><span>{number === undefined ? '' : `Q${number} · `}{eventDate && eventDate + ' · '}{tr(hubItemTitle(item.definition.kind, item.definition.title))}</span><b className={['请求失败','验证失败'].includes(label) ? 'bad' : full ? 'good' : 'warn'}>{pending ? displayedLabel : manual ? '人工判定' : points || tr(displayedLabel)}</b></summary>
     {body}
   </details>;
 }

@@ -150,12 +150,8 @@ func TestIndependentBuiltInReasoningPaperReachesAllQuestions(t *testing.T) {
 			}
 			return fixtureResponse(r, answer), nil
 		}
-		// The unchanged per-question scoring path can ask for a self-score.
-		if strings.HasPrefix(prompt, "评分开始。") {
-			return fixtureResponse(r, "1"), nil
-		}
 		mu.Lock()
-		unexpected = append(unexpected, "非本纸题面或原判分请求")
+		unexpected = append(unexpected, "独立答题发出了题面以外的请求")
 		mu.Unlock()
 		return nil, fmt.Errorf("unexpected synthetic request")
 	})

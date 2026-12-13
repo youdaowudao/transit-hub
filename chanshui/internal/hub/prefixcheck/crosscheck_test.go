@@ -308,6 +308,9 @@ func TestCrossPromptMatchesAndGrades(t *testing.T) {
 		{"claude-opus-5-5", 6, [][2]int64{{1, 4390}}, []string{"codex-gpt-5.5"}, "A"},
 		{"gpt-6.2-sol", 6, [][2]int64{{1, 4382}, {2, 4390}}, []string{"codex-gpt-5.5", "codex-gpt-5.5"}, "C"},
 		{"gpt-6.2-sol", 7, [][2]int64{{1, 5420}}, []string{"codex-gpt-6.2-sol"}, "A"},
+		{"openai/gpt-6.3-astra-high", 7, [][2]int64{{1, 3481}}, []string{"codex-gpt-6.3-astra"}, "A"},
+		{"gpt-6.3-astra", 7, [][2]int64{{1, 5369}}, []string{"codex-gpt-6.2-astra"}, "C"},
+		{"gpt-6.2-astra", 7, [][2]int64{{1, 3481}}, []string{"codex-gpt-6.3-astra"}, "C"},
 	} {
 		in := CrossInput{Report: ReportInput{Status: "done", Model: tc.model}, Items: []ItemIndex{{"injection", 0, 0}},
 			Injections: []InjectionItem{{ItemID: "injection", Points: []Point{{N: 1, Total: tc.total}}}}}

@@ -13,6 +13,8 @@ func AppliesToModel(def Definition, model string) bool {
 		return gateway.IsClaude(model)
 	case "deepseek_official":
 		return gateway.IsDeepSeek(model)
+	case "gpt_official":
+		return gateway.IsGPTCacheModel(model)
 	case "kimi_kvv":
 		return gateway.IsKimi(model)
 	default:

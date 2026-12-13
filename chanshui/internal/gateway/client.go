@@ -59,6 +59,7 @@ type CallRequest struct {
 	Prompt                 string
 	Images                 []Image
 	PromptCacheControl     *CacheControl
+	PromptCacheKey         string
 	UserPrefix             []TextBlock
 	History                []ConversationMessage
 	System                 []SystemBlock
@@ -123,6 +124,7 @@ type Metrics struct {
 	reportedThinkingOrTotal        bool
 	logicalErrors                  bool
 	hubV14Completion               bool
+	checkClientGate                bool
 	incompleteReason               string
 	UsageInvalid                   bool `json:"-"`
 	ReceivedAtMs                   int64
@@ -154,14 +156,15 @@ type Metrics struct {
 	OutputTokens       int
 	OutputReported     bool
 	// ThinkingTokens is the reported thinking or reasoning token count.
-	ThinkingTokens  int
-	CacheCreation5m int
-	CacheCreation1h int
-	CacheRead       int
-	ThinkLen        int
-	SigLen          int
-	ThinkingText    string
-	Signature       string
+	ThinkingTokens    int
+	HasReasoningBlock bool `json:"-"`
+	CacheCreation5m   int
+	CacheCreation1h   int
+	CacheRead         int
+	ThinkLen          int
+	SigLen            int
+	ThinkingText      string
+	Signature         string
 	// CacheHeader is the first non-empty of x-cache / cf-cache-status.
 	CacheHeader string
 	// Via is "direct" for plain HTTP transport, "proxy" once a proxy
@@ -186,6 +189,7 @@ type Client struct {
 	DiscardSSEFrames    bool
 	PreserveErrorReason bool
 	UseV12ProbeRules    bool
+	UseV15ProbeRules    bool
 
 	Mode string
 	// DefaultEffort is used when a request does not set one. Detection runs at
@@ -371,6 +375,9 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 			return err
 		}
 		_, err = parseMessagesJSON(raw, &m, nil, c.Key)
+		if err != nil && c.UseV15ProbeRules && (m.Status >= 400 || isGatePayload(raw)) {
+			m.Err = fmt.Sprintf("HTTP %d %s", m.Status, UpstreamResponseDetail(raw, c.Key))
+		}
 		if err != nil && m.logicalErrors && m.Status >= 400 {
 			if refusal := UpstreamResponseError(m.Status, raw, c.Key, "messages"); refusal != nil {
 				m.Err = refusal.Error()
@@ -379,7 +386,7 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		}
 		return err
 	}()
-	if httpResp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(httpResp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(httpResp.Header.Get("server")), "cloudflare") {
+	if !c.UseV15ProbeRules && httpResp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(httpResp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(httpResp.Header.Get("server")), "cloudflare") {
 		m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
 	}
 	m.FirstByteMs = m.Ms
@@ -843,7 +850,8 @@ func parseMessagesJSON(raw []byte, m *Metrics, evidence *rawMessagesEvidence, ke
 	for _, b := range resp.Content {
 		m.Blocks = append(m.Blocks, b.Type)
 		switch b.Type {
-		case "thinking":
+		case "thinking", "redacted_thinking":
+			m.HasReasoningBlock = true
 			m.ThinkingText += b.Thinking
 			m.Signature += b.Signature
 			m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)

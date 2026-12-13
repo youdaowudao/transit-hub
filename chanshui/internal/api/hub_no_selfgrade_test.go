@@ -17,8 +17,8 @@ type hubGradeTransport func(*http.Request) (*http.Response, error)
 
 func (f hubGradeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Preserve the original low-score self-grade, including its score and tag.
-func TestHubOriginalLowScoreCallsSelfGrade(t *testing.T) {
+// A wrong answer must be graded locally, even when a follow-up could earn points.
+func TestHubOriginalLowScoreNeverCallsSelfGrade(t *testing.T) {
 	calls, leaked := 0, false
 	g := gateway.Client{Mode: "anthropic", BaseURL: "https://fixture.invalid", NoRetry: true,
 		HTTP: &http.Client{Transport: hubGradeTransport(func(r *http.Request) (*http.Response, error) {
@@ -43,8 +43,8 @@ func TestHubOriginalLowScoreCallsSelfGrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || !leaked || result.Earned != 5 || len(result.Tags) != 1 || result.Tags[0] != "自评" {
-		t.Fatalf("original low-score self-grade changed: calls=%d leaked=%v earned=%d", calls, leaked, result.Earned)
+	if calls != 1 || leaked || result.Earned != 0 || strings.Contains(strings.Join(result.Tags, ","), "自评") {
+		t.Fatalf("low-score answer disclosed or upgraded: calls=%d leaked=%v earned=%d", calls, leaked, result.Earned)
 	}
 }
 

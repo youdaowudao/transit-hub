@@ -11,7 +11,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
 )
 
-const schemaVersion = 9
+const schemaVersion = 10
 
 func (s *Store) migrate(ctx context.Context) error {
 	conn, err := s.db.Conn(ctx)
@@ -99,7 +99,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return migrationFailure(err)
 		}
 	}
-	if _, err = conn.ExecContext(ctx, "PRAGMA user_version=9"); err != nil {
+	if version < 10 {
+		if err = upgradeDefaultsV10(ctx, conn); err != nil {
+			return migrationFailure(err)
+		}
+	}
+	if _, err = conn.ExecContext(ctx, "PRAGMA user_version=10"); err != nil {
 		return migrationFailure(err)
 	}
 	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {

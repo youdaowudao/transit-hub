@@ -205,8 +205,12 @@ func Attribute(outputs []Output, bank *Bank) Attribution {
 // Usable reports whether one probe has enough in-range integers to count
 // as a fingerprint sample. The threshold matches Attribute.
 func Usable(text string, expected, minValid int) bool {
-	need := maxInt(minValid, int(math.Ceil(float64(expected)*0.55)))
-	return len(ParseNumbers(text)) >= need
+	return len(ParseNumbers(text)) >= MinimumNumbers(expected, minValid)
+}
+
+// MinimumNumbers is the shared acceptance threshold before trimming excess values.
+func MinimumNumbers(expected, minValid int) int {
+	return max(minValid, int(math.Ceil(float64(expected)*0.55)))
 }
 
 func softmax(beta float64, score []float64) []float64 {
@@ -306,13 +310,6 @@ func GenerateChallenges(n int, r *rand.Rand) []Challenge {
 	return out
 }
 func pick(r *rand.Rand, arr []string) string { return arr[r.Intn(len(arr))] }
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
 
 // ---- linear algebra helpers shared by feature/attr ----
 

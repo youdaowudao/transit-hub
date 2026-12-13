@@ -36,11 +36,27 @@ func ToolsWithTemplate(ctx context.Context, c gateway.Client, model string, time
 		return Result{}, e
 	}
 	nonce := hex.EncodeToString(nonceBytes[:])
+	toolName := "audit_echo"
+	if c.UseV15ProbeRules {
+		var extra [5]byte
+		if _, err := rand.Read(extra[:]); err != nil {
+			return Result{}, err
+		}
+		prefixes := [...]string{"check_val", "verify_op", "lookup_ref", "compute_val"}
+		toolName = fmt.Sprintf("%s_%x", prefixes[int(extra[0])%len(prefixes)], extra[3:])
+		if template == "" {
+			lhs, rhs = 11+int(extra[1])%39, 11+int(extra[2])%39
+		}
+	}
 	r := Result{Status: "fail", Protocol: c.ProtocolFor(model)}
 	schema := map[string]any{"type": "object", "properties": map[string]any{"nonce": map[string]string{"type": "string"}, "sum": map[string]string{"type": "integer"}}, "required": []string{"nonce", "sum"}, "additionalProperties": false}
-	q := gateway.CallRequest{Model: model, Prompt: fmt.Sprintf("Call audit_echo exactly once with nonce %s and sum equal to 17+25. Do not print the arguments as prose. After the tool result arrives, reply only with the exact confirmation token from its result.", nonce), Tools: []gateway.ToolDefinition{{Name: "audit_echo", Description: "Return diagnostic values without side effects.", Parameters: schema}}, ForceTool: "audit_echo", MaxTokens: 512, TimeoutSeconds: timeout}
-	if template != "" {
-		q.Prompt = strings.NewReplacer("{{tool_name}}", "audit_echo", "{{nonce}}", nonce, "{{lhs}}", fmt.Sprint(lhs), "{{rhs}}", fmt.Sprint(rhs)).Replace(template)
+	if template == "" {
+		template = "Call {{tool_name}} exactly once with nonce {{nonce}} and sum equal to {{lhs}}+{{rhs}}. Do not print the arguments as prose. After the tool result arrives, reply only with the exact confirmation token from its result."
+	}
+	q := gateway.CallRequest{
+		Model: model, MaxTokens: 512, TimeoutSeconds: timeout, ForceTool: toolName,
+		Tools:  []gateway.ToolDefinition{{Name: toolName, Description: "Return diagnostic values without side effects.", Parameters: schema}},
+		Prompt: strings.NewReplacer("{{tool_name}}", toolName, "{{nonce}}", nonce, "{{lhs}}", fmt.Sprint(lhs), "{{rhs}}", fmt.Sprint(rhs)).Replace(template),
 	}
 	m, e := c.CallMessages(ctx, q)
 	r.Attempts = m.Attempts
@@ -56,7 +72,7 @@ func ToolsWithTemplate(ctx context.Context, c gateway.Client, model string, time
 			Nonce string
 			Sum   int
 		}
-		if len(m.ToolCalls) == 1 && call.Name == "audit_echo" && call.ID != "" && decodeToolArgs(call.Arguments, &args) == nil && args.Nonce == nonce && args.Sum == lhs+rhs {
+		if len(m.ToolCalls) == 1 && call.Name == toolName && call.ID != "" && decodeToolArgs(call.Arguments, &args) == nil && args.Nonce == nonce && args.Sum == lhs+rhs {
 			pass = true
 		}
 	}
@@ -64,11 +80,16 @@ func ToolsWithTemplate(ctx context.Context, c gateway.Client, model string, time
 	r.Evidence = m.ToolCalls
 	r.Reason = "未收到名称、参数均正确的结构化工具调用；普通文本不算工具调用。"
 	if pass {
-		confirmation := make([]byte, 12)
+		confirmation := make([]byte, 13)
 		if _, err := rand.Read(confirmation); err != nil {
 			return r, err
 		}
-		token := "tool-confirm-" + hex.EncodeToString(confirmation)
+		prefix := "tool-confirm"
+		if c.UseV15ProbeRules {
+			prefixes := [...]string{"ack", "ref", "tok", "res", "val", "ok"}
+			prefix = prefixes[int(confirmation[0])%len(prefixes)]
+		}
+		token := prefix + "-" + hex.EncodeToString(confirmation[1:])
 		c.PinProtocol(m.Protocol)
 		q.ForceTool = ""
 		q.ToolReply = &gateway.ToolReply{Call: m.ToolCalls[0], Output: token}

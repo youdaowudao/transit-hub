@@ -31,7 +31,7 @@ func Presets() []Definition {
 		add(q.ID, q.Title, "iq", q.Prompt, map[string]any{"generator": "native_iq_v11"}, q.MaxScore, Judge{Type: "legacy", ExpectedFrom: "generator"})
 		out[len(out)-1].Order = int(q.ID[1]-'0') * 100
 	}
-	add("vision", "K线读数", "vision", "", map[string]any{"generator": "chart_v1", "lines": iq.ChartPanelTemplates()}, 20, Judge{Type: "legacy", ExpectedFrom: "generator"})
+	add("vision", "K线读数", "vision", "", map[string]any{"generator": "chart_v2", "lines": iq.ChartPanelTemplatesV2()}, 20, Judge{Type: "legacy", ExpectedFrom: "generator"})
 	events := ModelKnowledge()
 	out = append(out, events...)
 	orderOffset = (len(CurrentKnowledge()) - len(knowledge.Anchors)) * 100
@@ -50,6 +50,7 @@ func Presets() []Definition {
 	for i, p := range fingerprint.BehaviorProbes {
 		add(fmt.Sprintf("fingerprint:behavior:%d", i+1), fmt.Sprintf("行为指纹 %d", i+1), "fingerprint_behavior", p.Prompt, map[string]any{"generator": "fingerprint_behavior_v1", "slot": i, "probeKind": p.Kind}, 0, Judge{Type: "manual"})
 	}
+	add("gpt_official", "GPT 协议核对", "gpt_official", "", map[string]any{"generator": "gpt_official_v1"}, 0, Judge{Type: "manual"})
 	out = append(out, Definition{ID: "Q10", Title: "模型自报检查", Kind: "iq", Enabled: true, Order: 950, MaxScore: 5, Template: ModelIdentityPrompt, Parameters: map[string]any{"generator": "static"}, Judge: Judge{Type: ModelIdentityJudge}})
 	return out
 }
@@ -179,4 +180,23 @@ func knowledgeDefinition(p knowledge.Probe, order int) Definition {
 		},
 		Judge: Judge{Type: "manual"}, Enabled: true, Order: order,
 	}
+}
+
+// PreviousPreset identifies the exact v9 generator definitions still present
+// in old snapshots, user copies and workspaces with only their order changed.
+func PreviousPreset(id string) (Definition, bool) {
+	if id != "Q9" && id != "vision" {
+		return Definition{}, false
+	}
+	q, ok := Preset(id)
+	if !ok {
+		return Definition{}, false
+	}
+	if id == "vision" {
+		q.Parameters = map[string]any{"generator": "chart_v1", "lines": iq.ChartPanelTemplates()}
+	} else {
+		bridge, _ := iq.LegacyPaperQuestion(rand.New(rand.NewSource(1)), id)
+		q.Template = bridge.Prompt
+	}
+	return q, true
 }

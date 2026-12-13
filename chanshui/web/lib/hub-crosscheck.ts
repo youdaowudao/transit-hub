@@ -60,7 +60,14 @@ export function peersTitle(count: number): string {
   return `同一模型其他账号的报告（${number(count)} 份）`;
 }
 
+const localPrompt = (id?: string) => ['codex-gpt-6.3-astra','codex-gpt-6.2-astra','codex-gpt-6.2-sol'].includes(id ?? '');
+export const LOCAL_PROMPT_NOTE = '只按长度与本机 Codex 默认模板对照，实际文字和型号仍需核实。不会读取主站配置。';
+export function usesLocalPrompt(cross: HubCrossCheck): boolean {
+  return Boolean(cross.expectedPromptIds?.some(localPrompt) || localPrompt(cross.reference?.match?.id) || cross.groups?.some(group => localPrompt(group.match?.id)));
+}
+
 export function promptFullNote(match: HubPromptMatch, source: string): string {
+  if (localPrompt(match.id)) return `下方是程序附带的本机 Codex 默认模板。来源：${source}。`;
   return match.exact
     ? `这是程序附带的已知提示词全文，按长度推断上游加的就是它，不是截获的原文。来源：${source}。`
     : `这是程序附带的已知提示词全文。按长度判断，上游加的内容与它接近（相差 ${diff(match)} token），可能是它的改动版本；这不是截获的原文。来源：${source}。`;
@@ -143,6 +150,9 @@ export function promptLines(cross: HubCrossCheck, model: string): string[] {
   const identity = match.identity ? `这份提示词写明模型“基于 ${match.identity}”。` : '';
   const expected = cross.expectedPromptIds;
   if (expected.length === 0) return [main + identity, '这个模型不在本程序整理的提示词对照表里，无法判断这份提示词是否对应。'];
+  if (expected.some(localPrompt) || localPrompt(match.id)) return [main + identity, expected.includes(match.id)
+    ? `本机 Codex 默认配置中，${model} 正是配这份提示词。`
+    : `按本机 Codex 默认模板，${model} 应配「${cross.expectedPromptNames[0]}」。本次长度更接近其他模板，请核实上游配置。`];
   if (expected.includes(match.id)) return [main + identity, `按本程序参照 Sub2API 配置整理的对照表，${model} 正是配这份提示词。`];
   return [main + identity, `按本程序参照 Sub2API 配置整理的对照表，${model} 应配「${cross.expectedPromptNames[0]}」，本次配的却是这一份：可能是上游软件版本较旧，也可能实际发出的模型不是 ${model}。上游若用别的软件或别的配置，结论可能不同。`];
 }
@@ -153,6 +163,7 @@ function requestNote(evidence: Record<string, unknown>, b: UsagePoint | undefine
     return `只取得了请求 A，无法连线计算斜率，上面的说明只按请求 A 计算。${error}`;
   }
   const slope = typeof evidence.slope === 'number' ? evidence.slope.toFixed(3) : dash;
+  if (object(evidence.threshold_probe).reliable === true) return `两次测量的斜率为 ${slope}，只用于前缀对照。本项按 GPT 缓存门槛核对结果计分。`;
   if (evidence.reliable !== true) return `两次请求的结果连不成合理的直线（斜率 ${slope}），可能被分到了不同线路，这里的“注入大小”不可靠，上面的说明只按请求 A 计算。`;
   const injection = typeof evidence.inj === 'number' ? number(evidence.inj) : dash;
   return `两次合计连成一条直线：每多 1 个字符多算 ${slope} 个 token，截距约 ${injection}，即“注入大小”。斜率约 0.5 说明上游对 x 的计数正常（每个“x 加空格”约 1 个 token）。`;
@@ -285,8 +296,10 @@ function promptLineText(line: CheckLine, cross: HubCrossCheck): string {
     case 'prompt.placeholder': return `${start}配的是${name}。${placeholderNote}`;
     case 'prompt.unknown': return `${start}加了约 ${number(main.prefixTokens)} token，不在已知提示词库里，无法判断是什么。`;
     case 'prompt.norule': return `${start}配的是${name}；这个模型不在本程序整理的对照表里，无法判断是否对应。`;
-    case 'prompt.ok': return `${start}配的是${name}，与 ${cross.model} 应配的提示词一致。`;
-    case 'prompt.mismatch': return `${start}配的是${name}，按本程序参照 Sub2API 配置整理的对照表，这不是 ${cross.model} 应配的提示词。`;
+    case 'prompt.ok': if (localPrompt(main.match?.id)) return `${start}长度接近${name}，与 ${cross.model} 的本机 Codex 默认模板相符。`;
+      return `${start}配的是${name}，与 ${cross.model} 应配的提示词一致。`;
+    case 'prompt.mismatch': if (localPrompt(main.match?.id) || cross.expectedPromptIds?.some(localPrompt)) return `${start}长度接近${name}，与 ${cross.model} 的本机 Codex 默认模板有差异。`;
+      return `${start}配的是${name}，按本程序参照 Sub2API 配置整理的对照表，这不是 ${cross.model} 应配的提示词。`;
     default: return '';
   }
 }

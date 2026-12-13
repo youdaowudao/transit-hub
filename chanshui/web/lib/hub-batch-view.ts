@@ -47,11 +47,12 @@ export function memberTimes(member: HubBatchMember | undefined, createdAt: numbe
 }
 export const batchResultParts = [
  {id:'usage',label:'已知用量'},
+ {id:'gpt_official',label:'GPT 协议核对'},
  {id:'strictness',label:'协议校验'},{id:'deep',label:'深度体检'},{id:'forcecache',label:'强制缓存'},{id:'deepseek_official',label:'DeepSeek 渠道'},{id:'kimi_kvv',label:'Kimi 渠道'},
   { id: 'iq', label: '推理' }, { id: 'vision', label: '识图' }, { id: 'tools', label: '工具' }, { id: 'cache', label: '缓存' }, { id: 'injection', label: '注入' }, { id: 'web', label: '联网' }, { id: 'thinking', label: '思维' }, { id: 'fingerprint', label: '数字/行为指纹' },
 ];
 const baseScoreParts = ['fingerprint', 'iq', 'vision', 'injection', 'tools', 'web', 'thinking', 'cache'];
-const optionalScoreParts = new Set(['strictness', 'deep', 'forcecache', 'deepseek_official', 'kimi_kvv']);
+const optionalScoreParts = new Set(['strictness', 'deep', 'forcecache', 'deepseek_official', 'kimi_kvv', 'gpt_official']);
 export function resultCell(
   summary: unknown,
   key: string,

@@ -24,6 +24,26 @@ func ModelFamily(model string) string {
 		return "kimi"
 	case strings.HasPrefix(m, "glm"):
 		return "glm"
+	case strings.HasPrefix(m, "qwen"):
+		return "qwen"
+	case m == "hy4" || strings.HasPrefix(m, "hy4-"):
+		return "hunyuan"
+	case strings.HasPrefix(m, "muse-"):
+		return "muse"
+	case strings.HasPrefix(m, "mimo-"):
+		return "mimo"
+	case strings.HasPrefix(m, "step-"):
+		return "step"
+	case strings.HasPrefix(m, "seed-"):
+		return "seed"
+	case strings.HasPrefix(m, "minimax-"):
+		return "minimax"
+	case strings.HasPrefix(m, "openpangu-"):
+		return "openpangu"
+	case strings.HasPrefix(m, "swe-"):
+		return "swe"
+	case strings.HasPrefix(m, "ergo-"):
+		return "ergo"
 	default:
 		return ""
 	}

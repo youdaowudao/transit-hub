@@ -126,6 +126,16 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 		readErr = c.rawBodyReadError(usage, err, readErr)
 	}
 	usage = c.finishRawUsage(usage, err, readErr)
+	if c.UseV15ProbeRules {
+		reason := usage.Err
+		if out.Status >= 400 || err != nil && isGatePayload(payload) {
+			reason = UpstreamResponseDetail(payload, c.Key)
+		}
+		if gate := c.rawClientGate(ctx, body, out.Status, evidence.Answer, reason); gate != nil {
+			out.Err = gate.Error()
+			return out, gate
+		}
+	}
 	if readErr != nil {
 		out.Err = readErr.Error()
 		return out, readErr
@@ -259,12 +269,21 @@ type ChatRawResult struct {
 	Err         string
 }
 
-// PostChatRaw sends a raw JSON body to an OpenAI-compatible path (defaulting to
-// /chat/completions) while keeping raw wire bytes, SSE data lines, and usage
-// tracking intact.
+// PostChatRaw sends a raw JSON body to an OpenAI-compatible path. Responses
+// probes share transport admission, retries and usage accounting with Chat.
 func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (ChatRawResult, error) {
 	result, err := RetryRawRequest(ctx, false, func(attemptCtx context.Context) (ChatRawResult, int, error) {
 		result, err := c.postChatRawOnce(attemptCtx, path, body, timeoutSeconds)
+		if path == "/responses" && result.Status == http.StatusOK && err != nil {
+			// An explicit rejection in an HTTP 200 error envelope is not
+			// evidence that the malformed input was accepted. Repeating the
+			// same deliberately invalid input cannot improve its delivery.
+			reason := strings.ToLower(err.Error())
+			if strings.Contains(reason, "invalid_request_error") ||
+				RejectsRequestOption(reason, "temperature", "top_p", "reasoning.effort") {
+				err = NoAutomaticRetry(err)
+			}
+		}
 		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
 		return result, result.Status, err
 	}, func(result ChatRawResult) string { return result.Err })
@@ -319,18 +338,39 @@ func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[stri
 	stream := rawEventStream(out.ContentType, payload, body, out.Status)
 	usage := Metrics{Status: out.Status, Protocol: "chat", StreamExpected: stream}
 	usage.logicalErrors = UsesLogicalRetryPolicy(ctx)
+	if path == "/responses" {
+		usage.Protocol = "responses"
+		usage.hubV14Completion = true
+		usage.checkClientGate = c.UseV15ProbeRules
+		payload = bytes.TrimPrefix(payload, []byte{0xef, 0xbb, 0xbf})
+		// Some relays keep the stream content type for a JSON parameter
+		// rejection. A 400/422 is evidence, not a broken answer to retry.
+		if out.Status != http.StatusOK {
+			stream, usage.StreamExpected = false, false
+		}
+	}
 	var parseErr error
 	if stream {
-		parseErr = parseCompatibleEvents(bytes.NewReader(payload), "chat", &usage, true, func(frame string) {
+		parseErr = parseCompatibleEvents(bytes.NewReader(payload), usage.Protocol, &usage, true, func(frame string) {
 			out.SSEData = append(out.SSEData, frame)
 		}, c.Key)
 	} else {
-		parseErr = parseCompatibleReply(payload, "chat", &usage, c.Key, path)
+		parseErr = parseCompatibleReply(payload, usage.Protocol, &usage, c.Key, path)
 	}
 	if readErr != nil {
 		readErr = c.rawBodyReadError(usage, parseErr, readErr)
 	}
-	c.finishRawUsage(usage, parseErr, readErr)
+	recorded := c.finishRawUsage(usage, parseErr, readErr)
+	if c.UseV15ProbeRules {
+		reason := recorded.Err
+		if out.Status >= 400 || parseErr != nil && isGatePayload(payload) {
+			reason = UpstreamResponseDetail(payload, c.Key)
+		}
+		if gate := c.rawClientGate(ctx, body, out.Status, usage.Answer, reason); gate != nil {
+			out.Err = gate.Error()
+			return out, gate
+		}
+	}
 	if readErr != nil {
 		out.SSEData = nil
 		out.Err = readErr.Error()

@@ -68,6 +68,7 @@ type Options struct {
 	PriorUser           string
 	EffortMaxTokens     int
 	UseV12ProbeRules    bool
+	UseV15ProbeRules    bool
 }
 
 const (
@@ -93,8 +94,8 @@ func Run(ctx context.Context, c Caller, model, signature, priorUser string, time
 func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) (Verdict, error) {
 	v := Verdict{Note: "深度体检跑渠道指纹（hi 用量、行为注入、现签/复签、system 透传）加高级能力与 beta 项（结构化输出、effort 实效、上下文清理、PDF 按页计费、thinking 绑定、上下文压缩）。签名解码和协议严格性在常规检测里。"}
 	tasks := []func() Check{
-		func() Check { return hiUsage(ctx, c, model, timeoutSeconds) },
-		func() Check { return behaviorInjection(ctx, c, model, timeoutSeconds) },
+		func() Check { return hiUsageWithRules(ctx, c, model, timeoutSeconds, opts.UseV15ProbeRules) },
+		func() Check { return behaviorInjectionWithRules(ctx, c, model, timeoutSeconds, opts.UseV15ProbeRules) },
 		func() Check { return signatureFresh(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return systemPassthrough(ctx, c, model, timeoutSeconds) },
 		func() Check { return structuredOutput(ctx, c, model, timeoutSeconds, opts.UseV12ProbeRules) },
@@ -161,7 +162,13 @@ func binding(ctx context.Context, c Caller, model string, opts Options, timeoutS
 			}},
 		},
 	}
+	ctx = gateway.WithLogicalRequest(ctx)
 	res, err := c.PostMessagesRaw(ctx, body, bindingBeta, timeoutSeconds)
+	if opts.UseV15ProbeRules && err == nil && (res.Status == 400 || res.Status == 422) && gateway.LogicalRequestAllowed(ctx) && !gateway.RejectsAdaptiveThinking(res.Status, res.Err) && gateway.RejectsRequestOption(res.Err, "effort", "output_config") {
+		gateway.RecordLogicalFailure(ctx, res.httpFailure())
+		delete(body, "output_config")
+		res, err = c.PostMessagesRaw(ctx, body, bindingBeta, timeoutSeconds)
+	}
 	if err != nil {
 		check.Skipped = true
 		check.Detail = err.Error()

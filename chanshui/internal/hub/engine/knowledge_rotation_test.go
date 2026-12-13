@@ -474,8 +474,15 @@ func TestCrossYearEstimateIsPublishedOnlyAtFinish(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
+			var preflight atomic.Int32
 			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				prompt, _ := requestPrompt(t, r)
+				// Only Q2 waits for all knowledge rows. V15 shares the preflight
+				// with the adaptive loop, so it must finish before either starts.
+				if prompt == "hi" {
+					preflight.Add(1)
+					return fixtureResponse(r, "OK"), nil
+				}
 				q, found := byPrompt[prompt]
 				if !found {
 					if ready != nil {
@@ -496,6 +503,9 @@ func TestCrossYearEstimateIsPublishedOnlyAtFinish(t *testing.T) {
 				return fixtureResponse(r, fmt.Sprintf(`{"choice":%q}`, answer)), nil
 			})
 			err = RunOne(ctx, s, owner, id, cred, Config{DisableBankSync: true, Transport: fake})
+			if got := preflight.Load(); got != 1 {
+				t.Fatalf("expected one shared preflight, got %d", got)
+			}
 			if ready != nil {
 				select {
 				case <-ready:

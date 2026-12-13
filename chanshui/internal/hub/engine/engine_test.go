@@ -63,7 +63,7 @@ func setupReport(t *testing.T, selected []string, protocol string, seed func(*st
 	}
 	return s, o, id, c
 }
-func TestOriginalLowScoreUsesSelfGradeAndKeepsCredentialsPrivate(t *testing.T) {
+func TestOriginalLowScoreAvoidsSelfGradeAndKeepsCredentialsPrivate(t *testing.T) {
 	s, o, id, c := setup(t, []string{"Q2"}, "chat")
 	var calls atomic.Int32
 	events := []string{}
@@ -71,7 +71,8 @@ func TestOriginalLowScoreUsesSelfGradeAndKeepsCredentialsPrivate(t *testing.T) {
 		calls.Add(1)
 		b, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(b), "标准答案") || strings.Contains(string(b), "给自己的上一轮回答打分") {
-			return fixtureResponse(r, "0"), nil
+			t.Error("sent the reference answer back to the model")
+			return fixtureResponse(r, "5"), nil
 		}
 		return fixtureResponse(r, "最终答案: 走路去"), nil
 	})
@@ -79,7 +80,7 @@ func TestOriginalLowScoreUsesSelfGradeAndKeepsCredentialsPrivate(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if calls.Load() != 2 {
+	if calls.Load() != 1 {
 		t.Fatalf("unexpected paid calls %d", calls.Load())
 	}
 	r, e := s.Report(context.Background(), o, id)
@@ -104,7 +105,7 @@ func TestOriginalLowScoreUsesSelfGradeAndKeepsCredentialsPrivate(t *testing.T) {
 	if strings.Join(events, ",") != "accepted,item-saved,persisted" {
 		t.Fatal(events)
 	}
-	if e = RunOne(context.Background(), s, o, id, c, Config{DisableBankSync: true, Transport: fake}); e == nil || calls.Load() != 2 {
+	if e = RunOne(context.Background(), s, o, id, c, Config{DisableBankSync: true, Transport: fake}); e == nil || calls.Load() != 1 {
 		t.Fatal("same report executed twice")
 	}
 }
@@ -303,30 +304,37 @@ func TestConfiguredToolsTemplateAndOperandsActuallyReachToolRoundTrip(t *testing
 	q.Parameters["rhs"] = 9
 	s, o, id, c := configuredReport(t, []questions.Definition{q}, "fixture")
 	calls := 0
-	nonce := ""
+	var original, toolName, nonce string
 	fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
-		raw, _ := io.ReadAll(r.Body)
-		body := string(raw)
-		if !strings.Contains(body, "CHANGED call audit_echo nonce ") || !strings.Contains(body, "lhs 5 and rhs 9") {
-			t.Fatalf("configured tools text not sent %s", body)
+		raw, err := io.ReadAll(r.Body)
+		var body struct {
+			Messages []struct{ Role, Content string }
+			Tools    []struct{ Function struct{ Name string } }
+		}
+		if err != nil || json.Unmarshal(raw, &body) != nil || len(body.Messages) == 0 || len(body.Tools) != 1 {
+			return nil, fmt.Errorf("missing tool declaration or messages")
+		}
+		name := body.Tools[0].Function.Name
+		prompt := body.Messages[0].Content
+		if name == "" || name == "audit_echo" || !strings.Contains(prompt, "CHANGED call "+name+" nonce ") || !strings.Contains(prompt, "lhs 5 and rhs 9") {
+			return nil, fmt.Errorf("configured tools text or parameters not sent")
 		}
 		if calls == 1 {
-			if strings.Contains(body, "tool-confirm-") {
-				t.Fatal("confirmation leaked before result")
+			original, toolName = string(raw), name
+			if _, err := fmt.Sscanf(prompt, "CHANGED call "+name+" nonce %s", &nonce); err != nil || len(nonce) != 16 {
+				return nil, fmt.Errorf("missing nonce")
 			}
-			at := strings.Index(body, "nonce ") + 6
-			nonce = body[at : at+16]
 			args, _ := json.Marshal(map[string]any{"nonce": nonce, "sum": 14})
-			response := map[string]any{"choices": []any{map[string]any{"message": map[string]any{"tool_calls": []any{map[string]any{"id": "call-fixture", "type": "function", "function": map[string]any{"name": "audit_echo", "arguments": string(args)}}}}, "finish_reason": "tool_calls"}}, "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 5}}
+			response := map[string]any{"choices": []any{map[string]any{"message": map[string]any{"tool_calls": []any{map[string]any{"id": "call-fixture", "type": "function", "function": map[string]any{"name": toolName, "arguments": string(args)}}}}, "finish_reason": "tool_calls"}}, "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 5}}
 			encoded, _ := json.Marshal(response)
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(encoded))), Request: r}, nil
 		}
-		at := strings.Index(body, "tool-confirm-")
-		if at < 0 {
-			t.Fatal("missing actual tool result")
+		last := body.Messages[len(body.Messages)-1]
+		token := last.Content
+		if name != toolName || last.Role != "tool" || len(token) < 25 || strings.HasPrefix(token, "tool-confirm-") || strings.Contains(original, token) {
+			return nil, fmt.Errorf("missing, leaked or inconsistent tool confirmation")
 		}
-		token := body[at : at+len("tool-confirm-")+24]
 		return fixtureResponse(r, token), nil
 	})
 	if e := RunOne(context.Background(), s, o, id, c, Config{DisableBankSync: true, Transport: fake}); e != nil {

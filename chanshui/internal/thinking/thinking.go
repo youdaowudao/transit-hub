@@ -120,6 +120,8 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 		ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, Ms: m.Ms,
 		MaxScore: 10, Source: source, ReceivedAtMs: m.ReceivedAtMs, PriorUser: priorUser,
 	}
+	v15, hasV15 := c.(interface{ UseV15SignatureRules() bool })
+	useV15 := hasV15 && v15.UseV15SignatureRules()
 	opus55 := strings.Contains(strings.ToLower(model), "opus-5-5")
 	if opus55 {
 		v.MaxScore = 12
@@ -134,7 +136,7 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			reference = time.UnixMilli(m.ReceivedAtMs)
 		}
 		rules, hasRules := c.(interface{ UseV12SignatureRules() bool })
-		anatomy, class := signatureAnatomyWithRules(m.Signature, reference, hasRules && rules.UseV12SignatureRules())
+		anatomy, class := signatureAnatomyWithRules(m.Signature, reference, hasRules && rules.UseV12SignatureRules(), useV15)
 		if class != "" {
 			v.SigClass = class
 			v.SigFieldCount = anatomy.Fields
@@ -209,9 +211,17 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			Messages: []Message{{Role: "user", Content: "Reply OK"}},
 		})
 		v.TemperatureError = clipText(tr.Err, 200)
-		if tempErr == nil && tr.Status == 400 &&
-			strings.Contains(strings.ToLower(tr.Err), "temperature") &&
-			strings.Contains(strings.ToLower(tr.Err), "deprecated") {
+		lower := strings.ToLower(tr.Err)
+		rejected := strings.Contains(lower, "deprecated")
+		if useV15 {
+			for _, phrase := range []string{"not supported", "does not support", "doesn't support", "unsupported", "removed", "invalid"} {
+				if strings.Contains(lower, phrase) {
+					rejected = true
+					break
+				}
+			}
+		}
+		if tempErr == nil && tr.Status == 400 && strings.Contains(lower, "temperature") && rejected {
 			v.TemperatureRejected = true
 			if !v.SigForged && !v.ReplayConfessed {
 				v.TemperatureScore = 2

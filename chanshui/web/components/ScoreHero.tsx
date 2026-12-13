@@ -4,7 +4,7 @@ import AnimatedNumber from "./AnimatedNumber";
 import Hint from "./Hint";
 import { DetectVerdict } from "../lib/api";
 import { translateError } from "../lib/error-i18n";
-import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, isHubV14, visibleHubV14Score, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
+import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, HUB_SCORING_VERSION_V15, isHubV14, visibleHubV14Score, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
 import { formatLocaleNumber, useI18n } from "../lib/i18n";
 import { formatTokenTotal } from "../lib/token-usage";
 
@@ -72,6 +72,9 @@ export default function ScoreHero({
   }
   const v14 = isHubV14(verdict.scoring_version);
   const finalV14 = visibleHubV14Score(verdict.scoring_version, total.score, finished);
+  const showDiagnostics = finalV14 && !blocked && verdict.scoring_version === HUB_SCORING_VERSION_V15;
+  const channel = showDiagnostics && typeof verdict.channel?.score === "number" ? verdict.channel : null;
+  const capability = showDiagnostics && typeof verdict.capability?.score === "number" ? verdict.capability : null;
   const partialScore = finished && hasSavedPartialHubScore(verdict.scoring_version, total.score, total.complete);
   if ((verdict.scoring_version === HUB_SCORING_VERSION_V13 || v14) && total.complete === true && finished &&
       total.score === null && total.parts.every(part => !part.applicable)) {
@@ -112,6 +115,7 @@ export default function ScoreHero({
   if (blocked) lede = "此地址命中上游项目列出的作假名单；本次未向该地址发送检测请求，0分来自名单规则。";
   else if (hubV12 && (cheated || result.level === "fake")) lede = "已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。";
   else if (cheated) lede = "探针原始证据命中回放、伪造签名或查表特征，对应作假板块已按 0 分计入。";
+  else if (showDiagnostics && result.level === "ok") lede = "本次仅汇总已检测项目，请结合逐项结果核实型号。";
   else if (result.level === "ok" && scopedAbilityOnly) lede = "本次仅检测识图与推理，未发现异常。这不是型号证明。";
   const scoreExplanation = blocked
     ? "本报告按上游名单规则判0分，不代表已执行各项探测；名单来源和原因保存在逐题明细。"
@@ -195,6 +199,16 @@ export default function ScoreHero({
           )}
         </div>
       </div>
+      {(channel || capability) && (
+        <div className="sh-channel">
+          {channel && <span className="sh-chip is-pill"><i>{tr("渠道表现")}</i><b>{channel.score} / {channel.max}</b></span>}
+          {capability && <span className="sh-chip is-pill"><i>{tr("能力实测")}</i><b>{capability.score} / {capability.max}</b></span>}
+          <p className="sh-hint">{tr(channel
+            ? "渠道表现查看接口、指纹和识图连通情况。能力实测看推理和读图精度。仅供排查，不会改主站。"
+            : "能力实测看推理和读图精度。仅供排查，不会改主站。")}</p>
+          {capability?.low_alert && <p className="tone-warn">{tr("推理得分较低，数字指纹也未确认，请复测。")}</p>}
+        </div>
+      )}
       {parts.length > 0 && (
         <ul className="sh-parts">
           {parts.map((item, index) => {

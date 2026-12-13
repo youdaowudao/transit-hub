@@ -1,21 +1,49 @@
 "use client";
 import {useI18n} from '../lib/i18n';
 import {hubV14UsageText, isHubV14} from '../lib/report-view';
+import {GPT_INJECTION_NOTE, GPT_PROTOCOL_NOTE, NUMERIC_BUDGET_NOTE, USAGE_COMPARISON_NOTE} from '../lib/hub-policy';
 import type {UsageSummary} from '../lib/api';
 import type {HubSettings} from '../lib/hub-types';
-export function estimateHubUsage(sections:string[],model:string,conversation:boolean,iqCount=10){
+// Same model gate as gateway.IsGPTCacheModel. Only the Responses check also
+// depends on the saved interface mode. The server makes the final decision.
+function gptCacheModel(model: string) {
+  return /^(?:gpt-(?:4o|4\.1|4\.5|5|6)|o[134]|codex(?:-|$))/i.test(model.trim().replace(/^.*\//, ''));
+}
+function gptProtocolApplies(model: string, protocol?: string) {
+  return gptCacheModel(model) && (!protocol || protocol === 'auto' || protocol === 'openai');
+}
+export function estimateHubUsage(sections:string[],model:string,conversation:boolean,iqCount=10,protocol?:string){
  let min=0,max=0;const has=(key:string)=>sections.includes(key),claude=model.toLowerCase().includes('claude');
  if(has('iq')){min+=iqCount*1;max+=iqCount*3;if(conversation){min+=iqCount*2.5;max+=iqCount*4.5}}
- for(const [key,low,high] of [['vision',2,5],['fingerprint_numeric',5,20],['fingerprint_behavior',1,8],['injection',4,20],['tools',1,3],['web',1,4],['knowledge',1,8],['token_inflation',3,8]] as const)if(has(key)){min+=low;max+=high}
+ for(const [key,low,high] of [['vision',2,5],['fingerprint_numeric',5,20],['fingerprint_behavior',1,8],['injection',4,20],['tools',1,3],['web',1,4],['knowledge',1,8],['token_inflation',4,12]] as const)if(has(key)){min+=low;max+=high}
+ // Rough ranges in thousands, excluding retries and upstream-added context.
+ // Four short protocol calls allow 16 + 16 + 16 + 64 output tokens.
+ if(has('gpt_official') && gptProtocolApplies(model,protocol)){max+=1}
+ // The warm-cache search can repeat a length up to three times across
+ // seven bisections near 1k tokens, on top of the initial measurements.
+ if(has('injection') && gptCacheModel(model)){max+=24}
  if(has('cache') && !(has('iq')&&conversation)){min+=15;max+=25}
  if(claude){for(const [key,low,high] of [['thinking',3,12],['claude_deep',45,55],['cache_force',45,55]] as const)if(has(key)){min+=low;max+=high}}
  if(has('deepseek_official')&&model.toLowerCase().includes('deepseek')){min+=3;max+=8}
  if(has('kimi_kvv')&&/kimi|moonshot/i.test(model)){min+=3;max+=10}
  return {min,max}
 }
-export function HubEstimate({sections,model='',models,conversation,iqCount}:{sections:string[];model?:string;models?:string[];conversation:boolean;iqCount?:number}){
- const {t:tr}=useI18n();const list=models??[model];let low=0,high=0;for(const name of list){const e=estimateHubUsage(sections,name,conversation,iqCount??1),upper=estimateHubUsage(sections,name,conversation,iqCount??32);low+=e.min;high+=upper.max}
- return <p className="hub-note">{tr('预计用量')} ≈ {low.toFixed(0)}–{high.toFixed(0)}k token{iqCount===undefined&&sections.includes('iq')?tr('（题库题数尚未读到，暂按1～32道给出范围）'):''}。{tr('预计用量仅供参考；实测只合计上游已返回的用量，缺失部分无法确认，不代表实际账单金额。')}</p>
+export function HubEstimate({sections,targets,conversation,iqCount}:{sections:string[];targets:{model:string;protocol?:string}[];conversation:boolean;iqCount?:number}){
+ const {t:tr}=useI18n();
+ let low=0,high=0;
+ for(const {model,protocol} of targets){
+   low+=estimateHubUsage(sections,model,conversation,iqCount??1,protocol).min;
+   high+=estimateHubUsage(sections,model,conversation,iqCount??32,protocol).max;
+ }
+ const applicable = targets.filter(t=>gptProtocolApplies(t.model,t.protocol)).length;
+ const chosenGPT = sections.includes('gpt_official');
+ return <div className="hub-note">
+   <p>{tr('预计用量')} ≈ {low.toFixed(0)}–{high.toFixed(0)}k token{iqCount===undefined&&sections.includes('iq')?tr('（题库题数尚未读到，暂按1～32道给出范围）'):''}。{tr('预计用量仅供参考；实测只合计上游已返回的用量，缺失部分无法确认，不代表实际账单金额。')}</p>
+   {chosenGPT && <p>{tr(GPT_PROTOCOL_NOTE)} {targets.every(t=>t.model) && tr('按当前型号和接口，{n}/{total} 份报告适用。每个已启用的核对项目单独计算。',{n:applicable,total:targets.length})}</p>}
+   {sections.includes('injection') && targets.some(t=>!t.model || gptCacheModel(t.model)) && <p>{tr(GPT_INJECTION_NOTE)}</p>}
+   {sections.includes('fingerprint_numeric') && <p>{tr(NUMERIC_BUDGET_NOTE)}</p>}
+   {sections.includes('token_inflation') && <p>{tr(USAGE_COMPARISON_NOTE)}</p>}
+ </div>
 }
 export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
  const {t:tr}=useI18n();
@@ -27,7 +55,8 @@ export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
      :tr('尚未读到已保存的运行设置，请先重试读取；下方是执行规则，不代表当前实际数值。')}</p>
    <p className="muted">{tr('并发是同一份报告同时发送的上游请求上限（可设1～100，新工作区默认50），包含缓存、专项及补试等请求；有多少独立请求需要执行就发多少，不能保证一直达到上限。批量仍按顺序一次处理一份报告。')}</p>
    <p className="muted">{tr('默认普通推理题分别并行；完整多轮打开后，后一题必须等前一题回答。固定型号知识题并行；根据前一题答案继续选题的知识检测、自选或自定义知识题沿原顺序执行。')}</p>
-   <p className="muted">{tr('缓存默认选中：普通模式独立连续六轮，可与其他检查同时进行；首次完整多轮且本次有实际适用推理题时复用该会话，等会话完成；没有适用推理会话或补测缓存时仍独立六轮。Token 用量对比为连续三轮；模型数字指纹每批最多三个样本，按原结果决定是否继续。')}</p>
+   <p className="muted">{tr('缓存默认选中：普通模式独立连续六轮，可与其他检查同时进行；首次完整多轮且本次有实际适用推理题时复用该会话，等会话完成；没有适用推理会话或补测缓存时仍独立六轮。模型数字指纹每批最多三个样本，按原结果决定是否继续。')}</p>
+   <p className="muted">{tr('Token 用量对比')} · {tr(USAGE_COMPARISON_NOTE)}</p>
    <p className="muted">{tr('Claude 协议检查内部最多同时处理四项，深度体检内部最多同时处理三项，其他模型按适用性跳过。部分检查需先取得相应回答、协议结果或缓存证据；这些内部限制不等于实际同时发送的 HTTP 请求数，不是页面可调设置。')}</p>
    <p className="muted">{tr('首次混合检测中，符合原预检条件的项目（包括适用的独立推理题）共同等待一次预检，不因关闭多轮而跳过。总请求尝试次数不限时按依赖就绪执行；有限时仍按原阶段执行，同阶段请求先到先取得剩余次数。本次发送次数用完后，未完成项可在报告结束后补测。')}</p>
    <p className="muted">{tr('运行中与已排队的新报告使用受理时保存的设置，不受后来编辑影响。补测保留原报告题目、对话选择和接口模式，其他运行设置使用补测受理时已保存的值。新版普通报告每个逻辑请求最多补试一次（重试设为0则不补试）；上游可恢复限流间隔30秒，可能增加用量与耗时。超时或达到内存限制可能中止，已保存回答保留。')}</p>

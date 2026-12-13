@@ -1,4 +1,4 @@
-import type { DetectVerdict } from "@/lib/api";
+import type { DetectVerdict, TokenInflationVerdict } from "@/lib/api";
 
 // Formatting only: scoring and fingerprint inference remain on the Go backend.
 
@@ -6,8 +6,10 @@ export const HUB_SCORING_VERSION = '2026-12-05-v11-hub';
 export const HUB_SCORING_VERSION_V12 = '2026-12-09-v12-hub';
 export const HUB_SCORING_VERSION_V13 = '2026-12-09-v13-hub';
 export const HUB_SCORING_VERSION_V14 = '2026-12-10-v14-hub';
+export const HUB_SCORING_VERSION_V15 = '2026-12-13-v15-hub';
 
-export const isHubV14 = (version: unknown) => version === HUB_SCORING_VERSION_V14;
+// V15 inherits V14's stored partial scores, normal-finish gate and retry rules.
+export const isHubV14 = (version: unknown) => version === HUB_SCORING_VERSION_V14 || version === HUB_SCORING_VERSION_V15;
 
 export function visibleHubV14Score(version: unknown, score: unknown, finished: boolean): boolean {
   return isHubV14(version) && finished && typeof score === 'number' && Number.isFinite(score);
@@ -16,8 +18,10 @@ export function visibleHubV14Score(version: unknown, score: unknown, finished: b
 type HubCheck = { name: string; pass: boolean; status?: number; skipped?: boolean; soft?: boolean; not_observable?: boolean; not_applicable?: boolean };
 export function hubV14CheckState(check: HubCheck, section: string): { label: string; cls: string } {
   if (check.not_applicable) return { label: '不适用', cls: 'skip' };
+  if (section === 'gpt_official' && check.skipped) return { label: '验证失败', cls: 'no' };
   if (check.soft || check.not_observable && check.status === 200) return { label: '仅供参考', cls: 'skip' };
   const status = check.status ?? 0;
+  if (section === 'gpt_official' && check.name === 'responses_wire' && !check.skipped && [404, 405].includes(status)) return { label: '未通过', cls: 'no' };
   const local = section === 'deepseek_official' && check.name === 'system_fingerprint';
   if (check.skipped || check.not_observable || status === 401 || status === 403 ||
       !check.pass && (!local && status === 0 || [404, 408, 409, 425, 429].includes(status) || status >= 500)) return { label: '验证失败', cls: 'no' };
@@ -37,12 +41,26 @@ function channelCheckUnresolved(version: unknown, check: HubCheck, section: stri
 }
 
 type UsageTranslator = (source: string, vars?: Record<string, string | number>) => string;
+export function gptSummaryText(summary: string, tr: UsageTranslator) {
+  const match = summary.match(/^核心协议检查通过 (\d+)\/(\d+)。(.*)$/);
+  return match ? tr('核心协议检查通过 {n}/{total}。', {n:match[1],total:match[2]}) + tr(match[3]) : tr(summary);
+}
 export function hubV14UsageText(usage: Partial<import('./api').UsageSummary> | undefined, tr: UsageTranslator): string {
   if (typeof usage?.requests !== 'number') return tr('本次未记录用量');
   const known = usage.known_requests ?? 0, missing = Math.max(0, usage.requests - known);
   if (known === 0 && usage.requests > 0) return tr('未提供完整用量 · {requests} 次请求', { requests: usage.requests });
   const figures = tr('已报告 {tokens} Token · {requests} 次请求', { tokens: usage.total_tokens ?? 0, requests: usage.requests });
   return missing ? figures + ' · ' + tr('另有 {count} 次请求未提供完整用量', { count: missing }) : figures;
+}
+
+export function usageConcern(usage?: Partial<TokenInflationVerdict> | null): string {
+  if (usage?.method !== 'multiturn_conservation_v2') return '';
+  if (usage.status === 'inflated' || usage.status === 'elevated') return '报告用量高于估算，实际计费请向上游核实。';
+  if (usage.error || usage.status !== 'normal' || usage.echo_status !== 'normal' || usage.payload_status !== 'normal' ||
+      usage.rounds?.some(row => row.error || !row.input_reported || !row.output_reported || row.reasoning_unattributed || row.pool_hop)) {
+    return '部分用量无法核实，请查看各轮记录。';
+  }
+  return '';
 }
 
 export function isVerifiedHubScoringVersion(version: unknown): boolean {
@@ -272,7 +290,7 @@ export function effectiveInjection(inj: DetectVerdict["injection"]): EffectiveIn
       minTotal: sorted[0]?.total,
     };
   }
-  if (inj.mode === "cache_threshold" && baseInj < 50 && points.length > 0) {
+  if (!inj.threshold_probe && inj.mode === "cache_threshold" && baseInj < 50 && points.length > 0) {
     const sorted = [...points].sort((a, b) => a.n - b.n);
     const pMin = sorted[0];
     const pMax = sorted[sorted.length - 1];
@@ -451,7 +469,19 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
 
   const hubV12 = usesHubV12ProbeRules(v.scoring_version) && !v.blacklist;
   const f = v.fingerprint;
-  const hasFingerprintFinding = f && !f.error && fp !== "match";
+  const v15 = v.scoring_version === HUB_SCORING_VERSION_V15;
+  const hasFingerprintFinding = !v15 && f && !f.error && fp !== "match";
+  if (v15 && !v.blacklist) {
+    if (f?.match_state === 'mismatch') add('warn', '数字指纹与所选型号明显不同，不能据此断定造假。');
+    else if (f && f.match_state !== 'match') add('warn', '数字指纹未确认所选型号。');
+    const gpt = v.gpt_official;
+    if (gpt && gpt.status !== 'not_applicable' &&
+        (gpt.status !== 'official' || gpt.error || gpt.softland_detected || hubV14ChannelHasFailure(v.scoring_version, gpt.checks, 'gpt_official'))) {
+      add('warn', 'GPT 协议核对有未通过或未完成的检查，请展开查看。');
+    }
+    const concern = usageConcern(v.token_inflation);
+    if (concern) add('warn', concern);
+  }
   if (!hubV12 && hasFingerprintFinding) {
     const top = f.top_display || f.top_model || f.family_name || "?";
     if (fp === "fake") add("bad", "指纹显示实际是 {model}（{p}%）", { model: top, p: ((f.top_prob ?? 0) * 100).toFixed(1) });
@@ -564,7 +594,7 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
     kimi_kvv: !!v.kimi_kvv?.error,
     iq: questions.length > 0 && questions.filter((q) => q.error).length * 2 > questions.length,
   };
-  if (iq && typeof iq.score === "number" && iq.score <= 60 && !errored.iq && (!isHubV14(v.scoring_version) || parts.find(p=>p.key==="iq")?.known===true)) {
+  if (v.scoring_version !== HUB_SCORING_VERSION_V15 && iq && typeof iq.score === "number" && iq.score <= 60 && !errored.iq && (!isHubV14(v.scoring_version) || parts.find(p=>p.key==="iq")?.known===true)) {
     add("warn", "推理表现偏低：{n}/100", { n: iq.score });
   }
   const failedParts = parts.filter((p) => errored[p.key] || isHubV14(v.scoring_version) && !p.known);
@@ -575,11 +605,11 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState): ReportVer
   findings.sort((a, b) => order[a.tone] - order[b.tone]);
 
   const level: VerdictLevel =
-    cheated || fp === "fake" || Boolean(t?.sig_forged || t?.replay_confessed)
+    cheated || (!v15 && fp === "fake") || Boolean(t?.sig_forged || t?.replay_confessed)
       ? "fake"
       : weight > 0 && failedWeight / weight >= 0.4
         ? "unknown"
-        : fp === "suspicious" || hasFingerprintFinding || findings.some((item) => item.tone !== "note")
+        : (!v15 && fp === "suspicious") || hasFingerprintFinding || v.capability?.low_alert || findings.some((item) => item.tone !== "note")
           ? "caution"
           : "ok";
   const tone: ReportVerdict["tone"] =

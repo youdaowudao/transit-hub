@@ -14,7 +14,7 @@ func TestLoadBank(t *testing.T) {
 	if err := json.Unmarshal(localReferences, &localRefs); err != nil {
 		t.Fatal(err)
 	}
-	numericModels := 75 + len(localRefs)
+	numericModels := 84 + len(localRefs)
 	if len(b.Numeric.Models) != numericModels {
 		t.Fatalf("numeric models: %d", len(b.Numeric.Models))
 	}
@@ -38,7 +38,7 @@ func TestLoadBank(t *testing.T) {
 	if ob.Weight != 0.25 {
 		t.Fatalf("ordered weight %v", ob.Weight)
 	}
-	if b.Numeric.Calibration["3"].Beta != 4.891270208477193 {
+	if b.Numeric.Calibration["3"].Beta != 5.27411457022189 {
 		t.Fatalf("calibration beta: %v", b.Numeric.Calibration["3"].Beta)
 	}
 }

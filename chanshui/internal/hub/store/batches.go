@@ -65,7 +65,7 @@ type BatchMemberState struct {
 }
 
 var batchSectionNames = map[string]string{
-	"claude_deep": "Claude 深度体检", "cache_force": "强制缓存", "token_inflation": "Token 膨胀", "deepseek_official": "DeepSeek 渠道校验", "kimi_kvv": "Kimi 渠道校验",
+	"claude_deep": "Claude 深度体检", "cache_force": "强制缓存", "token_inflation": "Token 膨胀", "deepseek_official": "DeepSeek 渠道校验", "kimi_kvv": "Kimi 渠道校验", "gpt_official": "GPT 协议核对",
 	"iq": "推理题", "vision": "识图", "knowledge": "知识事件", "tools": "工具调用",
 	"cache": "缓存读写", "injection": "注入大小", "web": "联网", "thinking": "思维摘要",
 	"fingerprint": "模型指纹", "fingerprint_numeric": "数字指纹", "fingerprint_behavior": "行为指纹",
@@ -642,7 +642,7 @@ func (s *Store) ReadBatch(ctx context.Context, o Owner, f BatchFilters) (BatchDe
 			for _, d := range defs {
 				counts[d.Kind]++
 			}
-			for _, id := range []string{"iq", "vision", "knowledge", "tools", "cache", "injection", "web", "thinking", "fingerprint_numeric", "fingerprint_behavior", "claude_deep", "cache_force", "deepseek_official", "kimi_kvv", "token_inflation"} {
+			for _, id := range []string{"iq", "vision", "knowledge", "tools", "cache", "injection", "web", "thinking", "fingerprint_numeric", "fingerprint_behavior", "claude_deep", "cache_force", "deepseek_official", "kimi_kvv", "gpt_official", "token_inflation"} {
 				if n := counts[id]; n > 0 {
 					out.Sections = append(out.Sections, BatchSection{id, batchSectionNames[id], n})
 				}

@@ -51,6 +51,8 @@ func blockedRun(ctx context.Context, s *store.Store, o store.Owner, id, model st
 	total["parts"], summary["parts"] = parts, parts
 	summary["total"] = total
 	v := asMap(summary["verdict"])
+	delete(v, "channel")
+	delete(v, "capability")
 	v["total"], v["usage"], v["blacklist"] = total, gateway.UsageSnapshot{}, entry
 	v["anticheat"] = api.AntiCheatVerdict{Detected: true, ConfirmedCount: 1, Summary: "名单判零、未发检测请求", Signals: []api.AntiCheatSignal{{Code: "domain_blocked_zero_score", Section: "all", Title: "命中上游作假名单", Detail: entry.Domain + "：" + entry.Reason}}}
 	summary["verdict"] = v

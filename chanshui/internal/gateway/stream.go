@@ -117,6 +117,9 @@ func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessag
 			sampleSeen = sampleSeen || observed
 		case "content_block_start":
 			sampleSeen = sampleSeen || e.ContentBlock.Type != ""
+			if e.ContentBlock.Type == "thinking" || e.ContentBlock.Type == "redacted_thinking" {
+				m.HasReasoningBlock = true
+			}
 			m.Blocks = append(m.Blocks, e.ContentBlock.Type)
 			if raw == nil {
 				appendText(e.ContentBlock.Text, e.ContentBlock.Thinking, e.ContentBlock.Signature)
@@ -137,6 +140,9 @@ func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessag
 			}
 		case "content_block_delta":
 			sampleSeen = sampleSeen || e.Delta.Text != "" || e.Delta.Thinking != "" || e.Delta.Signature != ""
+			if e.Delta.Type == "thinking_delta" || e.Delta.Type == "signature_delta" {
+				m.HasReasoningBlock = true
+			}
 			if raw == nil {
 				appendText(e.Delta.Text, e.Delta.Thinking, e.Delta.Signature)
 			} else {

@@ -105,6 +105,7 @@ type Verdict struct {
 	ClaudeDeep       any                    `json:"claude_deep,omitempty"`
 	ForceCache       any                    `json:"force_cache,omitempty"`
 	DeepSeekOfficial any                    `json:"deepseek_official,omitempty"`
+	GPTOfficial      any                    `json:"gpt_official,omitempty"`
 	KimiKVV          any                    `json:"kimi_kvv,omitempty"`
 	Vision           any                    `json:"vision"`
 	Conversation     any                    `json:"conversation,omitempty"`

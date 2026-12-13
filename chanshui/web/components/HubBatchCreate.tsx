@@ -87,7 +87,10 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
   const actualQuestions = Object.values(selectedQuestions).filter(q => sections.includes(q.kind));
   const actualQuestionIds = actualQuestions.map(q => q.id);
   const invalidActualIds = invalidQuestions.filter(id => actualQuestionIds.includes(id));
-  const labels = HUB_KINDS.filter(k => sections.includes(k.value)).map(k => tr(k.label));
+  const selectedKinds = partial ? actualQuestions.map(q => q.kind) : sections;
+  const labels = HUB_KINDS.filter(k => selectedKinds.includes(k.value)).map(k => tr(k.label));
+  const frozenQuestions = frozen?.selectedQuestionIds.map(id => selectedQuestions[id]) ?? [];
+  const frozenKinds = frozenQuestions.length ? frozenQuestions.map(q => q.kind) : frozen?.selectedSectionIds ?? [];
   const loadQuestions = async (kind: string, cursor = '') => {
     if (questionBusy.current.has(kind)) return;
     questionBusy.current.add(kind); setQuestionError('');
@@ -187,7 +190,12 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       {tasks.length > 32 && <p role="alert" className="hub-error">{tr('本批最多32份，请减少组合或分开提交；本次没有创建报告或发送检测请求。')}</p>}
       <button type="button" className="btn-primary" disabled={!canPrepare} onClick={prepare}>{tr('核对检测清单')}</button>
     </fieldset>
-    {frozen && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate sections={frozen.selectedSectionIds} models={frozen.tasks.map(t=>t.model)} conversation={frozen.conversation??true} iqCount={frozen.selectedQuestionIds.length ? Object.values(selectedQuestions).filter(q=>q.kind==='iq'&&frozen.selectedQuestionIds.includes(q.id)).length : defaultIQCount}/><p>{tr('本批将创建{count}份报告，共同选题：{sections}。确认时按型号核对，只有适用项目才会检测。多轮检测和失败重试可能增加用量，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozen.selectedSectionIds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p><p>{tr('创建时采用当前已保存题库。')}{frozen.selectedQuestionIds.length ? tr('已选择{count}题：{questions}。', { count: frozen.selectedQuestionIds.length, questions: frozen.selectedQuestionIds.map(id => tr(hubItemTitle(selectedQuestions[id]?.kind || "", selectedQuestions[id]?.title || id))).join(tr('、')) }) : tr('全部已启用题目。')}</p><ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}</li>)}</ol>
+    {frozen && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate
+        sections={frozenKinds}
+        targets={frozen.tasks.map(t => ({ model: t.model, protocol: settings?.protocol || t.expectedContext.protocol }))}
+        conversation={frozen.conversation ?? true}
+        iqCount={frozenQuestions.length ? frozenQuestions.filter(q => q.kind === 'iq').length : defaultIQCount}
+      /><p>{tr('本批将创建{count}份报告，共同选题：{sections}。确认时按型号核对，只有适用项目才会检测。多轮检测和失败重试可能增加用量，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozenKinds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p><p>{tr('创建时采用当前已保存题库。')}{frozen.selectedQuestionIds.length ? tr('已选择{count}题：{questions}。', { count: frozen.selectedQuestionIds.length, questions: frozen.selectedQuestionIds.map(id => tr(hubItemTitle(selectedQuestions[id]?.kind || "", selectedQuestions[id]?.title || id))).join(tr('、')) }) : tr('全部已启用题目。')}</p><ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}</li>)}</ol>
       <p>{tr('批次编号：')}<b>{frozen.batchId}</b> <button type="button" className="hub-text-button" onClick={() => { void copyNumber(frozen.batchId).then(() => setNotice(tr('已复制批次编号。')), () => setNotice(tr('复制未完成，请手动选择编号复制。'))); }}>{tr('复制批次编号')}</button></p>
       {unknown ? <><p>{tr('原批次确实未创建时，重试会按这份清单开始并可能产生费用；已经受理时只返回原批，不重复检测或修改主站。')}</p><p>{tr('关闭窗口会丢弃本次未保存的清单，不自动重发；请保留原批次编号。')}</p><div className="actions hub-wrap"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void submit(true)}>{tr('查询本批受理结果')}</button><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('用原编号重试受理')}</button></div></> : <><p>{tr('确认以上清单后开始；收起或关闭窗口不会停止已受理的任务。')}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy || !settingsReady || frozen.settingsRevision!==settings?.revision} onClick={() => void submit()}>{tr('开始本批检测')}</button><button type="button" className="btn-secondary" disabled={busy} onClick={() => replaceFrozen(null)}>{tr('返回修改清单')}</button></div></>}
     </section>}

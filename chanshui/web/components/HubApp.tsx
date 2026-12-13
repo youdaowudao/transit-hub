@@ -29,7 +29,7 @@ import { createHubBridge, HubRequestError, type HubBoot } from '../lib/hub-bridg
 import { catalogAccount, catalogGroup, equivalentCatalog, checkingContext, emptyDraft, missingSelection, modelKey, modelReadReason, pendingWarning, readSections, sectionsStorageKey, selectDraft, storageWarning, upstreamModelIds, verifiedContext, waitingForModels, type DraftAccount } from '../lib/hub-draft';
 import { hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, visibleHubV14Score } from '../lib/report-view';
 import { translateError } from '../lib/error-i18n';
-import { HUB_KINDS, isHubTerminal, newHubID, reportFinishConfirmed, reportPollDecision, reportStatus, selectHubDefaultModel, sidebarDayLabel, validHubConcurrency } from '../lib/hub-policy';
+import { DEFAULT_HUB_SECTIONS, HUB_KINDS, isHubTerminal, newHubID, reportFinishConfirmed, reportPollDecision, reportStatus, selectHubDefaultModel, sidebarDayLabel, validHubConcurrency } from '../lib/hub-policy';
 import type { HubBatchDetail, HubBatchFilter, HubBatchPage, HubBatchRow, HubCall, HubCallOptions, HubCatalog, HubContext, HubItem, HubPage, HubReport, HubRuntime, HubSettings as Settings, HubStartApproval, HubTarget, HubTargetInput } from '../lib/hub-types';
 
 type View = 'new' | 'report' | 'settings' | 'archive' | 'docs' | 'batch';
@@ -92,7 +92,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const awaitingPrefill = useRef<HubTargetInput | null>(null);
   const [runtime, setRuntime] = useState<HubRuntime | null>(null), [targets, setTargets] = useState<HubTarget[]>([]);
   const [contextError, setContextError] = useState(''), [error, setError] = useState('');
-  const [sections, setSections] = useState<string[]>(HUB_KINDS.map(k => k.value)), [settings, setSettings] = useState<Settings | null>(null);
+  const [sections, setSections] = useState<string[]>(DEFAULT_HUB_SECTIONS), [settings, setSettings] = useState<Settings | null>(null);
   const [concurrencyDraft, setConcurrencyDraft] = useState<string | null>(null);
   const [concurrencyBusy, setConcurrencyBusy] = useState(false);
   const [concurrencyNotice, setConcurrencyNotice] = useState('');
@@ -1025,13 +1025,13 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           <p className="muted">选择分类后使用该分类中全部已启用题目；请在设置里增删或禁用单题。工具、缓存与指纹可能发送多次请求。缓存默认勾选，可取消。在设置中手动禁用或删除的题目仍跳过。</p>
           <p className="muted">{tr('提交时按型号核对检测项目，不适用的项目不会发送检测请求。')}</p>
           <p className="muted">模型自报检查位于推理题中，默认5分，只对GPT-6系列执行；可在设置里禁用或删除，不修改主站。</p>
-          <p className="muted">{tr('默认已选全部检测项目；可以取消不需要的项目。开始后会向所选账号的上游发请求并产生用量，不会修改主站设置。')}</p>
+          <p className="muted">{tr('GPT 协议核对默认不选，仅适用于支持 Responses 的 GPT、Codex 和 o 系列。明确选择 Chat 或 Messages 时跳过。')}</p>
           <label className="hub-checkbox"><input type="checkbox" checked={conversation} onChange={e=>setConversation(e.target.checked)} />{tr('完整多轮对话（可选）')}</label><p className="muted">{tr('默认逐题独立并行。如果勾选，推理题将在同一段对话中依次询问，检查上下文延续和缓存衔接，耗时可能更长；两种方式的证据不完全相同。勾选不会开始检测或修改主站。')}</p>
           <button type="button" className="btn-secondary" onClick={()=>{const next=['iq','vision'];sectionsRef.current=next;setSections(next);setConversation(false);if(boot)try{localStorage.setItem(sectionsStorageKey(boot.workspaceId),JSON.stringify(next))}catch{setSectionWarning(storageWarning)}}}>{tr('仅测识图与推理')}</button>
           <p className="muted">{tr('普通题使用所选测试接口；Claude专项会调用Messages，DeepSeek和Kimi专项会调用Chat等原生接口。不支持的项目会说明原因。')}</p>
           <p className="muted">{tr('Claude 深度体检会发送额外请求；强制缓存分别检查无参数、5分钟和1小时。DeepSeek和Kimi专项只在适用型号运行，Token 用量对比仅供参考，不计总分。')}</p>
-          <HubEstimate sections={sections} model={draft.model} conversation={conversation} iqCount={iqCount} />
           <div className="hub-sections">{HUB_KINDS.map(section => <label key={section.value} className="hub-checkbox"><input type="checkbox" checked={sections.includes(section.value)} onChange={e => toggleSection(section.value, e.target.checked)} />{tr(section.label)}</label>)}</div>
+          {mode === 'single' && <HubEstimate sections={sections} targets={[{model:draft.model,protocol:settings?.protocol || account?.protocol}]} conversation={conversation} iqCount={iqCount} />}
           {sectionWarning && <p role="status" className="muted">{sectionWarning}</p>}
         </details>;
   return <div className="hub-app">
@@ -1143,7 +1143,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
             <button type="button" className="btn-secondary" disabled={Boolean(actions.report)} onClick={() => void confirmSubmission('report', 'replay')}>{tr('用原编号重试受理')}</button>
           </div>
         </section>}
-        <div className="bank-strip"><span><Icon name="layers"/><b>{bankStats?.fingerprint_count ?? '—'}</b> 个可测模型</span><Hint label="模型库说明" text="服务端在检测任务中检查模型基线更新。数字指纹仅对库内候选比较，行为参考不等于型号证明。"/></div>
+        <div className="bank-strip"><span><Icon name="layers"/><b>{bankStats?.fingerprint_count ?? '—'}</b> 个可测模型</span><Hint label="模型库说明" text={tr("新版数字指纹使用安装包内的 Dubias 参考库。行为相似度仅供参考，不能验明型号。")}/></div>
       </section></div>}
       {boot && <div hidden={view !== 'new'}><SingleAskPanel
         key={boot.generation}

@@ -3,9 +3,11 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HubApp, { HubItemCard } from '../../chanshui/web/components/HubApp'
+import HubReportContent from '../../chanshui/web/components/HubReportContent'
+import { I18nProvider, translate, type Lang } from '../../chanshui/web/lib/i18n'
 import { detailedRestorationItems, restorationItems, restorationReport, restorationSettings } from './fixtures/chanshui-report-restoration'
 import type { HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
-import { hubReportView, newItemRead, readReportItems, reportError } from '../../chanshui/web/lib/hub-report-view'
+import { hubReportView, newItemRead, readReportItems, reportError, reportVersion } from '../../chanshui/web/lib/hub-report-view'
 import { HUB_SCORING_VERSION, HUB_SCORING_VERSION_V12, HUB_SCORING_VERSION_V13, HUB_SCORING_VERSION_V14 } from '../../chanshui/web/lib/report-view'
 
 const require = createRequire(path.resolve(process.cwd(), '../chanshui/web/package.json'))
@@ -61,6 +63,168 @@ async function openReport(report: HubReport = restorationReport(), items: HubIte
   await act(() => root.render(React.createElement(HubApp))); await settle(); await click(report.accountName)
   return calls
 }
+
+describe('V15 保存结果和补测入口', () => {
+  async function render(kind: HubItem['definition']['kind'], evidence: Record<string, unknown>, options: {
+    status?: string, judgment?: string, points?: number, max?: number, verdict?: Record<string, unknown>, attempts?: number, lang?: Lang,
+  } = {}) {
+    const {status='done', judgment='reference', points=1, max=1, attempts=1} = options
+    const part = {key:kind === 'fingerprint_numeric' ? 'fingerprint' : kind,label:kind,known:judgment!=='unknown',applicable:true,
+      points,max_points:max,coefficient:100,contribution:Math.round(points*100/max)}
+    const unscored = kind === 'token_inflation' || judgment === 'not_applicable'
+    const total = {score:unscored ? null : part.contribution, max:100, complete:part.known, parts:unscored ? [] : [part], reason:''}
+    const verdict = {scoring_version:'2026-12-13-v15-hub',total,...options.verdict}
+    const report = restorationReport({model:'gpt-6.3-astra',status,summary:{totalScore:total.score,total,verdict}})
+    const item:HubItem = {itemId:kind,sectionId:kind,status:'done',attempts,prompt:'',expected:'',
+      definition:{...restorationItems(1)[0].definition,id:kind,kind,title:kind,template:'{{sample}}'},
+      result:{judgment:{status:judgment},evidence}}
+    if (kind === 'injection') item.usableInjectionPoints = 2
+    const onRetry = vi.fn()
+    const content=React.createElement(HubReportContent,{report,items:[item],complete:true,itemsReadVersion:reportVersion(report),
+      call:vi.fn().mockResolvedValue({}),onRetry,readHold:false,retryHold:false,onRefresh:vi.fn()})
+    await act(()=>root.render(options.lang ? React.createElement(I18nProvider,{fixedLang:options.lang},content) : content))
+    return onRetry
+  }
+  const gptChecks = () => [...container.querySelectorAll('.hub-special-results .check-item')].map(x=>x.textContent)
+  const wire = {name:'responses_wire',title:'Responses 原生协议',status:200,pass:true}
+  const strict = {name:'param_strictness',title:'参数边界校验',status:429,pass:false,skipped:true,detail:'HTTP 429，上游限流'}
+  const effort = {name:'reasoning_effort',title:'推理参数支持',status:400,pass:true}
+  const tier = {name:'service_tier',title:'服务档位回显',soft:true,pass:true}
+  const encrypted = {name:'encrypted_reasoning',title:'加密推理块支持',soft:true,pass:false}
+  it.each(['zh','zh-Hant','en','ko','ja','ru'] as const)('%s 显示已保存协议和诊断分，保留公开截止日期及限制', async lang => {
+    await render('gpt_official',{status:'official',summary:'核心协议检查通过 3/3。符合 Responses 协议特征，通过也不能验明型号。',
+      checks:[wire,{...strict,status:400,pass:true,skipped:false,detail:''},effort,tier,encrypted]}, {
+      lang,points:3,max:3,verdict:{channel:{score:98,max:100},capability:{score:88,max:100},
+        knowledge:{status:'unknown',rows:[],boundary_review:{method:'cross_year',status:'unconfirmed',reason:'no_anchor'}}},
+    })
+    const details=container.querySelector('.hub-special-results')?.textContent
+    expect(details).toContain(translate(lang,'GPT 协议核对'))
+    expect(details).toContain(translate(lang,'核心协议检查通过 {n}/{total}。',{n:3,total:3}))
+    expect(gptChecks()[0]).toContain(translate(lang,'Responses 原生协议'))
+    const channels=container.querySelector('.sh-channel')?.textContent
+    expect(channels).toContain(translate(lang,'渠道表现')+'98 / 100')
+    expect(channels).toContain(translate(lang,'能力实测')+'88 / 100')
+    const date=container.querySelector('[data-testid="knowledge-date-comparison"]')?.textContent
+    expect(date).toContain('GPT-6.3 Astra')
+    expect(date).toContain('2026-05-18')
+    expect(date).toContain(translate(lang,'6.3 和 6.2 Astra 公开知识截止日期相同。这些题反映本轮回答，无法据此区分两款型号或推算训练完成时间。'))
+    expect([details,date,channels].join(' ')).not.toMatch(/\{(?:model|date|n|total)\}/)
+    if (lang!=='zh') expect([details,date,channels].join(' ')).not.toMatch(/公开知识|渠道表现|核心协议检查通过|原生协议/)
+  })
+  it('保留已获分、五项协议结果与失败原因，补测只提交本项', async () => {
+    const retry = await render('gpt_official',{checks:[wire,strict,effort,tier,encrypted],status:'unknown',
+      summary:'核心协议检查通过 2/3。部分检查未完成，已保留通过项。请核对各项提示，可补测本项。'},
+      {judgment:'unknown',points:2,max:3,status:'partial',verdict:{channel:{score:67,max:100}}})
+    expect(gptChecks()).toEqual(['Responses 原生协议通过','参数边界校验验证失败','推理参数支持通过','服务档位回显仅供参考','加密推理块支持仅供参考'])
+    expect(container.querySelector('.hub-special-results')?.textContent).toContain('2 / 3')
+    expect(container.querySelector('.hub-special-results')?.textContent).toContain('HTTP 429，上游限流')
+    expect(container.querySelector('.sh-channel')?.textContent).toContain('渠道表现67 / 100')
+    const button = container.querySelector<HTMLButtonElement>('details[data-item-id="gpt_official"] button')!
+    expect(button.textContent).toBe('补测此项')
+    await act(()=>button.click())
+    expect(retry).toHaveBeenCalledWith(['gpt_official'])
+  })
+  it('附加请求失败可补测，三项核心检查仍保留原得分', async () => {
+    await render('gpt_official',{status:'official',summary:'核心协议检查通过 3/3。符合 Responses 协议特征，通过也不能验明型号。',
+      checks:[wire,{...strict,status:400,pass:true,skipped:false,detail:''},effort,tier,{...encrypted,skipped:true,status:429,detail:'附加检查遇到 429'}]},
+      {judgment:'unknown',points:3,max:3,status:'partial'})
+    expect(gptChecks().at(-1)).toBe('加密推理块支持验证失败')
+    const card=container.querySelector('.hub-special-results')
+    expect(card?.textContent).toContain('3 / 3')
+    expect(card?.textContent).toContain('部分附加请求未完成')
+    expect(container.querySelector('[data-item-id="gpt_official"] button')?.textContent).toBe('补测此项')
+  })
+  it.each([404,405])('明确选 Responses 且 HTTP %i 只判主检查失败，其他项不适用', async code => {
+    await render('gpt_official',{status:'unofficial',summary:'所选 Responses 接口未开放，主检查失败，其余依赖项未发送。请核对账号接口。',
+      checks:[{...wire,status:code,pass:false},...[strict,effort,tier,encrypted].map(c=>({...c,pass:false,skipped:true,not_applicable:true}))]},
+      {points:0,verdict:{channel:{score:0,max:100}}})
+    expect(gptChecks()[0]).toBe('Responses 原生协议未通过')
+    expect(gptChecks().filter(x=>x?.endsWith('不适用'))).toHaveLength(4)
+    expect(container.querySelector('.hub-special-results')?.textContent).toContain('0 / 1')
+    expect(container.querySelector('.sh-channel')?.textContent).toContain('渠道表现0 / 100')
+    expect(container.querySelector('[data-item-id="gpt_official"] button')).toBeNull()
+  })
+  it('不适用时说明未发送，没有得分、通过或补测', async () => {
+    await render('gpt_official',{status:'not_applicable',summary:'当前型号或协议不适用，没有发送这项请求。'},
+      {judgment:'not_applicable',attempts:0})
+    expect(container.querySelector('.hub-special-results')?.textContent).toContain('当前型号或协议不适用，没有发送这项请求。')
+    expect(container.querySelector('.hub-special-results')?.textContent).not.toMatch(/本项得分|检查通过/)
+    expect(container.querySelector('[data-item-id="gpt_official"] button')).toBeNull()
+    expect(container.querySelector('.score-hero')?.textContent).toContain('本次不计总分')
+    expect(container.querySelector('.timeline .probe-neutral')?.textContent).toContain('不适用')
+    expect(container.querySelector('.timeline .probe-done')).toBeNull()
+  })
+  it('只有能力分时显示保存的低分提醒，停止后不发布诊断分', async () => {
+    const verdict={capability:{score:29,max:100,low_alert:true}}
+    await render('iq',{}, {points:29,max:100,verdict})
+    expect(container.querySelector('.sh-channel')?.textContent).toContain('能力实测29 / 100')
+    expect(container.querySelector('.sh-channel')?.textContent).not.toContain('渠道表现')
+    expect(container.textContent).toContain('推理得分较低，数字指纹也未确认，请复测。')
+    await render('iq',{}, {points:29,max:100,verdict,status:'cancelled'})
+    expect(container.querySelector('.score-hero')?.textContent).toContain('本轮不公布最终分')
+    expect(container.querySelector('.sh-channel')).toBeNull()
+  })
+  it('数字候选、异常组和行为参考分开展示，不给高概率偏离盖假章', async () => {
+    const other='gpt-6.2-astra'
+    await render('fingerprint_numeric',{basis:'numeric',match_state:'unconfirmed',top_model:other,top_prob:.9998,
+      used_outputs:6,requests:7,groups:[{top_model:other,top_prob:.9998,valid:true},{valid:false,top_prob:null}],
+      results:[{model:other,probability:.9998},{model:'gpt-6.3-astra',probability:.0002}],
+      behavioral_top3:[{modelId:'behavior-name',similarity:.78}],note:'部分数字序列与库内语言模型的回答形态不符，异常组没有排名，本轮未确认。'},
+      {judgment:'unknown',points:0,max:10})
+    const card=container.querySelector('.model-claim')?.closest('section')!
+    expect(card.textContent).toContain('所选型号gpt-6.3-astra首选候选gpt-6.2-astra')
+    expect(card.textContent).toContain('型号未确认')
+    expect(card.textContent).toContain('有效样本 6 / 9')
+    expect(card.querySelectorAll('.candidate')).toHaveLength(2)
+    expect(card.querySelector('tbody tr:last-child')?.textContent).toBe('第 2 组暂无有效排名—')
+    expect(card.textContent).toContain('行为相似度只供参考，不参与数字排名和计分。')
+    expect(card.textContent).toContain('behavior-name')
+    expect(card.querySelector('.fake-seal')).toBeNull()
+    expect(card.textContent).not.toMatch(/实际|NaN|100\.0%/)
+  })
+  it.each([
+    [.89999, '<90%', 'unconfirmed'], [.9, '90.0%', 'match'],
+    [.9986268097573046, '<99.9%', 'unconfirmed'], [.999, '99.9%', 'mismatch'],
+    [.9998, '>99.9%', 'mismatch'],
+  ] as const)('候选与分组的概率 %s 不舍入越过判定门槛', async (probability, label, state) => {
+    const model = probability <= .9 ? 'gpt-6.3-astra' : 'gpt-6.2-astra'
+    await render('fingerprint_numeric', {basis:'numeric', match_state:state, top_model:model, top_prob:probability,
+      used_outputs:3, requests:3, groups:[{top_model:model, top_prob:probability, valid:true}],
+      results:[{model, probability}]}, {judgment:state === 'unconfirmed' ? 'unknown' : 'known', points:state === 'match' ? 10 : 0, max:10})
+    const card = container.querySelector('.model-claim')?.closest('section')!
+    expect(card.querySelector('.candidate b')?.textContent).toBe(label)
+    expect(card.querySelector('tbody tr td:last-child')?.textContent).toBe(label)
+    expect(card.querySelector('.basis-chip')?.textContent).toBe(
+      state === 'match' ? '数字指纹吻合' : state === 'mismatch' ? '数字指纹明显偏离' : '型号未确认')
+  })
+  it.each([4,5])('按实际 %i 轮显示未拆分思考和缺失用量，不套用旧三轮结论', async n => {
+    const rounds=['anchor','generate','echo','payload','confirm'].slice(0,n).map((role,i)=>({
+      role,index:i+1,reported_input:125,reported_output:45,input_reported:true,output_reported:i!==2,reasoning_unattributed:i===1,
+      error:i===4?'复核未收到用量':'',
+    }))
+    await render('token_inflation',{method:'multiturn_conservation_v2',status:'normal',rounds,
+      payload_status:'normal',echo_status:'unattributed_reasoning',payload_expected_input:80,payload_reported_delta:78,input_inflation_pct:-2.5})
+    const card=container.querySelector('.inflation-card')!
+    expect(card.querySelectorAll('tbody tr')).toHaveLength(n)
+    expect(card.querySelector('tbody tr:nth-child(3) td:nth-child(4)')?.textContent).toBe('—')
+    expect(card.textContent).toContain('含未拆分思考')
+    expect(card.textContent).toContain('部分用量无法核实')
+    expect(container.querySelector('.timeline .probe-neutral')?.textContent).toContain('需核实')
+    expect(container.querySelector('[aria-label="未通过或验证失败项目"]')?.textContent).not.toContain('没有未通过')
+    expect(card.textContent).not.toMatch(/连续 3 轮|未发现掺水迹象/)
+    if(n===5) expect(card.querySelector('tbody')?.textContent).toContain('复核未收到用量')
+  })
+  it.each([true,false])('GPT 门槛核对可靠性 %s 均保留两次原始测量与独立扫描点', async reliable => {
+    await render('injection',{mode:reliable?'visible_injection':'',reliable:true,slope:.5,inj:reliable?2034:101,score:8,
+      points:[{n:1,total:102,input:102},{n:1599,total:901,input:901}],
+      threshold_probe:{reliable,note:reliable?'门槛结果':'本轮未命中缓存',points:[{n:50,input:2034,total:2034}]}})
+    expect(container.textContent).toContain('GPT 缓存门槛核对')
+    expect(container.textContent).toContain('两次请求明细与算式')
+    expect(container.textContent).toContain('查看缓存门槛测量记录（1 个测量点）')
+    expect(container.textContent).not.toMatch(/这是Claude专项|截距约 2,034/)
+    expect(container.textContent).toContain(reliable?'原两次测量仍供前缀对照':'仍按原两次测量估算')
+  })
+})
 
 describe('原版报告恢复的业务回归', () => {
   it.each([

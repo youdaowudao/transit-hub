@@ -6,7 +6,7 @@ import AnimatedNumber from "@/components/AnimatedNumber";
 import ResultSkeleton from "@/components/ResultSkeleton";
 import ErrorFold from "@/components/ErrorFold";
 import Hint from "@/components/Hint";
-import { canonModel, fingerprintState, presentedTotal, probabilityVisible, hasUnconfirmedIQ, usesHubV12ProbeRules, isVerifiedHubScoringVersion, isHubV14 } from "@/lib/report-view";
+import { canonModel, fingerprintState, presentedTotal, probabilityVisible, hasUnconfirmedIQ, usesHubV12ProbeRules, isVerifiedHubScoringVersion, isHubV14, HUB_SCORING_VERSION_V15 } from "@/lib/report-view";
 import { DetectVerdict } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 function ScoreShare({ verdict, part, preserve = false }: { verdict: DetectVerdict; part: string; preserve?: boolean }) {
@@ -44,6 +44,65 @@ function Details({ label, value, children }: { label: string; value: unknown; ch
   );
 }
 
+
+function candidatePercent(value?: number | null, numeric = true) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  if (value > 0 && value < .001) return "<0.1%";
+  if (value > .999 && value < 1) return ">99.9%";
+  const label = (value * 100).toFixed(1) + "%";
+  // The decision compares unrounded probabilities. Keep a near miss below the cutoff.
+  if (numeric && value < .9 && label === "90.0%") return "<90%";
+  if (numeric && value < .999 && label === "99.9%") return "<99.9%";
+  return label;
+}
+
+const candidateScope = "百分比只比较 Dubias 库内候选，不能单独验明型号。结果不一致时请换时段复测。";
+function FingerprintGroups({ f, model }: { f: NonNullable<DetectVerdict["fingerprint"]>; model?: string }) {
+  const { t: tr } = useI18n();
+  const numeric = f.basis !== "behavioral";
+  const state = f.match_state === "match" ? "数字指纹吻合" : f.match_state === "mismatch" ? "数字指纹明显偏离"
+    : f.match_state === "unavailable" ? "无独立参考，不计分" : "型号未确认";
+  const notes = (f.note || "").replace(candidateScope, "").trim().split(/(?<=。)\s+/).map(line => {
+    const rank = line.match(/^展示第 (\d+) 组的原排名和概率，这是有效组中首选概率最低的一组。$/);
+    if (rank) return tr("展示第 {n} 组的原排名和概率，这是有效组中首选概率最低的一组。", {n:rank[1]});
+    const rest = line.match(/^另有 (\d+) 条有效样本不足一组，未参与排名。$/);
+    if (rest) return tr("另有 {n} 条有效样本不足一组，未参与排名。", {n:rest[1]});
+    return tr(line);
+  });
+  return <>
+    <div className="model-claim">
+      <p><span>{tr("所选型号")}</span><b>{model || tr("未填写")}</b></p>
+      {numeric && <p><span>{tr("首选候选")}</span><b>{f.top_display || f.top_model || tr("暂无有效排名")}</b></p>}
+    </div>
+    <p className="basis-line"><span className="basis-chip">{tr(state)}</span></p>
+    {f.error && <ErrorFold text={f.error} />}
+    {numeric && <>
+      <p className="muted">{tr("有效样本 {a} / {b}", {a:f.used_outputs, b:f.sample_limit ?? 9})}
+        {typeof f.requests === "number" && tr(" · 请求 {n} / 10", {n:f.requests})}</p>
+      {f.results?.slice(0, 3).map(candidate => <div className="candidate" key={candidate.model}>
+        <div><span>{candidate.display || candidate.model}</span><b>{candidatePercent(candidate.probability)}</b></div>
+        <div className="prob-bar"><div style={{transform:"scaleX(" + candidate.probability + ")"}} /></div>
+      </div>)}
+      {Boolean(f.groups?.length) && <div className="table-wrap"><table>
+        <thead><tr><th>{tr("分组")}</th><th>{tr("首选候选")}</th><th>{tr("候选内概率")}</th></tr></thead>
+        <tbody>{f.groups?.map((group,i) => <tr key={i}>
+          <td>{tr("第 {n} 组", {n:i+1})}</td>
+          <td>{group.valid ? group.top_model : tr("暂无有效排名")}</td>
+          <td>{group.valid ? candidatePercent(group.top_prob) : "—"}</td>
+        </tr>)}</tbody>
+      </table></div>}
+    </>}
+    <p className="muted">{notes.join(" ")}</p>
+    {numeric && <p className="muted">{tr(candidateScope)}</p>}
+    {(f.behavioral_top3?.length || f.behavior_note) ? <>
+      <h4>{tr("行为参考")}</h4>
+      <p className="muted">{tr("行为相似度只供参考，不参与数字排名和计分。")}</p>
+      {f.behavioral_top3?.map(row => <p key={row.modelId}>{row.displayName || row.modelId} · {tr("相似度")} {candidatePercent(row.similarity, false)}</p>)}
+      {f.behavior_note && f.behavior_note !== "行为相似度只供参考，不参与数字排名和计分。" && <p className="muted">{tr(f.behavior_note)}</p>}
+    </> : null}
+    {f.evidence?.length ? <Details label={tr("数字挑战原始证据")} value={f.evidence} /> : null}
+  </>;
+}
 
 function knowledgeMark(row: { kind?: string; ok: boolean; unsure: boolean; error?: string }, tr: (source: string) => string) {
   if (row.kind === "know" || (row.ok && row.kind !== "wrong" && row.kind !== "error" && row.kind !== "invalid")) {
@@ -145,10 +204,11 @@ export default function ResultCards({
   const cacheToken = formatCacheToken;
   const cacheRate = formatCacheRate;
   const behavioral = f?.basis === "behavioral";
+  const v15 = v.scoring_version === HUB_SCORING_VERSION_V15;
   const sampleLimit =
     f?.sample_limit ?? (f?.confidence_reached === undefined ? 3 : 10);
   const fpState =
-    !f || f.error
+    v15 || !f || f.error
       ? "match"
       : fingerprintState(model || "", f.family || "", f.top_model || "", {
           behavioral,
@@ -212,6 +272,8 @@ export default function ResultCards({
           <p className="muted">{tr("新版四项异常判定只使用完整的非流式 Messages 回包。其他回包仍可用原指纹归因查看。")}</p>}
         {sectionContent?.fingerprint !== undefined ? sectionContent.fingerprint : !f ? (
           <ResultSkeleton label={loading ? tr("指纹检测中…") : tr("暂无结果")} />
+        ) : v15 ? (
+          <FingerprintGroups f={f} model={model} />
         ) : (
           <>
             {f.error ? (
@@ -654,6 +716,7 @@ export default function ResultCards({
                   {vision.answer_score} / {vision.answer_max}
                 </b>
               </div>
+              {v15 && vision.note && <p className="muted">{tr(vision.note)}</p>}
               {vision.error && <p className="muted">{tr(vision.error)}</p>}
               {vision.question && (
                 <details className="question" data-item-id="vision" open={collapseVision ? undefined : true} onToggle={e => {if(e.currentTarget.open) onQuestionOpen?.("vision");}}>

@@ -16,7 +16,7 @@ import (
 
 // Adaptive built-in catalogues retain their original serial request loop.
 // Fixed model groups use the same per-item executor with bounded concurrency.
-func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id string, defs []questions.Generated, allDefs []questions.Generated, previous map[string]any, crossYear, previousCrossYear bool, g gateway.Client, timeout, concurrency int, model string, retry *store.Retry, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex, fail func(error), notify func(string, map[string]any)) (map[string]any, error) {
+func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id string, defs []questions.Generated, allDefs []questions.Generated, previous map[string]any, crossYear, previousCrossYear bool, g gateway.Client, timeout, concurrency int, model string, retry *store.Retry, preflight func(context.Context, gateway.Client) error, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex, fail func(error), notify func(string, map[string]any)) (map[string]any, error) {
 	if asMap(previous["boundary_review"])["method"] == knowledge.ModelGroupMethod {
 		return modelKnowledge(ctx, s, o, id, defs, allDefs, model, asMap(previous["boundary_review"]), retry, g.ProtocolFor(model), concurrency, execute, results, mu, fail)
 	}
@@ -76,9 +76,24 @@ func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id st
 				return callCtx, err
 			}
 			seen[item.ID] = true
+			if g.UseV15ProbeRules {
+				// Do not spend the question's logical request budget on the preflight.
+				if err := preflight(context.WithValue(ctx, itemAttemptContextKey{}, item), g); err != nil {
+					// Gateway does not call AfterCall when BeforeCall rejects a request.
+					if saveErr := observed.AfterCall(callCtx, request, gateway.Metrics{}, err); saveErr != nil {
+						return callCtx, saveErr
+					}
+					return callCtx, err
+				}
+			}
 			return callCtx, nil
 		}
 		observed.AfterCall = func(callCtx context.Context, request gateway.CallRequest, m gateway.Metrics, err error) error {
+			if g.AfterCall != nil {
+				if e := g.AfterCall(callCtx, request, m, err); e != nil {
+					return e
+				}
+			}
 			q := byPrompt[request.Prompt]
 			p, _ := questions.OriginalKnowledge(q.Definition)
 			failure := m.Err

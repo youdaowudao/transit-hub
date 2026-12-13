@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/kiss-kedaya/chanshui/internal/api"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
 )
 
@@ -26,6 +27,7 @@ func TestUpgrade106NumericRedactionSurvivesOpeningAndManualRescoring(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
+	freezeScoringVersion(t, s, id, api.HubScoringVersionV14)
 	var period []string
 	for n := 1; n <= 80; n++ {
 		period = append(period, fmt.Sprint(n))

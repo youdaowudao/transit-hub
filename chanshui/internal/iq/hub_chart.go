@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"golang.org/x/image/font"
 	"golang.org/x/image/math/fixed"
+	"math"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -18,6 +20,14 @@ func ChartPanelTemplates() []string {
 		"no units, no explanation, no punctuation, no code block.   Example: close 127 -> 7",
 	}
 }
+func ChartPanelTemplatesV2() []string {
+	lines := ChartPanelTemplates()
+	lines[1] = "把下图 {{bar_count}} 根K线的「收盘价」全部相加，只返回这个整数和，不要解释。"
+	lines[2] = "Sum all {{bar_count}} closing prices. Reply with the integer sum only."
+	lines[5] = "no units, no explanation, no punctuation, no code block.   Example: closes 100, 102 -> 202"
+	return lines
+}
+
 func ValidateChartPanel(lines []string) error {
 	if len(lines) != 6 {
 		return fmt.Errorf("识图说明必须保持六行，请逐行编辑")
@@ -50,15 +60,36 @@ func ValidateChartPanel(lines []string) error {
 	}
 	return nil
 }
-func HubChart(seed int64, lines []string) (Question, error) {
+func HubChart(seed int64, lines []string, v2 bool) (Question, error) {
 	if err := ValidateChartPanel(lines); err != nil {
 		return Question{}, err
 	}
-	return chartFromSeedWithPanel(seed, lines), nil
+	if v2 {
+		return chartFromSeedWithPanel(seed, lines), nil
+	}
+	return legacyChartFromSeedWithPanel(seed, lines), nil
 }
 
 func closeChartFaces(f *chartFaceSet) {
 	for _, face := range []font.Face{f.en, f.big, f.ban, f.sub, f.sm, f.title, f.tick} {
 		_ = face.Close()
 	}
+}
+
+// PlausibleChartReading separates an out-of-range answer from a reachable
+// vision endpoint. It does not award points for reading the chart accurately.
+func PlausibleChartReading(q Question, answer string) bool {
+	slot, tail := ExtractAnswer(answer)
+	if hasTag(q.Tags, VisionChartV2Tag) {
+		slot, tail = sumAnswer(slot, tail)
+	}
+	n, ok := parseSlotOrTail(slot, tail)
+	if !ok || n != math.Trunc(n) {
+		return false
+	}
+	if !hasTag(q.Tags, VisionChartV2Tag) {
+		return n >= 0 && n <= 9*legacyChartBars
+	}
+	target, err := strconv.Atoi(q.Answer)
+	return err == nil && target > 0 && math.Abs(n-float64(target)) <= float64(target)*0.25
 }

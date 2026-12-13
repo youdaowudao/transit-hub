@@ -28,7 +28,7 @@ type BoundaryReview struct {
 
 func ReviewModel(model string) bool {
 	switch integrity.CanonModel(model) {
-	case "gpt6sol", "gpt6astra", "gpt61sol", "gpt6luna", "gpt61terra", "gpt62astra", "gpt62sol":
+	case "gpt6sol", "gpt6astra", "gpt61sol", "gpt6luna", "gpt61terra", "gpt62astra", "gpt62sol", "gpt63astra":
 		return true
 	}
 	return false

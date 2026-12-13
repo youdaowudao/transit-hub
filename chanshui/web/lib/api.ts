@@ -145,6 +145,8 @@ export interface TotalVerdict {
   parts: TotalPart[];
 }
 export interface VisionVerdict {
+  chart_version?: string;
+  plausible?: boolean;
   score: number | null;
   max: number;
   recognized: boolean;
@@ -203,6 +205,10 @@ export interface AntiCheatVerdict {
 export interface TokenInflationRound {
   index: number;
   range: string;
+  role?: string;
+  thinking_tokens_reported?: boolean;
+  reasoning_unattributed?: boolean;
+  pool_hop?: boolean;
   target_input: number;
   target_output: number;
   input_chars: number;
@@ -231,6 +237,14 @@ export interface TokenInflationVerdict {
   status: "normal" | "elevated" | "inflated" | "unknown" | "blocked" | string;
   reason: string;
   method?: string;
+  echo_status?: string;
+  echo_effective_output?: number;
+  echo_visible_tokens?: number;
+  payload_status?: string;
+  payload_reported_delta?: number;
+  payload_expected_input?: number;
+  pool_hop_detected?: boolean;
+  fixed_overhead?: number;
   formula?: string;
   protocol?: string;
   total_estimated_input: number;
@@ -319,6 +333,15 @@ export interface DetectVerdict {
   tools?: CapabilityResult | null;
   web?: CapabilityResult | null;
   deepseek_official?: DeepSeekOfficialVerdict | null;
+  gpt_official?: {
+    status: string;
+    summary: string;
+    hard_passed?: number;
+    hard_total?: number;
+    softland_detected?: boolean;
+    checks?: DeepSeekOfficialCheck[];
+    error?: string;
+  } | null;
   kimi_kvv?: KimiKVVVerdict | null;
   knowledge?: KnowledgeVerdict | null;
   token_inflation?: TokenInflationVerdict | null;
@@ -327,6 +350,17 @@ export interface DetectVerdict {
   integrity?: IntegrityVerdict | null;
   anticheat?: AntiCheatVerdict | null;
   total?: TotalVerdict | null;
+  channel?: TotalVerdict | null;
+  capability?: {
+    score: number;
+    max: number;
+    iq_score?: number;
+    iq_complete?: boolean;
+    vision_score?: number;
+    vision_read?: number;
+    vision_read_max?: number;
+    low_alert?: boolean;
+  } | null;
   cache?: {
     samples?: CacheSample[];
     transitions?: {
@@ -366,6 +400,7 @@ export interface DetectVerdict {
     mode?: string;
     threshold?: number;
     nominal?: number;
+    threshold_probe?: DetectVerdict['injection'];
     note: string;
     points: {
       round?: number;
@@ -377,6 +412,7 @@ export interface DetectVerdict {
       cr?: number;
       total: number;
       write?: number;
+      read?: number;
     }[];
     cache_header: string;
     probe?: {
@@ -416,6 +452,8 @@ export interface DetectVerdict {
   } | null;
   fingerprint: {
     basis?: "numeric" | "behavioral";
+    match_state?: "match" | "mismatch" | "unconfirmed" | "unavailable";
+    groups?: { top_model: string; top_prob: number | null; valid: boolean }[];
     family: string;
     family_name: string;
     family_prob: number;

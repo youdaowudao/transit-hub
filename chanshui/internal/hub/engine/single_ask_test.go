@@ -131,7 +131,7 @@ func TestSingleAskFailureRetriesInSameRecordWithOriginalThinking(t *testing.T) {
 func TestReviewNewSingleAskKeepsPublicVersionDuringProgressAndRetry(t *testing.T) {
 	s, owner, _, credential := setup(t, []string{"Q2"}, "chat")
 	id := strings.Repeat("b", 32)
-	credential.Key = "2023" // Synthetic short key also appears in the public upstream release hash.
+	credential.Key = api.UpstreamVersion[:4] // Synthetic short key also appears in the public upstream release hash.
 	req := store.CreateRequest{
 		ReportID: id, TargetID: "1", Model: "fixture",
 		SingleAsk: &api.SingleAskInput{Prompt: "fixture question"},

@@ -150,11 +150,14 @@ func Validate(q Definition) error {
 		return fmt.Errorf("缺少题目参数")
 	}
 	gen := Text(q.Parameters, "generator")
-	kind := map[string]string{"native_iq_v11": "iq", "claude_deep_v1": "claude_deep", "cache_force_v1": "cache_force", "token_inflation_v1": "token_inflation", "deepseek_official_v1": "deepseek_official", "kimi_kvv_v1": "kimi_kvv", "static": "iq", "color_blind_v1": "iq", "candy_classic_v1": "iq", "candy_variant_v1": "iq", "socks_v1": "iq", "chart_v1": "vision", "event_v1": "knowledge", "tools_v1": "tools", "cache_v1": "cache", "injection_v1": "injection", "web_v1": "web", "thinking_v1": "thinking", "fingerprint_numeric_v1": "fingerprint_numeric", "fingerprint_behavior_v1": "fingerprint_behavior"}[gen]
+	if previous, ok := PreviousPreset(q.ID); ok && sameGeneratorInput(q, previous) {
+		preset = previous
+	}
+	kind := map[string]string{"native_iq_v11": "iq", "claude_deep_v1": "claude_deep", "cache_force_v1": "cache_force", "token_inflation_v1": "token_inflation", "deepseek_official_v1": "deepseek_official", "kimi_kvv_v1": "kimi_kvv", "gpt_official_v1": "gpt_official", "static": "iq", "color_blind_v1": "iq", "candy_classic_v1": "iq", "candy_variant_v1": "iq", "socks_v1": "iq", "chart_v1": "vision", "chart_v2": "vision", "event_v1": "knowledge", "tools_v1": "tools", "cache_v1": "cache", "injection_v1": "injection", "web_v1": "web", "thinking_v1": "thinking", "fingerprint_numeric_v1": "fingerprint_numeric", "fingerprint_behavior_v1": "fingerprint_behavior"}[gen]
 	if kind == "" || kind != q.Kind {
 		return fmt.Errorf("题型与已注册生成器不一致")
 	}
-	allowed := map[string][]string{"static": {}, "color_blind_v1": {"pairs"}, "candy_classic_v1": {"ca", "ct", "cm", "sa", "st", "sm"}, "candy_variant_v1": {"min", "max"}, "socks_v1": {"colorsMin", "colorsMax", "stockMin", "stockMax", "pairsMin", "pairsMax", "colors"}, "chart_v1": {"lines"}, "event_v1": {"date", "event", "choices", "knowAliases", "wrongAliases", "unknownAliases"}, "tools_v1": {"lhs", "rhs"}, "cache_v1": {"prefixHeading", "prefixLineTemplate", "turnTemplate"}, "injection_v1": {}, "web_v1": {"deepSeekQuery"}, "thinking_v1": {}, "fingerprint_numeric_v1": {"openings", "actions", "endings", "separatorHints"}, "fingerprint_behavior_v1": {"slot", "probeKind"}}
+	allowed := map[string][]string{"static": {}, "color_blind_v1": {"pairs"}, "candy_classic_v1": {"ca", "ct", "cm", "sa", "st", "sm"}, "candy_variant_v1": {"min", "max"}, "socks_v1": {"colorsMin", "colorsMax", "stockMin", "stockMax", "pairsMin", "pairsMax", "colors"}, "chart_v1": {"lines"}, "chart_v2": {"lines"}, "event_v1": {"date", "event", "choices", "knowAliases", "wrongAliases", "unknownAliases"}, "tools_v1": {"lhs", "rhs"}, "cache_v1": {"prefixHeading", "prefixLineTemplate", "turnTemplate"}, "injection_v1": {}, "web_v1": {"deepSeekQuery"}, "thinking_v1": {}, "fingerprint_numeric_v1": {"openings", "actions", "endings", "separatorHints"}, "fingerprint_behavior_v1": {"slot", "probeKind"}}
 	for k := range q.Parameters {
 		ok := k == "generator"
 		for _, a := range allowed[gen] {
@@ -233,7 +236,7 @@ func Validate(q Definition) error {
 			return fmt.Errorf("题干已修改，无法再使用原题求解器；请填写通用答案或选择人工查看")
 		}
 
-	case "claude_deep_v1", "cache_force_v1", "token_inflation_v1", "deepseek_official_v1", "kimi_kvv_v1":
+	case "claude_deep_v1", "cache_force_v1", "token_inflation_v1", "deepseek_official_v1", "kimi_kvv_v1", "gpt_official_v1":
 		if q.Template != "" {
 			return fmt.Errorf("此项使用固定协议请求，请保留空题干，通过启用开关选择是否执行")
 		}
@@ -298,7 +301,7 @@ func Validate(q Definition) error {
 			}
 			seen[s] = true
 		}
-	case "chart_v1":
+	case "chart_v1", "chart_v2":
 		lines := Strings(q.Parameters["lines"])
 		if len(lines) != 6 {
 			return fmt.Errorf("识图必须保持六行说明")
@@ -434,7 +437,7 @@ func Validate(q Definition) error {
 	if e := requiredTokens(q.Template, req, optional...); e != nil {
 		return e
 	}
-	if q.Kind != "vision" && gen != "cache_v1" && !strings.Contains("|claude_deep_v1|cache_force_v1|token_inflation_v1|deepseek_official_v1|kimi_kvv_v1|", "|"+gen+"|") && strings.TrimSpace(q.Template) == "" {
+	if q.Kind != "vision" && gen != "cache_v1" && !strings.Contains("|claude_deep_v1|cache_force_v1|token_inflation_v1|deepseek_official_v1|kimi_kvv_v1|gpt_official_v1|", "|"+gen+"|") && strings.TrimSpace(q.Template) == "" {
 		return fmt.Errorf("题干不能为空")
 	}
 	return nil

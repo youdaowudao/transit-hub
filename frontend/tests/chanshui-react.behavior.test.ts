@@ -316,8 +316,8 @@ describe('检测设置实际读写和预设删除', () => {
     })
     await run(() => root.render(React.createElement(HubSettings, { call, onDirtyChange: () => undefined }))); await tick()
     await click('编辑')
-    expect(container.textContent).toContain('零分时可能将参考答案发给被测模型自评')
-    expect(container.textContent).not.toContain('参考答案不会发给被测模型自评')
+    expect(container.textContent).toContain('参考答案不会发给被测模型自评')
+    expect(container.textContent).not.toContain('零分时可能将参考答案发给被测模型自评')
     const max = Array.from(container.querySelectorAll('label')).find(l => l.textContent?.startsWith('满分'))!.querySelector('input')!
     expect(max.disabled).toBe(true); expect(max.value).toBe('6')
     await fill('题干／提示模板', '改过的新题正文')

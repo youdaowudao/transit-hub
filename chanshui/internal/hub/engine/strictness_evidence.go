@@ -4,6 +4,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/gptcheck"
+	"github.com/kiss-kedaya/chanshui/internal/hub/astravideo"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
 
@@ -58,6 +59,8 @@ func restoreV15Evidence(original any, root map[string]any) {
 		return
 	}
 	switch v := original.(type) {
+	case astravideo.Evidence:
+		ev["read"], ev["joint"] = v.Read, v.Joint
 	case map[string]any:
 		switch v["match_state"] {
 		case "match", "mismatch", "unavailable", "unconfirmed":

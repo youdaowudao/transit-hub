@@ -65,6 +65,39 @@ async function openReport(report: HubReport = restorationReport(), items: HubIte
 }
 
 describe('V15 保存结果和补测入口', () => {
+  it.each([
+    { score: 76, joint: 'pass', badge: /视频专项\s*2\s*\/\s*2/ },
+    { score: null, joint: 'fail', badge: /视频专项\s*1\s*\/\s*2/ },
+    { score: 76, joint: 'unknown', badge: /视频专项.*未确认/ },
+  ])('视频独立显示在原分数旁并保留历史结论 ($score, $joint)', async ({ score, joint, badge }) => {
+    const kind = 'astra_video'
+    const astraVideo = { read: 'pass', joint }
+    const parts = score === null ? [] : [{ key: 'iq', label: '推理', applicable: true, known: true, points: score, max_points: 100, coefficient: 100, contribution: score }]
+    const total = { score, complete: true, max: 100, parts, reason: '' }
+    const verdict = { scoring_version: '2026-12-13-v15-hub', total }
+    const report = restorationReport({
+      model: 'gpt-6.3-astra', status: joint === 'unknown' ? 'partial' : 'done', executionPhase: 'ended', finishConfirmed: true,
+      summary: { totalScore: score, total, verdict, astraVideo },
+    })
+    const item: HubItem = {
+      itemId: kind, sectionId: kind, status: joint === 'unknown' ? 'error' : 'done', attempts: 2,
+      prompt: '按短音次数写出数字', expected: '72 19 38 46',
+      definition: { ...restorationItems(1)[0].definition, id: kind, kind, title: '视频专项', maxScore: 0, judge: { type: kind } },
+      result: { answer: joint === 'fail' ? '19 72 38 46' : '72 19 38 46',
+        judgment: { status: joint === 'unknown' ? 'unknown' : 'reference' },
+        evidence: { ...astraVideo, visualSegments: 4, audioSegments: joint === 'unknown' ? 2 : 4, reads: [] },
+      },
+    }
+    const requests = await openReport(report, score === null ? [item] : [...restorationItems(1), item])
+    const hero = container.querySelector('.score-hero')!
+    expect(hero.textContent).toContain(score === null ? '本次不计总分' : '76/100')
+    expect((score === null ? hero : hero.querySelector('.sh-body'))?.textContent).toMatch(badge)
+    expect(container.querySelector('.hist-item[data-report-id]')?.textContent).toMatch(badge)
+    if (joint === 'unknown') expect(hero.textContent).not.toMatch(/视频专项\s*\d\s*\/\s*2/)
+    if (joint !== 'pass') expect(container.textContent).not.toContain('已读取的项目没有未通过或验证失败记录')
+    expect(requests.some(({ op }) => ['start', 'retry', 'start-batch'].includes(op))).toBe(false)
+  })
+
   async function render(kind: HubItem['definition']['kind'], evidence: Record<string, unknown>, options: {
     status?: string, judgment?: string, points?: number, max?: number, verdict?: Record<string, unknown>, attempts?: number, lang?: Lang,
   } = {}) {

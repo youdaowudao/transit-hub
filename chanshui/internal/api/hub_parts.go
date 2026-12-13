@@ -11,7 +11,7 @@ func HubItemParts(kind string) []string {
 		return []string{"claude_deep", "deep"}
 	case "cache_force":
 		return []string{"cache_force", "force_cache", "forcecache"}
-	case "knowledge", "fingerprint_behavior", "token_inflation":
+	case "knowledge", "fingerprint_behavior", "token_inflation", "astra_video":
 		return nil
 	default:
 		return []string{kind}

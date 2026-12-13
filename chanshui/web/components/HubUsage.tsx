@@ -1,9 +1,30 @@
 "use client";
+import {useEffect, useState} from 'react';
 import {useI18n} from '../lib/i18n';
 import {hubV14UsageText, isHubV14} from '../lib/report-view';
 import {GPT_INJECTION_NOTE, GPT_PROTOCOL_NOTE, NUMERIC_BUDGET_NOTE, USAGE_COMPARISON_NOTE} from '../lib/hub-policy';
 import type {UsageSummary} from '../lib/api';
 import type {HubSettings} from '../lib/hub-types';
+
+// A new draft, even if it later returns to the same model, needs a new opt-in.
+export function useVideoSelection(targets: string) {
+  const [selected, setSelected] = useState('');
+  const checked = Boolean(selected && selected === targets);
+  useEffect(() => { if (selected && selected !== targets) setSelected(''); }, [selected, targets]);
+  return { checked, setChecked: (value: boolean) => setSelected(value ? targets : '') };
+}
+
+export function VideoOption({checked, setChecked}: ReturnType<typeof useVideoSelection>) {
+  const {t:tr} = useI18n();
+  return <div className="hub-video-option">
+    <label className="hub-checkbox"><input type="checkbox" checked={checked} onChange={event => setChecked(event.target.checked)} />{tr('视频专项')}</label>
+    <p className="muted">{tr('抽取一段自制短片，检查能否读取视频、把声音和画面对上。仅本次勾选，开始后向所选账号发送画面和声音，可能收费，不修改主站。')}</p>
+  </div>;
+}
+export function VideoProtocolNotice({protocol}: {protocol: string}) {
+  const {t:tr} = useI18n();
+  return <p className="muted">{tr('此账号当前使用 {protocol}。视频专项需要 Responses，请核对检测设置后再选。没有发送视频。', {protocol})}</p>;
+}
 // Same model gate as gateway.IsGPTCacheModel. Only the Responses check also
 // depends on the saved interface mode. The server makes the final decision.
 function gptCacheModel(model: string) {
@@ -28,7 +49,7 @@ export function estimateHubUsage(sections:string[],model:string,conversation:boo
  if(has('kimi_kvv')&&/kimi|moonshot/i.test(model)){min+=3;max+=10}
  return {min,max}
 }
-export function HubEstimate({sections,targets,conversation,iqCount}:{sections:string[];targets:{model:string;protocol?:string}[];conversation:boolean;iqCount?:number}){
+export function HubEstimate({sections,targets,conversation,iqCount,video}:{sections:string[];targets:{model:string;protocol?:string}[];conversation:boolean;iqCount?:number;video?:{count:number;budget:number}}){
  const {t:tr}=useI18n();
  let low=0,high=0;
  for(const {model,protocol} of targets){
@@ -38,7 +59,8 @@ export function HubEstimate({sections,targets,conversation,iqCount}:{sections:st
  const applicable = targets.filter(t=>gptProtocolApplies(t.model,t.protocol)).length;
  const chosenGPT = sections.includes('gpt_official');
  return <div className="hub-note">
-   <p>{tr('预计用量')} ≈ {low.toFixed(0)}–{high.toFixed(0)}k token{iqCount===undefined&&sections.includes('iq')?tr('（题库题数尚未读到，暂按1～32道给出范围）'):''}。{tr('预计用量仅供参考；实测只合计上游已返回的用量，缺失部分无法确认，不代表实际账单金额。')}</p>
+   {video && <p>{tr('本次有 {n} 份报告检测视频。按需多轮读取，每轮输出上限为已保存的 {budget} Token，含推理。画面、声音、连通检查和重试可能另计费用。', {n:video.count,budget:video.budget})}</p>}
+   {(!video || sections.length > 0) && <p>{tr(video ? '其他项目预计用量' : '预计用量')} ≈ {low.toFixed(0)}–{high.toFixed(0)}k token{iqCount===undefined&&sections.includes('iq')?tr('（题库题数尚未读到，暂按1～32道给出范围）'):''}。{tr('预计用量仅供参考；实测只合计上游已返回的用量，缺失部分无法确认，不代表实际账单金额。')}</p>}
    {chosenGPT && <p>{tr(GPT_PROTOCOL_NOTE)} {targets.every(t=>t.model) && tr('按当前型号和接口，{n}/{total} 份报告适用。每个已启用的核对项目单独计算。',{n:applicable,total:targets.length})}</p>}
    {sections.includes('injection') && targets.some(t=>!t.model || gptCacheModel(t.model)) && <p>{tr(GPT_INJECTION_NOTE)}</p>}
    {sections.includes('fingerprint_numeric') && <p>{tr(NUMERIC_BUDGET_NOTE)}</p>}

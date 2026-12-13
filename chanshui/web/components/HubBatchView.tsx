@@ -1,7 +1,7 @@
 'use client';
 import type { HubBatchDetail, HubBatchFilter, HubBatchRow } from '../lib/hub-types';
-import { isV14HubReport } from "../lib/hub-report-view";
-import { reportStatus } from "../lib/hub-policy";
+import { hubReportStatus, isV14HubReport } from "../lib/hub-report-view";
+import { ASTRA_VIDEO } from '../lib/report-view';
 import { batchResultParts, batchStateLabel, duration, memberTimes, phaseLabel, resultCell, validBatchCounts } from '../lib/hub-batch-view';
 import { displayTime } from '../lib/hub-crosscheck';
 import { hubItemTitle } from '../lib/hub-policy';
@@ -31,15 +31,18 @@ export default function HubBatchView({ batch, filter, loading, message, stopInte
   const change = (patch: Partial<HubBatchFilter>) => onFilter({ ...filter, ...patch, offset: 0 });
   if (!batch) return <section className="hero-card hub-card"><h1>{tr('任务与结果')}</h1><p>{message || tr('正在读取批次详情…')}</p><button type="button" className="btn-secondary" disabled={loading} onClick={onRefresh}>{tr('核查运行状态')}</button></section>;
   const c = batch.counts, valid = validBatchCounts(c), now = batch.serverNow;
+  const videoCount = batch.sections?.find(section => section.id === ASTRA_VIDEO)?.count;
+  const sections = batch.sections?.filter(section => section.id !== ASTRA_VIDEO);
   const time = (ms: number) => duration(ms, tr);
   const columns = [...batchResultParts, { id: 'knowledge', label: '知识事件' }, { id: 'total', label: '总分' }];
   return <div className="hub-batch-view">
     <section className="hero-card hub-card"><div className="section-heading"><h1>{tr('批次详情')}</h1><button type="button" className="btn-secondary" disabled={loading} onClick={onRefresh}>{tr('核查运行状态')}</button></div>
       <p>{tr('批次编号：')}<b>{batch.batchId}</b> <button type="button" className="hub-text-button" onClick={() => { if (navigator.clipboard) void navigator.clipboard.writeText(batch.batchId); }}>{tr('复制批次编号')}</button></p>
       <p className="muted">{tr('创建于 {created} · 最后确认 {confirmed}', { created: displayTime(batch.createdAtMs, true), confirmed: displayTime(batch.observedAt, true) })}</p>
-      <p className="muted">{tr('本批共同选题：{sections}', {
-        sections: batch.sections?.map(section => tr('{name}（{count}项）', { name: tr(hubItemTitle(section.id, section.name)), count: section.count })).join(tr('、')) || tr('请查看各份原报告'),
-      })}</p>
+      {(!videoCount || !!sections?.length) && <p className="muted">{tr('本批共同选题：{sections}', {
+        sections: sections?.map(section => tr('{name}（{count}项）', { name: tr(hubItemTitle(section.id, section.name)), count: section.count })).join(tr('、')) || tr('请查看各份原报告'),
+      })}</p>}
+      {!!videoCount && <p className="muted">{tr('视频专项只用于其中 {n} 份 6.3 Astra 报告，打开对应报告查看两项结果。', {n:videoCount})}</p>}
       <h2>{tr(valid ? batchStateLabel(batch.state) : '状态待确认')}{batch.firstFinishedAtMs && c.retrying > 0 ? ' · ' + tr('补测') : ''}</h2>
       {valid ? <>
         <h2>{tr('已结束{ended}/{total}，尚余{remaining}份', { ended: c.ended, total: c.total, remaining: c.total - c.ended })}</h2>
@@ -78,7 +81,7 @@ export default function HubBatchView({ batch, filter, loading, message, stopInte
         const control = stopAction(row, now, stopIntent), retrying = Boolean(row.retryId) && row.phase !== 'ended';
         const rowError = reportError(row.error) || row.recoveryReason || row.diagnostic;
         const finished = row.phase === 'ended' && row.finishConfirmed === true && (row.status === 'done' || row.status === 'partial');
-        return <tr key={row.reportId} data-batch-report-id={row.reportId}><td>{row.accountName}{row.accountId ? ` #${row.accountId}` : ''}<br/><span className="muted">{row.groupName}</span></td><td>{row.model}</td><td>{tr(row.phase==="ended" && isV14HubReport(row) ? reportStatus(row.status,true) : phaseLabel(row.phase))}{retrying && ' · ' + tr('补测')}{rowError && <p className="hub-error">{rowError}</p>}</td>{filter.view === 'progress' ? <><td>{times.wait}</td><td>{times.elapsed}{times.budget && <p className="muted">{times.budget}</p>}</td></> : retrying ? <td colSpan={columns.length}>{tr('补测中，结果待更新')}</td> : columns.map(col => <td key={col.id}>{resultCell(row.summary, col.id, tr, finished)}</td>)}<td><div className="actions hub-wrap"><button type="button" className="btn-secondary hub-small" onClick={() => onReport(row.reportId)}>{tr('查看报告')}</button>{control && <button type="button" className="btn-secondary hub-small" disabled={control.disabled} onClick={() => onStop(row)}>{tr(control.label)}</button>}</div>{control?.label === '再次停止' && <p className="muted">{tr('只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。')}</p>}</td></tr>;
+        return <tr key={row.reportId} data-batch-report-id={row.reportId}><td>{row.accountName}{row.accountId ? ` #${row.accountId}` : ''}<br/><span className="muted">{row.groupName}</span></td><td>{row.model}</td><td>{tr(row.phase==="ended" && isV14HubReport(row) ? hubReportStatus(row) : phaseLabel(row.phase))}{retrying && ' · ' + tr('补测')}{rowError && <p className="hub-error">{rowError}</p>}</td>{filter.view === 'progress' ? <><td>{times.wait}</td><td>{times.elapsed}{times.budget && <p className="muted">{times.budget}</p>}</td></> : retrying ? <td colSpan={columns.length}>{tr('补测中，结果待更新')}</td> : columns.map(col => <td key={col.id}>{resultCell(row.summary, col.id, tr, finished)}</td>)}<td><div className="actions hub-wrap"><button type="button" className="btn-secondary hub-small" onClick={() => onReport(row.reportId)}>{tr('查看报告')}</button>{control && <button type="button" className="btn-secondary hub-small" disabled={control.disabled} onClick={() => onStop(row)}>{tr(control.label)}</button>}</div>{control?.label === '再次停止' && <p className="muted">{tr('只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。')}</p>}</td></tr>;
       })}</tbody></table></div>
       {!batch.items.length && <p className="muted">{tr('没有符合当前筛选的任务，可清除筛选；全批统计仍如上。')}</p>}
       <p className="muted">{tr('只查看已保存的任务和结果，不会重新检测或修改主站。')}</p>

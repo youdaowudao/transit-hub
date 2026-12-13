@@ -157,9 +157,22 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	var thinkingID, strictnessFailure string
 	thinkingItems := 0
 	conversationComplete := true
+	var video map[string]string
 	for _, q := range defs {
 		kind := q.Definition.Kind
 		r := results[q.Definition.ID]
+		if kind == questions.AstraVideo {
+			if scoringVersion == api.HubScoringVersionV15 && normalFinish && !r.scoringPending {
+				ev := asMap(r.Evidence)
+				read, _ := ev["read"].(string)
+				joint, _ := ev["joint"].(string)
+				if (read == "pass" || read == "unsupported" || read == "unknown") &&
+					(joint == "pass" || joint == "fail" || joint == "unknown") {
+					video = map[string]string{"read": read, "joint": joint}
+				}
+			}
+			continue
+		}
 		if v14 {
 			// Static applicability is determined from the frozen definition,
 			// not from a missing response or a previous retry's evidence.
@@ -356,7 +369,11 @@ func summarizeForVersion(defs []questions.Generated, results map[string]itemResu
 	}
 	v = assemble()
 	if v14 {
-		return summarizeV14(v, selected, unknownParts, identityPending, normalFinish)
+		summary := summarizeV14(v, selected, unknownParts, identityPending, normalFinish)
+		if video != nil {
+			summary["astraVideo"] = video
+		}
+		return summary
 	}
 	composed := v.Total.(integrity.Total)
 	canScoreStrictness := normalFinish && thinkingItems == 1 && strictnessFailure != "" && !identityPending && !cachePending

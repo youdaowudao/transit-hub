@@ -1,5 +1,17 @@
 import { DEFAULT_HUB_SECTIONS, HUB_KINDS } from './hub-policy';
-import type { HubCatalog, HubContext, HubProtocol } from './hub-types';
+import type { HubCatalog, HubContext, HubProtocol, HubSettings } from './hub-types';
+
+// Match questions.AppliesToModel and ProtocolFor. Preserve the original model on submission.
+export function astraVideoProtocol(model: string, settings: HubSettings | null, verifiedProtocol?: string) {
+  if (!settings || !verifiedProtocol) return;
+  const name = model.trim().split('/').pop()!;
+  if (!/^gpt-6\.3-astra(?:-(?:none|minimal|low|medium|high|xhigh))?$/i.test(name)) return;
+  switch (settings.protocol || verifiedProtocol) {
+    case 'openai': case 'auto': return 'Responses';
+    case 'chat': return 'Chat';
+    case 'anthropic': return 'Messages';
+  }
+}
 
 const allSections = HUB_KINDS.map(section => section.value);
 export const sectionsStorageKey = (workspaceId: string) => 'transithub.chanshui.sections.v11:' + workspaceId;

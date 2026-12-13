@@ -123,7 +123,7 @@ func Extract(it StoredItem) (cand *Candidate, inj *InjectionItem, skipped bool) 
 		return nil, extractInjection(it), false
 	}
 	switch it.Kind {
-	case "vision", "cache", "tools", "web", "thinking", "fingerprint_numeric":
+	case "vision", "cache", "tools", "web", "thinking", "fingerprint_numeric", "astra_video":
 		return nil, nil, true
 	}
 	if it.ImageAvailable {

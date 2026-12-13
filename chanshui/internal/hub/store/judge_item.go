@@ -238,7 +238,7 @@ func rescoreJudgedReport(ctx context.Context, tx *sql.Tx, reportID, model, raw s
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"complete", "total", "totalScore", "parts", "iqMax", "iqScore"} {
+	for _, key := range []string{"complete", "total", "totalScore", "parts", "iqMax", "iqScore", "astraVideo"} {
 		if key == "complete" && !api.UsesHubV14Scoring(version) && (status == "cancelled" || (version == api.HubScoringVersionV13 && status == "interrupted")) {
 			continue
 		}

@@ -1,9 +1,10 @@
 'use client';
 import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import Select from './Select';
-import { catalogAccount, catalogGroup, upstreamModelIds, verifiedContext, modelReadReason } from '../lib/hub-draft';
+import { astraVideoProtocol, catalogAccount, catalogGroup, upstreamModelIds, verifiedContext, modelReadReason } from '../lib/hub-draft';
+import { ASTRA_VIDEO } from '../lib/report-view';
 import { HUB_KINDS, hubItemTitle, newHubID } from '../lib/hub-policy';
-import {HubEstimate} from './HubUsage';
+import {HubEstimate, useVideoSelection, VideoOption, VideoProtocolNotice} from './HubUsage';
 import type { HubBatchAccepted, HubBatchDetail, HubBatchRequest, HubCall, HubCatalog, HubContext, HubPage, HubProtocol, HubQuestionSummary, HubSettings } from '../lib/hub-types';
 import { HubRequestError } from '../lib/hub-bridge';
 import { useI18n } from '../lib/i18n';
@@ -17,12 +18,13 @@ const copyNumber = (id: string) => navigator.clipboard ? navigator.clipboard.wri
 
 export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId, active, sections, conversation=true,defaultIQCount,settings, settingsReady=true, onSubmissionLock, available, sectionPicker, modelsCache, approvalToken, canApprove, onAccepted }: {
   call: HubCall; catalog: HubCatalog | null; catalogNow: () => HubCatalog | null; workspaceId: string; active: boolean; sections: string[]; conversation?:boolean;defaultIQCount?:number;
-  settings: HubSettings | null; settingsReady?: boolean; onSubmissionLock?: (value: boolean) => void; available: boolean; sectionPicker: ReactNode; modelsCache: MutableRefObject<Map<string, BatchModelRead>>;
+  settings: HubSettings | null; settingsReady?: boolean; onSubmissionLock?: (value: boolean) => void; available: boolean; sectionPicker: (extra: ReactNode, clearVideo: () => void, offersVideo: boolean) => ReactNode; modelsCache: MutableRefObject<Map<string, BatchModelRead>>;
   approvalToken: () => number; canApprove: (token: number) => boolean; onAccepted: (id: string, known?: HubBatchDetail) => void;
 }) {
   const { t: tr } = useI18n();
   const [groupId, setGroupId] = useState(''), [chosen, setChosen] = useState<Chosen[]>([]), [notice, setNotice] = useState(''), [epoch, setEpoch] = useState(0);
-  const [frozen, setFrozen] = useState<HubBatchRequest | null>(null), frozenRef = useRef<HubBatchRequest | null>(null);
+  const [preview, setPreview] = useState<{request: HubBatchRequest; settings: HubSettings} | null>(null);
+  const frozen = preview?.request, frozenRef = useRef<HubBatchRequest | null>(null);
   const rejectedBatchId = useRef<string | null>(null);
   const [unknown, setUnknown] = useState(false), [busy, setBusy] = useState(false), busyRef = useRef(false), alive = useRef(true);
   const [partial, setPartial] = useState(false), [selectedQuestions, setSelectedQuestions] = useState<Record<string, HubQuestionSummary>>({});
@@ -34,7 +36,10 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
   const currentRows = useRef(chosen); currentRows.current = chosen;
   const rerender = () => { if (alive.current) setEpoch(n => n + 1); };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const replaceFrozen = (value: HubBatchRequest | null) => { frozenRef.current = value; setFrozen(value); };
+  const replaceFrozen = (value: HubBatchRequest | null) => {
+    frozenRef.current = value;
+    setPreview(value && settings ? {request: value, settings} : null);
+  };
   // A changed revision invalidates a preview, never an already submitted
   // batch whose receipt is uncertain.
   useEffect(()=>{
@@ -82,15 +87,34 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
     }));
     setNotice(tr('已将本账号勾选的模型应用到同组其他已选账号的已读取列表；未列出的模型仍需明确手动填写。'));
   };
-  const tasks = chosen.flatMap(row => row.models.map(model => ({ row, model })));
+  const tasks = chosen.flatMap(row => row.models.map(model => ({
+    row, model, videoProtocol: astraVideoProtocol(model, settings, cached(row)?.context?.protocol),
+  })));
+  const videoCount = tasks.filter(t => t.videoProtocol === 'Responses').length;
+  const video = useVideoSelection(active && videoCount ? JSON.stringify([groupId, chosen.map(r => [r.key, r.models]), tasks.map(t => t.videoProtocol)]) : '');
+  const frozenVideo = frozen?.selectedSectionIds.includes(ASTRA_VIDEO);
+  const frozenVideoRows = new Set(frozenVideo && preview ? preview.request.tasks.filter(t =>
+    astraVideoProtocol(t.model, preview.settings, t.expectedContext.protocol) === 'Responses') : []);
+  useEffect(() => {
+    if (frozenVideo && !video.checked && !busyRef.current && !unknown) replaceFrozen(null);
+  }, [frozenVideo, video.checked, busy, unknown]);
   const conflicts = tasks.filter((task, i) => tasks.findIndex(t => t.row.targetId === task.row.targetId && t.model === task.model) !== i);
   const actualQuestions = Object.values(selectedQuestions).filter(q => sections.includes(q.kind));
   const actualQuestionIds = actualQuestions.map(q => q.id);
   const invalidActualIds = invalidQuestions.filter(id => actualQuestionIds.includes(id));
   const selectedKinds = partial ? actualQuestions.map(q => q.kind) : sections;
+  const onlyVideo = video.checked && !selectedKinds.length;
+  const emptyRows = onlyVideo ? tasks.flatMap((task, i) => task.videoProtocol === 'Responses' ? [] : [i + 1]) : [];
   const labels = HUB_KINDS.filter(k => selectedKinds.includes(k.value)).map(k => tr(k.label));
-  const frozenQuestions = frozen?.selectedQuestionIds.map(id => selectedQuestions[id]) ?? [];
-  const frozenKinds = frozenQuestions.length ? frozenQuestions.map(q => q.kind) : frozen?.selectedSectionIds ?? [];
+  const frozenQuestions = frozen?.selectedQuestionIds.filter(id => id !== ASTRA_VIDEO).map(id => selectedQuestions[id]) ?? [];
+  const frozenKinds = frozen?.selectedQuestionIds.length ? frozenQuestions.map(q => q.kind) : frozen?.selectedSectionIds.filter(id => id !== ASTRA_VIDEO) ?? [];
+  const validTasks = tasks.every(({ row }) => {
+    const read = cached(row);
+    return read?.context && read.status !== 'loading' && read.context.protocol === catalogAccount(catalog, row.groupId, row.targetId)?.protocol;
+  });
+  const canPrepare = active && available && settingsReady && Number.isSafeInteger(settings?.revision) &&
+    tasks.length > 0 && tasks.length <= 32 && !conflicts.length && validTasks &&
+    (selectedKinds.length > 0 || video.checked) && !emptyRows.length && (!partial || !invalidActualIds.length);
   const loadQuestions = async (kind: string, cursor = '') => {
     if (questionBusy.current.has(kind)) return;
     questionBusy.current.add(kind); setQuestionError('');
@@ -107,7 +131,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
     finally { questionBusy.current.delete(kind); rerender(); }
   };
   const prepare = () => {
-    if (busyRef.current || frozenRef.current || !active || !available || !settingsReady || !settings || !Number.isSafeInteger(settings.revision) || !sections.length || !tasks.length || tasks.length > 32 || conflicts.length || partial && (!actualQuestionIds.length || invalidActualIds.length > 0)) return;
+    if (busyRef.current || frozenRef.current || !settings || !canPrepare) return;
     const requestTasks: HubBatchRequest['tasks'] = [];
     for (const { row, model } of tasks) {
       const data = cached(row);
@@ -115,7 +139,12 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       requestTasks.push({ reportId: newHubID(), targetId: row.targetId, groupId: row.groupId, model, expectedContext: { ...data.context } });
     }
     setNotice(''); setUnknown(false);
-    replaceFrozen({ conversation,batchId: rejectedBatchId.current ?? newHubID(), settingsRevision: settings.revision, selectedSectionIds: [...sections], selectedQuestionIds: partial ? Array.from(new Set(actualQuestionIds)) : [], tasks: requestTasks });
+    const selectedSectionIds = [...sections], selectedQuestionIds = partial ? Array.from(new Set(actualQuestionIds)) : [];
+    if (video.checked) {
+      selectedSectionIds.push(ASTRA_VIDEO);
+      if (partial) selectedQuestionIds.push(ASTRA_VIDEO);
+    }
+    replaceFrozen({ conversation, batchId: rejectedBatchId.current ?? newHubID(), settingsRevision: settings.revision, selectedSectionIds, selectedQuestionIds, tasks: requestTasks });
   };
   const submit = async (lookup = false) => {
     const request = frozenRef.current, token = approvalToken();
@@ -166,8 +195,7 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
     } finally { if (alive.current) { busyRef.current = false; setBusy(false); } }
   };
   const group = catalogGroup(catalog, groupId);
-  const validTasks = tasks.every(({ row }) => {const read = cached(row);return read?.context?.protocol === catalogAccount(catalog, row.groupId, row.targetId)?.protocol && Boolean(read?.context) && read?.status !== 'loading';});
-  const canPrepare = available && settingsReady && Boolean(settings) && sections.length > 0 && tasks.length > 0 && tasks.length <= 32 && !conflicts.length && validTasks && (!partial || actualQuestionIds.length > 0 && !invalidActualIds.length);
+  const offersVideo = active && (frozen ? Boolean(frozenVideo) : videoCount > 0);
   return <section className="hero-card hub-card" aria-label={tr('批量检测清单')}>
     <h2>{tr('批量检测')}</h2><p className="muted">{tr('选择多个账号和模型，共用下面勾选的检测项目。每个账号与模型组合生成一份报告，按顺序执行，不会修改主站。')}</p>
     <fieldset disabled={Boolean(frozen) || busy} className="hub-batch-fieldset">
@@ -179,23 +207,42 @@ export default function HubBatchCreate({ call, catalog, catalogNow, workspaceId,
       {chosen.map(row => { const read = cached(row), account = catalogAccount(catalog, row.groupId, row.targetId), models = Array.from(new Set([...(read?.models ?? []), ...row.models])); return <div className="hub-batch-account" key={row.key} data-batch-account={row.key}>
         <div className="section-heading"><strong>{account?.accountName || row.targetId} · {catalogGroup(catalog, row.groupId)?.name || row.groupId}</strong><button type="button" className="btn-secondary hub-small" onClick={() => setChosen(old => old.filter(other => other.key !== row.key))}>{tr('移除账号')}</button></div>
         {!account ? <p className="hub-error">{tr('此账号已不在当前名单，请移除或更新分组和账号。')}</p> : read?.status === 'loading' ? <p role="status">{tr('正在读取此账号的模型列表…')}</p> : !read || read.status === 'failed' ? <p className="hub-error">{read?.reason ? tr('模型名单尚未确认：{reason}。', { reason: tr(read.reason) }) : tr('模型名单尚未确认。')}<button type="button" className="hub-text-button" onClick={() => void readModels(row, true)}>{tr('重试读取模型')}</button></p> : <p className="muted">{tr('已读取 {count} 个模型；未列出的模型不会默认选择。', { count: read.models.length })}</p>}
-        <div className="hub-sections">{models.map(model => <label className="hub-checkbox" key={model}><input type="checkbox" checked={row.models.includes(model)} onChange={e => toggleModel(row.key, model, e.target.checked)} />{model}</label>)}</div>
+        <div className="hub-sections">{models.map(model => {
+          const protocol = tasks.find(t => t.row === row && t.model === model)?.videoProtocol;
+          return <div key={model}><label className="hub-checkbox"><input type="checkbox" checked={row.models.includes(model)} onChange={e => toggleModel(row.key, model, e.target.checked)} />{model}</label>
+            {active && !frozen && protocol && (protocol !== 'Responses' ? <VideoProtocolNotice protocol={protocol} /> : video.checked && <strong>{tr('视频专项')}</strong>)}
+          </div>;
+        })}</div>
         <div className="hub-search field"><label>{tr('手动填写模型名')}<input value={row.manual} onChange={e => update(row.key, v => ({ ...v, manual: e.target.value }))} /></label><button type="button" className="btn-secondary" disabled={!row.manual.trim()} onClick={() => { const model = row.manual.trim(); if (new TextEncoder().encode(model).length > 256) { setNotice(tr('模型名最多256字节，请修改后再添加。')); return; } update(row.key, v => ({ ...v, models: Array.from(new Set([...v.models, model])), manual: '' })); }}>{tr('添加模型')}</button></div>
         <button type="button" className="btn-secondary hub-small" disabled={!row.models.length} onClick={() => applyModels(row)}>{tr('将所选模型应用到同组其他账号')}</button>
       </div>; })}
       {conflicts.map(({row, model}) => <p key={`${row.key}:${model}`} className="hub-error">{tr('同一账号的模型 {model} 在不同分组重复选择，请指定使用哪个组：', { model })}{tasks.filter(t => t.row.targetId === row.targetId && t.model === model).map(t => <button key={t.row.key} type="button" className="btn-secondary hub-small" onClick={() => setChosen(old => old.map(other => other.targetId === row.targetId && other.key !== t.row.key ? { ...other, models: other.models.filter(m => m !== model) } : other))}>{tr('只使用 {group}', { group: catalogGroup(catalog, t.row.groupId)?.name || t.row.groupId })}</button>)}</p>)}
-      {sectionPicker}
-      <details className="fold"><summary>{tr('选择单题（可选）')}</summary><p className="muted">{tr('默认全部已启用题目；选择部分题目时仅检测勾选分类内实际选中的题目，空选择不能提交。')}</p><label className="hub-checkbox"><input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />{tr('选择部分题目')}</label>{partial && HUB_KINDS.filter(k => sections.includes(k.value)).map(k => <div key={k.value}><button type="button" className="btn-secondary hub-small" disabled={questionBusy.current.has(k.value)} onClick={() => void loadQuestions(k.value)}>{tr('{section} · 读取题目', { section: tr(k.label) })}</button>{pages[k.value]?.items.filter(q => q.enabled).map(q => <label key={q.id} className="hub-checkbox"><input type="checkbox" checked={Boolean(selectedQuestions[q.id])} onChange={e => { const checked = e.target.checked; setSelectedQuestions(old => {const next = {...old}; if (checked) next[q.id] = q; else delete next[q.id]; return next;}); if (!checked) setInvalidQuestions(old => old.filter(id => id !== q.id)); }} />{tr(hubItemTitle(q.kind,q.title))}</label>)}{pages[k.value]?.nextCursor && <button type="button" className="btn-secondary hub-small" onClick={() => void loadQuestions(k.value, pages[k.value].nextCursor)}>{tr('下一页题目')}</button>}</div>)}{partial && actualQuestions.length > 0 && <div className="hub-note"><strong>{tr('已勾选题目（包含其他页）')}</strong>{actualQuestions.map(q => <p key={q.id}>{tr(hubItemTitle(q.kind,q.title))}{invalidActualIds.includes(q.id) && tr('（已禁用或删除，请移除）')} <button type="button" className="hub-text-button" onClick={() => {setSelectedQuestions(old => {const next = {...old}; delete next[q.id]; return next;}); setInvalidQuestions(old => old.filter(id=>id!==q.id));}}>{tr('移除此题')}</button></p>)}</div>}{invalidActualIds.length > 0 && <p role="alert" className="hub-error">{tr('所选题目已变化，请移除无效题目后核对清单；不会静默减少题目。')}</p>}{questionError && <p role="alert" className="hub-error">{questionError}</p>}</details>
-      <p className="hub-note">{tr('已选择 {count} 份报告（账号 × 模型），共同项目：{sections}。{questions}。', { count: tasks.length, sections: labels.join(tr('、')) || tr('未选择'), questions: partial ? tr('已选{count}题', { count: actualQuestionIds.length }) : tr('全部已启用题目') })}</p>
+      {sectionPicker(active && !frozen && videoCount > 0 && settings && <>
+        <VideoOption {...video} />
+        {video.checked && <HubEstimate sections={selectedKinds} conversation={conversation}
+          targets={tasks.map(({row,model}) => ({model, protocol:settings.protocol || cached(row)?.context?.protocol}))}
+          iqCount={partial ? actualQuestions.filter(q => q.kind === 'iq').length : defaultIQCount}
+          video={{count:videoCount, budget:settings.maxOutputTokens}} />}
+      </>, () => video.setChecked(false), offersVideo)}
+      <details className="fold"><summary>{tr('选择单题（可选）')}</summary><p className="muted">{tr(offersVideo ? '勾选后，普通分类只测选中的题目。只测视频时无需再选普通题。' : '默认全部已启用题目；选择部分题目时仅检测勾选分类内实际选中的题目，空选择不能提交。')}</p><label className="hub-checkbox"><input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />{tr('选择部分题目')}</label>{partial && HUB_KINDS.filter(k => sections.includes(k.value)).map(k => <div key={k.value}><button type="button" className="btn-secondary hub-small" disabled={questionBusy.current.has(k.value)} onClick={() => void loadQuestions(k.value)}>{tr('{section} · 读取题目', { section: tr(k.label) })}</button>{pages[k.value]?.items.filter(q => q.enabled).map(q => <label key={q.id} className="hub-checkbox"><input type="checkbox" checked={Boolean(selectedQuestions[q.id])} onChange={e => { const checked = e.target.checked; setSelectedQuestions(old => {const next = {...old}; if (checked) next[q.id] = q; else delete next[q.id]; return next;}); if (!checked) setInvalidQuestions(old => old.filter(id => id !== q.id)); }} />{tr(hubItemTitle(q.kind,q.title))}</label>)}{pages[k.value]?.nextCursor && <button type="button" className="btn-secondary hub-small" onClick={() => void loadQuestions(k.value, pages[k.value].nextCursor)}>{tr('下一页题目')}</button>}</div>)}{partial && actualQuestions.length > 0 && <div className="hub-note"><strong>{tr('已勾选题目（包含其他页）')}</strong>{actualQuestions.map(q => <p key={q.id}>{tr(hubItemTitle(q.kind,q.title))}{invalidActualIds.includes(q.id) && tr('（已禁用或删除，请移除）')} <button type="button" className="hub-text-button" onClick={() => {setSelectedQuestions(old => {const next = {...old}; delete next[q.id]; return next;}); setInvalidQuestions(old => old.filter(id=>id!==q.id));}}>{tr('移除此题')}</button></p>)}</div>}{invalidActualIds.length > 0 && <p role="alert" className="hub-error">{tr('所选题目已变化，请移除无效题目后核对清单；不会静默减少题目。')}</p>}{questionError && <p role="alert" className="hub-error">{questionError}</p>}</details>
+      {!frozen && <p className="hub-note">{onlyVideo ? tr('仅选择视频专项，适用 {n}/{count} 份报告。', {n:videoCount, count:tasks.length}) : tr('已选择 {count} 份报告（账号 × 模型），共同项目：{sections}。{questions}。', { count: tasks.length, sections: labels.join(tr('、')) || tr('未选择'), questions: partial ? tr('已选{count}题', { count: actualQuestionIds.length }) : tr('全部已启用题目') })}</p>}
+      {!frozen && validTasks && emptyRows.length > 0 && <p role="alert" className="hub-error">{tr('第 {rows} 项不能检测视频，当前没有其他项目。请移除这些组合或勾选适用的普通题。本次整批未创建，也未发送检测请求。', {rows:emptyRows.join(tr('、'))})}</p>}
       {tasks.length > 32 && <p role="alert" className="hub-error">{tr('本批最多32份，请减少组合或分开提交；本次没有创建报告或发送检测请求。')}</p>}
       <button type="button" className="btn-primary" disabled={!canPrepare} onClick={prepare}>{tr('核对检测清单')}</button>
     </fieldset>
-    {frozen && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate
+    {frozen && preview && <section className="hub-note" aria-label={tr('本批冻结清单')}><h3>{tr('确认检测清单')}</h3><HubEstimate
         sections={frozenKinds}
-        targets={frozen.tasks.map(t => ({ model: t.model, protocol: settings?.protocol || t.expectedContext.protocol }))}
+        targets={frozen.tasks.map(t => ({ model: t.model, protocol: preview.settings.protocol || t.expectedContext.protocol }))}
         conversation={frozen.conversation ?? true}
         iqCount={frozenQuestions.length ? frozenQuestions.filter(q => q.kind === 'iq').length : defaultIQCount}
-      /><p>{tr('本批将创建{count}份报告，共同选题：{sections}。确认时按型号核对，只有适用项目才会检测。多轮检测和失败重试可能增加用量，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozenKinds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p><p>{tr('创建时采用当前已保存题库。')}{frozen.selectedQuestionIds.length ? tr('已选择{count}题：{questions}。', { count: frozen.selectedQuestionIds.length, questions: frozen.selectedQuestionIds.map(id => tr(hubItemTitle(selectedQuestions[id]?.kind || "", selectedQuestions[id]?.title || id))).join(tr('、')) }) : tr('全部已启用题目。')}</p><ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}</li>)}</ol>
+        video={frozenVideo ? {count:frozenVideoRows.size, budget:preview.settings.maxOutputTokens} : undefined}
+      />
+      {frozenKinds.length > 0 ? <>
+        <p>{tr('本批将创建{count}份报告，共同选题：{sections}。确认时按型号核对，只有适用项目才会检测。多轮检测和失败重试可能增加用量，不修改主站。', { count: frozen.tasks.length, sections: HUB_KINDS.filter(k => frozenKinds.includes(k.value)).map(k => tr(k.label)).join(tr('、')) })}</p>
+        <p>{tr('创建时采用当前已保存题库。')}{frozenQuestions.length ? tr('已选择{count}题：{questions}。', { count: frozenQuestions.length, questions: frozenQuestions.map(q => tr(hubItemTitle(q.kind, q.title))).join(tr('、')) }) : tr('全部已启用题目。')}</p>
+      </> : <p>{tr('仅选择视频专项，适用 {n}/{count} 份报告。', {n:frozenVideoRows.size, count:frozen.tasks.length})}</p>}
+      {frozenVideo && <p>{tr('视频专项只用于其中 {n} 份 6.3 Astra 报告，打开对应报告查看两项结果。', {n:frozenVideoRows.size})}</p>}
+      <ol>{frozen.tasks.map(t => <li key={t.reportId}>{catalogAccount(catalog, t.groupId, t.targetId)?.accountName || t.targetId} · {catalogGroup(catalog, t.groupId)?.name || t.groupId} · {t.model}{frozenVideoRows.has(t) && <strong> · {tr('视频专项')}</strong>}</li>)}</ol>
       <p>{tr('批次编号：')}<b>{frozen.batchId}</b> <button type="button" className="hub-text-button" onClick={() => { void copyNumber(frozen.batchId).then(() => setNotice(tr('已复制批次编号。')), () => setNotice(tr('复制未完成，请手动选择编号复制。'))); }}>{tr('复制批次编号')}</button></p>
       {unknown ? <><p>{tr('原批次确实未创建时，重试会按这份清单开始并可能产生费用；已经受理时只返回原批，不重复检测或修改主站。')}</p><p>{tr('关闭窗口会丢弃本次未保存的清单，不自动重发；请保留原批次编号。')}</p><div className="actions hub-wrap"><button type="button" className="btn-secondary" disabled={busy} onClick={() => void submit(true)}>{tr('查询本批受理结果')}</button><button type="button" className="btn-primary" disabled={busy} onClick={() => void submit()}>{tr('用原编号重试受理')}</button></div></> : <><p>{tr('确认以上清单后开始；收起或关闭窗口不会停止已受理的任务。')}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy || !settingsReady || frozen.settingsRevision!==settings?.revision} onClick={() => void submit()}>{tr('开始本批检测')}</button><button type="button" className="btn-secondary" disabled={busy} onClick={() => replaceFrozen(null)}>{tr('返回修改清单')}</button></div></>}
     </section>}

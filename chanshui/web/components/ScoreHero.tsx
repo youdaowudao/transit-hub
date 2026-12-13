@@ -1,5 +1,5 @@
 "use client";
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import AnimatedNumber from "./AnimatedNumber";
 import Hint from "./Hint";
 import { DetectVerdict } from "../lib/api";
@@ -47,12 +47,14 @@ export default function ScoreHero({
   claude,
   loading,
   finished = false,
+  videoScore = "",
 }: {
   verdict: DetectVerdict;
   fp: FingerprintState;
   claude: boolean;
   loading: boolean;
   finished?: boolean;
+  videoScore?: string;
 }) {
   const { t: tr, lang, locale } = useI18n();
   const blocked = Boolean(verdict.blacklist);
@@ -76,13 +78,15 @@ export default function ScoreHero({
   const channel = showDiagnostics && typeof verdict.channel?.score === "number" ? verdict.channel : null;
   const capability = showDiagnostics && typeof verdict.capability?.score === "number" ? verdict.capability : null;
   const partialScore = finished && hasSavedPartialHubScore(verdict.scoring_version, total.score, total.complete);
+  const withVideo = (score: ReactNode) => videoScore
+    ? <div className="hub-score-line">{score}<strong className="sh-chip hub-video-score">{videoScore}</strong></div> : score;
   if ((verdict.scoring_version === HUB_SCORING_VERSION_V13 || v14) && total.complete === true && finished &&
       total.score === null && total.parts.every(part => !part.applicable)) {
-    return <section className="result-card score-hero"><h2>{tr("本次不计总分")}</h2>{v14 && <p>{tr("没有选择适用的计分项。")}</p>}</section>;
+    return <section className="result-card score-hero">{withVideo(<h2>{tr("本次不计总分")}</h2>)}{v14 && <p>{tr("没有选择适用的计分项。")}</p>}</section>;
   }
   if (v14 && !finalV14 || total.score === null || (!finalV14 && !partialScore && (total.complete === false || total.parts.some(p => p.applicable && !p.known)))) {
     return <section className="result-card score-hero is-pending">
-      <h2>{tr(v14 ? "本轮不公布最终分" : "总分尚未确认")}</h2>
+      {withVideo(<h2>{tr(v14 ? "本轮不公布最终分" : "总分尚未确认")}</h2>)}
       <p>{tr(v14 ? "已保存的逐项结果仍可查看。" : "仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p>
       <p className="muted">{hubV12 ? tr(total.reason) : total.reason}</p>
       <ul className="sh-parts">{total.parts.filter(p => p.applicable).map(p => (
@@ -183,7 +187,7 @@ export default function ScoreHero({
           </div>
         </div>
         <div className="sh-summary">
-          <p className="sh-headline">{finalV14 ? tr("检测已结束，本次得分 {n}/{max}", {n:total.score,max:scoreMax}) : partialScore ? tr("本次得分含未验证项") : headlineText}</p>
+          {withVideo(<p className="sh-headline">{finalV14 ? tr("检测已结束，本次得分 {n}/{max}", {n:total.score,max:scoreMax}) : partialScore ? tr("本次得分含未验证项") : headlineText}</p>)}
           {finalV14 && total.complete === false && <p className="sh-lede">{tr("本次已结束，以下项目未通过或验证失败；验证失败项本次计0，不代表已经证实能力不支持。")}</p>}{!partialScore && <>{!(finalV14 && total.complete === false) && <p className="sh-lede">{tr(lede)}</p>}<p className="muted">{tr(total.reason)}</p></>}
           {shown.length > 0 && (
             <ul className="sh-findings">

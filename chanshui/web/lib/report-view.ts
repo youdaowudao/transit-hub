@@ -7,6 +7,14 @@ export const HUB_SCORING_VERSION_V12 = '2026-12-09-v12-hub';
 export const HUB_SCORING_VERSION_V13 = '2026-12-09-v13-hub';
 export const HUB_SCORING_VERSION_V14 = '2026-12-10-v14-hub';
 export const HUB_SCORING_VERSION_V15 = '2026-12-13-v15-hub';
+export const ASTRA_VIDEO = 'astra_video';
+
+export function videoStates(value: unknown) {
+  const evidence = value as {read?: string; joint?: string} | undefined;
+  const read = evidence?.read === 'pass' ? '通过' : evidence?.read === 'unsupported' ? '接口不支持' : '未确认';
+  const joint = evidence?.joint === 'pass' ? '通过' : evidence?.joint === 'fail' ? '未通过' : '未确认';
+  return {read, joint, label: read === '通过' ? joint : read};
+}
 
 // V15 inherits V14's stored partial scores, normal-finish gate and retry rules.
 export const isHubV14 = (version: unknown) => version === HUB_SCORING_VERSION_V14 || version === HUB_SCORING_VERSION_V15;

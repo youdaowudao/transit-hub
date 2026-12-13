@@ -3,13 +3,17 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import HubApp from '../../chanshui/web/components/HubApp'
+import HubReportContent from '../../chanshui/web/components/HubReportContent'
+import { astraVideoProtocol } from '../../chanshui/web/lib/hub-draft'
+import { translateError } from '../../chanshui/web/lib/error-i18n'
 import HubStats from '../../chanshui/web/components/HubStats'
 import { I18nProvider, translate, type Lang } from '../../chanshui/web/lib/i18n'
 import { reportPollDecision, GPT_PROTOCOL_NOTE, USAGE_COMPARISON_NOTE, CHART_NOTE, GPT_INJECTION_NOTE, NUMERIC_BUDGET_NOTE } from '../../chanshui/web/lib/hub-policy'
-import { isWritableHubReport } from '../../chanshui/web/lib/hub-report-view'
-import { restorationReport, restorationItems } from './fixtures/chanshui-report-restoration'
+import { isWritableHubReport, reportVersion } from '../../chanshui/web/lib/hub-report-view'
+import { restorationReport, restorationItems, restorationSettings } from './fixtures/chanshui-report-restoration'
+import { approveFixtureStart } from './fixtures/chanshui-transfer'
 import { resultCell, memberTimes, validBatchCounts } from '../../chanshui/web/lib/hub-batch-view'
-import type { HubCatalog, HubBatchDetail, HubBatchMember } from '../../chanshui/web/lib/hub-types'
+import type { HubCatalog, HubBatchDetail, HubBatchMember, HubItem, HubReport } from '../../chanshui/web/lib/hub-types'
 
 const versionNote = '新建普通检测报告的 scoring_version 为 {version}。总分由服务端保存。V15 正常结束时适用项目按实际结果计算总分，验证失败项计0；total.complete=false 表示证据并未全部取得，不阻止已保存的总分。取消、中断或执行中不发布最终分。知识与 Token 用量对比不计分。旧报告保留原题和原分数。'
 const retryNote = 'V11、V12、V13、V14、V15 普通报告和 v0.1.99、v0.1.100、v0.1.106、v0.1.110 单问可在原报告补测符合条件的失败、待确认或未完成项。提交 itemIds、retryId 和 expectedRetryId。报告需已结束，批次需完成首次执行。成功结果保留，缓存补测独立执行六轮。名单报告和版本不受支持的报告可查看已保存结果，不能补测。'
@@ -102,8 +106,8 @@ beforeEach(() => {
   rejectedBatchMembers = ''; settingsUnavailable = false
 })
 afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); localStorage.removeItem('transithub.chanshui.sections.v11:batch-fixture'); vi.restoreAllMocks(); vi.unstubAllGlobals() })
-async function boot(lang?: Lang) {
-  let persistedSettings = {revision: 3, timeoutSeconds: 120, concurrency: 32, memoryLimitMiB: 256, totalTimeoutSeconds: 3600, retries: 0, maxOutputTokens: 4096, maxAttempts: 128};
+async function boot(lang?: Lang, video?: {models: string[], protocol: string}) {
+  let persistedSettings = {revision: 3, timeoutSeconds: 120, concurrency: 32, memoryLimitMiB: 256, totalTimeoutSeconds: 3600, retries: 0, maxOutputTokens: 4096, maxAttempts: 128, ...(video && {protocol: video.protocol})};
   const listener = (event: MessageEvent) => {
     const m = event.data
     if (m?.kind === 'chanshui.READY') { reply({ kind: 'chanshui.BOOT', v: 1, generation, workspaceId: catalog.workspaceId, target: {}, visible: true, catalog }); return }
@@ -111,6 +115,16 @@ async function boot(lang?: Lang) {
     calls.push(m)
     const respond = (value: unknown) => reply({ kind: 'chanshui.response', v: 1, generation, id: m.id, ok: true, value })
     const reject = (error: unknown) => reply({ kind: 'chanshui.response', v: 1, generation, id: m.id, ok: false, error })
+    if (video && m.op === 'models') { respond({models:video.models}); return }
+    if (video && m.op === 'start') {
+      if (!approveFixtureStart(m)) return
+      sent.push(structuredClone(m.params))
+      if (success) {
+        reportSaved = restorationReport({reportId:m.params.reportId, model:m.params.model})
+        respond(reportSaved)
+      } else reject({status:503, operationResult:'unknown', message:'保存结果尚未确认'})
+      return
+    }
     if (m.op === 'start-batch') {
       if (hideBeforeGuard) reply({ kind: 'chanshui.VISIBILITY', v: 1, generation, visible: false })
       const protocols = m.params.tasks.map((t: any) => ({ targetId: t.targetId, groupId: t.groupId, protocol: 'chat' }))
@@ -166,6 +180,229 @@ async function selectBatch() {
   expect(container.textContent).toContain('本批将创建2份报告')
   expect(sent).toHaveLength(0)
 }
+const videoModel = 'org/GPT-6.3-ASTRA-xhigh'
+it('视频专项使用完整型号和已核对的接口，检测设置优先，缺少上下文时不提供入口',()=>{
+  const auto = {...restorationSettings,protocol:'auto'}
+  for (const suffix of ['', '-none', '-minimal', '-low', '-medium', '-high', '-xhigh']) {
+    expect(astraVideoProtocol('  org/provider/GPT-6.3-ASTRA'+suffix+'  ',auto,'chat')).toBe('Responses')
+  }
+  for (const name of ['', 'astra', 'gpt-6.3-luna','gpt-6.3-terra','gpt-6.2-astra','agpt-6.3-astra','gpt-6.3-astra-high-low','gpt-6.3-astra-max','gpt-6.3-astra/other']) {
+    expect(astraVideoProtocol(name,auto,'openai')).toBeUndefined()
+  }
+  expect(astraVideoProtocol(videoModel, null, 'openai')).toBeUndefined()
+  expect(astraVideoProtocol(videoModel, auto)).toBeUndefined()
+  expect(astraVideoProtocol(videoModel, restorationSettings, 'chat')).toBe('Chat')
+  expect(astraVideoProtocol(videoModel, {...auto,protocol:'openai'}, 'anthropic')).toBe('Responses')
+})
+const videoFailure = '核对第 3 轮视频响应。已尝试回传画面和声音。已读到 4 段数字画面，完整返回 2 段声音。核对需要四段画面和至少三段完整声音。请查看读取记录后补测。'
+async function showVideo(joint:string, patch:Partial<HubReport>={}, itemPatch:Partial<HubItem>={}, complete=true, lang:Lang='zh') {
+  const astraVideo = {read:'pass',joint}
+  const total = {score:null,max:100,parts:[],complete:true,reason:''}
+  const report = restorationReport({model:videoModel, status:joint === 'unknown' ? 'partial' : 'done',finishConfirmed:true,executionPhase:'ended',
+    summary:{totalScore:null, total, verdict:{scoring_version:ordinaryVersion,total},astraVideo}, ...patch})
+  const item: HubItem = {
+    itemId:'astra_video',sectionId:'astra_video',status:joint === 'unknown' ? 'error' : 'done',attempts:6,
+    definition:{...restorationItems(1)[0].definition,id:'astra_video',kind:'astra_video',judge:{type:'astra_video'},maxScore:0,title:'视频专项'},
+    prompt:'按 2、1、3、4 声的顺序',expected:'19 72 38 46',
+    result:{answer:joint==='fail'?'72 19 38 46':'19 72 38 46',judgment:{status:joint==='unknown'?'unknown':'reference'},
+      error:joint==='unknown'?videoFailure:'',evidence:{...astraVideo,visualSegments:4,audioSegments:joint==='unknown'?2:3,
+        reads:[{round:1,type:'metadata',state:'confirmed'},{round:2,type:'read',state:'confirmed',start:0,end:8,frames:[0,2,4,6],crop:[160,60,320,240],audioStart:0,audioEnd:joint==='unknown'?4:6},
+          {round:3,type:'read',start:6,end:8,state:'sent'},{round:4,type:'read',state:'requested'}]}},...itemPatch,
+  }
+  const onRetry = vi.fn()
+  const content=React.createElement(HubReportContent,{report,items:[item],complete,itemsReadVersion:complete?reportVersion(report):'',
+    call:vi.fn().mockResolvedValue({}),onRetry,retryDisabled:!report.finishConfirmed,readHold:false,retryHold:false,onRefresh:vi.fn()})
+  await act(()=>root.render(React.createElement(I18nProvider,{fixedLang:lang},content)))
+  return onRetry
+}
+it('视频专项答错有两行和逐轮范围，三段声音只能推断第四段，进度明细和失败清单一致，不能补测或改分',async()=>{
+  await showVideo('fail')
+  expect(container.querySelector('.probe-state')?.textContent).toContain('未通过')
+  const detail=container.querySelector('[data-item-id="astra_video"]')!
+  expect(detail.querySelector('summary')?.textContent).toContain('视频协议读取通过音视频联合推理未通过')
+  await act(()=>detail.querySelector('summary')!.click())
+  for (const part of ['按 2、1、3、4 声的顺序','19 72 38 46','72 19 38 46','6 次请求','取到 4/4 段数字画面，完整返回 3/4 段声音','剩余一段的声数可以推断',
+      '第 2 轮','请求范围 0–8 秒','0, 2, 4, 6','160, 60, 320, 240','声音范围 0–6 秒','回传已确认','已尝试回传，尚未确认','只收到请求']) expect(detail.textContent).toContain(part)
+  expect(detail.textContent).not.toMatch(/完整返回 4\/4 段声音|补测此项|人工判为|原始检测证据/)
+  expect(container.querySelector('[aria-label="未通过或验证失败项目"]')?.textContent).toContain('数字或顺序与参考答案不符')
+})
+it('视频专项未确认可以从明细和失败清单补测原项目，没有错误数字分或人工判分',async()=>{
+  const onRetry=await showVideo('unknown')
+  expect(container.querySelector('.probe-state')?.textContent).toContain('未确认')
+  expect(container.querySelector('.timeline')?.textContent).not.toContain('部分项目验证失败')
+  expect(container.querySelector('.score-hero')?.textContent).not.toMatch(/视频专项\s*\d\/2/)
+  const loss=container.querySelector('[aria-label="未通过或验证失败项目"]')!
+  expect(loss.textContent).toContain(videoFailure)
+  await act(()=>loss.querySelector('summary')!.click())
+  for(const scope of [loss,container.querySelector('.hub-video-result')!]){
+    expect(scope.textContent).toContain('音视频联合推理未确认')
+    expect(scope.textContent).toContain('用原短片和原问题重测这两项')
+    expect(scope.textContent).not.toMatch(/数字或顺序与参考答案不符|人工判为/)
+    const retry=[...scope.querySelectorAll('button')].find(b=>b.textContent==='补测此项')!
+    await act(()=>retry.click())
+  }
+  expect(onRetry.mock.calls).toEqual([[['astra_video']],[['astra_video']]])
+})
+it('视频专项明确拒绝和名单拦截的结论、详情和补测入口分开显示',async()=>{
+  const astraVideo = {read:'unsupported',joint:'unknown'}
+  const total = {score:null,max:100,parts:[],complete:true,reason:''}
+  const summary = {totalScore:null,total,verdict:{scoring_version:ordinaryVersion,total}}
+  const error = '第 1 轮视频请求。未发送画面和声音。上游拒绝视频读取，提示为『video_read unavailable』。请核对账号是否支持视频工具后补测。'
+  await showVideo('unknown',{summary:{...summary,astraVideo}},{result:{error,judgment:{status:'unknown'},evidence:{...astraVideo,reads:[],visualSegments:0,audioSegments:0}}})
+  expect(container.querySelector('.score-hero')?.textContent).toContain('读取接口不支持 · 联合推理未确认')
+  expect(container.querySelector('.probe-state')?.textContent).toContain('接口不支持')
+  expect(container.querySelector('.hub-video-result')?.textContent).toContain('补测此项')
+  expect(container.querySelector('.hub-video-result')?.textContent).toContain('video_read unavailable')
+  await showVideo('pass',{summary:{...summary,blacklist:{reason:'命中名单'}}},{attempts:0,result:{evidence:{status:'blocked',reason:'命中名单'}}})
+  expect(container.querySelector('.probe-state')?.textContent).toContain('未发送请求')
+  expect(container.querySelector('.hub-video-result')?.textContent).toContain('命中名单')
+  expect(container.textContent).not.toMatch(/视频专项\s*\d\/2|音视频联合推理|补测此项/)
+})
+it('视频专项补测中、已停止和分页未读完不显示上次成绩，未执行不产生新结论',async()=>{
+  const retry={id:'retry',expectedRetryId:'',itemIds:['astra_video'],attemptsBefore:6,acceptedAtMs:0}
+  for (const active of [true,false]) {
+    await showVideo('pass',{status:active?'running':'cancelled',executionPhase:active?'running':'ended',finishConfirmed:!active,processExited:!active,retry},{status:'queued'})
+    expect(container.querySelector('.score-hero')?.textContent).not.toContain('视频专项')
+    expect(container.querySelector('.hub-video-result summary')?.textContent).not.toContain('通过')
+    expect(container.querySelector('.hub-video-result')?.textContent).toContain('上次结果')
+    expect(container.querySelector('.probe-state')?.textContent).toContain(active?'等待中':'本次未执行')
+  }
+  await showVideo('pass',{retry},{},false)
+  expect(container.textContent).not.toMatch(/视频专项 2\/2|音视频联合推理通过/)
+})
+it.each(['zh','zh-Hant','en','ko','ja','ru'] as const)('视频专项 %s 逐轮诊断保留具体原因和预算', async lang=>{
+  await showVideo('unknown',{}, {},true,lang)
+  const tr=(source:string,vars?:Record<string,string|number>)=>translate(lang,source,vars)
+  const detail=container.querySelector('.hub-video-result')!
+  expect(detail.textContent).toContain(tr('视频协议读取'))
+  expect(detail.textContent).toContain(translateError(videoFailure,tr))
+  const rejected=translateError('第 1 轮视频请求。未发送画面和声音。上游拒绝视频读取，提示为『video_read unavailable』。请核对账号是否支持视频工具后补测。',tr)
+  const limit=translateError('第 2 轮视频请求。已尝试回传画面和声音。本轮达到 16384 Token 上限，未收到完整回答。请核对输出预算后补测。',tr)
+  expect(rejected).toContain('video_read unavailable')
+  expect(limit).toContain('16384')
+  if(lang!=='zh') expect([rejected,limit,translateError(videoFailure,tr)].join()).not.toMatch(/视频请求|核对第|未发送画面和声音|请核对输出预算|完整返回 2 段声音/)
+})
+const videoOptions = {models:[videoModel,'gpt-6.3-luna','gpt-6.3-astra'],protocol:'auto'}
+const videoBox = () => container.querySelector<HTMLInputElement>('.hub-video-option input')
+const frozenList = () => container.querySelector('[aria-label="本批冻结清单"]')
+async function enterVideoModel(value:string) {
+  const field = container.querySelector<HTMLInputElement>('#model')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field,value)
+    field.dispatchEvent(new Event('input',{bubbles:true}))
+  })
+}
+it('视频专项只有手动勾选才提交，切换、快捷选择及新建会清除，原号重试使用原请求', async ({onTestFinished}) => {
+  Element.prototype.scrollIntoView = vi.fn()
+  onTestFinished(() => { Reflect.deleteProperty(Element.prototype,'scrollIntoView') })
+  const preferences = 'transithub.chanshui.sections.v11:batch-fixture'
+  localStorage.setItem(preferences, '["astra_video"]')
+  await boot(undefined, videoOptions)
+  expect(container.textContent).not.toContain('视频专项')
+  await choose('分组','g'); await choose('账号','a')
+  expect(videoBox()?.checked).toBe(false)
+  expect(button('开始检测').disabled).toBe(true)
+  await check('视频专项')
+  expect(container.textContent).toContain('本次有 1 份报告检测视频')
+  expect(container.textContent).toContain('已保存的 4096 Token')
+  expect(container.querySelector('.hub-section-picker')?.textContent).not.toContain('预计用量')
+  await check('识图')
+  expect(container.textContent).toContain('其他项目预计用量')
+  expect(JSON.parse(localStorage.getItem(preferences)!)).toEqual(['vision'])
+  await enterVideoModel('gpt-6.3-astra')
+  expect(videoBox()?.checked).toBe(false)
+  await check('视频专项'); await click('仅测识图与推理')
+  expect(videoBox()?.checked).toBe(false)
+  await check('视频专项'); await choose('账号','b')
+  expect(videoBox()?.checked).toBe(false)
+  await check('视频专项'); await click('批量检测')
+  expect(container.textContent).not.toContain('视频专项')
+  await click('单次检测'); expect(videoBox()?.checked).toBe(false)
+  await check('识图',container.querySelector('.connection-card')!)
+  await check('推理题',container.querySelector('.connection-card')!)
+  await check('视频专项'); await click('开始检测')
+  expect(sent[0]).toMatchObject({targetId:'b',model:videoModel,selectedSectionIds:['astra_video'],selectedQuestionIds:[]})
+  await enterVideoModel('gpt-6.3-terra')
+  expect(videoBox()).toBeNull()
+  expect(container.querySelector('[aria-label="普通检测受理"]')?.textContent).toContain(videoModel)
+  success = true
+  await click('用原编号重试受理')
+  expect(sent).toEqual([sent[0],sent[0]])
+  await click('新建检测'); await enterVideoModel(videoModel)
+  expect(videoBox()?.checked).toBe(false)
+  expect(calls.some(c => c.op === 'questions' && c.params.kind === 'astra_video')).toBe(false)
+})
+it.each([['chat','Chat'],['anthropic','Messages']])('视频专项在 %s 下只对选中的目标型号说明需要 Responses',async(protocol,label)=>{
+  await boot(undefined, {...videoOptions,protocol})
+  await choose('分组','g'); await choose('账号','a')
+  expect(videoBox()).toBeNull()
+  expect(container.textContent).toContain('此账号当前使用 '+label+'。视频专项需要 Responses')
+  await enterVideoModel('gpt-6.3-astra-max')
+  expect(container.textContent).not.toContain('视频专项')
+  await click('批量检测'); await choose('批量分组','g'); await check('账号甲 #a')
+  expect(container.textContent).not.toContain('视频专项')
+  await check(videoModel)
+  expect(videoBox()).toBeNull()
+  expect(container.querySelector('[data-batch-account]')?.textContent).toContain('此账号当前使用 '+label+'。视频专项需要 Responses')
+})
+it('视频专项批量部分选题按实际组合计数，旧型号首行空卷时阻止确认，选普通题后冻结和重试均不扩选',async()=>{
+  queryPages = true
+  await boot(undefined,videoOptions)
+  await click('批量检测'); await choose('批量分组','g'); await check('账号甲 #a')
+  await check('gpt-6.3-luna')
+  expect(videoBox()).toBeNull()
+  await check(videoModel); await check('视频专项'); await check('选择部分题目')
+  expect(button('核对检测清单').disabled).toBe(true)
+  expect(container.textContent).toContain('第 1 项不能检测视频')
+  expect(frozenList()).toBeNull()
+  expect(sent).toHaveLength(0)
+  await click('推理题 · 读取题目'); await click('下一页题目'); await check('后页题目')
+  expect(container.textContent).not.toContain('不能检测视频')
+  await click('核对检测清单')
+  expect(frozenList()?.textContent).toContain('视频专项只用于其中 1 份')
+  expect(frozenList()?.textContent).toContain('已选择1题：后页题目')
+  expect(frozenList()?.textContent).not.toContain('astra_video')
+  expect([...frozenList()!.querySelectorAll('li')].map(li=>li.textContent?.includes('视频专项'))).toEqual([false,true])
+  await click('开始本批检测')
+  expect(sent[0].selectedQuestionIds).toEqual(['q2','astra_video'])
+  expect(sent[0].selectedSectionIds).toContain('astra_video')
+  await click('单次检测'); await click('批量检测')
+  expect(frozenList()?.textContent).toContain('视频专项只用于其中 1 份')
+  await click('查询本批受理结果')
+  expect(sent).toHaveLength(1)
+  await click('用原编号重试受理')
+  expect(sent).toEqual([sent[0],sent[0]])
+})
+it('视频专项批量清除未受理选择，普通题全空也能单独冻结并提交视频，结果和历史复用原摘要',async()=>{
+  localStorage.setItem('transithub.chanshui.sections.v11:batch-fixture','[]')
+  await boot(undefined,videoOptions)
+  await click('批量检测'); await choose('批量分组','g'); await check('账号甲 #a')
+  await check(videoModel); await check('视频专项'); await check('gpt-6.3-astra')
+  expect(videoBox()?.checked).toBe(false)
+  await check('视频专项'); await click('核对检测清单')
+  await click('单次检测'); await click('批量检测')
+  expect(frozenList()).toBeNull()
+  expect(videoBox()?.checked).toBe(false)
+  await check('选择部分题目'); await check('视频专项'); await click('核对检测清单')
+  expect(frozenList()?.textContent).toContain('视频专项只用于其中 2 份')
+  expect(container.textContent).not.toContain('全部已启用题目')
+  expect(frozenList()?.textContent).not.toContain('预计用量')
+  success = true
+  await click('开始本批检测')
+  expect(sent[0]).toMatchObject({selectedSectionIds:['astra_video'],selectedQuestionIds:['astra_video']})
+  const summary = {totalScore:null,total:{complete:true,parts:[]},verdict:{scoring_version:ordinaryVersion},astraVideo:{read:'pass',joint:'fail'}}
+  created!.sections = [{id:'astra_video',name:'视频专项',count:2}]
+  created!.items.forEach(row => {row.summary = summary})
+  oldReport = restorationReport({model:videoModel,executionPhase:'ended',finishConfirmed:true,summary})
+  await click('检测结果')
+  expect(container.querySelector('.hub-batch-view')?.textContent).toContain('视频专项只用于其中 2 份')
+  const rows = [...container.querySelectorAll('[data-batch-report-id]')]
+  expect(rows[0].textContent).toContain('本次不计总分 · 视频专项 1/2')
+  expect(rows[1].textContent).not.toContain('视频专项')
+  await click('查找更早记录')
+  expect(container.querySelector('[data-archive-report-id]')?.textContent).toContain('本次不计总分 · 视频专项 1/2')
+  expect(calls.some(c => c.op === 'items')).toBe(false)
+})
 it('GPT 专项由用户明确勾选，单次与批量复用选择，Chat 的清单不增加适用报告', async () => {
   await boot()
   const stored = () => JSON.parse(localStorage.getItem('transithub.chanshui.sections.v11:batch-fixture') ?? '[]')
@@ -176,6 +413,7 @@ it('GPT 专项由用户明确勾选，单次与批量复用选择，Chat 的清�
   await selectBatch()
   const frozen = container.querySelector('[aria-label="本批冻结清单"]')!
   expect(frozen.textContent).toContain('0/2 份报告适用')
+  expect(frozen.textContent).toContain('本批推理题每题独立，可以同时问。')
   expect(frozen.textContent).toContain('最多另发 4 次请求')
   await click('开始本批检测')
   expect(sent[0].selectedSectionIds).toContain('gpt_official')
@@ -196,14 +434,65 @@ it('批量组合确认前只读取选中账号，单问仍可进入；未知受�
   await click('用原编号重试受理'); expect(sent).toEqual([frozen, frozen])
   expect(calls.filter(c => c.op === 'context')).toHaveLength(2)
 })
+function questionMode() {
+  const field = [...container.querySelectorAll('fieldset')].find(item =>
+    !item.closest('[hidden]') && item.querySelector(':scope > legend')?.textContent === '推理题怎么问')
+  expect(field?.closest('.hub-section-picker')).toBeNull()
+  const buttons = [...field!.querySelectorAll<HTMLInputElement>('input[type=radio]')]
+  expect(buttons.map(input => input.closest('label')?.textContent?.trim())).toEqual(['同一对话，逐题问', '每题独立，并行问（默认）'])
+  expect(buttons[0].name).toBeTruthy()
+  expect(buttons[0].name).toBe(buttons[1].name)
+  return { field: field!, shared: buttons[0], separate: buttons[1] }
+}
+
+it('选全检测项目不会改问法，两边题目相同，切换和快捷预设不发请求', async () => {
+  await boot()
+  expect(container.textContent).not.toContain('完整多轮对话（可选）')
+  expect(questionMode().separate.checked).toBe(true)
+  const boxes = () => [...container.querySelectorAll<HTMLInputElement>('.hub-section-picker input[type=checkbox]')]
+  for (const box of boxes()) if (!box.checked) await act(() => box.click())
+  expect(boxes().length).toBeGreaterThan(5)
+  expect(boxes().every(box => box.checked)).toBe(true)
+  const {field,shared,separate} = questionMode()
+  expect(field.textContent).toContain('两种方式测的题一样')
+  expect(field.textContent).toContain('缓存用自己的对话，连续问 6 次')
+  const before = calls.length
+  await act(() => shared.click())
+  expect([shared.checked,separate.checked]).toEqual([true,false])
+  expect(field.textContent).toContain('等上一题答完再问下一题')
+  expect(field.textContent).toContain('问完 Q3 或 Q6 后还会各聊两句')
+  expect(field.textContent).toContain('直接看这段对话的缓存记录，不再另问')
+  expect(field.textContent).not.toContain('缓存用自己的对话')
+  expect(boxes().every(box => box.checked)).toBe(true)
+  await act(() => separate.click())
+  expect([shared.checked,separate.checked]).toEqual([false,true])
+  expect(field.textContent).toContain('不用等上一题回答，也不穿插闲聊')
+  expect(field.textContent).not.toContain('还会各聊两句')
+  await act(() => shared.click())
+  await click('仅测识图与推理')
+  expect(separate.checked).toBe(true)
+  expect(boxes().filter(box => box.checked).map(box => box.closest('label')?.textContent)).toEqual(['推理题','识图'])
+  expect(calls.length).toBe(before)
+})
+
+it('未选推理题的批量清单不承诺询问推理题', async () => {
+  await boot()
+  await check('推理题')
+  await selectBatch()
+  const summary = container.querySelector('[aria-label="本批冻结清单"]')!
+  expect(summary.textContent).not.toContain('本批推理题')
+  expect(summary.textContent).not.toContain('每份报告中的推理题')
+})
+
 it('新建单次和批量共享底部执行说明，默认独立并行，显示已保存而不是草稿值',async()=>{
   await boot()
   const hint=()=>[...container.querySelectorAll('details')].find(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')!
-  const mode=()=>[...container.querySelectorAll('label')].find(l=>l.textContent?.includes('完整多轮对话（可选）'))?.querySelector<HTMLInputElement>('input')!
-  expect(mode()?.checked).toBe(false)
+  expect(questionMode().separate.checked).toBe(true)
   expect(hint()?.open).toBe(false)
   expect(hint().textContent).toContain('当前已保存：上游并发 32')
-  expect(hint().textContent).toContain('没有适用推理会话或补测缓存时仍独立六轮')
+  expect(hint().textContent).toContain('V14 和 V15 都支持这两种问法')
+  expect(hint().textContent).toContain('没有推理对话或补测缓存时，才单独连续问 6 次')
+  expect(hint().textContent).toContain('固定型号题组和已选定的独立知识题可以同时问')
   expect(hint().textContent).toContain('深度体检内部最多同时处理三项')
   const before=calls.length
   await act(()=>{hint().querySelector('summary')!.click()})
@@ -218,13 +507,28 @@ it('新建单次和批量共享底部执行说明，默认独立并行，显示�
   await click('批量检测')
   expect(container.querySelectorAll('details').length).toBeGreaterThan(0)
   expect([...container.querySelectorAll('details')].filter(d=>d.querySelector('summary')?.textContent==='检测怎么执行与等待')).toHaveLength(1)
-  expect(mode()?.checked).toBe(false)
-  await check('完整多轮对话（可选）')
-  expect(mode()?.checked).toBe(true)
+  expect(questionMode().separate.checked).toBe(true)
+  await act(() => questionMode().shared.click())
+  expect(questionMode().shared.checked).toBe(true)
   await choose('批量分组','g'); await check('账号甲 #a')
   await check('Model-X',container.querySelector('[data-batch-account]')!)
-  await click('核对检测清单'); await click('开始本批检测')
+  await click('核对检测清单')
+  const locked = questionMode().shared
+  const summary = container.querySelector('[aria-label="本批冻结清单"]')!
+  expect(locked.matches(':disabled')).toBe(true)
+  expect(summary.textContent).toContain('本批每份报告中的推理题都在同一段对话里逐题问。')
+  await click('单次检测')
+  expect(questionMode().shared.name).not.toBe(locked.name)
+  expect(questionMode().shared.checked).toBe(true)
+  await act(() => questionMode().separate.click())
+  expect(questionMode().separate.checked).toBe(true)
+  await click('批量检测')
+  expect(questionMode().shared.checked).toBe(true)
+  expect(summary.textContent).not.toContain('本批推理题每题独立')
+  await click('开始本批检测')
   expect(sent[0]).toMatchObject({conversation:true})
+  await click('用原编号重试受理')
+  expect(sent[1]).toEqual(sent[0])
 })
 it('新建页执行说明在已保存设置读取失败时不猜测当前值',async()=>{
   settingsUnavailable=true
@@ -501,7 +805,15 @@ it('has translations for core batch and API guidance in all six supported langua
   const keys = ['批量检测', '核对检测清单', '开始本批检测', '用原编号重试受理', '模型检测接口文档',
     'GPT 协议核对', GPT_PROTOCOL_NOTE, USAGE_COMPARISON_NOTE, CHART_NOTE, GPT_INJECTION_NOTE, NUMERIC_BUDGET_NOTE,
     '渠道表现','能力实测','推理得分较低，数字指纹也未确认，请复测。','行为相似度只供参考，不参与数字排名和计分。',
-    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数', '检测怎么执行与等待', '完整多轮对话（可选）',
+    '开始检测', '加入等待队列', '应用筛选', '清除筛选', '总任务数', '已结束任务数', '检测怎么执行与等待', '推理题怎么问', '同一对话，逐题问', '每题独立，并行问（默认）',
+    '两种方式测的题一样。只对选中的推理题生效。切换不会开始检测或修改主站，选好后再开始检测。',
+    '每道题单独开一段对话。有空位就能同时问，不用等上一题回答，也不穿插闲聊。',
+    '所有推理题在同一段对话里问。等上一题答完再问下一题。开场会先聊一句，问完 Q3 或 Q6 后还会各聊两句，用来看换话题后对话能否接上，通常更慢。',
+    '勾选「缓存读写」后，只测一次。在同一段聊天里一问一答，看后面读到了多少缓存。',
+    '缓存用自己的对话，连续问 6 次。', '首次检测有推理对话时，直接看这段对话的缓存记录，不再另问。没有推理对话或补测缓存时，才单独连续问 6 次。',
+    '本批每份报告中的推理题都在同一段对话里逐题问。', '本批推理题每题独立，可以同时问。',
+    'V14 和 V15 都支持这两种问法。选同一对话时，推理题必须等上题答完。选每题独立时，能同时问几题取决于上游并发设置。',
+    '固定型号题组和已选定的独立知识题可以同时问。需要根据回答选下一题时，仍然逐题问。',
     '调度站登录令牌', '核对账号是否可用，并读取创建请求所需的 expectedContext。只核对账号，不发起检测。']
   for (const key of keys) {
     const labels = (['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const).map(lang => translate(lang, key))

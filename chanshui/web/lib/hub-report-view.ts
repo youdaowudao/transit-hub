@@ -1,13 +1,25 @@
 import type { DetectVerdict, Probe, TotalPart } from './api';
 import type { HubItem, HubReport } from './hub-types';
 import { hubItemTitle, isHubTerminal, reportFinishConfirmed, reportStatus } from './hub-policy';
-import { hasUnconfirmedIQ, isVerifiedHubScoringVersion, isHubV14, visibleHubV14Score, hubV14CheckState, usageConcern, HUB_SCORING_VERSION_V15 } from './report-view';
+import { ASTRA_VIDEO, videoStates, hasUnconfirmedIQ, isVerifiedHubScoringVersion, isHubV14, visibleHubV14Score, hubV14CheckState, usageConcern, HUB_SCORING_VERSION_V15 } from './report-view';
 
 export const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
+
+export function videoScoreText(summary: unknown, tr: (label: string, vars?: Record<string, string | number>) => string) {
+  const saved = object(summary);
+  if (object(saved.verdict).scoring_version !== HUB_SCORING_VERSION_V15 || !saved.astraVideo || saved.blacklist) return '';
+  const {read, joint} = videoStates(saved.astraVideo);
+  if (read === '通过' && joint !== '未确认') return tr('视频专项 {score}/2', {score: joint === '通过' ? 2 : 1});
+  return tr('视频专项 · 读取{read} · 联合推理{joint}', {read:tr(read), joint:tr(joint)});
+}
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const earnedIQNote = '百分制按各题实际得到的分数计算。逐题可以查看得分、半分和保留的模型回答。';
 
 export const isV14HubReport = (report: HubReport) => isHubV14(object(object(report.summary).verdict).scoring_version);
+export function hubReportStatus(report: HubReport) {
+  return report.status === 'partial' && object(report.summary?.astraVideo).joint === 'unknown'
+    ? '检测已结束，部分项目未确认' : reportStatus(report.status, isV14HubReport(report));
+}
 export function isVerifiedHubReport(report: HubReport): boolean {
   return isVerifiedHubScoringVersion(object(object(report.summary).verdict).scoring_version);
 }
@@ -51,6 +63,7 @@ export function itemLabel(item: HubItem, parentStatus: string, v14 = false): str
   if (isBlockedHubItem(item)) return '未发送请求';
   if (isHubTerminal(parentStatus) && ['queued', 'running'].includes(item.status)) return '未完成';
   if (['queued', 'running'].includes(item.status)) return item.status === 'queued' ? '等待中' : '检测中';
+  if (item.definition.kind === ASTRA_VIDEO) return videoStates(item.result?.evidence).label;
   if (item.status === 'error' || item.result?.error) return v14 ? '验证失败' : '请求失败';
   if (j.status === 'unreviewed' || item.definition.judge.type === 'manual' && ['iq', 'vision'].includes(item.definition.kind)) return v14 ? '仅供参考' : '待人工查看';
   if (j.status === 'unknown') return v14 ? '验证失败' : '尚未确认';
@@ -315,10 +328,11 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
   const rows=individual?[item]:(view.groups[kind]??[item]).filter(x=>x.definition.kind!=='fingerprint_behavior');
   const ended=isHubTerminal(report.status), pending=rows.some(x=>x.status==='running'||x.status==='queued');
   const observed=rows.some(x=>['done','error'].includes(x.status) && !(kind === 'knowledge' && modelBank && ['not_asked','not_applicable'].includes(itemJudgment(x).status ?? '')));
-  const failed=rows.some(x=>x.status==='error'||x.result?.error || v14 && itemJudgment(x).status === 'unknown') || kind==='knowledge' && object(v.knowledge).status==='error';
+  const failed=!(kind === ASTRA_VIDEO && pending) && rows.some(x=>x.status==='error'||x.result?.error || v14 && itemJudgment(x).status === 'unknown') || kind==='knowledge' && object(v.knowledge).status==='error';
   if (blocked || rows.every(isBlockedHubItem)) statusTexts[individual?item.itemId:kind] = '未发送请求';
   else if (kind === 'gpt_official' && rows.every(row=>itemJudgment(row).status === 'not_applicable')) statusTexts[kind] = '不适用';
   else if (ended && pending) statusTexts[individual ? item.itemId : kind] = rows.every(row => row.status === 'queued') ? '本次未执行' : '未完成';
+  else if (kind === ASTRA_VIDEO) statusTexts[kind] = itemLabel(item, report.status, v14);
   else if (isUnconfirmedSelfReport(item)) statusTexts[item.itemId] = v14 ? '验证失败' : '尚未确认';
   else if (v14 && failed) statusTexts[individual ? item.itemId : kind] = '验证失败';
   else if (saved.scoring_version === HUB_SCORING_VERSION_V15 && !pending) {
@@ -341,6 +355,12 @@ export function hubV14Losses(items: HubItem[]) {
   for (const item of items) {
     if (isBlockedHubItem(item) || item.status === 'queued' || item.status === 'running') continue;
     const j = itemJudgment(item), e = object(item.result?.evidence);
+    if (item.definition.kind === ASTRA_VIDEO) {
+      const {label} = videoStates(e);
+      if (label !== '通过') entries.push({item, label, reason: item.result?.error || j.reason || (label === '未通过'
+        ? '数字或顺序与参考答案不符。可新建报告再测。' : '请查看读取记录后补测。')});
+      continue;
+    }
     if (item.definition.kind === 'token_inflation' && e.method === 'multiturn_conservation_v2') {
       const concern = usageConcern(e);
       if (concern) entries.push({item, label: j.status === 'unknown' ? '验证失败' : '需核实', reason: item.result?.error || e.error || (j.status === 'unknown' && j.reason) || concern});

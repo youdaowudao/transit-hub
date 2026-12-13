@@ -15,7 +15,7 @@ import (
 )
 
 // Adaptive built-in catalogues retain their original serial request loop.
-// Fixed model groups use the same per-item executor with bounded concurrency.
+// Fixed groups and explicitly selected questions use the bounded per-item executor.
 func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id string, defs []questions.Generated, allDefs []questions.Generated, previous map[string]any, crossYear, previousCrossYear bool, g gateway.Client, timeout, concurrency int, model string, retry *store.Retry, preflight func(context.Context, gateway.Client) error, execute func(questions.Generated) (itemResult, error), results map[string]itemResult, mu *sync.Mutex, fail func(error), notify func(string, map[string]any)) (map[string]any, error) {
 	if asMap(previous["boundary_review"])["method"] == knowledge.ModelGroupMethod {
 		return modelKnowledge(ctx, s, o, id, defs, allDefs, model, asMap(previous["boundary_review"]), retry, g.ProtocolFor(model), concurrency, execute, results, mu, fail)
@@ -173,25 +173,20 @@ func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id st
 			}
 		}
 	} else {
-		// Explicit subsets/custom definitions cannot let Check ask disabled items.
-		// This is the existing user-editable path, never a replacement binary search.
+		// These questions are already selected. Only schedule the requested
+		// definitions, then summarize saved answers in their original order.
+		jobs := make([]probeJob, 0, len(defs))
 		for _, q := range defs {
-			if ctx.Err() != nil {
-				executionErr = ctx.Err()
-				break
-			}
-			if questions.Text(q.Definition.Parameters, "date") > time.Now().UTC().Format("2006-01-02") {
-				if err := s.SaveItem(ctx, o, id, q.Definition.ID, "done", map[string]any{"judgment": map[string]any{"status": "not_asked", "reason": "此事件日期晚于今天，本轮不提问"}}, 0); err != nil {
-					return nil, err
+			jobs = append(jobs, probeJob{definition: q.Definition, run: func() error {
+				if questions.Text(q.Definition.Parameters, "date") > time.Now().UTC().Format("2006-01-02") {
+					return s.SaveItem(ctx, o, id, q.Definition.ID, "done", map[string]any{"judgment": map[string]any{"status": "not_asked", "reason": "此事件日期晚于今天，本轮不提问"}}, 0)
 				}
-				continue
-			}
-			_, err := execute(q)
-			if err != nil {
-				executionErr = err
-				break
-			}
+				_, err := execute(q)
+				return err
+			}})
 		}
+		runProbeBatches(ctx, concurrency, fail, jobs)
+		executionErr = ctx.Err()
 		rows := []knowledge.Row{}
 		attempts := 0
 		custom := false

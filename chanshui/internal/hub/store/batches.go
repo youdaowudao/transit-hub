@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/kiss-kedaya/chanshui/internal/api"
+	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 )
 
 // BatchRequest stores the frozen choices, not credentials or generated content.
@@ -65,7 +67,8 @@ type BatchMemberState struct {
 }
 
 var batchSectionNames = map[string]string{
-	"claude_deep": "Claude 深度体检", "cache_force": "强制缓存", "token_inflation": "Token 膨胀", "deepseek_official": "DeepSeek 渠道校验", "kimi_kvv": "Kimi 渠道校验", "gpt_official": "GPT 协议核对",
+	questions.AstraVideo: "视频专项",
+	"claude_deep":        "Claude 深度体检", "cache_force": "强制缓存", "token_inflation": "Token 膨胀", "deepseek_official": "DeepSeek 渠道校验", "kimi_kvv": "Kimi 渠道校验", "gpt_official": "GPT 协议核对",
 	"iq": "推理题", "vision": "识图", "knowledge": "知识事件", "tools": "工具调用",
 	"cache": "缓存读写", "injection": "注入大小", "web": "联网", "thinking": "思维摘要",
 	"fingerprint": "模型指纹", "fingerprint_numeric": "数字指纹", "fingerprint_behavior": "行为指纹",
@@ -258,8 +261,13 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 			return err
 		}
 		var rejected []string
+		byTask := make([][]questions.Definition, len(r.Tasks))
+		anyFullSelection := false
 		for i, task := range r.Tasks {
-			if !hasApplicableQuestion(defs, task.Model) {
+			target := targetByKey[[2]string{task.TargetID, task.GroupID}]
+			byTask[i] = definitionsForTarget(defs, task.Model, cmp.Or(settings.Protocol, target.Protocol))
+			anyFullSelection = anyFullSelection || len(byTask[i]) == len(defs)
+			if !hasApplicableQuestion(byTask[i], task.Model) {
 				rejected = append(rejected, strconv.Itoa(i+1))
 			}
 		}
@@ -268,6 +276,9 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 			issue := Fail(422, message, "selection")
 			issue.Detail = strings.Join(rejected, ",")
 			return issue
+		}
+		if !anyFullSelection {
+			return Fail(422, "这批任务没有使用 Responses 的 GPT-6.3 Astra 报告。请核对型号和检测设置或取消视频专项。本次整批未创建，也未发送检测请求。", "selection")
 		}
 		createdAt := Now().UnixMilli()
 		if _, err = tx.ExecContext(ctx, `INSERT INTO hub_batches(batch_id,user_id,workspace_id,created_at_ms,request_json) VALUES(?,?,?,?,?)`, r.BatchID, o.UserID, o.WorkspaceID, createdAt, string(canonical)); err != nil {
@@ -284,7 +295,7 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 		}
 		accepted := BatchAccepted{BatchID: r.BatchID, ReportIDs: make([]string, 0, len(r.Tasks)), SettingsRevision: settings.Revision,
 			MemoryLimitMiB: settings.MemoryLimitMiB, TotalTimeoutSeconds: settings.TotalTimeoutSeconds}
-		for _, t := range r.Tasks {
+		for i, t := range r.Tasks {
 			report := template
 			report.ReportID, report.TargetID, report.GroupID, report.Model = t.ReportID, t.TargetID, t.GroupID, t.Model
 			report.Target = targetByKey[[2]string{t.TargetID, t.GroupID}]
@@ -298,7 +309,7 @@ func (s *Store) CreateBatch(ctx context.Context, o Owner, request BatchRequest, 
 				Conversation        *bool    `json:"conversation"`
 			}{t, r.SelectedSectionIDs, r.SelectedQuestionIDs, r.Conversation})
 			canonicalReport, _ := canonicalRequest(report)
-			if err = createReportTx(ctx, tx, o, report, canonicalReport, settings, defs, r.BatchID, createdAt); err != nil {
+			if err = createReportTx(ctx, tx, o, report, canonicalReport, settings, byTask[i], r.BatchID, createdAt); err != nil {
 				return err
 			}
 			accepted.ReportIDs = append(accepted.ReportIDs, t.ReportID)
@@ -615,6 +626,7 @@ func (s *Store) ReadBatch(ctx context.Context, o Owner, f BatchFilters) (BatchDe
 	}
 	defer rows.Close()
 	pageBytes := 2 // JSON array brackets
+	videoReports := 0
 	for rows.Next() {
 		var index int
 		var row BatchRow
@@ -637,6 +649,12 @@ func (s *Store) ReadBatch(ctx context.Context, o Owner, f BatchFilters) (BatchDe
 			return out, err
 		}
 		state.TotalTimeoutSeconds = settings.TotalTimeoutSeconds
+		for _, d := range defs {
+			if d.Kind == questions.AstraVideo {
+				videoReports++
+				break
+			}
+		}
 		if len(out.Sections) == 0 && len(defs) > 0 {
 			counts := map[string]int{}
 			for _, d := range defs {
@@ -683,6 +701,9 @@ func (s *Store) ReadBatch(ctx context.Context, o Owner, f BatchFilters) (BatchDe
 	if err = rows.Err(); err != nil {
 		return out, err
 	}
+	if videoReports > 0 {
+		out.Sections = append(out.Sections, BatchSection{questions.AstraVideo, batchSectionNames[questions.AstraVideo], videoReports})
+	}
 	base := out
 	base.Items = []BatchRow{}
 	baseJSON, err := json.Marshal(base)
@@ -702,7 +723,7 @@ const batchTimingProjection = `CASE WHEN json_type(r.summary_json,'$.verdict.tim
 	'total_ms',json_extract(r.summary_json,'$.verdict.timing.total_ms'),
 	'last_run_ms',json_extract(r.summary_json,'$.verdict.timing.last_run_ms'),
 	'runs',json_extract(r.summary_json,'$.verdict.timing.runs')) ELSE 'null' END`
-const batchResultProjection = `json_object(
+const batchResultProjection = `json_patch(json_object(
 	'usage',json_extract(r.summary_json,'$.verdict.usage'),'blacklist',json_extract(r.summary_json,'$.blacklist'),'verdict',json_object('scoring_version',json_extract(r.summary_json,'$.verdict.scoring_version'),'usage',json_extract(r.summary_json,'$.verdict.usage')),'iqScore',json_extract(r.summary_json,'$.iqScore'),'iqMax',json_extract(r.summary_json,'$.iqMax'),'totalScore',json_extract(r.summary_json,'$.totalScore'),
 	'total',CASE WHEN json_type(r.summary_json,'$.total')='object' THEN json_object(
 		'complete',r.summary_json->'$.total.complete','reason',substr(json_extract(r.summary_json,'$.total.reason'),1,256),
@@ -714,7 +735,7 @@ const batchResultProjection = `json_object(
 	'knowledge',CASE WHEN json_type(r.summary_json,'$.knowledge')='object' THEN json_object(
 		'status',substr(json_extract(r.summary_json,'$.knowledge.status'),1,64),'label',substr(json_extract(r.summary_json,'$.knowledge.label'),1,96),
 		'correct',json_extract(r.summary_json,'$.knowledge.correct'),'total',json_extract(r.summary_json,'$.knowledge.total')) ELSE NULL END
-)`
+),` + astraVideoProjection + `)`
 
 // Listing uses the original Singapore date and cursor semantics, but reads
 // only lifecycle fields. The parent computes counts from these same members.

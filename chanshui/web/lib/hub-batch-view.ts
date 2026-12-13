@@ -1,5 +1,5 @@
 import type { HubBatchCounts, HubBatchMember, HubBatchState, HubPhase } from './hub-types';
-import { object } from './hub-report-view';
+import { object, videoScoreText } from './hub-report-view';
 import { translate } from './i18n';
 import { hasSavedPartialHubScore, isHubPartialScorePart, isVerifiedHubScoringVersion, isHubV14, visibleHubV14Score, hubV14UsageText } from './report-view';
 
@@ -63,9 +63,10 @@ export function resultCell(
   const v14 = isHubV14(object(value.verdict).scoring_version);
   if (v14 && key === 'total') {
     if (!finished) return tr('本轮不公布最终分');
-    if (value.totalScore === null && total.complete === true) return tr('本次不计总分');
-    if (visibleHubV14Score(object(value.verdict).scoring_version, value.totalScore, finished)) return tr('{n} 分', {n:value.totalScore});
-    return tr('本次未生成最终分，请查看报告');
+    const score = value.totalScore === null && total.complete === true ? tr('本次不计总分')
+      : visibleHubV14Score(object(value.verdict).scoring_version, value.totalScore, finished)
+        ? tr('{n} 分', {n:value.totalScore}) : tr('本次未生成最终分，请查看报告');
+    return [score, videoScoreText(value, tr)].filter(Boolean).join(' · ');
   }
   if (v14 && key === 'usage') return hubV14UsageText(value.usage ?? object(value.verdict).usage, tr);
   const savedPartialScore = hasSavedPartialHubScore(object(value.verdict).scoring_version, value.totalScore, total.complete);

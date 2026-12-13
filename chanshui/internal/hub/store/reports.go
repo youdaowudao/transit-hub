@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/kiss-kedaya/chanshui/internal/api"
+	"github.com/kiss-kedaya/chanshui/internal/hub/astravideo"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
 )
@@ -95,6 +97,9 @@ func (s *Store) CreateReport(ctx context.Context, o Owner, r CreateRequest) (Rep
 		if e != nil {
 			return e
 		}
+		if len(definitionsForTarget(defs, r.Model, cmp.Or(settings.Protocol, r.Target.Protocol, r.Protocol))) != len(defs) {
+			return Fail(422, "视频专项只适用于使用 Responses 的 GPT-6.3 Astra。请核对模型和检测设置后再选。本次未创建报告，也未发送检测请求。", "selection")
+		}
 		if r.SingleAsk == nil && !hasApplicableQuestion(defs, r.Model) {
 			return Fail(422, fmt.Sprintf("模型 %s 没有适用的检测项目，请调整检测项目或更换模型。本次未创建报告，也未发送检测请求。", r.Model), "selection")
 		}
@@ -113,6 +118,17 @@ func hasApplicableQuestion(defs []questions.Definition, model string) bool {
 	return slices.ContainsFunc(defs, func(def questions.Definition) bool {
 		return questions.AppliesToModel(def, model)
 	})
+}
+
+// prepareReport appends the opt-in item last. Limit the slice without
+// moving or overwriting any of the definitions shared by a batch.
+func definitionsForTarget(defs []questions.Definition, model, protocol string) []questions.Definition {
+	last := len(defs) - 1
+	if last >= 0 && defs[last].Kind == questions.AstraVideo &&
+		(!questions.AppliesToModel(defs[last], model) || (protocol != "auto" && protocol != "openai")) {
+		return defs[:last:last]
+	}
+	return defs
 }
 
 // prepareReport is shared by single and batch creation. Batches freeze the
@@ -141,6 +157,13 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 	}
 	for _, id := range r.SelectedQuestionIDs {
 		ids[id] = true
+	}
+	video := sections[questions.AstraVideo] || ids[questions.AstraVideo]
+	if video && r.SingleAsk != nil {
+		return Settings{}, nil, Fail(422, "单问单答不能同时检测视频。请改用常规检测或取消视频专项。本次未创建报告，也未发送检测请求。", "selection")
+	}
+	if video && ((len(sections) > 0 && !sections[questions.AstraVideo]) || (len(ids) > 0 && !ids[questions.AstraVideo])) {
+		return Settings{}, nil, Fail(422, "分类与题目清单里的视频专项选择不一致。请重新确认清单。本次未创建报告，也未发送检测请求。", "selection")
 	}
 	rows, e := tx.QueryContext(ctx, `SELECT definition_json,revision FROM hub_questions WHERE user_id=? AND workspace_id=? AND json_extract(definition_json,'$.enabled')=1 ORDER BY json_extract(definition_json,'$.order'),question_id`, o.UserID, o.WorkspaceID)
 	if e != nil {
@@ -192,6 +215,7 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 	}
 	rows.Close()
 	if settingsRevision > 0 {
+		available[questions.AstraVideo] = video
 		for id := range ids {
 			if !available[id] {
 				return Settings{}, nil, Fail(422, "所选题目不存在或未启用："+id+"；请重新读取题库后确认整批任务，本次未创建报告或发送请求", "create")
@@ -212,6 +236,12 @@ func prepareReport(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, se
 	}
 	if r.SingleAsk != nil {
 		defs = []questions.Definition{{ID: "custom:" + r.ReportID, Title: "单问单答", Kind: "iq", Enabled: true, Order: 100, Template: r.SingleAsk.Prompt, Parameters: map[string]any{"generator": "static"}, Judge: questions.Judge{Type: "manual"}}}
+	}
+	if video {
+		defs = append(defs, questions.Definition{
+			ID: questions.AstraVideo, Kind: questions.AstraVideo, Title: "视频专项", Enabled: true,
+			Revision: questions.AstraVideoRevision, Judge: questions.Judge{Type: questions.AstraVideo},
+		})
 	}
 	countedDefs := len(defs)
 	if fullModelBank && r.SingleAsk == nil {
@@ -255,6 +285,13 @@ func createReportTx(ctx context.Context, tx *sql.Tx, o Owner, r CreateRequest, r
 		var g questions.Generated
 		if r.SingleAsk != nil {
 			g = questions.Generated{Definition: q, Seed: seed, Prompt: r.SingleAsk.Prompt}
+		} else if q.Kind == questions.AstraVideo {
+			ch := astravideo.Generate(seed)
+			if ch.Clip == "" {
+				return Fail(422, "视频专项的内置短片信息不完整。请恢复原版本后新建报告。本次未创建报告，也未发送检测请求。", "generate")
+			}
+			q.Parameters = map[string]any{"clip": ch.Clip, "sha256": ch.SHA256}
+			g = questions.Generated{Definition: q, Seed: seed, Prompt: ch.Prompt, Expected: ch.Expected}
 		} else {
 			g, e = questions.Generate(q, seed)
 		}

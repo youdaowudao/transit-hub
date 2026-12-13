@@ -124,6 +124,7 @@ func ClearV14FinalScore(summary map[string]any) {
 	default:
 		return
 	}
+	delete(summary, "astraVideo")
 	summary["total"] = clearTotal(summary["total"])
 	summary["totalScore"], summary["complete"] = nil, false
 }

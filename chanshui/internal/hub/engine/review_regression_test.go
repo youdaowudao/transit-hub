@@ -79,6 +79,11 @@ func TestReviewKnowledgeCancellationKeepsObservedVerdict(t *testing.T) {
 			var c Credential
 			if custom {
 				s, o, id, c = configuredReport(t, eventDefinitions([]string{"2025-01-01", "2026-01-01"}), "fixture")
+				// This case stops with exactly one answer. Multiple in-flight
+				// requests are covered by TestSelectedKnowledgeCancellationStopsQueuedRequests.
+				if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET snapshot_json=json_set(snapshot_json,'$.settings.concurrency',1) WHERE report_id=?`, id); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				ids := []string{}
 				for _, q := range questions.Presets() {

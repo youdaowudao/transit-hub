@@ -27,10 +27,7 @@ func (r *ProbeRunner) FinishQuestion(ctx context.Context, g gateway.Client, q Re
 }
 func (r *ProbeRunner) ThinkingWithSeed(ctx context.Context, g gateway.Client, q Request, seed *thinking.Seed) (any, error) {
 	g.Mode = "anthropic"
-	if seed != nil {
-		return thinking.CheckWithSeed(ctx, thinkAdapter{g, q.Timeout}, q.Model, *seed)
-	}
-	return thinking.Check(ctx, thinkAdapter{g, q.Timeout}, q.Model)
+	return thinking.CheckHubWithSeed(ctx, thinkAdapter{g, q.Timeout}, q.Model, seed)
 }
 func (r *ProbeRunner) Special(ctx context.Context, g gateway.Client, q Request, kind string, opts claudecheck.Options, ds deepseekcheck.Options) (any, error) {
 	switch kind {
@@ -38,7 +35,7 @@ func (r *ProbeRunner) Special(ctx context.Context, g gateway.Client, q Request, 
 		opts.EffortMaxTokens = q.OutputTokens
 		opts.UseV12ProbeRules = g.UseV12ProbeRules
 		opts.UseV15ProbeRules = g.UseV15ProbeRules
-		return claudecheck.RunWithOptions(ctx, deepAdapter{g, q.Timeout}, q.Model, opts, q.Timeout)
+		return claudecheck.RunHubWithOptions(ctx, deepAdapter{g, q.Timeout}, q.Model, opts, q.Timeout)
 	case "cache_force":
 		return cacheforce.RunWithProbeRules(ctx, cacheForceAdapter{g}, q.Model, q.Timeout, g.UseV12ProbeRules), nil
 	case "deepseek_official":
@@ -47,7 +44,7 @@ func (r *ProbeRunner) Special(ctx context.Context, g gateway.Client, q Request, 
 	case "gpt_official":
 		return gptcheck.Run(ctx, g, q.Model, q.Timeout), ctx.Err()
 	case "kimi_kvv":
-		return kimicheck.Run(ctx, kimiAdapter{g}, q.Model, q.Timeout), nil
+		return kimicheck.RunHub(ctx, kimiAdapter{g}, q.Model, q.Timeout), nil
 	case "token_inflation":
 		return tokeninflation.Run(ctx, g, q.Model, q.Timeout)
 	}

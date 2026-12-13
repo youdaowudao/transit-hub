@@ -8,7 +8,8 @@ import ResultCards from './ResultCards';
 import HubCrossCheckCard from './HubCrossCheckCard';
 import HubInjectionDetail from './HubInjectionDetail';
 import {SingleAnswer} from './SingleAskPanel';
-import {object} from '../lib/hub-report-view';
+import {object, videoScoreText} from '../lib/hub-report-view';
+import {translateError} from '../lib/error-i18n';
 import type {Metrics} from '../lib/api';
 import ProbeTimeline from './ProbeTimeline';
 import { retryRound } from './HubBatchView';
@@ -18,7 +19,7 @@ import { hubReportView, hubV14Losses, isV14HubReport, itemJudgment, canRetryHubI
 import { useI18n } from '../lib/i18n';
 import { GPT_INJECTION_NOTE, isHubTerminal, reportFinishConfirmed } from '../lib/hub-policy';
 import { CROSS_UNKNOWN_ERROR, INJECTION_NOTE, usablePoints, type CrossView } from '../lib/hub-crosscheck';
-import { HUB_SCORING_VERSION_V15, fingerprintState, hasSavedPartialHubScore, isHubPartialScorePart } from '../lib/report-view';
+import { ASTRA_VIDEO, HUB_SCORING_VERSION_V15, fingerprintState, hasSavedPartialHubScore, isHubPartialScorePart } from '../lib/report-view';
 import { boundaryReviewText, knowledgeDateComparison } from '../lib/knowledge-dates';
 import type { HubCall, HubCrossCheck, HubItem, HubReport } from '../lib/hub-types';
 
@@ -43,7 +44,12 @@ export default function HubReportContent({
   const presentationStatus = !confirmed && isHubTerminal(report.status) ? 'running' : report.status;
   const endedWithoutConfirmation = !confirmed && (report.executionPhase === 'ended' || !report.executionPhase && report.status !== 'queued' && report.processExited);
   const displayPhase = statusUnconfirmed || endedWithoutConfirmation ? 'unknown' : report.executionPhase;
-  const view = hubReportView({...report, status: presentationStatus, executionPhase: displayPhase}, items, complete, readFailed);
+  const currentVersion = reportVersion(report);
+  const itemsReady = complete && itemsReadVersion === currentVersion;
+  // The paged reader retains older items while it loads a new round.
+  const currentItems = itemsReady && !readHold && !retryHold && !statusUnconfirmed
+    ? items : items.filter(item => item.definition.kind !== ASTRA_VIDEO);
+  const view = hubReportView({...report, status: presentationStatus, executionPhase: displayPhase}, currentItems, complete, readFailed);
   const collecting = !confirmed && !report.processExited && (displayPhase ? displayPhase === 'running' : report.status === 'running');
   const retryRunning = collecting || displayPhase === 'queued' || displayPhase === 'preparing' || !displayPhase && report.status === 'queued';
   const verified = isVerifiedHubReport(report);
@@ -56,10 +62,8 @@ export default function HubReportContent({
   onRetry=readOnly ? undefined : onRetry;
   retryDisabled=retryDisabled || readOnly;
 
-  const currentVersion = reportVersion(report);
   const singleAsk = object(report.summary).singleAsk === true;
   const retryActive = Boolean(report.retry) && ['queued', 'running'].includes(report.status);
-  const itemsReady = complete && itemsReadVersion === currentVersion;
   const progress = !report.itemCounts && !itemsReady ? { ...view.progress, total: null, unfinished: 0 } : view.progress;
   const pendingLabel = displayPhase === 'unknown' || ['paused', 'saving_end', 'saving_cancel', 'stopping'].includes(displayPhase ?? '')
     ? '检测状态待确认'
@@ -236,6 +240,7 @@ export default function HubReportContent({
     : undefined;
  let customIQ:ReactNode;
   for (const [kind, rows] of Object.entries(view.groups)) {
+    if (kind === ASTRA_VIDEO) continue;
     if (kind === 'cache' && view.cacheView) {
       const inlineItem = view.cacheView.inlineItem;
       questions.cache = <>
@@ -357,15 +362,22 @@ export default function HubReportContent({
     <ProbeTimeline v14={v14} key={retryRound(report)} probes={view.probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel}
       timing={view.native ? view.verdict.timing || timing : timing} progress={progress} collapsible retryActive={retryActive}/>
     <HubUsage v14={v14} usage={object(object(report.summary).usage ?? object(object(report.summary).verdict).usage)} />
-    {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={collecting} finished={finishedScore}/>}
+    {verified && <ScoreHero verdict={originalVerdict} fp={fingerprintState(report.model,originalVerdict.fingerprint?.family??'',originalVerdict.fingerprint?.top_model??'')} claude={report.model.toLowerCase().includes('claude')} loading={collecting} finished={finishedScore}
+      videoScore={finishedScore && itemsReady && !blocked ? videoScoreText(report.summary, tr) : ''} />}
+    {view.groups[ASTRA_VIDEO]?.map(item => <section className="result-card hub-video-result" key={item.itemId}>
+      <HubQuestionDetails item={item} call={call} reportId={report.reportId} {...questionState}
+        onRetry={onRetry} retryDisabled={retryDisabled} readOnly={readOnly}
+        previous={Boolean(report.retry?.itemIds.includes(item.itemId) && ['queued','running'].includes(item.status) && (item.result?.evidence || item.result?.answer || item.result?.error))} />
+      {!blocked && <p className="muted">{tr('视频专项单独计分，不影响总分，不能证明普通文字使用了同一个模型。请结合其他项目判断。')}</p>}
+    </section>)}
     {v14 && finishedScore && !blocked && <section className="hub-note" aria-label={tr('未通过或验证失败项目')}>
       {!itemsReady ? <p>{tr(itemReadFailed ? '逐项结果读取失败，请继续读取回答。' : '正在读取已保存的逐项结果')}</p> : (() => {
         const losses = hubV14Losses(items);
         return losses.length === 0 ? <p>{tr('已读取的项目没有未通过或验证失败记录。')}</p> : <>
           <strong>{tr('未通过或验证失败项目')}</strong>
-          <p>{tr('可以按需补测或人工判定；不影响已生成的本次报告。补测可能产生费用、不修改主站。')}</p>
+          {!losses.every(({item}) => item.definition.kind === ASTRA_VIDEO) && <p>{tr('可以按需补测或人工判定；不影响已生成的本次报告。补测可能产生费用、不修改主站。')}</p>}
           {losses.map(({item,label,reason})=><details key={item.itemId} className="question" onToggle={event=>{if(event.currentTarget.open)setOpenLoss(item.itemId);}}>
-            <summary><span>{tr(item.definition.title)}：{tr(label)} — {tr(reason)}{/HTTP\s*429|限流|请求限制/.test(reason) && report.settings?.concurrency!=null ? ' · '+tr('本次并发：{n}',{n:report.settings.concurrency}) : ''}</span><b>{typeof item.attempts==='number' ? tr('{n} 次请求',{n:item.attempts}) : ''}</b></summary>
+            <summary><span>{tr(item.definition.title)}：{tr(label)} — {item.definition.kind === ASTRA_VIDEO ? translateError(reason, tr) : tr(reason)}{/HTTP\s*429|限流|请求限制/.test(reason) && report.settings?.concurrency!=null ? ' · '+tr('本次并发：{n}',{n:report.settings.concurrency}) : ''}</span><b>{typeof item.attempts==='number' ? tr('{n} 次请求',{n:item.attempts}) : ''}</b></summary>
             {openLoss===item.itemId && <HubQuestionDetails item={item} call={call} reportId={report.reportId} {...questionState} bodyOnly verifiedScoring={verified} readOnly={readOnly} onJudged={refreshReport} onRetry={onRetry} retryDisabled={retryDisabled} />}
           </details>)}</>;
       })()}

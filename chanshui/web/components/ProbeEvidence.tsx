@@ -1,6 +1,7 @@
 import type { CacheSample } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import type { HubItem } from '../lib/hub-types';
+import { ASTRA_VIDEO, videoStates } from '@/lib/report-view';
 
 // Shared with the original ResultCards: missing usage is not a reported zero.
 export const cacheToken = (value?: number | null, reported?: boolean): string | number => reported === false || value == null || !Number.isFinite(value) ? '—' : value;
@@ -54,6 +55,37 @@ export function readableReportError(value: unknown): string {
   return [text(e.message), text(e.detail)].filter((s, i, all) => s && all.indexOf(s) === i).join('。');
 }
 
+export function VideoResults({item}: {item: HubItem}) {
+  const {t:tr} = useI18n();
+  const {read, joint} = videoStates(item.result?.evidence);
+  return <span className="hub-video-states">
+    <span>{tr('视频协议读取')}</span><b className={read === '通过' ? 'good' : 'warn'}>{tr(read)}</b>
+    <span>{tr('音视频联合推理')}</span><b className={joint === '通过' ? 'good' : joint === '未通过' ? 'bad' : 'warn'}>{tr(joint)}</b>
+  </span>;
+}
+
+function VideoEvidence({evidence}: {evidence: Record<string, unknown>}) {
+  const {t:tr} = useI18n();
+  const reads = rows(evidence.reads), visual = number(evidence.visualSegments), audio = number(evidence.audioSegments);
+  return <>
+    {visual !== undefined && audio !== undefined && <p>{tr('取到 {visual}/4 段数字画面，完整返回 {audio}/4 段声音', {visual,audio})}</p>}
+    {audio === 3 && <p className="muted">{tr('题目规定每种声数各出现一次，剩余一段的声数可以推断。')}</p>}
+    <h4>{tr('读取记录')}</h4>
+    {reads.length === 0 ? <p className="muted">{tr('没有记录到视频读取请求。')}</p> : <ol className="hub-video-reads">{reads.map((r, index) => {
+      const frames = Array.isArray(r.frames) ? r.frames.filter(Number.isFinite) : [];
+      const crop = Array.isArray(r.crop) && r.crop.length === 4 && r.crop.every(Number.isFinite) ? r.crop : undefined;
+      return <li key={index}>
+        <strong>{tr('第 {n} 轮', {n:number(r.round) ?? '—'})} · {tr(r.type === 'metadata' ? '查看短片信息' : '读取片段')}</strong>
+        {' · '}{tr(r.state === 'confirmed' ? '回传已确认' : r.state === 'sent' ? '已尝试回传，尚未确认' : '只收到请求')}
+        {number(r.start) !== undefined && number(r.end) !== undefined && <p>{tr('请求范围 {start}–{end} 秒', {start:Number(r.start), end:Number(r.end)})}</p>}
+        {frames.length > 0 && <p>{tr('画面时间（秒）{frames}', {frames:frames.join(', ')})}</p>}
+        {crop && <p>{tr('原图裁剪（左、上、宽、高）{crop}', {crop:crop.join(', ')})}</p>}
+        {number(r.audioStart) !== undefined && number(r.audioEnd) !== undefined && <p>{tr('声音范围 {start}–{end} 秒', {start:Number(r.audioStart), end:Number(r.audioEnd)})}</p>}
+      </li>;
+    })}</ol>}
+  </>;
+}
+
 export function HubProbeEvidence({ item, verifiedCache = false, previous = false, inlineCache = false, v14 = false }: { item: HubItem; verifiedCache?: boolean; previous?: boolean; inlineCache?: boolean; v14?: boolean }) {
   const e = object(item.result?.evidence), kind = item.definition.kind;
   const judgment = object(item.result?.judgment);
@@ -61,7 +93,8 @@ export function HubProbeEvidence({ item, verifiedCache = false, previous = false
   if (['not_asked', 'not_applicable'].includes(judgmentStatus) && !(kind === 'fingerprint_numeric' && e.compatible === false)) return null;
   if (e.status === 'blocked') return <div><div className="metric-line"><strong>未发送请求</strong></div><p className="muted">命中上游作假名单，本项未执行检测。{text(e.reason)}</p><p className="muted">名单域名：{text(e.domain)} · 名单来源：{text(e.source)}</p></div>;
   const has = Object.keys(e).length > 0;
-  if ((item.status === 'queued' || item.status === 'running') && !(verifiedCache && previous)) return <p className="muted">{item.status === 'queued' ? '本项尚未执行；当前没有结果。' : '本项正在检测，等待上游结果。'}</p>;
+  if ((item.status === 'queued' || item.status === 'running') && !((verifiedCache || kind === ASTRA_VIDEO) && previous)) return <p className="muted">{item.status === 'queued' ? '本项尚未执行；当前没有结果。' : '本项正在检测，等待上游结果。'}</p>;
+  if (kind === ASTRA_VIDEO) return has ? <VideoEvidence evidence={e} /> : null;
   if (!has) return ['iq', 'vision', 'fingerprint_behavior'].includes(kind) ? null : <p className="muted">本项尚无可确认的检测证据，请查看本项错误或报告状态。</p>;
   if (kind === 'tools' || kind === 'web') {
     const details = object(e.evidence), sources = Array.isArray(details.sources) ? details.sources : [];

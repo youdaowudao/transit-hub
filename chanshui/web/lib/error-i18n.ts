@@ -13,6 +13,31 @@ export function translateError(text: string, tr: Translator): string {
   const direct = tr(trimmed);
   if (direct !== trimmed) return direct;
 
+  // Video diagnostics carry the step, what was sent, and a redacted upstream reason.
+  const videoStep = trimmed.match(/^(准备视频问题|第 \d+ 轮视频请求|核对第 \d+ 轮视频响应|准备第 \d+ 轮视频读取结果)([\s\S]+)$/);
+  if (videoStep) {
+    const step = tr(videoStep[1].replace(/\d+/, '{n}'), {n:videoStep[1].match(/\d+/)?.[0] ?? ''});
+    const body = videoStep[2];
+    const detail = body.match(/^。([^。]+)。([\s\S]+)$/);
+    if (detail) return tr('{step}。{sent}。{detail}', {step, sent:tr(detail[1]), detail:translateError(detail[2], tr)});
+    const memory = body.match(/^所需内存超过本次任务可用内存，已停止后续请求。([^。]+)。请核查读取范围和内存设置后补测。$/);
+    if (memory) return tr('{step}所需内存超过本次任务可用内存，已停止后续请求。{sent}。请核查读取范围和内存设置后补测。', {step, sent:tr(memory[1])});
+    const stopped = body.match(/^时(检测已取消|已达到任务总时限)。([^。]+)。请查看任务记录后补测。$/);
+    if (stopped) return tr('{step}时{reason}。{sent}。请查看任务记录后补测。', {step, reason:tr(stopped[1]), sent:tr(stopped[2])});
+    const failure = body.match(/^时，([\s\S]+)。([^。]+)。请核查上游记录后补测。$/);
+    if (failure) return tr('{step}时，{reason}。{sent}。请核查上游记录后补测。', {step, reason:translateError(failure[1],tr), sent:tr(failure[2])});
+  }
+  const videoLimit = trimmed.match(/^本轮达到 (\d+) Token 上限，未收到完整回答。请核对输出预算后补测。$/);
+  if (videoLimit) return tr('本轮达到 {n} Token 上限，未收到完整回答。请核对输出预算后补测。', {n:videoLimit[1]});
+  const videoPartial = trimmed.match(/^已读到 (\d+) 段数字画面，完整返回 (\d+) 段声音。核对需要四段画面和至少三段完整声音。请查看读取记录后补测。$/);
+  if (videoPartial) return tr('已读到 {visual} 段数字画面，完整返回 {audio} 段声音。核对需要四段画面和至少三段完整声音。请查看读取记录后补测。', {visual:videoPartial[1],audio:videoPartial[2]});
+  const videoRefusal = trimmed.match(/^(上游拒绝视频读取|上游拒绝回答|上游未完成本轮响应)，提示为『([\s\S]*)』(。请核对账号是否支持视频工具后补测。)?$/);
+  if (videoRefusal) return tr(videoRefusal[1] + '，提示为『{reason}』' + (videoRefusal[3] ?? ''), {reason:translateRedactedTokens(videoRefusal[2],tr)});
+  const videoTimeout = trimmed.match(/^等待超过 (\d+) 秒。([\s\S]+)。请核对超时设置后补测。$/);
+  if (videoTimeout) return tr('等待超过 {n} 秒。{reason}。请核对超时设置后补测。', {n:videoTimeout[1],reason:translateRedactedTokens(videoTimeout[2],tr)});
+  const videoHttp = trimmed.match(/^上游返回 HTTP (\d+)，原因尚未确认$/);
+  if (videoHttp) return tr('上游返回 HTTP {n}，原因尚未确认', {n:videoHttp[1]});
+
   // Recursive wrappers
   const abort = trimmed.match(/^整单失败：([\s\S]+)$/);
   if (abort) return tr("整单失败：{detail}", { detail: translateError(abort[1], tr) });

@@ -1,9 +1,12 @@
 package thinking
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -34,6 +37,7 @@ var testValidSig = validV4Signature("thinking")
 // fakeCaller returns one first-turn metric and lets the test decide how replay
 // and temperature requests behave.
 type fakeCaller struct {
+	mu       sync.Mutex
 	first    Metrics
 	firstErr error
 	replay   func(CallRequest) (Metrics, error)
@@ -41,7 +45,9 @@ type fakeCaller struct {
 }
 
 func (f *fakeCaller) CallMessages(ctx context.Context, req CallRequest) (Metrics, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, req)
+	f.mu.Unlock()
 	if (req.Replay != nil || req.Temperature != nil) && f.replay != nil {
 		return f.replay(req)
 	}
@@ -49,6 +55,62 @@ func (f *fakeCaller) CallMessages(ctx context.Context, req CallRequest) (Metrics
 		return Metrics{}, f.firstErr
 	}
 	return f.first, nil
+}
+
+func TestHubThinkingKeepsRequestConditionsAndScores(t *testing.T) {
+	const model = "claude-opus-5-5"
+	for _, tc := range []struct {
+		name, prompt             string
+		seed, unsigned, rejected bool
+		wantCalls                int
+	}{
+		{name: "default", wantCalls: 4},
+		{name: "template", prompt: "edited question", wantCalls: 4},
+		{name: "reuse", seed: true, wantCalls: 3},
+		{name: "no signature", seed: true, unsigned: true, wantCalls: 1},
+		{name: "first request failed", rejected: true, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := Metrics{Status: 200, ThinkingText: "summary", Answer: "21", Signature: testValidSig}
+			if tc.unsigned {
+				first.Signature = ""
+			}
+			if tc.rejected {
+				first = Metrics{Status: 403, Err: "fixture rejected first request"}
+			}
+			seed := Seed{ID: "Q6", Prompt: "earlier question", Metrics: first}
+			run := func(hub bool) Verdict {
+				c := proberCaller{fakeCaller: &fakeCaller{first: first, replay: validReplay}, checks: []StrictnessCheck{{Name: "fixture", Status: 400, Pass: true}}}
+				var v Verdict
+				var err error
+				switch {
+				case tc.seed && hub:
+					v, err = CheckHubWithSeed(t.Context(), c, model, &seed)
+				case tc.seed:
+					v, err = CheckWithSeed(t.Context(), c, model, seed)
+				case tc.prompt != "" && hub:
+					v, err = CheckHubWithPrompt(t.Context(), c, model, tc.prompt)
+				case tc.prompt != "":
+					v, err = CheckWithPrompt(t.Context(), c, model, tc.prompt)
+				case hub:
+					v, err = CheckHubWithSeed(t.Context(), c, model, nil)
+				default:
+					v, err = Check(t.Context(), c, model)
+				}
+				if (err != nil) != tc.rejected || len(c.calls) != tc.wantCalls || (len(v.Strictness) == 0) != tc.rejected {
+					t.Fatalf("Hub=%v calls=%d strictness=%v error=%v", hub, len(c.calls), v.Strictness, err)
+				}
+				if !tc.seed && c.calls[0].Messages[0].Content != cmp.Or(tc.prompt, probePrompt) {
+					t.Fatal("changed initial prompt")
+				}
+				return v
+			}
+			want, got := run(false), run(true)
+			if !reflect.DeepEqual(want, got) {
+				t.Fatalf("parallel verdict differs\nserial %+v\nHub %+v", want, got)
+			}
+		})
+	}
 }
 
 func validReplay(req CallRequest) (Metrics, error) {

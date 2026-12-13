@@ -570,9 +570,9 @@ func TestModelSummaryRetainsPublicMarkersAfterRedaction(t *testing.T) {
 func TestModelKnowledgePartialSelectionKeepsExistingPath(t *testing.T) {
 	defs := questions.ModelKnowledge()[:2]
 	s, owner, id, credential := configuredReport(t, defs, "gpt-6.1-sol")
-	var calls int
+	var calls atomic.Int32
 	fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
-		calls++
+		calls.Add(1)
 		return fixtureResponse(r, `{"choice":"D"}`), nil
 	})
 	if err := RunOne(t.Context(), s, owner, id, credential, Config{DisableBankSync: true, Transport: fake}); err != nil {
@@ -583,7 +583,7 @@ func TestModelKnowledgePartialSelectionKeepsExistingPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := loadKnowledgeProjection(t, report)
-	if calls != len(defs) || got.BoundaryReview != nil && got.BoundaryReview.Method == knowledge.ModelGroupMethod {
+	if calls := int(calls.Load()); calls != len(defs) || got.BoundaryReview != nil && got.BoundaryReview.Method == knowledge.ModelGroupMethod {
 		t.Fatalf("部分选择被改为型号题组：请求 %d，结果 %+v", calls, got)
 	}
 }

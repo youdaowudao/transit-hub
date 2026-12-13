@@ -5,6 +5,7 @@ import Icon from "@/components/Icon";
 import ErrorFold from "@/components/ErrorFold";
 import ElapsedTime, { DetectionTiming } from "@/components/ElapsedTime";
 import { useI18n } from "@/lib/i18n";
+import { ASTRA_VIDEO } from "@/lib/report-view";
 export default function ProbeTimeline({
   probes,
   status,
@@ -52,7 +53,9 @@ export default function ProbeTimeline({
     });
   const expanded = !collapsible || (userOpen ?? !normalFinished);
   const ratio = total ? Math.min(1, finished / total) : 0;
-  const partialTitle = v14 ? tr("已结束，部分项目验证失败") : progress?.hasRequestFailure || probes.some(probe => probe.status === "error")
+  const videoUnknown = ["未确认", "接口不支持"].includes(progress?.statusTexts[ASTRA_VIDEO] ?? "");
+  const partialTitle = videoUnknown ? tr("检测已结束，部分项目未确认")
+    : v14 ? tr("已结束，部分项目验证失败") : progress?.hasRequestFailure || probes.some(probe => probe.status === "error")
     ? tr("报告已生成，部分请求失败")
     : progress?.unconfirmedSelfReport
       ? tr("检测已结束，模型自报题尚未判分")
@@ -138,7 +141,7 @@ export default function ProbeTimeline({
       <div className="probe-grid" id={probeListId} hidden={!expanded}>
         {probes.map((p, i) => {
           const savedLabel = progress?.statusTexts[p.id];
-          const neutral = p.status === 'done' && (p.id === 'gpt_official' && savedLabel === '不适用' ||
+          const neutral = p.id === ASTRA_VIDEO && videoUnknown || p.status === 'done' && (p.id === 'gpt_official' && savedLabel === '不适用' ||
             savedLabel === '需核实' || savedLabel === '未通过' || savedLabel === '仅供参考');
           const pending = pendingLabel && (['queued', 'running', 'cancelled'].includes(p.status) || savedLabel === '未完成' || savedLabel === '本次未执行') && !['本次未提问', '不适用', '未发送请求'].includes(savedLabel ?? '');
           return (

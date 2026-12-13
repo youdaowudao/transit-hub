@@ -15,6 +15,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/cachecheck"
 	"github.com/kiss-kedaya/chanshui/internal/capability"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/hub/astravideo"
 	"github.com/kiss-kedaya/chanshui/internal/hub/prefixcheck"
 	"github.com/kiss-kedaya/chanshui/internal/hub/questions"
 	"github.com/kiss-kedaya/chanshui/internal/hub/store"
@@ -250,6 +251,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			if api.SupportsHubScoringVersion(scoringVersion) {
 				restoreScorePartKeys(summary, root)
 			}
+			if video, ok := summary["astraVideo"].(map[string]string); ok {
+				root["astraVideo"] = video
+			}
 			if api.UsesHubV12ProbeRules(scoringVersion) {
 				restoreSummaryNumericSignalKeys(summary, root)
 			}
@@ -408,7 +412,8 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	preflightError, preflightNote := "", ""
 	kinds := map[string]bool{}
 	applicable := func(q questions.Generated) bool {
-		return questions.AppliesToModel(q.Definition, report.Model) && (q.Definition.Kind != "gpt_official" || g.ProtocolFor(report.Model) == "responses")
+		needsResponses := q.Definition.Kind == "gpt_official" || q.Definition.Kind == questions.AstraVideo
+		return questions.AppliesToModel(q.Definition, report.Model) && (!needsResponses || g.ProtocolFor(report.Model) == "responses")
 	}
 	for _, q := range snap.Questions {
 		if applicable(q) {
@@ -468,7 +473,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		if applicable(q) && (q.Definition.Kind != "iq" || isConversationQuestion(q.Definition, report.Model)) {
 			err = preflight(itemCtx, itemGateway)
 		}
-		if err == nil {
+		if err == nil && q.Definition.Kind == questions.AstraVideo {
+			result, err = runAstraVideo(itemCtx, itemGateway, report.Model, q, snap.Settings)
+		} else if err == nil {
 			result, err = runItem(itemCtx, s, o, id, report.Model, q, itemGateway, cfg, scoringVersion, modelGroup)
 		}
 		if err := func() error {
@@ -481,18 +488,20 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			resultMu.Unlock()
 			if err != nil {
 				result.Error = err.Error()
-				ev := asMap(result.Evidence)
-				if ev == nil {
-					ev = map[string]any{}
+				if q.Definition.Kind != questions.AstraVideo {
+					ev := asMap(result.Evidence)
+					if ev == nil {
+						ev = map[string]any{}
+					}
+					ev["error"] = result.Error
+					result.Evidence = ev
 				}
-				ev["error"] = result.Error
-				result.Evidence = ev
 				result.Judgment = questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore, Reason: "本项未完成，请人工查看已保存的错误"}
 				if api.UsesHubV14Scoring(scoringVersion) {
 					result.Judgment.Reason = "本项验证失败，具体原因见已保存的错误。可选择补测。"
 				}
 			}
-			if result.Error == "" || (g.UseV15ProbeRules && q.Definition.Kind == "fingerprint_numeric" && result.Evidence != nil) {
+			if q.Definition.Kind != questions.AstraVideo && (result.Error == "" || (g.UseV15ProbeRules && q.Definition.Kind == "fingerprint_numeric" && result.Evidence != nil)) {
 				answer, thought, signature := result.Answer, result.ThinkingText, ""
 				metrics := result.Metrics
 				if questions.IsOriginalQuestion(q.Definition) {
@@ -750,6 +759,29 @@ func emptyItemAnswer(m gateway.Metrics) error {
 		usage = fmt.Sprintf("输出用量%d token", m.OutputTokens)
 	}
 	return fmt.Errorf("上游返回HTTP %d但正文答案为空（结束标记：%s；%s）；本题未判分，请展开响应记录核对上游返回后补测此项", m.Status, stop, usage)
+}
+
+func runAstraVideo(ctx context.Context, g gateway.Client, model string, q questions.Generated, settings store.Settings) (itemResult, error) {
+	def := q.Definition
+	if !g.UseV15ProbeRules {
+		return itemResult{}, fmt.Errorf("这份报告使用的旧版检测规则不支持视频专项，未发送视频。请在新版常规检测中新建报告。")
+	}
+	if !questions.AppliesToModel(def, model) {
+		return itemResult{}, fmt.Errorf("这份报告的型号不是 GPT-6.3 Astra，未发送视频。请核对型号后新建报告。")
+	}
+	if g.ProtocolFor(model) != "responses" {
+		return itemResult{}, fmt.Errorf("这份报告没有使用视频专项所需的 Responses 接口，未发送视频。请核对检测设置后新建报告。")
+	}
+	ch := astravideo.Challenge{
+		Clip: questions.Text(def.Parameters, "clip"), SHA256: questions.Text(def.Parameters, "sha256"),
+		Prompt: q.Prompt, Expected: q.Expected,
+	}
+	if def.ID != questions.AstraVideo || def.Revision != questions.AstraVideoRevision || def.Judge.Type != questions.AstraVideo ||
+		len(def.Parameters) != 2 || ch.Clip == "" || ch != astravideo.Generate(q.Seed) {
+		return itemResult{}, fmt.Errorf("原短片缺失或版本不符，未发送视频。请恢复原版本后补测或新建报告。")
+	}
+	answer, evidence, err := astravideo.Run(ctx, g, model, ch, settings.TimeoutSeconds, settings.MaxOutputTokens, settings.MemoryLimitMiB)
+	return itemResult{Answer: answer, Evidence: evidence, Judgment: questions.Judgment{Status: "reference"}}, err
 }
 
 func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model string, q questions.Generated, g gateway.Client, cfg Config, scoringVersion string, modelGroup bool) (itemResult, error) {
@@ -1011,7 +1043,7 @@ func runItem(ctx context.Context, s *store.Store, o store.Owner, id, model strin
 			return out, e
 		}
 		g.Mode = "anthropic"
-		v, e := thinking.CheckWithPrompt(ctx, thinkAdapter{g: g, timeout: timeout}, model, def.Template)
+		v, e := thinking.CheckHubWithPrompt(ctx, thinkAdapter{g: g, timeout: timeout}, model, def.Template)
 		out.Evidence = v
 		out.Judgment = questions.Judgment{Status: "known", Max: 5, Earned: &v.Score, Reason: v.Reason}
 		if e == nil && api.UsesHubV14Scoring(scoringVersion) && api.HubSpecialUnknownForVersion("thinking", v, model, scoringVersion) {
@@ -1114,6 +1146,9 @@ func compactResult(kind string, r itemResult) itemResult {
 		}
 		if kind == "injection" {
 			delete(ev, "points")
+		}
+		if kind == questions.AstraVideo {
+			delete(ev, "reads")
 		}
 		out.Evidence = ev
 	}

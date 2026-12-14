@@ -1,5 +1,5 @@
 import { t } from '@/locales'
-import type { SiteSyncState, UpstreamGroupInfo, UpstreamSite } from '../types/upstream'
+import type { DisplayCurrency, SiteSyncState, UpstreamGroupInfo, UpstreamMetricValue, UpstreamSite, UpstreamSiteResponse } from '../types/upstream'
 
 export const upstreamRefreshRejectedKey = 'admin.upstream.errors.refreshTokenRejected'
 export const upstreamAuthPauseHelp = '上次延长登录有效期时被上游拒绝，本站已暂停自动访问。请点“编辑站点”，用原账号重新登录；原资料和历史费用保留，不会直接修改主站账号。'
@@ -38,6 +38,40 @@ export const upstreamWebsiteLink = (site: { websiteUrl?: string; baseUrl?: strin
   return { ...result, disabledReason: website
     ? '这个站点以前单独保存的网站链接格式不对，暂时无法打开，不会修改主站；请联系维护人员清除这个旧链接。'
     : '这个站点保存的网站地址为空或格式不对，暂时无法打开；请到上游站点编辑网站地址后重试，不会修改主站。' }
+}
+
+// Only legacy responses use a net object in place of the explicit setting.
+export const isVideoSite = (site: UpstreamSiteResponse): boolean =>
+  site.settings?.videoSite ?? (site.metrics?.todayNetConsume != null)
+
+export const verifiedCurrency = (currency?: DisplayCurrency) => {
+  if (!currency?.verifiedAt || currency.verifiedAt < 0 || !Number.isFinite(new Date(currency.verifiedAt).getTime()) ||
+      !currency.rate || !Number.isFinite(currency.rate) || currency.rate <= 0) return
+  const { mode, rate, symbol } = currency
+  if (mode === 'USD' && rate === 1) return { mode, rate, label: '美元' }
+  if (mode === 'CNY') return { mode, rate, label: `人民币 ×${rate}`, symbol: '¥' }
+  if (mode === 'CUSTOM' && symbol?.trim()) return { mode, rate, label: `自定义单位 ×${rate}`, symbol }
+  if (mode === 'TOKENS') return { mode, rate, label: '额度' }
+}
+
+export const amountMetricDisplay = (site: UpstreamSite, metric: UpstreamMetricValue): string | null => {
+  if (metric.value == null || site.rechargeRate <= 0) return null
+  const amount = metric.value * site.rechargeRate
+  return Number.isFinite(amount) ? t('admin.upstream.currency.amountValue', { amount: amount.toFixed(2) }) : null
+}
+
+export const usdMetricDisplay = (metric: UpstreamMetricValue): string => {
+  if (metric.display.toUpperCase().includes('USD')) return metric.display
+  return t('admin.upstream.currency.usdValue', { amount: metric.display })
+}
+
+export const formatUpstreamAmount = (currency: ReturnType<typeof verifiedCurrency>, value?: number | null, usd?: string): string => {
+  if (!currency || value == null || !Number.isFinite(value)) return '—'
+  const amount = value * currency.rate
+  if (!Number.isFinite(amount)) return '—'
+  if (currency.mode === 'USD') return usd ?? `${value.toFixed(4)} USD`
+  if (currency.mode === 'TOKENS') return `${Math.round(amount)} 点`
+  return `${currency.symbol}${amount.toFixed(2)}`
 }
 
 export type UpstreamSortField = 'balance' | 'todayConsume' | 'historyRecharge'
@@ -105,8 +139,8 @@ export const singaporeDay = (time: number): string => new Intl.DateTimeFormat('s
   timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit',
 }).format(time)
 
-export const groupCostObservedTime = (value?: string | null): string => {
-  const time = value ? Date.parse(value) : NaN
+export const groupCostObservedTime = (value?: string | number | null): string => {
+  const time = typeof value === 'number' ? new Date(value).getTime() : value ? Date.parse(value) : NaN
   return Number.isFinite(time) ? new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'Asia/Singapore', year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',

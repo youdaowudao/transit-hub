@@ -19,6 +19,7 @@ type TodayNetConsume struct {
 	Date      string   `json:"date"`
 	CheckedAt int64    `json:"checkedAt,omitempty"`
 	Value     *float64 `json:"value"`
+	Gross     *float64 `json:"gross,omitempty"`
 	Error     string   `json:"error,omitempty"`
 }
 
@@ -30,6 +31,29 @@ func isSuanliaiCostSite(platform Platform, baseURL string) bool {
 	return err == nil && base.Scheme == "https" && strings.EqualFold(base.Hostname(), "suanliai.top") &&
 		(base.Port() == "" || base.Port() == "443") && strings.TrimRight(base.EscapedPath(), "/") == "" &&
 		base.User == nil && base.RawQuery == "" && !base.ForceQuery && base.Fragment == ""
+}
+
+func effectiveVideoSite(site *Site) bool {
+	if site.Platform != PlatformNewAPI {
+		return false
+	}
+	if site.Settings.VideoSite != nil {
+		return *site.Settings.VideoSite
+	}
+	return isSuanliaiCostSite(site.Platform, site.BaseURL)
+}
+
+func sameNewAPIWebsite(site *Site) bool {
+	return site.Platform == PlatformNewAPI && site.Session != nil && site.Session.Platform == site.Platform && site.BaseURL != "" &&
+		strings.TrimRight(site.Session.BaseURL, "/") == strings.TrimRight(site.BaseURL, "/")
+}
+
+func canReadVideoCost(site *Site) bool {
+	return effectiveVideoSite(site) && site.IsEnabled() && sameNewAPIWebsite(site) && site.Session.UserID != ""
+}
+
+func unsupportedVideoSite() error {
+	return &FieldValidationError{Fields: []string{"videoSite"}, Detail: "视频站只支持 New-API，本次没有保存。请核对平台后重试，不会修改主站。"}
 }
 
 // Only the site-page callers wait for the net display value. The shared flight
@@ -44,13 +68,34 @@ func (s *Service) syncForSitePage(ctx context.Context, id string, scope refreshW
 	unavailable := &TodayNetConsume{Date: date, CheckedAt: started.UnixMilli(),
 		Error: "同步期间本站指标已变化，本次没有更新净成本。请同步这个站点重试。不会修改主站。"}
 	response.Metrics.TodayNetConsume = unavailable
+	// A completed shared sync no longer owns the bill read. A site can be
+	// disabled and re-enabled without either snapshot timestamp changing.
+	s.mu.Lock()
+	if s.activeBillReads == nil {
+		s.activeBillReads = make(map[*TodayNetConsume]string)
+	}
+	s.activeBillReads[unavailable] = id
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.activeBillReads, unavailable)
+		s.mu.Unlock()
+	}()
+	// An edit can disable video reads before, or while, the bills are read.
+	// Do not send the superseded switch back to the page in either case.
+	superseded := func(latest *Site) Response {
+		if latest != nil && latest.ID == id && siteRefreshWorkspace(latest) == scope && !canReadVideoCost(latest) {
+			return toResponseForDate(latest, s.keyUsageDate())
+		}
+		return response
+	}
 	original, readErr := s.readCurrentSite(ctx, id)
 	if readErr != nil {
 		unavailable.Error = siteSnapshotReadError(readErr).UpstreamMessage
 		return response, nil
 	}
 	if date != s.keyUsageDate() || !matchesNetCostSite(original, response, scope) {
-		return response, nil
+		return superseded(original), nil
 	}
 	loginChanged := !reflect.DeepEqual(original.Session, response.netCostSession)
 	if previous := reusableNetCost(original, unavailable, loginChanged); previous != nil {
@@ -72,8 +117,14 @@ func (s *Service) syncForSitePage(ctx context.Context, id string, scope refreshW
 		return response, nil
 	}
 	_, deleted := s.deletedSites[id]
-	if deleted || !matchesNetCostSite(current, response, scope) || date != s.keyUsageDate() {
+	if deleted {
 		return response, nil
+	}
+	if _, active := s.activeBillReads[unavailable]; !active && current != nil && current.ID == id && siteRefreshWorkspace(current) == scope {
+		return toResponseForDate(current, s.keyUsageDate()), nil
+	}
+	if !matchesNetCostSite(current, response, scope) || date != s.keyUsageDate() {
+		return superseded(current), nil
 	}
 	loginChanged = !reflect.DeepEqual(current.Session, response.netCostSession)
 	if previous := reusableNetCost(current, netCost, loginChanged); previous != nil {
@@ -99,10 +150,9 @@ func (s *Service) syncForSitePage(ctx context.Context, id string, scope refreshW
 }
 
 func matchesNetCostSite(site *Site, response Response, scope refreshWorkspaceKey) bool {
-	return site != nil && site.ID == response.ID && site.IsEnabled() && siteRefreshWorkspace(site) == scope &&
+	return site != nil && site.ID == response.ID && canReadVideoCost(site) && siteRefreshWorkspace(site) == scope &&
 		site.BaseURL == response.BaseURL && site.Platform == response.Platform && site.Account == response.Account &&
-		site.Session != nil && response.netCostSession != nil && site.Session.UserID == response.netCostSession.UserID &&
-		isSuanliaiCostSite(site.Session.Platform, site.Session.BaseURL)
+		response.netCostSession != nil && site.Session.UserID == response.netCostSession.UserID
 }
 
 func matchesNetCostSync(site *Site, response Response) bool {
@@ -128,7 +178,7 @@ func reusableNetCost(site *Site, attempt *TodayNetConsume, loginChanged bool) *T
 func (s *Service) retainNetCostAfterSiteSave(netCost *TodayNetConsume, before, after *Site) *TodayNetConsume {
 	if netCost == nil || before.ID != after.ID || siteRefreshWorkspace(before) != siteRefreshWorkspace(after) ||
 		before.BaseURL != after.BaseURL || before.Platform != after.Platform || before.Account != after.Account ||
-		!isSuanliaiCostSite(after.Platform, after.BaseURL) || before.Session == nil || after.Session == nil ||
+		!canReadVideoCost(before) || !canReadVideoCost(after) ||
 		before.Session.Platform != after.Session.Platform || before.Session.BaseURL != after.Session.BaseURL ||
 		before.Session.UserID == "" || before.Session.UserID != after.Session.UserID || netCost.Date != s.keyUsageDate() {
 		return nil
@@ -161,6 +211,7 @@ func (s *PlatformService) readSuanliaiTodayCost(ctx context.Context, session Ses
 		return result
 	}
 	result.Value = &amount
+	result.Gross = gross.TodayConsume.Value
 	return result
 }
 

@@ -15,6 +15,7 @@ export interface CreateUpstreamSiteOptions {
 
 export interface UpstreamSiteForm {
   confirmDomainMigration?: boolean
+  videoSite?: boolean
   name: string
   siteUrl: string
   websiteUrl?: string
@@ -62,10 +63,20 @@ export interface UpstreamGroupInfo extends GroupCatalogFields {
   hasDedicatedMultiplier?: boolean
 }
 
+export interface DisplayCurrency {
+  mode?: 'USD' | 'CNY' | 'CUSTOM' | 'TOKENS'
+  rate?: number
+  symbol?: string
+  attemptedAt: number
+  verifiedAt?: number
+  error?: string
+}
+
 export interface UpstreamMetrics {
+  displayCurrency?: DisplayCurrency
   balance: UpstreamMetricValue
   todayConsume: UpstreamMetricValue
-  todayNetConsume?: { date: string; checkedAt?: number; value?: number | null; error?: string }
+  todayNetConsume?: { date: string; checkedAt?: number; gross?: number | null; value?: number | null; error?: string }
   totalConsume?: UpstreamMetricValue
   todayConsumeDate?: string
  todayConsumeTimezone?: string
@@ -115,6 +126,7 @@ export type UpstreamSession = NewApiSession | Sub2ApiSession
 
 export interface SiteSettings {
   balanceThreshold: number | null
+  videoSite?: boolean
 }
 
 export interface GroupRatesWarning {

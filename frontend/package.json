@@ -1,6 +1,6 @@
 {
   "name": "@transithub/frontend",
-  "version": "3.2.48",
+  "version": "3.2.49",
   "private": true,
   "type": "module",
   "scripts": {

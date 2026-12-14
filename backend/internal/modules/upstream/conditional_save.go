@@ -272,5 +272,12 @@ func (s *Service) publishExistingSiteLocked(expected, candidate Site, preserveRo
 	if err := s.cache.Set(cacheCtx, &candidate); err != nil {
 		return saveFailureError("本站资料已保存，当前运行数据未更新："+safePersistenceCause(err)+"；本轮新费用未发布，刷新网页无法恢复，请联系维护人员检查存储连接后恢复服务，不会修改主站。", err, 503)
 	}
+	if canReadVideoCost(&expected) && !canReadVideoCost(&candidate) {
+		for read, id := range s.activeBillReads {
+			if id == candidate.ID {
+				delete(s.activeBillReads, read)
+			}
+		}
+	}
 	return nil
 }

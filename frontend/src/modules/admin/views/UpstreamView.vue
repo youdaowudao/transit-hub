@@ -14,13 +14,15 @@ import { healthNavigationHelp, inventoryHelp, useMainAccountInventoryCheck } fro
 import GroupMarginPopover from '../components/upstream/GroupMarginPopover.vue'
 import { useGroupMarginToday } from '../composables/useGroupMarginToday'
 import { buildMarginPreview, type GroupCardState } from '../utils/groupMargin'
+import SiteAmount from '../components/upstream/SiteAmount.vue'
+import SiteAmountDetails from '../components/upstream/SiteAmountDetails.vue'
 import SiteSettingsModal from '../components/upstream/SiteSettingsModal.vue'
-import type { UpstreamFailure, UpstreamGroupInfo, UpstreamMetricValue, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
+import type { UpstreamFailure, UpstreamGroupInfo, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
 import type { AdminGroupHealth } from '../types/connectionHealth'
 import type { RealConnection } from '../types/mySites'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { groupCatalogCategoryLabel, groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
-import { groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, singaporeDay, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
+import { isVideoSite, groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, singaporeDay, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
 
 import { t, te, locale } from '@/locales'
 const router = useRouter()
@@ -107,6 +109,7 @@ const createEmptyForm = (): UpstreamSiteForm & { apiUrl: string } => ({
   siteUrl: '',
   apiUrl: '',
   platform: 'auto',
+  videoSite: false,
   authMode: 'token',
   account: '',
   password: '',
@@ -118,6 +121,7 @@ const createEmptyForm = (): UpstreamSiteForm & { apiUrl: string } => ({
   remark: '',
 })
 
+let initialVideoSite = false
 const newSiteForm = ref<ReturnType<typeof createEmptyForm>>(createEmptyForm())
 // 新增站点时的置顶选择：只在“确认新增”成功时随新增保存。
 const newSitePinned = ref(false)
@@ -211,12 +215,14 @@ const submitSite = async (forceSave = false) => {
     domainMigrationConfirmationError.value = true
     return
   }
+  const form = { ...newSiteForm.value }
+  if (form.platform !== 'newapi' || (editingSiteId.value && form.videoSite === initialVideoSite)) delete form.videoSite
   const success = editingSiteId.value
     ? await updateSite(editingSiteId.value, {
-      ...newSiteForm.value,
+      ...form,
       ...(domainMigrationRequired.value ? { confirmDomainMigration: domainMigrationConfirmed.value } : {}),
     })
-    : await addSite(newSiteForm.value, newSitePinned.value, forceSave ? { forceSave: true } : undefined)
+    : await addSite(form, newSitePinned.value, forceSave ? { forceSave: true } : undefined)
   if (!success) return
   isAddModalOpen.value = false
   newSiteForm.value = createEmptyForm()
@@ -235,6 +241,7 @@ const handleEditSite = (site: UpstreamSite) => {
   editingSiteId.value = site.id
   editingAuthMode.value = site.authMode ?? 'password'
   editingBaseURL.value = site.baseUrl
+  initialVideoSite = isVideoSite(site)
   domainMigrationConfirmed.value = false
   domainMigrationConfirmationError.value = false
   newSiteForm.value = {
@@ -242,6 +249,7 @@ const handleEditSite = (site: UpstreamSite) => {
     siteUrl: site.baseUrl,
     apiUrl: site.apiUrl ?? '',
     platform: site.platform,
+    videoSite: initialVideoSite,
     authMode: site.authMode ?? 'password',
     account: site.account,
     password: '',
@@ -268,7 +276,7 @@ const openAddSiteModal = () => {
 
 const failureFieldLabel = (field: string): string => {
   if (field === 'accessToken' && newSiteForm.value.authMode === 'user_key') return t('admin.upstream.modal.form.userKey')
-  const fields: Record<string, string> = { name: 'siteName', siteUrl: 'siteUrl', websiteUrl: 'websiteUrl', apiUrl: 'apiUrl', platform: 'platform', authMode: 'authMode', account: 'account', password: 'password', accessToken: 'accessToken', refreshToken: 'refreshToken', tokenType: 'tokenType', userId: 'userId', rechargeRate: 'rechargeRate', remark: 'remark' }
+  const fields: Record<string, string> = { name: 'siteName', siteUrl: 'siteUrl', websiteUrl: 'websiteUrl', apiUrl: 'apiUrl', platform: 'platform', videoSite: 'videoSite', authMode: 'authMode', account: 'account', password: 'password', accessToken: 'accessToken', refreshToken: 'refreshToken', tokenType: 'tokenType', userId: 'userId', rechargeRate: 'rechargeRate', remark: 'remark' }
   return fields[field] ? t(`admin.upstream.modal.form.${fields[field]}`) : t('admin.upstream.errors.invalidFields')
 }
 
@@ -698,9 +706,17 @@ const openGroupDestination = async (group: UpstreamGroupInfo) => {
   void router.push({ name: 'AdminConnectionHealth', query: { focusGroupId: ownGroupId || undefined, focusGroupName: ownGroupId ? undefined : ownGroupName || undefined } })
 }
 
-const amountMetricDisplay = (site: UpstreamSite, metric: UpstreamMetricValue): string | null => {
-  if (metric.value === null || !Number.isFinite(metric.value) || site.rechargeRate <= 0 || !Number.isFinite(site.rechargeRate)) return null
-  return t('admin.upstream.currency.amountValue', { amount: (metric.value * site.rechargeRate).toFixed(2) })
+const amountFields = ['balance', 'todayConsume', 'historyRecharge'] as const
+const expandedAmounts = ref(new Set<string>())
+const toggleAmounts = (id: string) => {
+  if (!expandedAmounts.value.delete(id)) expandedAmounts.value.add(id)
+}
+const amountTitle = (site: UpstreamSite, field: UpstreamSortField) => {
+  if (site.platform === 'newapi') {
+    if (field === 'historyRecharge') return '累计获得额度（估算）'
+    if (field === 'todayConsume' && isVideoSite(site)) return '今日净消费'
+  }
+  return t(`admin.upstream.fields.${field}`)
 }
 
 const selectedSiteSyncFailed = computed(() => {
@@ -834,7 +850,8 @@ watch(selectedSiteForGroups, (site) => {
   }
 })
 watch(workspaceId, () => {
-  clearAddFailure()
+  closeSiteModal()
+  expandedAmounts.value.clear()
   closeGroupsModal()
   groupSnapshotError.value = ''; groupSiteDeletedMessage.value = ''
   closeSiteSettings()
@@ -845,11 +862,6 @@ watch(workspaceId, () => {
 const onGroupsVisibilityChanged = () => { groupsPageVisible.value = document.visibilityState !== 'hidden' }
 onActivated(() => { groupsPageActive.value = true })
 onDeactivated(() => { groupsPageActive.value = false; inventoryCheck.reset(); navConnectionSeq++; navHealthSeq++ })
-
-const usdMetricDisplay = (metric: UpstreamMetricValue): string => {
-  if (metric.display.toUpperCase().includes('USD')) return metric.display
-  return t('admin.upstream.currency.usdValue', { amount: metric.display })
-}
 
 const lastUpdatedDisplay = (site: UpstreamSite): string => {
   if (!site.lastSyncedAt) return t('admin.upstream.fields.notSynced')
@@ -896,7 +908,11 @@ const manualCostReasons = new Set([
   'admin.upstream.errors.upstreamKeyExpired',
 ])
 const costFailureDisplay = (site: UpstreamSite): string | null => {
-  if (site.metrics.todayConsumeErrorDetail) return site.metrics.todayConsumeErrorDetail
+  const detail = site.metrics.todayConsumeErrorDetail
+  if (detail && site.settings.videoSite && site.metrics.todayNetConsume?.checkedAt) {
+    return `${site.name} 的今日净消费无法确认，${detail} 余额不受影响。请检查上游账单后点「刷新」重试，不会修改主站。`
+  }
+  if (detail) return detail
  if (site.metrics.todayConsumeStatus !== 'unreadable') return null
   const key = site.metrics.todayConsumeErrorKey ?? 'admin.upstream.errors.request'
   const code = site.metrics.todayConsumeUpstreamCode ?? ''
@@ -940,7 +956,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-[1600px] space-y-6">
+  <div class="mx-auto min-w-0 w-full max-w-[1600px] space-y-6">
     <p v-if="groupSiteDeletedMessage" role="status" class="text-sm text-muted-foreground">{{ groupSiteDeletedMessage }}</p>
     <!-- Top Action Bar -->
     <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -961,7 +977,9 @@ onBeforeUnmount(() => {
         <p class="text-xs text-muted-foreground">
           {{ t('admin.upstream.summary', { connected: connectedCount, total: enabledSiteCount }) }}
         </p>
-        <p class="text-xs text-muted-foreground">{{ t('admin.upstream.modal.form.websiteLinkHelp') }}</p>
+        <p class="text-xs leading-5 text-muted-foreground">{{ t('admin.upstream.modal.form.websiteLinkHelp') }}
+          <span v-if="upstreamSites.some(site => site.platform === 'newapi')">展开金额说明可核对上游换算和费用，排序按核算金额，不会修改主站。</span>
+        </p>
       </div>
 
       <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
@@ -1017,7 +1035,7 @@ onBeforeUnmount(() => {
       <div
         v-for="site in sortedSites"
         :key="site.id"
-        class="group relative bg-card border border-border/60 rounded-2xl p-5 hover:border-primary/50 transition-colors shadow-sm hover:shadow-md"
+        class="group relative min-w-0 bg-card border border-border/60 rounded-2xl p-3 sm:p-5 hover:border-primary/50 transition-colors shadow-sm hover:shadow-md"
         :class="{ 'opacity-60 hover:opacity-80': !site.enabled }"
       >
         <!-- Sync Progress Overlay -->
@@ -1040,9 +1058,9 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Card Header -->
-        <div class="flex flex-col gap-4 mb-5 border-b border-border/40 pb-4">
-          <div class="flex items-start justify-between gap-2">
-            <div class="flex items-center gap-3 min-w-0">
+        <div class="flex flex-col gap-1 mb-4 border-b border-border/40 pb-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div class="flex flex-1 basis-32 items-center gap-3 min-w-0">
               <div :class="['w-10 h-10 rounded-xl flex items-center justify-center font-bold text-lg shrink-0', site.logoBg]">
                 {{ site.logo }}
               </div>
@@ -1050,10 +1068,13 @@ onBeforeUnmount(() => {
                 <a v-if="!upstreamWebsiteLink(site).disabledReason" :href="upstreamWebsiteLink(site).href" target="_blank" rel="noopener noreferrer" class="font-semibold text-lg text-foreground hover:text-primary transition-colors cursor-pointer truncate" :title="site.name">
                   {{ site.name }}
                 </a>
-                <template v-else><span class="font-semibold text-lg text-foreground truncate">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></template>
-                <span class="px-2 py-0.5 mt-1 rounded-md bg-primary/10 text-primary border border-primary/20 text-[10px] font-bold uppercase tracking-wider w-fit">
-                  {{ t(`admin.upstream.modal.form.platforms.${site.platform}`) }}
-                </span>
+                <template v-else><span :title="site.name" class="font-semibold text-lg text-foreground truncate">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></template>
+                <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span class="rounded-md bg-primary/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-primary">
+                    {{ t(`admin.upstream.modal.form.platforms.${site.platform}`) }}
+                  </span>
+                  <span v-if="site.platform === 'newapi' && isVideoSite(site)" class="text-xs text-muted-foreground">视频站</span>
+                </div>
               </div>
             </div>
 
@@ -1075,40 +1096,22 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+          <SiteAmountDetails
+            v-if="site.platform === 'newapi'" :site="site" :expanded="expandedAmounts.has(site.id)"
+            :sync-failed="!!siteSyncFailureDisplay(site)" @toggle="toggleAmounts(site.id)"
+          />
         </div>
 
         <!-- Card Body (Stats) -->
         <div class="space-y-4">
-          <div class="grid grid-cols-3 gap-3">
-            <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
-              <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.balance') }}</span>
-              <span v-if="amountMetricDisplay(site, site.metrics.balance)" class="font-bold text-primary text-sm text-center">
-                {{ amountMetricDisplay(site, site.metrics.balance) }}
-              </span>
-              <span :class="[amountMetricDisplay(site, site.metrics.balance) ? 'text-[10px] font-medium text-primary/70 mt-0.5' : 'font-bold text-primary text-sm', 'text-center']">
-                {{ usdMetricDisplay(site.metrics.balance) }}
-              </span>
-              <span v-if="subscriptionExpireDisplay(site)" class="text-[10px] text-muted-foreground mt-0.5 text-center">
-                {{ subscriptionExpireDisplay(site) }}
-              </span>
-            </div>
-            <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
-              <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.todayConsume') }}</span>
-              <span v-if="amountMetricDisplay(site, site.metrics.todayConsume)" :class="['font-bold text-sm text-center', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? 'text-orange-500' : 'text-foreground']">
-                {{ amountMetricDisplay(site, site.metrics.todayConsume) }}
-              </span>
-              <span :class="[amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-[10px] font-medium mt-0.5' : 'font-bold text-sm', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? (amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-orange-500/70' : 'text-orange-500') : (amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-muted-foreground' : 'text-foreground'), 'text-center']">
-                {{ usdMetricDisplay(site.metrics.todayConsume) }}
-              </span>
-            </div>
-            <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
-              <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.historyRecharge') }}</span>
-              <span v-if="amountMetricDisplay(site, site.metrics.historyRecharge)" class="font-bold text-foreground text-sm text-center">
-                {{ amountMetricDisplay(site, site.metrics.historyRecharge) }}
-              </span>
-              <span :class="[amountMetricDisplay(site, site.metrics.historyRecharge) ? 'text-[10px] font-medium text-muted-foreground mt-0.5' : 'font-bold text-foreground text-sm', 'text-center']">
-                {{ usdMetricDisplay(site.metrics.historyRecharge) }}
-              </span>
+          <div class="grid grid-cols-3 gap-1.5">
+            <div v-for="field in amountFields" :key="field" class="grid row-span-2 grid-rows-subgrid items-start gap-1 rounded-xl border border-border/40 bg-surface/50 px-1 py-3">
+              <span class="self-center text-center text-xs text-muted-foreground">{{ amountTitle(site, field) }}</span>
+              <SiteAmount :site="site" :field="field">
+                <span v-if="field === 'balance' && subscriptionExpireDisplay(site)" class="text-[10px] text-muted-foreground">
+                  {{ subscriptionExpireDisplay(site) }}
+                </span>
+              </SiteAmount>
             </div>
           </div>
 
@@ -1122,7 +1125,7 @@ onBeforeUnmount(() => {
           </Button>
 
           <!-- Card Actions (Edit/Delete) -->
-          <div class="flex items-center justify-between gap-3 pt-4 mt-2 border-t border-border/40">
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-4 mt-2 border-t border-border/40">
             <div class="min-w-0 text-left text-[11px] leading-5 text-muted-foreground">
               <span class="block truncate">{{ t('admin.upstream.fields.lastUpdated') }}</span>
               <span class="block truncate font-medium text-foreground/80">{{ lastUpdatedDisplay(site) }}</span>
@@ -1171,11 +1174,12 @@ onBeforeUnmount(() => {
         </div>
 
         <p v-if="siteNeedsVerification(site)" class="mt-4 text-xs text-muted-foreground">{{ t('admin.upstream.failure.savedWithoutVerification') }}</p>
-        <div v-if="site.enabled && (siteSyncFailureDisplay(site) || costFailureDisplay(site) || retryReadErrors.has(site.id))" class="mt-4 flex items-start gap-2 rounded-xl border border-warning/20 bg-warning/10 px-3 py-2 text-xs text-warning" role="alert" aria-live="polite">
+        <div v-if="site.enabled && (siteSyncFailureDisplay(site) || costFailureDisplay(site) || retryReadErrors.has(site.id))" class="mt-4 flex items-start gap-2 rounded-xl border border-warning/20 bg-warning/10 px-3 py-2 text-xs text-warning [overflow-wrap:anywhere]" role="alert" aria-live="polite">
           <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>
             <span class="font-medium">{{ siteSyncFailureDisplay(site) || retryReadErrors.has(site.id) ? t('admin.upstream.syncStream.error') : '今日成本不可读' }}：</span>
             {{ siteSyncFailureDisplay(site) || costFailureDisplay(site) }}
+            <span v-if="site.settings.videoSite && siteSyncFailureDisplay(site) && costFailureDisplay(site)" class="block">{{ costFailureDisplay(site) }}</span>
             <span v-if="retryReadErrors.has(site.id)" class="block">{{ t('admin.upstream.syncRetry.readFailed') }} {{ retryReadErrors.get(site.id)?.detail }}</span>
             <span v-if="site.syncRetry?.phase === 'waiting' || site.syncRetry?.phase === 'running'" class="block">{{ t('admin.upstream.syncRetry.effect') }}</span>
             <span v-if="upstreamSiteAuthPaused(site)" class="block">{{ upstreamAuthPauseHelp }}</span>
@@ -1188,13 +1192,13 @@ onBeforeUnmount(() => {
     <!-- Table (List) View -->
     <div v-if="viewMode === 'list'" class="rounded-2xl border border-border/60 bg-card overflow-hidden shadow-sm">
       <div class="overflow-x-auto">
-        <table class="w-full text-sm text-left">
+        <table class="w-full min-w-[64rem] text-sm text-left">
           <thead class="bg-surface/50 text-muted-foreground border-b border-border/40">
             <tr>
               <th class="px-6 py-4 font-medium">{{ t('admin.upstream.fields.siteName') }}</th>
               <th class="px-6 py-4 font-medium">{{ t('admin.upstream.fields.platform') }}</th>
               <th class="px-6 py-4 font-medium">{{ t('admin.upstream.status.connected') }}</th>
-              <th class="px-6 py-4 font-medium" :aria-sort="ariaSort('balance')">
+              <th class="px-3 py-4 text-right font-medium" :aria-sort="ariaSort('balance')">
                 <button type="button" class="inline-flex items-center gap-1 font-medium outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary" @click="toggleSort('balance')">
                   {{ t('admin.upstream.fields.balance') }}
                   <ChevronUp v-if="sortField === 'balance' && sortDirection === 'asc'" class="h-3.5 w-3.5" />
@@ -1202,7 +1206,7 @@ onBeforeUnmount(() => {
                   <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-60" />
                 </button>
               </th>
-              <th class="px-6 py-4 font-medium" :aria-sort="ariaSort('todayConsume')">
+              <th class="px-3 py-4 text-right font-medium" :aria-sort="ariaSort('todayConsume')">
                 <button type="button" class="inline-flex items-center gap-1 font-medium outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary" @click="toggleSort('todayConsume')">
                   {{ t('admin.upstream.fields.todayConsume') }}
                   <ChevronUp v-if="sortField === 'todayConsume' && sortDirection === 'asc'" class="h-3.5 w-3.5" />
@@ -1210,7 +1214,7 @@ onBeforeUnmount(() => {
                   <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-60" />
                 </button>
               </th>
-              <th class="px-6 py-4 font-medium" :aria-sort="ariaSort('historyRecharge')">
+              <th class="px-3 py-4 text-right font-medium" :aria-sort="ariaSort('historyRecharge')">
                 <button type="button" class="inline-flex items-center gap-1 font-medium outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary" @click="toggleSort('historyRecharge')">
                   {{ t('admin.upstream.fields.historyRecharge') }}
                   <ChevronUp v-if="sortField === 'historyRecharge' && sortDirection === 'asc'" class="h-3.5 w-3.5" />
@@ -1228,11 +1232,16 @@ onBeforeUnmount(() => {
                   <div :class="['w-8 h-8 rounded-lg flex items-center justify-center font-bold text-sm shrink-0', site.logoBg]">
                     {{ site.logo }}
                   </div>
-                  <a v-if="!upstreamWebsiteLink(site).disabledReason" :href="upstreamWebsiteLink(site).href" target="_blank" rel="noopener noreferrer" class="font-medium text-foreground hover:text-primary transition-colors truncate max-w-[150px] inline-block">
+                  <a v-if="!upstreamWebsiteLink(site).disabledReason" :href="upstreamWebsiteLink(site).href" target="_blank" rel="noopener noreferrer" :title="site.name" class="font-medium text-foreground hover:text-primary transition-colors truncate max-w-[150px] inline-block">
                     {{ site.name }}
                   </a>
-                  <div v-else class="min-w-0"><span class="font-medium text-foreground">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></div>
+                  <div v-else class="min-w-0"><span :title="site.name" class="block max-w-[150px] truncate font-medium text-foreground">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></div>
+                  <span v-if="site.platform === 'newapi' && isVideoSite(site)" class="shrink-0 text-xs text-muted-foreground">视频站</span>
                 </div>
+                <SiteAmountDetails
+                  class="min-w-48 max-w-xs" v-if="site.platform === 'newapi'" :site="site" :expanded="expandedAmounts.has(site.id)"
+                  :sync-failed="!!siteSyncFailureDisplay(site)" @toggle="toggleAmounts(site.id)"
+                />
               </td>
               <td class="px-6 py-4">
                 <span class="px-2 py-1 rounded-md bg-primary/10 text-primary border border-primary/20 text-xs font-semibold uppercase tracking-wider">
@@ -1270,49 +1279,24 @@ onBeforeUnmount(() => {
                   {{ site.enabled ? siteStatusLabel(site) : t('admin.upstream.status.disabled') }}
                 </div>
                 <p v-if="siteNeedsVerification(site)" class="mt-2 max-w-xs text-xs leading-5 text-muted-foreground">{{ t('admin.upstream.failure.savedWithoutVerification') }}</p>
-                <div v-if="site.enabled && (siteSyncFailureDisplay(site) || costFailureDisplay(site) || retryReadErrors.has(site.id))" class="mt-2 flex max-w-xs items-start gap-1.5 text-xs leading-5 text-destructive" role="alert" aria-live="polite">
+                <div v-if="site.enabled && (siteSyncFailureDisplay(site) || costFailureDisplay(site) || retryReadErrors.has(site.id))" class="mt-2 flex max-w-xs items-start gap-1.5 text-xs leading-5 text-destructive [overflow-wrap:anywhere]" role="alert" aria-live="polite">
                   <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>
                     <span class="font-medium">{{ siteSyncFailureDisplay(site) || retryReadErrors.has(site.id) ? t('admin.upstream.syncStream.error') : '今日成本不可读' }}：</span>
                     {{ siteSyncFailureDisplay(site) || costFailureDisplay(site) }}
+                    <span v-if="site.settings.videoSite && siteSyncFailureDisplay(site) && costFailureDisplay(site)" class="block">{{ costFailureDisplay(site) }}</span>
                     <span v-if="retryReadErrors.has(site.id)" class="block">{{ t('admin.upstream.syncRetry.readFailed') }} {{ retryReadErrors.get(site.id)?.detail }}</span>
                     <span v-if="site.syncRetry?.phase === 'waiting' || site.syncRetry?.phase === 'running'" class="block">{{ t('admin.upstream.syncRetry.effect') }}</span>
             <span v-if="upstreamSiteAuthPaused(site)" class="block">{{ upstreamAuthPauseHelp }}</span>
                   </span>
                 </div>
               </td>
-              <td class="px-6 py-4">
-                <div class="flex flex-col gap-0.5">
-                  <span v-if="amountMetricDisplay(site, site.metrics.balance)" class="font-medium text-primary">
-                    {{ amountMetricDisplay(site, site.metrics.balance) }}
-                  </span>
-                  <span :class="[amountMetricDisplay(site, site.metrics.balance) ? 'text-xs font-medium text-primary/70' : 'font-medium text-primary']">
-                    {{ usdMetricDisplay(site.metrics.balance) }}
-                  </span>
-                  <span v-if="subscriptionExpireDisplay(site)" class="text-xs text-muted-foreground">
+              <td v-for="field in amountFields" :key="field" class="min-w-28 px-3 py-4">
+                <SiteAmount :site="site" :field="field" table>
+                  <span v-if="field === 'balance' && subscriptionExpireDisplay(site)" class="text-xs text-muted-foreground">
                     {{ subscriptionExpireDisplay(site) }}
                   </span>
-                </div>
-              </td>
-              <td class="px-6 py-4">
-                <div class="flex flex-col gap-0.5">
-                  <span v-if="amountMetricDisplay(site, site.metrics.todayConsume)" :class="['font-medium', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? 'text-orange-500' : 'text-muted-foreground']">
-                    {{ amountMetricDisplay(site, site.metrics.todayConsume) }}
-                  </span>
-                  <span :class="[amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-xs font-medium' : 'font-medium', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? (amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-orange-500/70' : 'text-orange-500') : 'text-muted-foreground']">
-                    {{ usdMetricDisplay(site.metrics.todayConsume) }}
-                  </span>
-                </div>
-              </td>
-              <td class="px-6 py-4">
-                <div class="flex flex-col gap-0.5">
-                  <span v-if="amountMetricDisplay(site, site.metrics.historyRecharge)" class="font-medium text-muted-foreground">
-                    {{ amountMetricDisplay(site, site.metrics.historyRecharge) }}
-                  </span>
-                  <span :class="[amountMetricDisplay(site, site.metrics.historyRecharge) ? 'text-xs font-medium text-muted-foreground' : 'text-muted-foreground']">
-                    {{ usdMetricDisplay(site.metrics.historyRecharge) }}
-                  </span>
-                </div>
+                </SiteAmount>
               </td>
               <td class="px-6 py-4 text-right">
                 <div class="flex items-center justify-end gap-2">
@@ -1462,6 +1446,7 @@ onBeforeUnmount(() => {
             </div>
             <p class="text-sm text-muted-foreground">费用按新加坡当天统计，按使用时的上游分组计算；这里只显示费用，不会修改主站。数据暂缺时可关闭弹窗后同步这个站点。</p>
             <div class="space-y-1 text-sm text-muted-foreground">
+              <p v-if="selectedSiteForGroups?.platform === 'newapi' && selectedSiteForGroups.metrics.todayNetConsume?.value != null && selectedSiteForGroups.metrics.todayConsume.value != null">站点净消费已扣除匹配退款，分组费用仍按原消费统计；只供查看，不会修改主站。</p>
               <p>{{ siteCostStatus }}</p>
               <p v-if="groupDialogSiteSyncFailure">站点同步失败：{{ groupDialogSiteSyncFailure }}</p>
               <p v-if="siteCostFailure">站点总费用：{{ siteCostFailure }}</p>
@@ -1686,7 +1671,7 @@ onBeforeUnmount(() => {
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-5">
               <!-- Site Name -->
               <div class="space-y-2">
-                <label for="upstream-site-name" class="text-sm font-medium text-foreground flex items-center gap-1">
+                <label for="upstream-site-name" class="h-8 text-sm font-medium text-foreground flex items-center gap-1">
                   <span class="text-red-500">*</span>
                   {{ t('admin.upstream.modal.form.siteName') }}
                 </label>
@@ -1703,10 +1688,25 @@ onBeforeUnmount(() => {
 
               <!-- Platform Select -->
               <div class="space-y-2">
-                <label for="upstream-site-platform" class="text-sm font-medium text-foreground flex items-center gap-1">
-                  <span class="text-red-500">*</span>
-                  {{ t('admin.upstream.modal.form.platform') }}
-                </label>
+                <div class="flex h-8 items-center justify-between gap-2">
+                  <label for="upstream-site-platform" class="flex items-center gap-1 text-sm font-medium text-foreground">
+                    <span class="text-red-500">*</span>
+                    {{ t('admin.upstream.modal.form.platform') }}
+                  </label>
+                  <button
+                    v-if="newSiteForm.platform === 'newapi'" type="button" role="switch"
+                    :aria-label="t('admin.upstream.modal.form.videoSite')" :aria-checked="!!newSiteForm.videoSite"
+                    aria-describedby="video-site-help" :disabled="isAdding"
+                    class="inline-flex h-8 shrink-0 items-center gap-2 rounded-md text-xs font-medium transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+                    :class="newSiteForm.videoSite ? 'text-primary' : 'text-muted-foreground'"
+                    @click="newSiteForm.videoSite = !newSiteForm.videoSite"
+                  >
+                    {{ t('admin.upstream.modal.form.videoSite') }}
+                    <span class="flex h-4 w-7 items-center rounded-full p-0.5 transition-colors" :class="newSiteForm.videoSite ? 'bg-primary' : 'bg-muted-foreground/45'">
+                      <span class="size-3 rounded-full bg-white shadow-sm transition-transform duration-200 motion-reduce:transition-none" :class="{ 'translate-x-3': newSiteForm.videoSite }" />
+                    </span>
+                  </button>
+                </div>
                 <div class="relative">
                   <select
                     id="upstream-site-platform"
@@ -1725,6 +1725,10 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </div>
+
+              <p v-if="newSiteForm.platform !== 'sub2api'" id="video-site-help" class="-mt-3 text-xs leading-5 text-muted-foreground sm:col-span-2">
+                {{ t(newSiteForm.platform === 'newapi' ? 'admin.upstream.modal.form.videoHelp' : 'admin.upstream.modal.form.detectVideoHelp') }}
+              </p>
 
               <!-- Site URL -->
               <div class="space-y-2 sm:col-span-2">
@@ -1939,6 +1943,7 @@ onBeforeUnmount(() => {
                 <p class="text-xs text-muted-foreground">
                   {{ t('admin.upstream.modal.form.rechargeRateHelp') }}
                 </p>
+                <SiteAmountDetails v-if="editingSite?.platform === 'newapi' && newSiteForm.platform === 'newapi'" :site="editingSite" editing />
               </div>
 
               <!-- Remark -->

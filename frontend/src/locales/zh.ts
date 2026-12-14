@@ -2591,6 +2591,9 @@ export default {
           openSiteHelp: '在新标签页打开上面填写的网站，可在那里登录并获取 Refresh Token；只打开网页，不保存地址，也不会修改主站。',
           openSiteDisabled: '请先填写有效的网站地址，再打开网站获取登录信息。',
           platform: '选择平台',
+          videoSite: '视频站',
+          videoHelp: '视频站会在同步时多查扣费和退款，只影响本页。保存后点『刷新』查看，不会修改主站。',
+          detectVideoHelp: '识别为 New-API 后，可在编辑里开启视频站。',
           platforms: {
             auto: '自动识别',
             sub2api: 'Sub2API',

@@ -88,7 +88,8 @@ type Service struct {
 	deletedSites          map[string]struct{}
 	sessionRefreshFlights map[string]*sessionRefreshFlight
 	syncFlights           map[string]*syncFlight
-	syncRetries           sync.Map // site ID -> *siteSyncRetry; contents are guarded by mu.
+	activeBillReads       map[*TodayNetConsume]string // Pending page reads only, guarded by mu.
+	syncRetries           sync.Map                    // site ID -> *siteSyncRetry; contents are guarded by mu.
 	syncRetriesClosed     bool
 	keyUsageFlights       map[string]*keyUsageFlight
 	keyUsageChanged       chan struct{}
@@ -584,6 +585,9 @@ func (s *Service) Create(ctx context.Context, userID string, dto CreateRequest) 
 	if err != nil {
 		return Response{}, err
 	}
+	if dto.VideoSite != nil && *dto.VideoSite && (dto.Platform == PlatformSub2API || normalizedAuthMode(dto.AuthMode) == AuthModeToken) {
+		return Response{}, unsupportedVideoSite()
+	}
 	requestedPlatform := dto.Platform
 	platform := resolvedPlatform(dto.Platform)
 	account := strings.TrimSpace(dto.Account)
@@ -623,6 +627,12 @@ func (s *Service) Create(ctx context.Context, userID string, dto CreateRequest) 
 		if loginErr != nil {
 			logCreateLoginFailure(dto, loginErr)
 			return Response{}, loginErr
+		}
+		if dto.VideoSite != nil && *dto.VideoSite && result.Platform != PlatformNewAPI {
+			return Response{}, unsupportedVideoSite()
+		}
+		if result.Platform == PlatformNewAPI {
+			site.Settings.VideoSite = dto.VideoSite
 		}
 		if normalizedAuthMode(dto.AuthMode) == AuthModeUserKey {
 			providedUserID := strings.TrimSpace(dto.UserID)
@@ -738,6 +748,9 @@ func (s *Service) Update(ctx context.Context, userID, id string, dto UpdateReque
 	}
 	if site.AdminAccountID != aid {
 		return Response{}, newRequestError(ErrorNotFound, "")
+	}
+	if dto.VideoSite != nil && *dto.VideoSite && site.Platform != PlatformNewAPI {
+		return Response{}, unsupportedVideoSite()
 	}
 	original := cloneSite(site)
 	unverified := siteSavedWithoutVerification(&original)
@@ -917,6 +930,10 @@ func (s *Service) Update(ctx context.Context, userID, id string, dto UpdateReque
 		s.mu.Unlock()
 		return Response{}, staleSiteRequestError()
 	}
+	if dto.VideoSite != nil && !reflect.DeepEqual(current.Settings.VideoSite, original.Settings.VideoSite) {
+		s.mu.Unlock()
+		return Response{}, saveFailureError("视频站设置刚被修改，本次未保存。请重新打开站点核对后再保存，不会修改主站。", nil, 409)
+	}
 	if dto.APIURL != nil && current.APIURL != original.APIURL {
 		s.mu.Unlock()
 		return Response{}, apiURLChangedError()
@@ -937,6 +954,17 @@ func (s *Service) Update(ctx context.Context, userID, id string, dto UpdateReque
 	candidate.Remark = strings.TrimSpace(dto.Remark)
 	candidate.RechargeRate = dto.RechargeRate
 	candidate.RequestedPlatform = dto.Platform
+	if current.Platform == PlatformNewAPI {
+		if dto.VideoSite != nil {
+			candidate.Settings.VideoSite = dto.VideoSite
+		} else if domainChanged && current.Settings.VideoSite == nil {
+			// Preserve the effective choice. Keep legacy settings untouched if
+			// the new address already has the same default.
+			if enabled := effectiveVideoSite(current); enabled != isSuanliaiCostSite(result.Platform, result.Session.BaseURL) {
+				candidate.Settings.VideoSite = boolPointer(enabled)
+			}
+		}
+	}
 	if relogin || domainChanged {
 		candidate.BaseURL = result.Session.BaseURL
 		candidate.Platform = result.Platform
@@ -950,6 +978,9 @@ func (s *Service) Update(ctx context.Context, userID, id string, dto UpdateReque
 		}
 		candidate.Session = &result.Session
 		candidate.Metrics = mergeCostReadStatus(result.Metrics, current.Metrics)
+		if !domainChanged && candidate.Platform == PlatformNewAPI {
+			candidate.Metrics.DisplayCurrency = mergeDisplayCurrency(current, result.Session, result.Metrics.DisplayCurrency)
+		}
 		candidate.Status = StatusConnected
 		candidate.ErrorKey = nil
 		observed := s.keyUsageNow().UnixMilli()
@@ -1452,6 +1483,7 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 		return s.toResponse(ctx, site), authErr
 	}
 	original := cloneSite(site)
+	checkCurrency := flight != nil && flight.refreshScope != nil && sameNewAPIWebsite(&original)
 	oldMetrics, oldStatus := original.Metrics, original.Status
 	transient := cloneSite(site)
 	transient.Status = StatusSyncing
@@ -1490,6 +1522,9 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 	metrics := Metrics{}
 	if fetchErr == nil {
 		metrics, fetchErr = s.platformService.FetchMetricsForDate(refreshed, syncDate)
+		if fetchErr == nil && checkCurrency {
+			metrics.DisplayCurrency = s.platformService.refreshDisplayCurrency(ctx, refreshed, oldMetrics.DisplayCurrency)
+		}
 	}
 	audit := metrics.GroupSnapshotAudit
 	rateInput := currentRateNoticeInput(metrics, fetchErr, s.keyUsageNow())
@@ -1545,6 +1580,9 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 	} else {
 		candidate.Session = &refreshed
 		candidate.Metrics = mergeCostReadStatus(metrics, current.Metrics)
+		if candidate.Platform == PlatformNewAPI {
+			candidate.Metrics.DisplayCurrency = mergeDisplayCurrency(current, refreshed, metrics.DisplayCurrency)
+		}
 		candidate.Status = StatusConnected
 		candidate.ErrorKey = nil
 		now := s.keyUsageNow().UnixMilli()
@@ -1574,7 +1612,7 @@ func (s *Service) syncSiteOnce(ctx context.Context, id string, flight *syncFligh
 		}
 	}
 	response := s.toResponse(ctx, &candidate)
-	if fetchErr == nil && candidate.Session != nil && isSuanliaiCostSite(candidate.Platform, candidate.BaseURL) {
+	if fetchErr == nil && canReadVideoCost(&candidate) {
 		response.netCostSyncStartedAt = syncStartedAt
 		response.netCostSummaryDirect = metrics.todayConsumeDirect
 		response.netCostSession = candidate.Session
@@ -1969,7 +2007,7 @@ func validateUpdate(dto UpdateRequest) error {
 
 // UpdateSettings 更新站点级预警覆盖配置，不触发重新登录或同步。
 func (s *Service) UpdateSettings(ctx context.Context, userID, siteID string, dto SiteSettings) (Response, error) {
-	return s.updateLocalSiteFields(ctx, userID, siteID, func(site *Site) { site.Settings = dto })
+	return s.updateLocalSiteFields(ctx, userID, siteID, func(site *Site) { site.Settings.BalanceThreshold = dto.BalanceThreshold })
 }
 func (s *Service) UpdateEnabled(ctx context.Context, userID, siteID string, enabled bool) (Response, error) {
 	return s.updateLocalSiteFields(ctx, userID, siteID, func(site *Site) { site.Enabled = boolPointer(enabled) })
@@ -2035,10 +2073,14 @@ func (s *Service) toResponse(ctx context.Context, site *Site) Response {
 func toResponse(site *Site) Response { return toResponseForDate(site, businesstime.Today()) }
 func toResponseForDate(site *Site, date string) Response {
 	metrics := maskUnverifiedTodayCost(site.Metrics, date)
-	if !isSuanliaiCostSite(site.Platform, site.BaseURL) {
+	settings := site.Settings
+	if site.Platform == PlatformNewAPI {
+		settings.VideoSite = boolPointer(effectiveVideoSite(site))
+	}
+	if !canReadVideoCost(site) {
 		metrics.TodayNetConsume = nil
 	} else if metrics.TodayNetConsume == nil || metrics.TodayNetConsume.Date != date {
-		metrics.TodayNetConsume = &TodayNetConsume{Date: date, Error: "尚未取得今日扣退款，请同步这个站点确认净成本。不会修改主站。"}
+		metrics.TodayNetConsume = &TodayNetConsume{Date: date, Error: "尚未取得今日扣费和退款，请点本站的「刷新」查看净消费。不会修改主站。"}
 	}
 	return Response{
 		ID:                site.ID,
@@ -2059,7 +2101,7 @@ func toResponseForDate(site *Site, date string) Response {
 		Status:            site.Status,
 		ErrorKey:          site.ErrorKey,
 		Metrics:           metrics,
-		Settings:          site.Settings,
+		Settings:          settings,
 		LastSyncedAt:      site.LastSyncedAt,
 	}
 }

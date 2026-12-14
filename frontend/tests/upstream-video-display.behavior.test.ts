@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { amountSites } from './fixtures/upstream-amounts'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, ref } from 'vue'
@@ -37,6 +38,7 @@ const openPage = async () => {
   await flushPromises()
   return view
 }
+const stats = () => view.get(card).findAll('.grid-cols-3 > div').map(cell => cell.findAll('span').map(span => span.text()))
 const requestBody = () => JSON.parse(http.mock.calls.at(-1)![1].body)
 const submit = async () => { await view.get('form').trigger('submit'); await flushPromises() }
 const openEdit = () => view.get(card).findAll('button')[2]!.trigger('click')
@@ -80,7 +82,7 @@ describe('上游站点金额与视频站', () => {
   it('编辑取消不生效，未改不提交，失败留草稿，重试后关闭并恢复原消费', async () => {
     const w = await openPage()
     await openEdit()
-    expect(w.get('[role="dialog"]').text()).toContain('人民币 ×7.3')
+    expect(w.get('[role="dialog"]').text()).not.toContain('人民币 ×7.3')
     const reads = http.mock.calls.length
     await w.get(video).trigger('click')
     await w.get('button[aria-label="取消"]').trigger('click')
@@ -97,100 +99,70 @@ describe('上游站点金额与视频站', () => {
     await submit()
     expect(w.get('[role="alert"]').text()).toContain(problem)
     expect(w.get(video).attributes('aria-checked')).toBe('false')
-    expect(w.get(card).text()).toContain('今日净消费')
+    expect(stats()[1]).toEqual(['今日消费', '15.18', '1.04 USD'])
     const closed = fixture()
     closed.settings.videoSite = false
     http.mockResolvedValueOnce(Response.json(closed))
     await submit()
     expect(requestBody().videoSite).toBe(false)
-    expect(w.get(card).text()).toContain('¥65.70')
+    expect(stats()[1]).toEqual(['今日消费', '131.40', '9.0000 USD'])
     expect(w.get(card).text()).not.toContain('今日净消费')
     await openEdit()
     expect(w.get(video).attributes('aria-checked')).toBe('false')
   })
 
-  it('展开时只使用同批扣费，独立收展，切换布局后跨日不再显示昨晚扣退', async () => {
+  it('切换布局后跨日不再显示昨晚净额，不发起请求', async () => {
     sites.push(fixture('second'))
     const w = await openPage()
     const reads = http.mock.calls.length
+    expect(stats()[1]).toEqual(['今日消费', '15.18', '1.04 USD'])
     expect(w.text()).not.toContain('已匹配退款')
-    await w.get('summary').trigger('click')
-    expect(w.get(card).text()).toContain('今日扣费 ¥14.60，其中已匹配退款 ¥7.01，净消费 ¥7.59')
-    expect(w.get(card).text()).toContain('累计消费 ¥9.16')
-    expect(w.get(card).text()).not.toContain('¥65.70')
-    expect(w.findAll(card)[1]!.text()).not.toContain('已匹配退款')
     await w.get('[aria-label="列表模式"][type="button"]').trigger('click')
-    expect(w.get('tbody tr').text()).toContain('已匹配退款 ¥7.01')
+    const today = () => w.get('tbody tr').findAll('td')[4]!.findAll('span').map(span => span.text())
+    expect(today()).toEqual(['15.18', '1.04 USD'])
     await vi.advanceTimersByTimeAsync(2000)
-    expect(w.text()).not.toContain('已匹配退款')
-    expect(w.text()).not.toContain('¥7.59')
+    expect(today()).toEqual(['- USD'])
+    expect(w.text()).not.toContain('15.18')
     expect(w.text()).toContain('尚未取得今日扣费和退款')
-    await w.get('summary').trigger('click')
-    expect(w.text()).not.toContain('累计消费 ¥9.16')
     expect(http.mock.calls).toHaveLength(reads)
   })
 
   it.each([
-    ['USD', 1, '$', '5.5939 USD'], ['CUSTOM', 2, '<i>', '<i>11.19'], ['TOKENS', 500000, '', '2796937 点'],
-  ] as const)('%s 只改变上游展示，保留核算和原值，缺累计时不再显示估算', async (mode, rate, symbol, amount) => {
+    ['USD', 1, '$'], ['CUSTOM', 2, '<i>'], ['TOKENS', 500000, ''],
+  ] as const)('%s 使用充值倍率并保留已返回的历史充值', async (mode, rate, symbol) => {
     const { metrics } = sites[0]!
     Object.assign(metrics.displayCurrency!, { mode, rate, symbol })
     delete metrics.totalConsume
     delete metrics.todayNetConsume!.gross
     const w = await openPage()
-    expect(w.text()).toContain(amount)
-    expect(w.text()).toContain('核算 11.19')
-    expect(w.text()).not.toContain('6.8493 USD')
-    expect(w.text()).not.toContain('核算 13.70')
+    expect(stats()[0]).toEqual(['余额', '11.19', '5.5939 USD'])
+    expect(stats()[2]).toEqual(['历史充值', '13.70', '6.8493 USD'])
     expect(w.find('i').exists()).toBe(false)
-    await w.get('summary').trigger('click')
-    expect(w.text()).toContain('缺少同次扣费记录')
     expect(w.text()).not.toContain('已匹配退款')
   })
 
-  it('失败时仅沿用已成功的换算，刷新成功清除原因，切换工作区清空展开与编辑', async () => {
+  it('失败时仅沿用已成功的换算，刷新恢复换算，切换工作区关闭编辑', async () => {
     const { metrics } = sites[0]!
     metrics.displayCurrency!.error = '读取超时 token=mock-marker'
     const w = await openPage()
-    expect(w.text()).toContain('暂用 2031-02-03 23:59:58')
     expect(w.text()).not.toContain('mock-marker')
-    expect(w.text()).toContain('¥40.84')
+    expect(stats()[0]).toEqual(['余额', '81.67', '5.5939 USD'])
     const refresh = () => w.get(card).findAll('button')[0]!.trigger('click')
     const next = fixture()
     next.metrics.displayCurrency = { attemptedAt: metrics.displayCurrency!.attemptedAt, error: '单位不兼容' }
     http.mockResolvedValueOnce(Response.json(next))
     await refresh()
     await flushPromises()
-    expect(w.text()).toContain('单位不兼容')
-    expect(w.text()).not.toContain('¥40.84')
-    expect(w.text()).toContain('核算 11.19')
+    expect(stats()[0]).toEqual(['余额', '11.19', '5.5939 USD'])
     http.mockResolvedValueOnce(Response.json(fixture()))
     await refresh()
     await flushPromises()
-    expect(w.text()).not.toContain('单位不兼容')
-    expect(w.text()).toContain('¥40.84')
-    await w.get('summary').trigger('click')
+    expect(stats()[0]).toEqual(['余额', '81.67', '5.5939 USD'])
     await openEdit()
     workspace.value = { id: 'second' }
     await flushPromises()
     expect(w.find(video).exists()).toBe(false)
-    expect(w.text()).not.toContain('已匹配退款')
-  })
-
-  it('排序只看核算，缺累计消费的估算无论升降序始终排最后', async () => {
-    const other = fixture('second')
-    other.rechargeRate = 1
-    other.metrics.displayCurrency!.rate = 100
-    delete sites[0]!.metrics.totalConsume
-    sites.push(other)
-    const w = await openPage()
-    await w.get('button[aria-label="列表模式"]').trigger('click')
-    expect(w.get('tbody tr a').text()).toBe('验证-main')
-    const history = w.findAll('thead button')[2]!
-    await history.trigger('click')
-    expect(w.get('tbody tr a').text()).toBe('验证-second')
-    await history.trigger('click')
-    expect(w.get('tbody tr a').text()).toBe('验证-second')
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
   })
 
   it('全额退款不重复扣余额，跨日清除分组提示，原分组金额不变', async () => {
@@ -198,9 +170,8 @@ describe('上游站点金额与视频站', () => {
     metrics.todayNetConsume!.value = 0
     metrics.groups = [{ ...metrics.group, id: 'test', name: '测试组', todayCost: 8, costObservedAt: new Date().toISOString() }]
     const w = await openPage()
-    await w.get('summary').trigger('click')
-    expect(w.text()).toContain('其中已匹配退款 ¥14.60，净消费 ¥0.00')
-    expect(w.text()).toContain('¥40.84')
+    expect(stats()[1]).toEqual(['今日消费', '0.00', '0.00 USD'])
+    expect(stats()[0]).toEqual(['余额', '81.67', '5.5939 USD'])
     await w.findAll('button').find(button => button.text().includes('查看可用分组'))!.trigger('click')
     await flushPromises()
     expect(w.get('[role="dialog"]').text()).toContain('分组费用仍按原消费统计')
@@ -211,8 +182,7 @@ describe('上游站点金额与视频站', () => {
 
   it('停用清掉已有扣退，重新启用要刷新后才展示新结果', async () => {
     const w = await openPage()
-    await w.get('summary').trigger('click')
-    expect(w.get(card).text()).toContain('已匹配退款 ¥7.01')
+    expect(stats()[1]).toEqual(['今日消费', '15.18', '1.04 USD'])
     await openEdit()
     const enabled = '[role="switch"][aria-label="启用站点"]'
     const toggle = async (value: boolean) => {
@@ -224,19 +194,19 @@ describe('上游站点金额与视频站', () => {
       await flushPromises()
       expect(w.get(enabled).attributes('aria-checked')).toBe(String(value))
       expect(w.get(video).attributes('aria-checked')).toBe('true')
-      expect(w.get(card).text()).not.toContain('¥7.59')
-      expect(w.get(card).text()).not.toContain('已匹配退款')
-      expect(w.get(card).text()).not.toContain('¥65.70')
+      expect(stats()[1]).toEqual(['今日消费', '- USD'])
+      expect(w.get(card).text()).not.toContain('15.18')
+      expect(w.get(card).text()).not.toContain('131.40')
     }
     await toggle(false)
     await toggle(true)
     await w.get('button[aria-label="取消"]').trigger('click')
+    expect(stats()[1]).toEqual(['今日消费', '- USD'])
     expect(w.get(card).text()).toContain('尚未取得今日扣费和退款')
     http.mockResolvedValueOnce(Response.json(fixture()))
     await w.get(card).findAll('button')[0]!.trigger('click')
     await flushPromises()
-    expect(w.get(card).text()).toContain('已匹配退款 ¥7.01')
-    expect(w.get(card).text()).toContain('¥7.59')
+    expect(stats()[1]).toEqual(['今日消费', '15.18', '1.04 USD'])
   })
 
   it.each(['停用前', '停用中', '重新启用后'])('编辑在%s返回时保留新名称，不恢复失效的扣退', async order => {
@@ -338,5 +308,117 @@ describe('上游站点金额与视频站', () => {
     await model.loadSites()
     expect(model.sites.value[0]!.settings.videoSite).toBe(false)
     expect(model.sites.value[0]!.metrics.todayConsume.value).toBe(9)
+  })
+})
+
+describe('上游卡片与表格金额', () => {
+  const titles = ['余额', '今日消费', '历史充值']
+  const layouts = [card, 'tbody tr']
+  const samples = () => amountSites(day, Date.now())
+  const showList = () => view.get('button[aria-label="列表模式"]').trigger('click')
+  const findSite = (selector: string, site: UpstreamSiteResponse) =>
+    view.findAll(selector).find(row => row.get('a').text() === site.name)!
+  const cells = (selector: string, site: UpstreamSiteResponse) => {
+    const row = findSite(selector, site)
+    return selector === card ? row.findAll('.grid-cols-3 > div') : row.findAll('td').slice(3, 6)
+  }
+  const check = (selector: string, site: UpstreamSiteResponse, amounts: string[], usd: string[]) => {
+    const row = findSite(selector, site)
+    const lines = cells(selector, site).map(cell => cell.findAll('span').map(span => span.text()))
+    expect(lines, site.name).toEqual(amounts.map((value, i) =>
+      [...(selector === card ? [titles[i]] : []), value, usd[i] + ' USD']))
+    expect(row.text()).not.toMatch(/¥|人民币|金额说明|核算|累计获得额度|今日净消费|当日净额|估算|视频站/)
+  }
+  const normal = ['18.89', '3.00', '25.00']
+  const raw = ['18.8927', '3', '25']
+
+  it.each(layouts)('R1 %s 人民币换算与站点身份无关，沿用已核实的旧汇率', async selector => {
+    const { a, b, retained } = samples()
+    sites = [a, b, retained]
+    await openPage()
+    if (selector !== card) await showList()
+    check(selector, a, ['40.84', '7.59', '50.00'], ['5.5939', '1.0397', '6.8493'])
+    check(selector, b, ['275.83', '43.80', '365.00'], raw)
+    check(selector, retained, ['137.92', '21.90', '182.50'], raw)
+  })
+
+  it.each(layouts)('R2 %s 保留原有标题、两行金额和站名', async selector => {
+    const { sub, tenth, yuan, usd, custom, unchecked, failed } = samples()
+    sites = [sub, tenth, yuan, usd, custom, unchecked, failed]
+    await openPage()
+    if (selector !== card) {
+      await showList()
+      expect(view.findAll('thead button').map(button => button.text())).toEqual(titles)
+    }
+    for (const site of sites) check(selector, site, site === tenth ? ['1.89', '0.30', '2.50'] : normal, raw)
+    expect(view.text()).not.toContain('金额说明')
+  })
+
+  it.each([0, 1, 2])('R3 第 %i 列升降序均按换算值排列', async index => {
+    const { a, usd } = samples()
+    sites = [a, usd]
+    await openPage()
+    await showList()
+    const header = view.findAll('th[aria-sort]')[index]!
+    for (let n = 0; n < 2; n++) {
+      await header.get('button').trigger('click')
+      const descending = index === 1 ? n === 1 : n === 0
+      expect(header.attributes('aria-sort')).toBe(descending ? 'descending' : 'ascending')
+      expect(view.findAll('tbody tr').map(row => row.get('a').text())).toEqual(descending ? [a.name, usd.name] : [usd.name, a.name])
+    }
+  })
+
+  it.each([{ rate: undefined }, { rate: 0 }, { rate: -1 }, { verifiedAt: 0 }, { mode: 'CUSTOM' }, { mode: 'TOKENS' }, { platform: 'sub2api' }])('R4 %j 不使用上游汇率', async change => {
+    const { b } = samples()
+    if ('platform' in change) b.platform = 'sub2api'
+    else Object.assign(b.metrics.displayCurrency!, change)
+    sites = [b]
+    await openPage()
+    check(card, b, ['37.79', '6.00', '50.00'], raw)
+  })
+
+  it('R5 默认视频站显示当日净额，保留开关保存，移除额外说明', async () => {
+    const { video: sample } = samples()
+    sites = [sample]
+    await openPage()
+    check(card, sample, ['18.89', '1.04', '25.00'], ['18.8927', '1.04', '25'])
+    await view.get(card).findAll('.border-t button')[2]!.trigger('click')
+    expect(view.get(video).attributes('aria-checked')).toBe('true')
+    expect(view.get('[role="dialog"]').text()).not.toMatch(/上游按|核对时间|金额说明/)
+    await view.get(video).trigger('click')
+    http.mockResolvedValueOnce(Response.json({ ...sample, settings: { ...sample.settings, videoSite: false } }))
+    await submit()
+    expect(requestBody().videoSite).toBe(false)
+    await showList()
+    check('tbody tr', sample, normal, raw)
+  })
+
+  it.each(['balance', 'totalConsume'] as const)('R6 缺少 %s 时仍显示并排序后端返回的历史充值', async field => {
+    const { usd, sub } = samples()
+    usd.metrics[field] = { value: null, display: '-' }
+    sub.metrics.historyRecharge = metric(10)
+    sites = [usd, sub]
+    await openPage()
+    for (const selector of layouts) {
+      if (selector !== card) await showList()
+      expect(cells(selector, usd)[2]!.text()).toContain('25.0025 USD')
+    }
+    const sort = view.findAll('thead button')[2]!
+    await sort.trigger('click')
+    expect(view.get('tbody tr a').text()).toBe(usd.name)
+    await sort.trigger('click')
+    expect(view.get('tbody tr a').text()).toBe(sub.name)
+  })
+
+  it('R7 同步错误和退款错误在两种视图中均保留', async () => {
+    const { failure } = samples()
+    sites = [failure]
+    await openPage()
+    for (const selector of layouts) {
+      if (selector !== card) await showList()
+      const alert = findSite(selector, failure).get('[role="alert"]').text()
+      expect(alert).toContain('上游返回内容无法解析。')
+      expect(alert).toContain('松涛 的今日净消费无法确认，读取退款超时 余额不受影响。请检查上游账单后点「刷新」重试，不会修改主站。')
+    }
   })
 })

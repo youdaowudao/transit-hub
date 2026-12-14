@@ -110,9 +110,6 @@ const normalizeSite = (site: UpstreamSiteResponse, logoBg: string, current?: Ups
   const metrics = normalizeMetrics(site.metrics)
   if (settings.videoSite == null && metrics.todayNetConsume) settings.videoSite = true
   if (settings.videoSite === false || site.enabled === false) delete metrics.todayNetConsume
-  if (site.platform === 'newapi' && (!Number.isFinite(metrics.balance.value) || !Number.isFinite(metrics.totalConsume?.value))) {
-    metrics.historyRecharge = emptyMetric()
-  }
   return {
     ...site,
     syncRetry: normalizeSyncRetry(site.syncRetry),

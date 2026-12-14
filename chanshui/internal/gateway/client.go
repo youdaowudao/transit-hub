@@ -123,9 +123,12 @@ type Metrics struct {
 	cacheWriteFive, cacheWriteHour CacheCount
 	reportedThinkingOrTotal        bool
 	logicalErrors                  bool
+	hubV15Retry                    bool
+	rateLimited, upstreamFault     bool
 	hubV14Completion               bool
 	checkClientGate                bool
 	incompleteReason               string
+	lastFailure                    string
 	UsageInvalid                   bool `json:"-"`
 	ReceivedAtMs                   int64
 	UsageKnown                     bool
@@ -356,12 +359,13 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 	m := Metrics{
 		Status: httpResp.StatusCode, Protocol: "messages",
 		Ms: time.Since(start).Milliseconds(), Via: "direct",
-		logicalErrors: UsesLogicalRetryPolicy(ctx),
+		logicalErrors: UsesLogicalRetryPolicy(ctx), hubV15Retry: UsesHubV15RetryPolicy(ctx),
 	}
 	m.CacheUsage = &CacheUsage{}
 	m.StreamExpected = req.Stream && strings.Contains(httpResp.Header.Get("Content-Type"), "text/event-stream")
 	m.CacheRequired = req.CaptureCacheUsage
 	defer func() {
+		m.reportError(ctx)
 		c.recordMetrics(finishUsage(m))
 	}()
 	m.CacheHeader = firstNonEmpty(httpResp.Header.Get("x-cache"), httpResp.Header.Get("cf-cache-status"))
@@ -370,8 +374,15 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		if req.Stream && httpResp.StatusCode == 200 && strings.Contains(httpResp.Header.Get("Content-Type"), "text/event-stream") {
 			return c.readStream(httpResp.Body, &m)
 		}
-		raw, err := readResponseBody(httpResp.Body)
+		raw, err := readResponseBody(ctx, httpResp.Body)
+		if m.hubV15Retry && (err != nil || m.Status != 200) {
+			m.observeResponseError(raw, "messages")
+		}
 		if err != nil {
+			if m.hubV15Retry {
+				m.Err = "读取上游响应中断：" + logicalErrorDetail(err.Error(), c.Key, 200)
+				m.upstreamFault = true
+			}
 			return err
 		}
 		_, err = parseMessagesJSON(raw, &m, nil, c.Key)
@@ -814,8 +825,9 @@ func parseMessagesJSON(raw []byte, m *Metrics, evidence *rawMessagesEvidence, ke
 			protocol = ""
 		}
 		details, present := projectAPIError(obj, protocol)
-		failed = apiErrorForStatus(details, present, m.Status)
+		failed = apiErrorForStatus(details, present, m.Status) || m.hubV15Retry && errorCode(details.Type, obj["code"])
 		if failed {
+			m.observeError(details)
 			reason = details.logicalDetail(200, key)
 		}
 	} else if failed {

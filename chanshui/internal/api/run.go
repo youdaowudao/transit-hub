@@ -193,7 +193,11 @@ type behaviorAdapter struct {
 }
 
 func (a behaviorAdapter) Call(ctx context.Context, model, prompt string, max int) (string, error) {
-	m, e := a.g.CallMessages(ctx, gateway.CallRequest{Model: model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: a.timeout, SuppressDefaultEffort: true})
+	req := gateway.CallRequest{Model: model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: a.timeout, SuppressDefaultEffort: true}
+	if gateway.UsesHubV15RetryPolicy(ctx) {
+		req.Validate = func(m gateway.Metrics) error { return gateway.RequiredAnswerError(m, max) }
+	}
+	m, e := a.g.CallMessages(ctx, req)
 	if e != nil {
 		return "", e
 	}
@@ -1021,7 +1025,8 @@ func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) (bl
 		timeout = 20
 	}
 	m, err := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true})
-	if g.UseV15ProbeRules && (gateway.IsClientGateReply(m.Answer) || gateway.IsClaudeCodeClientGateText(m.Err) || gateway.IsCodexClientGateText(m.Err)) {
+	reason := m.LastFailure()
+	if g.UseV15ProbeRules && (gateway.IsClientGateReply(m.Answer) || gateway.IsClaudeCodeClientGateText(reason) || gateway.IsCodexClientGateText(reason)) {
 		detail := m.Err
 		if detail == "" {
 			detail = m.Answer
@@ -1031,14 +1036,23 @@ func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) (bl
 	if err != nil {
 		return "", ""
 	}
+	failure := func() string {
+		if gateway.UsesHubV15RetryPolicy(ctx) {
+			return m.Err
+		}
+		return redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key)
+	}
 	switch {
-	case gateway.ConfirmedAuthenticationFailure(m.Status, m.Err),
-		m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
-		return "整单失败：" + redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key), ""
-	case gateway.UsesLogicalRetryPolicy(ctx) && gateway.ConfirmedUpstreamRejection(m.Status, m.Err):
+	case gateway.ConfirmedAuthenticationFailure(m.Status, reason),
+		m.Status == 404 && strings.Contains(strings.ToLower(reason), "model"):
+		return "整单失败：" + failure(), ""
+	case gateway.UsesLogicalRetryPolicy(ctx) && gateway.ConfirmedUpstreamRejection(m.Status, reason):
+		if gateway.UsesHubV15RetryPolicy(ctx) {
+			return "整单失败：" + m.Err, ""
+		}
 		return "整单失败：" + gateway.UpstreamErrorDetail(m.Err, g.Key), ""
 	case m.Status == 403:
-		return "", "上游拒绝预检，后续检测继续执行。请以各项结果为准。\n" + redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key)
+		return "", "上游拒绝预检，后续检测继续执行。请以各项结果为准。\n" + failure()
 	}
 	return "", ""
 }

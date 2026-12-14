@@ -124,13 +124,22 @@ func postChat(ctx context.Context, client Client, sem chan struct{}, body map[st
 	case <-ctx.Done():
 		return RawResponse{}, ctx.Err()
 	}
-	res, err := client.PostChatRaw(ctx, "/chat/completions", body, timeout)
+	first := ctx
+	if body["max_tokens"] != nil {
+		first = gateway.WithRetryFallback(ctx, func(_ int, reason string) bool {
+			return gateway.RejectsRequestOption(reason, "max_tokens")
+		})
+	}
+	res, err := client.PostChatRaw(first, "/chat/completions", body, timeout)
 	<-sem
 	if err != nil {
 		return res, err
 	}
 	if (res.Status == 400 || res.Status == 422) && body["max_tokens"] != nil && gateway.LogicalRequestAllowed(ctx) {
 		lower := strings.ToLower(res.Err + " " + string(res.Body))
+		if gateway.UsesHubV15RetryPolicy(ctx) {
+			lower = res.Err
+		}
 		fallback := strings.Contains(lower, "max_completion_tokens") || (strings.Contains(lower, "max_tokens") && strings.Contains(lower, "unsupported"))
 		if gateway.UsesLogicalRetryPolicy(ctx) {
 			fallback = gateway.RejectsRequestOption(lower, "max_tokens")
@@ -138,6 +147,11 @@ func postChat(ctx context.Context, client Client, sem chan struct{}, body map[st
 		if fallback {
 			gateway.RecordLogicalFailure(ctx, fmt.Sprintf("HTTP %d：%s", res.Status, gateway.UpstreamErrorDetail(res.Err, "")))
 			retryBody := cloneMap(body)
+			// Keep the accepted token parameter for any subsequent outer
+			// effort fallback on this same step.
+			if gateway.UsesHubV15RetryPolicy(ctx) {
+				retryBody = body
+			}
 			retryBody["max_completion_tokens"] = retryBody["max_tokens"]
 			delete(retryBody, "max_tokens")
 			select {
@@ -361,6 +375,7 @@ func run(ctx context.Context, client Client, model string, timeoutSeconds int, p
 }
 
 func runParamBounds(ctx context.Context, client Client, sem chan struct{}, model string, timeout int) (Check, bool) {
+	ctx = gateway.WithExpectedRejection(ctx, gateway.ParameterRejection)
 	type spec struct {
 		name string
 		body map[string]any
@@ -474,6 +489,7 @@ func runParamBounds(ctx context.Context, client Client, sem chan struct{}, model
 }
 
 func runImmutableParams(ctx context.Context, client Client, sem chan struct{}, model string, timeout int, parallel bool) (Check, string) {
+	ctx = gateway.WithExpectedRejection(ctx, gateway.ParameterRejection)
 	// Official KVV verify_params.py / tests/params/test_params.py immutable checks:
 	// Moonshot 1P enforces fixed top_p=0.95 and presence_penalty=0; open-source
 	// 3P deployments (vLLM/SGLang) accept custom values. Always Soft=true so 3P
@@ -700,6 +716,7 @@ func runToolSchemaPattern(ctx context.Context, client Client, sem chan struct{},
 }
 
 func runToolCallReject(ctx context.Context, client Client, sem chan struct{}, model string, timeout int) Check {
+	ctx = gateway.WithExpectedRejection(ctx, gateway.ParameterRejection)
 	// Combines KVV tests/toolcall_reject_cases/test_toolcall_id.py (assistant
 	// tool_call missing function.name) and tests/k3_features/test_tool_choice.py
 	// (required with empty tools + bogus tool_choice).
@@ -893,7 +910,13 @@ func runResponseFormat(ctx context.Context, client Client, sem chan struct{}, mo
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		posRes, posErr = postChat(ctx, client, sem, map[string]any{
+		positive := ctx
+		if gen == "moonshot-v1" {
+			positive = gateway.WithExpectedRejection(ctx, func(_ int, reason string) bool {
+				return gateway.RejectsRequestOption(reason, "json_schema", "response_format")
+			})
+		}
+		posRes, posErr = postChat(positive, client, sem, map[string]any{
 			"model": model,
 			"messages": []map[string]any{
 				{"role": "user", "content": "Return the weather of Beijing as JSON following the schema."},
@@ -919,7 +942,7 @@ func runResponseFormat(ctx context.Context, client Client, sem chan struct{}, mo
 	}()
 	go func() {
 		defer wg.Done()
-		negRes, negErr = postChat(ctx, client, sem, map[string]any{
+		negRes, negErr = postChat(gateway.WithExpectedRejection(ctx, gateway.ParameterRejection), client, sem, map[string]any{
 			"model":           model,
 			"messages":        []map[string]any{{"role": "user", "content": "hello"}},
 			"response_format": map[string]any{"type": "bogus"},
@@ -939,6 +962,9 @@ func runResponseFormat(ctx context.Context, client Client, sem chan struct{}, mo
 		c.Soft = true
 		c.Pass = false
 		c.Detail = fmt.Sprintf("旧版 moonshot-v1 不支持 strict json_schema（HTTP %d，参考项）", posRes.Status)
+		if gateway.UsesHubV15RetryPolicy(ctx) {
+			c.Detail += "。" + posRes.Err
+		}
 		return c
 	}
 	if posRes.Status != 200 {
@@ -974,6 +1000,11 @@ func runResponseFormat(ctx context.Context, client Client, sem chan struct{}, mo
 	if len(obj) != 2 {
 		c.Pass = false
 		c.Detail = fmt.Sprintf("违反 additionalProperties=false，输出额外键（共 %d 个键）：%s", len(obj), clip(content, 70))
+		return c
+	}
+	if gateway.UsesHubV15RetryPolicy(ctx) && (negErr != nil || negRes.Status != 200 && !gateway.ParameterRejection(negRes.Status, "")) {
+		c.Status, c.Skipped = negRes.Status, true
+		c.Detail = transientDetail(ctx, negRes.Status, negErr)
 		return c
 	}
 	if !isTransient(negRes.Status, negErr) && negRes.Status == 200 {
@@ -1032,8 +1063,14 @@ func runPromptTokens(ctx context.Context, client Client, sem chan struct{}, mode
 				"stream_options":   map[string]bool{"include_usage": true},
 			}
 			requestCtx := gateway.WithLogicalRequest(ctx)
-			resB, errB = postChat(requestCtx, client, sem, reqB, timeout)
+			first := gateway.WithRetryFallback(requestCtx, func(_ int, reason string) bool {
+				return gateway.RejectsRequestOption(reason, "reasoning_effort")
+			})
+			resB, errB = postChat(first, client, sem, reqB, timeout)
 			reason := strings.ToLower(resB.Err + " " + string(resB.Body))
+			if gateway.UsesHubV15RetryPolicy(ctx) {
+				reason = resB.Err
+			}
 			fallback := strings.Contains(reason, "reasoning_effort")
 			if gateway.UsesLogicalRetryPolicy(ctx) {
 				fallback = gateway.RejectsRequestOption(reason, "reasoning_effort")

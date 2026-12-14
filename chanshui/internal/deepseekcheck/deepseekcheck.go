@@ -494,7 +494,7 @@ func runParamStrictness(ctx context.Context, client Client, model string, timeou
 		wg.Add(1)
 		go func(idx int, s spec) {
 			defer wg.Done()
-			r, e := client.PostChatRaw(ctx, "/chat/completions", s.body, timeout)
+			r, e := client.PostChatRaw(gateway.WithExpectedRejection(ctx, gateway.ParameterRejection), "/chat/completions", s.body, timeout)
 			o := outcome{name: s.name, status: r.Status, err: e}
 			if e != nil || r.Status == 0 || r.Status == 408 || r.Status == 429 || r.Status == 502 || r.Status == 503 || r.Status == 504 {
 				o.note = fmt.Sprintf("%s:不定(%d)", s.name, r.Status)

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HubApp, { HubItemCard } from '../../chanshui/web/components/HubApp'
+import {RetryPolicy} from '../../chanshui/web/components/HubUsage'
 import HubReportContent from '../../chanshui/web/components/HubReportContent'
 import { I18nProvider, translate, type Lang } from '../../chanshui/web/lib/i18n'
 import { detailedRestorationItems, restorationItems, restorationReport, restorationSettings } from './fixtures/chanshui-report-restoration'
@@ -27,7 +28,7 @@ beforeEach(() => {
 })
 afterEach(async () => { await act(() => root.unmount()); dispose?.(); dispose = undefined; container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-async function openReport(report: HubReport = restorationReport(), items: HubItem[] = restorationItems(), failCursor = '', history: HubReport[] = [report], hold?: { cursor: string; used?: boolean; fail?: () => void }, retryFailure?: { once: boolean }) {
+async function openReport(report: HubReport = restorationReport(), items: HubItem[] = restorationItems(), failCursor = '', history: HubReport[] = [report], hold?: { cursor: string; used?: boolean; fail?: () => void }, retryFailure?: { once?: boolean; reply?: (params: Record<string, any>, send: (value?:unknown,error?:unknown) => void) => void }) {
   const calls: { op: string; params: Record<string, any> }[] = []
   let failed = false
   const respond = (data: unknown) => window.dispatchEvent(new MessageEvent('message', { data, source: window, origin: location.origin }))
@@ -41,6 +42,10 @@ async function openReport(report: HubReport = restorationReport(), items: HubIte
     if (m.op === 'targets') value = { items: [] }
     if (m.op === 'reports') value = { items: history }
     if (m.op === 'report') value = report
+    if (m.op === 'retry' && retryFailure?.reply) {
+      retryFailure.reply(m.params, (value,error) => respond({kind:'chanshui.response', v:1,generation:1,id:m.id,ok:!error,value,error}))
+      return
+    }
     if (m.op === 'retry' && retryFailure?.once) {
       retryFailure.once = false; report.status = 'running'; report.processExited = false
       respond({ kind: 'chanshui.response', v: 1, generation: 1, id: m.id, ok: false, error: { status: 503, message: '受理返回丢失' } }); return
@@ -243,7 +248,7 @@ describe('V15 保存结果和补测入口', () => {
     expect(card.textContent).toContain('含未拆分思考')
     expect(card.textContent).toContain('部分用量无法核实')
     expect(container.querySelector('.timeline .probe-neutral')?.textContent).toContain('需核实')
-    expect(container.querySelector('[aria-label="未通过或验证失败项目"]')?.textContent).not.toContain('没有未通过')
+    expect(container.querySelector('[aria-label="未通过或需要核实的项目"]')?.textContent).not.toContain('没有未通过')
     expect(card.textContent).not.toMatch(/连续 3 轮|未发现掺水迹象/)
     if(n===5) expect(card.querySelector('tbody')?.textContent).toContain('复核未收到用量')
   })
@@ -929,5 +934,201 @@ describe('原版报告恢复的业务回归', () => {
     expect(iq.textContent).toContain('不计算推理分'); expect(iq.textContent).not.toContain('尚未完成')
     await act(() => hold.fail!()); await settle()
     expect(iq.textContent).toContain('不计算推理分'); expect(iq.querySelectorAll('details.question')).toHaveLength(2)
+  })
+})
+
+describe('V15 本轮反馈和逐项进度', () => {
+  const version = '2026-12-13-v15-hub'
+  const saved = (patch:Partial<HubReport> = {}) => restorationReport({
+    status:'partial', executionPhase:'ended', finishConfirmed:true, serverNow:Date.now(),
+    summary:{verdict:{scoring_version:version},attempts:6}, ...patch,
+  })
+  const video:HubItem = {
+    ...restorationItems(1)[0], itemId:'astra_video', sectionId:'astra_video', status:'error', attempts:6,
+    definition:{...restorationItems(1)[0].definition,id:'astra_video',title:'视频专项',kind:'astra_video',judge:{type:'astra_video'}},
+    result:{judgment:'unknown',error:'第1次：HTTP 400；第2次：未取得状态码：upstream_error；已用完本步骤的尝试次数',runRequests:2,autoRetries:1,
+      evidence:{read:'unknown',joint:'unknown',reads:[]}},
+  }
+  const top = () => [...container.querySelectorAll('button')].find(b=>b.textContent?.startsWith('补测失败或未完成项'))!
+  const render = async (report:HubReport, items:HubItem[], complete=true, readHold=false, lang:Lang='zh') => {
+    const content = React.createElement(HubReportContent,{report,items,complete,itemsReadVersion:complete ? reportVersion(report) : '',
+      readHold, retryHold:false, call:vi.fn().mockResolvedValue({}), onRetry:vi.fn(), onRefresh:vi.fn()})
+    await act(()=>root.render(React.createElement(I18nProvider,{fixedLang:lang},content)))
+  }
+  it.each(['zh', 'zh-Hant', 'en', 'ja', 'ko', 'ru'] as const)('%s 次数、重试说明和视频专项诊断均使用当前语言',async lang=>{
+    for (const retries of [0,1,2,3]) {
+      await act(()=>root.render(React.createElement(I18nProvider,{fixedLang:lang},React.createElement(RetryPolicy,{retries}))))
+      expect(container.textContent).toContain(String(Math.max(1,retries)))
+      expect(container.textContent).toContain('30')
+      expect(container.textContent).toContain('5')
+      if(lang==='zh') expect(container.textContent).toContain('最多自动重试 '+Math.max(1,retries)+' 次')
+      if(lang!=='zh' && lang!=='zh-Hant') expect(container.textContent).not.toContain('重试')
+    }
+    await render(saved(),[video],true,false,lang)
+    const details=container.querySelector('.vision-card')!
+    expect(details.textContent).toContain(translate(lang,'本次请求 {n} 次，其中自动重试 {r} 次',{n:2,r:1}))
+    expect(details.textContent).toContain(translate(lang,'已用完本步骤的尝试次数'))
+    expect(details.textContent).toContain('upstream_error')
+    expect(details.textContent).not.toMatch(/识图能力|识图与视频|\{[a-z]+\}/)
+    if(lang!=='zh' && lang!=='zh-Hant') expect(details.textContent).not.toMatch(/重试|未取得状态码|已用完本步骤|第2次/)
+  })
+  it('补测结论只列这轮所选，保留旧项最近执行记录，旧记录不猜重试，成功不留原错误',async()=>{
+    const [old,passed,wrong,unknown,unfinished]=restorationItems(5)
+    old.attempts=6; old.startedAtMs=Date.now()-60000
+    passed.attempts=2; passed.result!.runRequests=2; passed.result!.autoRetries=0
+    wrong.result!.judgment={status:'known',earned:0,max:6}
+    unknown.result={judgment:'unknown'}
+    unfinished.status='running';unfinished.result={judgment:'unknown',error:'上一轮失败原因'}
+    const items=[passed,wrong,unknown,unfinished,video]
+    const report=saved({retry:{id:'run',expectedRetryId:'',acceptedAtMs:Date.now()-5000,itemIds:items.map(item=>item.itemId),attemptsBefore:4}})
+    await render(report,[old,...items])
+    const progress=container.querySelector('.hub-round-progress')!.textContent!
+    expect(progress).not.toContain('紧凑题目1')
+    expect(progress).toContain('紧凑题目2 · 本次补测完成')
+    expect(progress).toContain('紧凑题目3 · 已完成未通过')
+    expect(progress).toContain('紧凑题目4 · 证据不足')
+    expect(progress).toContain('紧凑题目5 · 未完成')
+    expect(progress).toContain('视频专项 · 请求仍失败')
+    const prior=container.querySelector('[data-item-id="custom:1"]')!.textContent
+    expect(prior).toContain('最近执行')
+    expect(prior).toContain('旧记录未分开保存')
+    expect(prior).not.toMatch(/其中自动重试|本次补测完成/)
+    expect(container.querySelector('[data-item-id="custom:2"]')?.textContent).toContain('本次请求 2 次，其中自动重试 0 次')
+    expect(container.textContent).not.toContain('上一轮失败原因')
+  })
+  it('67 项末页中断保留视频外壳，读齐只提交实际 3 项，统计与资格一致', async()=>{
+    const items=restorationItems(67)
+    items[0].definition.kind='vision'; items[0].itemId='vision'
+    items[1].definition.kind='cache'; items[1].result={judgment:{status:'known',earned:0,max:1},evidence:{pass:false}}
+    items[2].definition.kind='gpt_official'; items[2].result={judgment:'reference',evidence:{status:'unofficial',checks:[{name:'param_strictness',status:200,pass:false}]}}
+    items[3].definition.kind='injection'; items[3].result={judgment:'unknown'}
+    items[4].definition.kind='fingerprint_numeric'; items[4].result={judgment:'unknown'}
+    items[5].result={judgment:'known',error:'旧记录附有错误文字'}
+    for (const item of items.slice(6,42)) item.result={judgment:'not_asked'}
+    for (const item of items.slice(42,47)) item.result={judgment:'not_applicable'}
+    items[66]=video
+    const total={score:47,max:100,complete:false,parts:[],reason:''}
+    const report = saved({itemCounts:{done:66,error:1},summary:{totalScore:47,total,astraVideo:{read:'unknown',joint:'unknown'},verdict:{scoring_version:version,total,usage:{requests:48,known_requests:47,total_tokens:207377}}}})
+    const calls=await openReport(report,items,'65')
+    await settle()
+    const fold=container.querySelector<HTMLDetailsElement>('.vision-card .hub-video-result details')!
+    expect(fold).toBeTruthy()
+    expect(container.textContent).toContain('磁盘查询暂时被占用')
+    expect(top().disabled).toBe(true)
+    expect(top().textContent).toBe('补测失败或未完成项')
+    expect(container.textContent).not.toMatch(/本轮记录已读完|可补测 3 项|已用完本步骤/)
+    await act(()=>fold.querySelector('summary')!.click())
+    await click('继续读取回答')
+    expect(container.querySelector('.vision-card .hub-video-result details')).toBe(fold)
+    expect(fold.open).toBe(true)
+    expect(fold.textContent).toContain('本次请求 2 次，其中自动重试 1 次 · 累计请求 6 次')
+    expect(container.querySelector('.vision-card h3')?.textContent).toBe('识图与视频')
+    const names=[...container.querySelectorAll('.probe-name')].map(x=>x.textContent)
+    expect(names[names.indexOf('识图能力')+1]).toBe('视频专项')
+    expect(container.textContent).toContain('已读取 67 条记录，本轮记录已读完。')
+    expect(container.textContent).toContain('已报告 207377 Token · 48 次请求')
+    expect(container.textContent).toContain('可补测 3 项，含请求失败 1 项、证据不足 2 项。')
+    const hero=container.querySelector('.score-hero')!
+    expect(hero.textContent).toContain('请求失败或证据不足')
+    expect(hero.textContent).not.toContain('验证失败项')
+    expect(top().textContent).toBe('补测失败或未完成项（3）')
+    expect(container.querySelector('[data-item-id="custom:6"] button')).toBeNull()
+    expect(container.querySelectorAll('.probe-state').length).toBeGreaterThan(5)
+    const losses=container.querySelector('[aria-label="未通过或需要核实的项目"]')!
+    expect(losses.textContent).toContain('紧凑题目2：已完成未通过')
+    expect(losses.textContent).toContain('紧凑题目3：已完成未通过')
+    expect(losses.textContent).toContain('视频专项：请求失败')
+    await act(()=>{top().click();top().click()});await settle()
+    const retries=calls.filter(c=>c.op==='retry')
+    expect(retries).toHaveLength(1)
+    expect(retries[0].params.itemIds).toEqual(['custom:4','custom:5','astra_video'])
+    expect(calls.filter(c=>c.op==='items')).toHaveLength(15)
+  })
+  it('逐项补测防重复、被拒、受理未知按原编号确认、受理后只恢复读取，拒绝旧轮返回', async()=>{
+    const report=saved()
+    const hold={cursor:'skip',used:false,fail:undefined as (()=>void)|undefined}
+    let reply!: (value?:unknown,error?:unknown)=>void
+    const calls=await openReport(report,[video],'',[report],hold,{reply:(_,send)=>{reply=send}})
+    const submit = () => container.querySelector<HTMLButtonElement>('.hub-video-result button')!
+    await act(()=>{submit().click(); submit().click()}); await settle()
+    expect(container.querySelector('.hub-video-result')?.textContent).toContain('正在确认补测是否受理')
+    await act(()=>reply(undefined,{status:409,message:'账号已变化'}))
+    expect(container.textContent).toContain('补测未受理')
+    expect(submit().disabled).toBe(false)
+    await act(()=>submit().click());await settle()
+    await act(()=>reply(undefined,{status:503,message:'受理响应中断'}))
+    expect(container.textContent).toContain('补测是否受理尚未确认')
+    expect(submit().disabled).toBe(true)
+    await click('用原操作确认补测受理')
+    const retries=calls.filter(c=>c.op==='retry')
+    expect(retries).toHaveLength(3)
+    expect(retries[1].params).toEqual(retries[2].params)
+    hold.cursor=''
+    const retry={id:retries[1].params.retryId,expectedRetryId:'',acceptedAtMs:Date.now(),itemIds:['astra_video'],attemptsBefore:6}
+    await act(()=>reply({...report,accepted:true,retry,status:'queued',executionPhase:'queued',finishConfirmed:false,processExited:false}))
+    expect(container.textContent).toContain('补测已受理，等待执行。')
+    await act(()=>hold.fail!())
+    expect(container.textContent).toContain('读取本轮结果中断')
+    expect(container.textContent).not.toMatch(/补测未受理|用原操作确认补测受理|本次补测完成|已用完本步骤/)
+    await click('核查运行状态')
+    expect(container.textContent).toContain('读到上轮报告')
+    expect(top().disabled).toBe(true)
+    expect(calls.filter(c=>c.op==='retry')).toHaveLength(3)
+  })
+  it('运行时不把 23 项等待和检测中项目算成失败，也不把读入 67 条当作完成',async()=>{
+    const items=restorationItems(67)
+    items.slice(44).forEach(item=>{item.status='queued';item.result={judgment:'unknown',error:'上一轮请求未完成'}})
+    items[45].status='running'
+    await openReport(saved({status:'running',executionPhase:'running',finishConfirmed:false,processExited:false,itemCounts:{done:44,queued:22,running:1}}),items)
+    await settle()
+    expect(container.textContent).toContain('已处理 44/67 项')
+    expect(container.textContent).toContain('已读取 67 条记录，检测仍在进行。')
+    expect(top().disabled).toBe(true)
+    expect(top().textContent).toBe('补测失败或未完成项')
+    expect(container.textContent).not.toMatch(/上一轮请求未完成|本轮记录已读完|可补测 \d+ 项/)
+  })
+  it('本轮耗时和累计分开，取消等待或旧时间无执行结论，未执行视频仍可补测',async()=>{
+    const now=Date.now()
+    const retry={id:'run',expectedRetryId:'',acceptedAtMs:now-5000,itemIds:['astra_video'],attemptsBefore:4}
+    const timing={started_at:new Date(now-4000).toISOString(),finished_at:new Date(now-1773).toISOString(),total_ms:99661,last_run_ms:2227,runs:4}
+    const report=saved({serverNow:now,retry,summary:{attempts:6,verdict:{scoring_version:version,timing}}})
+    await render(report,[video])
+    const progress=()=>container.querySelector('.hub-round-progress')!.textContent
+    expect(progress()).toContain('本轮耗时 2.2 秒 · 累计耗时 1 分 39 秒')
+    expect(progress()).toContain('视频专项 · 请求仍失败')
+    expect(progress()).toContain('本轮请求 2 次')
+    await render({...report,retry:{...retry,acceptedAtMs:now}},[video])
+    expect(progress()).toContain('以前累计 1 分 39 秒')
+    expect(progress()).not.toContain('本轮耗时')
+    await render({...report,status:'cancelled',error:{operationResult:'not_started'}},[{...video,status:'queued'}])
+    expect(progress()).toContain('本次未执行')
+    expect(progress()).not.toMatch(/本轮耗时|本次补测完成|请求仍失败/)
+    expect(container.querySelector<HTMLButtonElement>('.hub-video-result button')?.disabled).toBe(false)
+  })
+  it('运行逐题时间按服务端校时，切轮和暂停隐藏等待，旧轮或未问不计知识题次',async()=>{
+    const now=Date.now()-600000
+    const items=restorationItems(9)
+    const report=saved({status:'running',executionPhase:'running',finishConfirmed:false,processExited:false,createdAtMs:now-180000,
+      serverNow:now,retryWaitUntilMs:now+30000,retryRateLimited:true,
+      retry:{id:'run',expectedRetryId:'',acceptedAtMs:now-120000,itemIds:items.slice(1).map(i=>i.itemId),attemptsBefore:4}})
+    items.forEach((item,i)=>{
+      item.definition.kind=i===8?'fingerprint_numeric':'knowledge'
+      item.startedAtMs=now-(i===7?27000:35000)
+      if(i<7)item.completedAtMs=now-30000
+      if(i===1)item.result={judgment:'not_asked'}
+      if(i>=7)item.status='running'
+    })
+    await render(report,items)
+    const line=()=>container.querySelector('.hub-round-progress')!.textContent
+    expect(line()).toContain('知识事件 · 本轮第 6 题 · 已等 27 秒')
+    expect(line()).toContain('数字指纹 · 已等 35 秒')
+    expect(line()).toContain('最近一项完成于')
+    expect(line()).toContain('因限流暂停，约 30 秒')
+    await render({...report,retryRateLimited:false,retryWaitUntilMs:now+5000},items)
+    expect(line()).toContain('因请求错误暂停，约 5 秒')
+    await render(report,items,true,true)
+    expect(line()).not.toMatch(/暂停|正在检测|已等/)
+    await render({...report,retryWaitUntilMs:now},items)
+    expect(line()).not.toMatch(/暂停|已再次发送/)
   })
 })

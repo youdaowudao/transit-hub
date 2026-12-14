@@ -128,7 +128,7 @@ export default function ResultCards({
   model,
   loading = false,
   showCache = false,
-  savedScore = false, preserveTotalScore = false,hideTotal=false, totalLabel = "", questions, sectionContent, questionExtra, onQuestionOpen, collapseVision = false, questionTail, knowledgeExtra,
+  savedScore = false, preserveTotalScore = false,hideTotal=false, totalLabel = "", questions, sectionContent, questionExtra, onQuestionOpen, collapseVision = false, video, questionTail, knowledgeExtra,
   injectionNote, injectionDetail, knowledgeAskLimit, showThinking,
 }: {
   verdict: DetectVerdict;
@@ -144,6 +144,7 @@ export default function ResultCards({
   questionExtra?: (id:string) => ReactNode;
   onQuestionOpen?: (id:string) => void;
   collapseVision?: boolean;
+  video?: ReactNode;
   questionTail?: ReactNode;
   knowledgeExtra?: (id:string)=>ReactNode;
   injectionNote?: string;
@@ -176,6 +177,8 @@ export default function ResultCards({
     details[0]?.scrollIntoView?.({ block: "nearest" });
   }
   const vision = v.vision;
+  const showVision = sectionContent?.vision !== null && Boolean(vision || loading || questions?.vision || sectionContent?.vision);
+  const visionOpen = useRef(false);
   const integrity = v.integrity;
   const claude = (model || "").toLowerCase().startsWith("claude-");
   const cache = v.cache;
@@ -673,19 +676,21 @@ export default function ResultCards({
           </>
         )}
       </section>
-      {sectionContent?.vision !== null && (vision || loading || questions?.vision || sectionContent?.vision) && (
+      {(showVision || video) && (
         <section className="result-card vision-card">
           <div className="rc-head">
             <CardTitle
-              title={tr("识图能力")}
+              title={tr(video ? showVision ? "识图与视频" : "视频专项" : "识图能力")}
               label={tr("评分说明")}
-              text={vision?.note}
+              text={showVision ? vision?.note : undefined}
             />
             <span className="rc-score">
-              <ScoreShare preserve={savedScore} verdict={scored} part="vision" />
+              {showVision && <ScoreShare preserve={savedScore} verdict={scored} part="vision" />}
               <span className="card-number">05</span>
             </span>
           </div>
+          {showVision && <>
+          {video && <h4>{tr("识图能力")}</h4>}
           {sectionContent?.vision !== undefined ? sectionContent.vision : !vision ? (
             <ResultSkeleton label={loading ? tr("识图测试中…") : tr("暂无结果")} />
           ) : (
@@ -719,7 +724,7 @@ export default function ResultCards({
               {v15 && vision.note && <p className="muted">{tr(vision.note)}</p>}
               {vision.error && <p className="muted">{tr(vision.error)}</p>}
               {vision.question && (
-                <details className="question" data-item-id="vision" open={collapseVision ? undefined : true} onToggle={e => {if(e.currentTarget.open) onQuestionOpen?.("vision");}}>
+                <details className="question" data-item-id="vision" open={collapseVision ? visionOpen.current || undefined : true} onToggle={e => {visionOpen.current=e.currentTarget.open; if(e.currentTarget.open) onQuestionOpen?.("vision");}}>
                   <summary>
                     <span>{tr("K线读数")}</span>
                     <b
@@ -747,6 +752,8 @@ export default function ResultCards({
             </>
           )}
         {questions?.vision}
+          </>}
+          {video}
       </section>
       )}
       {(showCache || cache) && <section className="result-card cache-card">

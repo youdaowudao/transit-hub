@@ -47,6 +47,8 @@ type itemResult struct {
 	Metrics                *gateway.Metrics         `json:"metrics,omitempty"`
 	Evidence               any                      `json:"evidence,omitempty"`
 	Attempts               int                      `json:"attempts"`
+	RunRequests            *int                     `json:"runRequests,omitempty"`
+	AutoRetries            *int                     `json:"autoRetries,omitempty"`
 	Ms                     int64                    `json:"ms"`
 	completeNumericSamples []int
 	scoringPending         bool
@@ -131,8 +133,49 @@ func cleanRunItem(result itemResult, key, scoringVersion string) any {
 
 type itemAttemptContextKey struct{}
 type itemAttempts struct {
-	ID    string
-	Count atomic.Int64
+	ID          string
+	Count       atomic.Int64
+	AutoRetries atomic.Int64
+}
+
+func (item *itemAttempts) setCounts(result *itemResult, v15 bool) {
+	requests := int(item.Count.Load())
+	result.Attempts = requests
+	if v15 && (requests > 0 || result.Judgment.Status != "not_applicable" && result.Judgment.Status != "not_asked") {
+		retries := int(item.AutoRetries.Load())
+		result.RunRequests, result.AutoRetries = &requests, &retries
+	}
+}
+
+// Keep wait notifications within 256 lines of at most 80 bytes, leaving
+// the rest of the 512 KiB budget for normal lifecycle and item events.
+type runOutput struct {
+	mu    sync.Mutex
+	write func(string, map[string]any)
+	waits int
+}
+
+func (out *runOutput) send(event string, data map[string]any) {
+	if out.write == nil {
+		return
+	}
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if event == "retry-wait" || event == "retry-limit-wait" {
+		if out.waits >= 256 {
+			return
+		}
+		out.waits++
+	}
+	out.write(event, data)
+}
+
+func (out *runOutput) wait(untilMs int64, limited bool) {
+	event := "retry-wait"
+	if limited {
+		event = "retry-limit-wait"
+	}
+	out.send(event, map[string]any{"untilMs": untilMs})
 }
 
 func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Credential, cfg Config) error {
@@ -179,15 +222,19 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	runStarted := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(snap.Settings.TotalTimeoutSeconds)*time.Second)
 	defer cancel()
+	output := runOutput{write: cfg.Notify}
 	retries := snap.Settings.Retries
 	if cfg.singleAsk == nil {
 		switch scoringVersion {
 		case api.HubScoringVersionV13:
 			retries = min(retries, 1)
 			ctx = gateway.WithLogicalRetryPolicy(ctx, retries)
-		case api.HubScoringVersionV14, api.HubScoringVersionV15:
+		case api.HubScoringVersionV14:
 			retries = min(retries, 1)
 			ctx = gateway.WithHubV14RetryPolicy(ctx, retries)
+		case api.HubScoringVersionV15:
+			retries = max(1, min(retries, 3))
+			ctx = gateway.WithHubV15RetryPolicy(ctx, retries, output.wait)
 		}
 	}
 	if e = s.BeginRun(ctx, o, id); e != nil {
@@ -195,7 +242,6 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 	}
 	var publishProgress func() error
 	var progressFailure func(error)
-	var notifyMu sync.Mutex
 	notify := func(event string, data map[string]any) {
 		if event == "item-saved" && publishProgress != nil {
 			if err := publishProgress(); err != nil {
@@ -203,11 +249,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 				return
 			}
 		}
-		if cfg.Notify != nil {
-			notifyMu.Lock()
-			defer notifyMu.Unlock()
-			cfg.Notify(event, data)
-		}
+		output.send(event, data)
 	}
 	notify("accepted", map[string]any{"reportId": id})
 	t, tr := NewTransport(snap.Settings.Concurrency, snap.Settings.MaxAttempts, cfg.Deployment.AllowPrivateTargets, cfg.Transport)
@@ -406,6 +448,9 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			return err
 		}
 		item.Count.Add(1)
+		if g.UseV15ProbeRules && gateway.LogicalRequestAttempts(callCtx) > 0 {
+			item.AutoRetries.Add(1)
+		}
 		return nil
 	}
 	var preflightOnce sync.Once
@@ -482,7 +527,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			saveMu.Lock()
 			defer saveMu.Unlock()
 			result.Ms = time.Since(started).Milliseconds()
-			result.Attempts = int(item.Count.Load())
+			item.setCounts(&result, g.UseV15ProbeRules)
 			resultMu.Lock()
 			result.Attempts += itemResults[q.Definition.ID].Attempts
 			resultMu.Unlock()
@@ -527,7 +572,7 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 			}
 			raw, _ := json.Marshal(cleaned)
 			if len(raw) > store.MaxItemBytes {
-				result = itemResult{Error: "本题完整结果超过12MiB保存上限，本题未完成；已保存的其他回答保留，请降低输出预算后补测此项", Judgment: questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore}, Attempts: result.Attempts, Ms: result.Ms}
+				result = itemResult{Error: "本题完整结果超过12MiB保存上限，本题未完成；已保存的其他回答保留，请降低输出预算后补测此项", Judgment: questions.Judgment{Status: "unknown", Max: q.Definition.MaxScore}, Attempts: result.Attempts, RunRequests: result.RunRequests, AutoRetries: result.AutoRetries, Ms: result.Ms}
 				cleaned = cleanRunItem(result, c.Key, scoringVersion)
 			}
 			status := "done"
@@ -700,6 +745,13 @@ func RunOne(ctx context.Context, s *store.Store, o store.Owner, id string, c Cre
 		store.ClearV14FinalScore(summary)
 		status = "cancelled"
 		detail = map[string]any{"message": "检测已停止或达到本次总时长；已发出的请求可能已计费，未自动重试", "step": "run", "operationResult": "unknown"}
+		if g.UseV15ProbeRules {
+			reason := "检测已停止"
+			if ctx.Err() == context.DeadlineExceeded {
+				reason = "已达到本次总时长"
+			}
+			detail["message"] = reason + "，不再发送后续请求。已发送的请求可能计费，已保存的结果仍可查看。"
+		}
 		if crossYear {
 			summary["complete"] = false
 			if pendingBoundary {

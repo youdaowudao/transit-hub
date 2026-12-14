@@ -344,6 +344,9 @@ func runConservation(ctx context.Context, gw gateway.Client, model string, timeo
 			res.Rounds = append(res.Rounds, round)
 			idx := len(res.Rounds) - 1
 			records = append(records, turnRecord{roundIdx: idx})
+			if gateway.UsesHubV15RetryPolicy(ctx) {
+				errText = m.LastFailure()
+			}
 			if gateway.PermanentRequestError(m.Status) || gateway.ConfirmedUpstreamRejection(m.Status, errText) || gateway.IsClaudeCodeClientGateText(errText) || gateway.IsCodexClientGateText(errText) {
 				return idx, true
 			}

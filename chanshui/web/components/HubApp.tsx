@@ -10,7 +10,7 @@ import ThemeMenu from './ThemeMenu';
  import LanguageMenu from './LanguageMenu';
  import Feedback from './Feedback';
  import HubStats from './HubStats';
- import {HubEstimate,HubExecutionNotes,HubQuestionMode,hubUsageText,useVideoSelection,VideoOption,VideoProtocolNotice} from './HubUsage';
+ import {HubEstimate,RetryPolicy,HubExecutionNotes,HubQuestionMode,hubUsageText,useVideoSelection,VideoOption,VideoProtocolNotice} from './HubUsage';
  import {useI18n} from '../lib/i18n';
 import KnowledgeDates from './KnowledgeDates';
 import GitHubLink from './GitHubLink';
@@ -23,7 +23,7 @@ import type {Metrics, BankStats} from '../lib/api';
 import { readableReportError } from './ProbeEvidence';
 import HubReportContent from './HubReportContent';
 import Icon from './Icon';
-import { canRetryHubItem, isVerifiedHubReport,isV14HubReport,isWritableHubReport, newItemRead, readReportItems, reportError, reportVersion, object, hubReportStatus, videoScoreText, type ItemReadState } from '../lib/hub-report-view';
+import { canSubmitHubItem, isV15HubReport, retryCandidates, v15ItemLabel, isVerifiedHubReport,isV14HubReport,isWritableHubReport, newItemRead, readReportItems, reportError, reportVersion, object, hubReportStatus, videoScoreText, type ItemReadState } from '../lib/hub-report-view';
 import { displayTime } from '../lib/hub-crosscheck';
 import { createHubBridge, HubRequestError, type HubBoot } from '../lib/hub-bridge';
 import { astraVideoProtocol, catalogAccount, catalogGroup, equivalentCatalog, checkingContext, emptyDraft, missingSelection, modelKey, modelReadReason, pendingWarning, readSections, sectionsStorageKey, selectDraft, storageWarning, upstreamModelIds, verifiedContext, waitingForModels, type DraftAccount } from '../lib/hub-draft';
@@ -335,7 +335,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
         }
       } catch (e) {
         if (current()) {
-          setItemError(`读取第${reader.state.batches + 1}批回答时中断：${problem(e)}。已读取${reader.state.ids.size}项仍可查看；点击继续读取回答，不会再次调用模型。`);
+          setItemError(isV15HubReport(value) ? tr('读取本轮结果中断，第 {n} 批未读完，{reason}。点击“继续读取回答”，不会重新检测或修改主站。', {n:reader.state.batches+1,reason:problem(e)}) : `读取第${reader.state.batches + 1}批回答时中断：${problem(e)}。已读取${reader.state.ids.size}项仍可查看；点击继续读取回答，不会再次调用模型。`);
         }
       }
     };
@@ -517,7 +517,14 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           try {
             value = initial as HubReport | undefined ?? await call<HubReport>('report', readSelection.params, undefined, options); initial = undefined;
             if (!current()) return;
-            acceptedReport(value, String(id), scope); observeStop(value);
+            acceptedReport(value, String(id), scope);
+            const previous = lastReport.current;
+            if (previous && previous.reportId === id && previous.retry && isV15HubReport(previous) &&
+                (retryRound(value) === previous.retry.expectedRetryId ||
+                  (value.retry && value.retry.acceptedAtMs < previous.retry.acceptedAtMs))) {
+              throw new Error(tr('读到上轮报告，请核查当前补测状态。'));
+            }
+            observeStop(value);
             decision = applyReportState(value, true);
             if (value.runtime) { applyRuntime(value.runtime); observeRuntime(value.runtime); }
             lastStatusConfirmed.current = Date.now();
@@ -598,7 +605,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     if (fromBatch?.reportId === id) batchNav.current = fromBatch;
     else if (batchNav.current?.reportId !== id) batchNav.current = null;
     invalidateReportItems(); setItemError(''); setReportLookup('');
-    if (!same) { setRetryPending(null); setReport(null); lastReport.current = null; setItemsComplete(false); setItems([]); terminalSince.current = null; }
+    if (!same) { retryAction.current = null; setRetryBusy(false); setRetryPending(null); setReport(null); lastReport.current = null; setItemsComplete(false); setItems([]); terminalSince.current = null; }
     setReportTarget(id); setError(''); if (!same) setReportMessage(''); changeView('report');
     const selection: StatusSelection = { op: 'report', params: { reportId: id } }; desiredStatus.current = selection;
     return beginStatus(selection, true, known);
@@ -924,23 +931,34 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     setRetryPending(payload); setRetryBusy(true); setError('');
     const current = () => alive.current && scopeRef.current === scope && retryAction.current === payload;
     try {
-      await call('retry', payload);
+      const result = await call<HubReport & {accepted?:boolean}>('retry', payload);
       if (!current()) return;
+      const ordinary = report && isV15HubReport(report);
+      if (ordinary && scope) {
+        acceptedReport(result, id, scope);
+        if (result.accepted !== true || retryRound(result) !== payload.retryId) throw new Error(tr('返回的补测编号与当前操作不一致'));
+      }
       setRetryPending(null);
-      if (lastReport.current?.reportId === id && latestView.current === 'report') await openReport(id);
-      await loadHistory();
+      // Once accepted, only the normal report reader can report a read failure.
+      // Never turn that failure back into an admission retry.
+      if (lastReport.current?.reportId === id && latestView.current === 'report') {
+        void openReport(id, ordinary ? result : undefined);
+      }
+      void loadHistory();
     } catch (e) {
       if (current() && lastReport.current?.reportId === id) {
         const rejected = e instanceof HubRequestError && [400, 401, 403, 404, 409, 422, 429].includes(e.status);
         if (rejected) setRetryPending(null);
-        setError(rejected ? tr('补测未受理：{reason}。成功结果保留，请核查并重新读取报告后再操作。', { reason: problem(e) }) : tr('补测受理尚未确认：{reason}。请点击“用原操作确认补测受理”，不会创建新报告或重复已受理的补测。', { reason: problem(e) }));
+        setError(!rejected && report && isV15HubReport(report)
+          ? tr('补测是否受理尚未确认，{reason}。请用原操作确认补测受理。',{reason:problem(e)})
+          : rejected ? tr('补测未受理：{reason}。成功结果保留，请核查并重新读取报告后再操作。', { reason: problem(e) }) : tr('补测受理尚未确认：{reason}。请点击“用原操作确认补测受理”，不会创建新报告或重复已受理的补测。', { reason: problem(e) }));
       }
     } finally { if (current()) { retryAction.current = null; setRetryBusy(false); } }
   };
   const retryItems = (ids: string[]) => {
     const selected = lastReport.current;
     if (!report || !selected || selectedReportRequest !== reportRequest.current || retryPendingRef.current || !ids.length ||
-        !currentReportItems(reportVersion(report)) || selected.batchId && !selected.batchFirstFinishedAtMs) return;
+        !currentReportItems(reportVersion(report)) || !ids.every(id => candidates.some(item => item.itemId === id)) || selected.batchId && !selected.batchFirstFinishedAtMs) return;
     return submitRetry({ reportId: report.reportId, retryId: newHubID(), expectedRetryId: retryRound(selected), itemIds: ids });
   };
   const confirmRetry = (payload: NonNullable<typeof retryPending>) => {
@@ -990,7 +1008,25 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const itemResumeBlocked = itemReadPaused || itemReader.current?.request !== selectedReportRequest;
   const reportReadHold = itemReadPaused || Boolean(report && !reportFinishConfirmed(report) && isHubTerminal(report.status));
   const retryAllowed = Boolean(report && isWritableHubReport(report) && reportFinishConfirmed(report) && !reportReadHold && (!report.batchId || report.batchFirstFinishedAtMs));
-  const onlyVideo = itemsReady && items.length === 1 && items[0].definition.kind === ASTRA_VIDEO;
+  const v15 = Boolean(report && isV15HubReport(report));
+  const canSelect = itemsReady && retryAllowed && !retryBusy && !retryPending;
+  const candidates = canSelect ? retryCandidates(items, v15) : [];
+  const retrySummary = () => {
+    if (!report || !canSelect) return '';
+    if (!candidates.length) return tr('当前没有需要补测的项目。');
+    const labels = candidates.map(item => v15ItemLabel(item, report.status));
+    const groups = ['未完成','请求失败','证据不足'].flatMap(label => {
+      const n = labels.filter(value => label === '未完成' ? !['请求失败','证据不足'].includes(value) : value === label).length;
+      return n ? [tr('{status} {n} 项', {status:tr(label),n})] : [];
+    });
+    return tr('可补测 {n} 项，含{items}。', {n:candidates.length,items:groups.join(tr('、'))});
+  };
+  const retryMessage = retryBusy ? tr('正在确认补测是否受理，请勿重复点击。')
+    : retryPending ? tr('请用原操作确认补测受理。')
+    : report?.retry && !reportReadHold
+      ? ['queued','preparing'].includes(report.executionPhase ?? report.status) ? tr('补测已受理，等待执行。')
+      : !report.processExited && (report.executionPhase ?? report.status) === 'running' ? tr('正在补测，上次结果仅供参考。') : ''
+    : '';
   const savedReport = object(report?.summary), savedReportTotal = object(savedReport.total);
   const savedPartialScore = report && (report.status === 'done' || report.status === 'partial') &&
     reportFinishConfirmed(report) && !reportReadHold && !retryBusy && retryPending?.reportId !== report.reportId &&
@@ -998,7 +1034,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
   const historyPartialScore = (row: HubReport) => {
     const saved = object(row.summary);
     if (row.finishConfirmed !== true || !['done', 'partial'].includes(row.status) || active?.reportId === row.reportId ||
-        report?.reportId === row.reportId && (reportReadHold || retryBusy || retryPending?.reportId === row.reportId)) return '';
+        report?.reportId === row.reportId && (v15 && !itemsReady || reportReadHold || retryBusy || retryPending?.reportId === row.reportId)) return '';
     if (isV14HubReport(row)) {
       const total=object(saved.total);
       if (visibleHubV14Score(object(saved.verdict).scoring_version,saved.totalScore,true)) return tr('{n} 分',{n:saved.totalScore});
@@ -1015,6 +1051,15 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     itemReadStatus = itemsComplete ? `上次读取：${itemReadCount}；本次回答已读完。` : `${itemReadCount}。`;
     itemReadStatus += '请先核查运行状态，再读取最新题目和回答。';
   }
+  if (v15 && report) {
+    const reader = itemReader.current;
+    const n = reader?.version === reportVersion(report) ? reader.state.ids.size : 0;
+    itemReadStatus = !itemsReady || reportReadHold || retryBusy || retryPending
+      ? tr('正在更新逐项进度，请稍候。')
+      : reportFinishConfirmed(report) ? tr('本轮记录已读完。')
+      : tr('检测仍在进行。');
+    if (n > 0) itemReadStatus = tr('已读取 {n} 条记录，{state}',{n,state:itemReadStatus});
+  }
   const concurrencyLocked = concurrencyBusy || settingsOpen || batchSubmissionLocked || Boolean(actions.report || actions.single || pending.report || pending.single && !pending.single.accepted);
   const concurrencyEditor = <section className="hero-card hub-card" aria-label={tr('新任务并发')}>
     <div className="hub-form-grid"><div className="field"><label>{tr('上游并发（1～100，默认50）')}
@@ -1023,7 +1068,8 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
     </label>{settings && <p className="muted">{tr('工作区当前值：{n}', {n:settings.concurrency})}</p>}</div>
     <div className="actions">{settings ? <button type="button" className="btn-secondary" disabled={concurrencyLocked || !concurrencyChanged || !validHubConcurrency(Number(concurrencyValue))} onClick={()=>void saveConcurrency()}>{tr('保存并发')}</button>
       : <button type="button" className="btn-secondary" disabled={concurrencyLocked} onClick={()=>void saveConcurrency(true)}>{tr('重试读取设置')}</button>}</div></div>
-    <p className="muted">{tr('这是工作区新任务的并发上限，保存不会启动检测或修改主站。已有任务不受影响。超出的请求等待；上游明确限流后等待30秒再补试一次。过高并发和大回包可能触及原内存限制，请降低并发或在原设置内调整内存。')}</p>
+    <p className="muted">{tr('这是工作区新任务的并发上限，保存不会启动检测或修改主站。已有任务不受影响。超出的请求等待。过高并发和大回包可能触及原内存限制，请降低并发或在原设置内调整内存。')}</p>
+    {mode === 'batch' && settings && <RetryPolicy retries={settings.retries} />}
     {settings && !concurrencyReady && !concurrencyBusy && <p role="status" className="muted">{tr(validHubConcurrency(Number(concurrencyValue)) ? '请先保存并发，再开始新任务。' : '并发必须为1～100的整数，修改并保存后才能开始新任务。')}</p>}
     {concurrencyBusy && <p role="status">{tr('正在核对运行设置…')}</p>}
     {concurrencyNotice && <p role="status">{concurrencyNotice}</p>}
@@ -1055,7 +1101,8 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
       <div className="sidebar-title"><span>{tr('本站检测记录')}</span><button type="button" className="hub-nav-button" onClick={() => void loadHistory()}>刷新</button></div>
       <div className="sidebar-list">
         {(['今天', '昨天'] as const).map(day => {
-          const rows = history.items.filter(row => !row.batchId && sidebarDayLabel(row.createdAtMs) === day);
+          const rows = history.items.filter(row => !row.batchId && sidebarDayLabel(row.createdAtMs) === day)
+            .map(row => v15 && view === 'report' && report && report.reportId === row.reportId ? report : row);
           const batchRows = batchHistory.items.filter(row => sidebarDayLabel(row.createdAtMs) === day);
           const groups = new Map<string, HubReport[]>();
           rows.forEach(row => { const key = row.groupId ? 'id:' + row.groupId : 'name:' + (row.groupName || '未记录分组'); groups.set(key, [...(groups.get(key) ?? []), row]); });
@@ -1145,7 +1192,7 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
         {mode === 'single' && <HubQuestionMode conversation={conversation} onChange={setConversation} />}
         {mode === 'single' && sectionPicker(<>
           {videoProtocol === 'Responses' && <VideoOption {...video} />}
-          <HubEstimate sections={sections} targets={[{model:draft.model,protocol:settings?.protocol || account?.protocol}]} conversation={conversation} iqCount={iqCount}
+          <HubEstimate retries={settings?.retries} sections={sections} targets={[{model:draft.model,protocol:settings?.protocol || account?.protocol}]} conversation={conversation} iqCount={iqCount}
             video={video.checked && settings ? {count:1, budget:settings.maxOutputTokens} : undefined} />
         </>, () => video.setChecked(false), videoProtocol === 'Responses')}
         <p className="hub-note">点击开始后会向所选上游发送请求，可能产生费用；请先核对账号、模型和题目。检测任务默认{settings?.memoryLimitMiB ?? 256}MiB，整个检测子项目最多约0.5GB；报告保存后程序退出。</p>
@@ -1189,17 +1236,23 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
               {report.batchId && <button type="button" className="btn-secondary" onClick={returnBatch}>{tr('返回批次')}</button>}
               <button type="button" className="btn-secondary" onClick={() => void checkRuntime()}>{tr('核查运行状态')}</button>
               {reportStop && <button type="button" className="btn-secondary" disabled={busy || reportStop.disabled} onClick={() => void stop()}>{reportStop.label}</button>}
-              {(!onlyVideo || retryPending || retryAllowed && canRetryHubItem(items[0])) &&
-              <button type="button" className="btn-secondary" disabled={retryBusy || (!retryPending && (!itemsReady || !retryAllowed || !items.some(canRetryHubItem)))}
+              <button type="button" className="btn-secondary" disabled={retryBusy || (!retryPending && !candidates.length)}
                 onClick={retryBusy ? undefined : retryPending
                   ? () => void confirmRetry(retryPending)
-                  : () => void retryItems(items.filter(canRetryHubItem).map(item => item.itemId))}>
-                {retryBusy ? tr('正在确认补测…') : retryPending ? tr('用原操作确认补测受理') : tr('补测失败项（{count}）', { count: items.filter(canRetryHubItem).length })}
-              </button>}
+                  : () => void retryItems(candidates.map(item => item.itemId))}>
+                {retryBusy ? tr('正在确认补测…') : retryPending ? tr('用原操作确认补测受理') : v15
+                  ? !candidates.length ? tr('补测失败或未完成项') : tr('补测失败或未完成项（{n}）', {n:candidates.length})
+                  : tr('补测失败项（{count}）', { count: items.filter(item=>canSubmitHubItem(item,false)).length })}
+              </button>
               <button type="button" className="btn-secondary" onClick={() => { chooseDraft({ targetId: report.targetId, groupId: report.groupId }, true); switchMode('single'); changeView('new'); }}>重新检测（新任务）</button>
             </div>
           </div>
-          <p className="muted hub-report-action-note">{tr('核查只读取状态；补测只重问失败或未完成项，保留成功结果并更新本报告（可能产生费用）；重新检测打开新建页，确认后才执行。以上操作不修改主站。')}{reportNotice.unconfirmed || pausesItemReads(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !isHubTerminal(report.status) ? tr('本轮正在运行或等待，结束后可再补测。') : !reportFinishConfirmed(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !itemsReady ? '本轮题目和回答还没读齐。请等待读取完成，或按提示继续读取后再补测或人工判定。' : !items.some(canRetryHubItem) ? tr('当前没有需要补测的失败项目。') : ''}</p>
+          {v15 ? <div className="muted hub-report-action-note">
+            <p>{tr('核查只读取状态，不会再发检测请求。只重测所选失败或未完成项，可能收费，不修改主站。重新检测打开新建页，确认后才执行。')}</p>
+            {retryMessage && <p role="status">{retryMessage}</p>}
+            {reportReadHold ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。')
+              : !reportFinishConfirmed(report) ? tr('检测中不能补测，结束并读完结果后可补测。') : retrySummary()}
+          </div> : <p className="muted hub-report-action-note">{tr('核查只读取状态；补测只重问失败或未完成项，保留成功结果并更新本报告（可能产生费用）；重新检测打开新建页，确认后才执行。以上操作不修改主站。')}{reportNotice.unconfirmed || pausesItemReads(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !isHubTerminal(report.status) ? tr('本轮正在运行或等待，结束后可再补测。') : !reportFinishConfirmed(report) ? tr('上一轮程序退出或结束状态尚未确认，请先核查运行状态。') : !itemsReady ? '本轮题目和回答还没读齐。请等待读取完成，或按提示继续读取后再补测或人工判定。' : !items.some(item=>canSubmitHubItem(item,false)) ? tr('当前没有需要补测的失败项目。') : ''}</p>}
           {report.batchId && <p className="muted">{batchNav.current?.reportId === report.reportId && batchNav.current.id === report.batchId ? '返回原批次及刚才的筛选位置，后台检测继续执行。' : '查看本报告所属批次，后台检测继续执行。'}</p>}
           {savedPartialScore && <div className="hub-note">
             <strong>{tr('{n} 分（含未验证项）', { n: savedReport.totalScore })}</strong>
@@ -1209,13 +1262,13 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           {report.batchId && !report.batchFirstFinishedAtMs && <p className="muted">{tr('请先等本批首次执行结束，再补测这份报告的失败或未完成项；已保存回答保留。')}</p>}
           {reportStop && <p className="muted">{reportStop.label === '取消等待' ? '只取消这一份尚未开始的任务，不发送检测题目；其他任务继续保留。' : reportStop.label === '再次停止' ? '只有上次停止调用已返回且确认时间已过，才可再次停止这一份；会重新等待15秒确认，不影响其他任务。上次调用未返回时请先检查环境。' : '只停止这一份检测，已保存回答保留，不修改主站；其他等待任务在结束处理完成后继续。'}</p>}
           {report.status === 'queued' && (!report.executionPhase || report.executionPhase === 'queued') && typeof report.queuePosition === 'number' && <p role="status" className="muted">已加入等待，前面还有{Math.max(0, report.queuePosition)}份报告；轮到后自动开始，此时尚未发送检测题目。</p>}
-          {report.status === 'cancelled' && reportFinishConfirmed(report) && <p className="muted">已停止，已保存回答保留；未执行题目不作答错。</p>}
+          {report.status === 'cancelled' && reportFinishConfirmed(report) && (!v15 || !reportError(report.error)) && <p className="muted">{v15 && object(report.error).operationResult !== 'not_started' ? tr('检测已停止，不再发送后续请求。已发送的请求可能计费，已保存的结果仍可查看。') : '已停止，已保存回答保留；未执行题目不作答错。'}</p>}
           {report.status === 'interrupted' && reportFinishConfirmed(report) && <p className="muted">检测已中断。可以查看已保存的结果；补测按钮可用后，可补测失败或未完成的项目。</p>}
           {reportNotice.message && <p role="status" className="muted">{reportNotice.message}</p>}
           {report.diagnostic && <p className="error-box" role="alert">{report.diagnostic}</p>}
-          {reportError(report.error) && <p className="error-box" role="alert">{reportError(report.error)}</p>}
+          {reportError(report.error) && <p className="error-box" role="alert">{translateError(reportError(report.error),tr)}</p>}
           <div className="hub-read-status" role={itemError ? 'alert' : 'status'}>{itemError || itemReadStatus}</div>
-          {itemError && <button type="button" className="btn-secondary" disabled={itemBusy || itemResumeBlocked} title="只读取已保存的回答，不重新检测。" onClick={() => void loadItems(report.reportId, true, true)}>继续读取回答</button>}
+          {itemError && <button type="button" className="btn-secondary" disabled={itemBusy || itemResumeBlocked} title="只读取已保存的回答，不重新检测。" onClick={() => void loadItems(report.reportId, true, true)}>{tr('继续读取回答')}</button>}
           {itemError && itemResumeBlocked && <p className="muted">请先核查运行状态，再读取最新题目和回答。</p>}
           <div className="hub-report-details">
             <details className="fold"><summary>按编号查找其他报告</summary><p className="muted">输入报告编号后查看已保存结果，不会开始检测或修改主站。</p><form className="report-lookup" onSubmit={e => { e.preventDefault(); if (reportLookup.trim()) void openReport(reportLookup.trim()); }}><label className="sr-only" htmlFor="hub-report-id">检测 ID</label><input id="hub-report-id" value={reportLookup} placeholder="粘贴检测 ID" onChange={e => setReportLookup(e.target.value)} /><button type="submit" className="btn-primary">查看报告</button></form></details>
@@ -1223,7 +1276,8 @@ export default function HubApp({ initialView = 'new' }: { initialView?: View }) 
           </div>
         </section>
         <HubReportContent key={report.reportId} report={report} items={items} complete={itemsComplete} itemsReadVersion={itemsReadVersion}
-          retryHold={retryBusy || retryPending?.reportId === report.reportId} readHold={reportReadHold}
+          retryHold={retryBusy || retryPending?.reportId === report.reportId} readHold={reportReadHold || !visible}
+          retryMessage={v15 && retryMessage ? {text:retryMessage,ids:retryPending?.itemIds ?? report.retry?.itemIds ?? []} : undefined}
           statusUnconfirmed={reportNotice.unconfirmed} itemReadFailed={Boolean(itemError)} mayJudge={mayJudgeReport} onRefresh={refreshSelectedReport}
           readFailed={Boolean(itemError) || itemBusy} call={call} onRetry={ids => void retryItems(ids)} retryDisabled={retryBusy || !itemsReady || !retryAllowed || Boolean(retryPending)} />
       </>}

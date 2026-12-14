@@ -188,7 +188,9 @@ export default function ScoreHero({
         </div>
         <div className="sh-summary">
           {withVideo(<p className="sh-headline">{finalV14 ? tr("检测已结束，本次得分 {n}/{max}", {n:total.score,max:scoreMax}) : partialScore ? tr("本次得分含未验证项") : headlineText}</p>)}
-          {finalV14 && total.complete === false && <p className="sh-lede">{tr("本次已结束，以下项目未通过或验证失败；验证失败项本次计0，不代表已经证实能力不支持。")}</p>}{!partialScore && <>{!(finalV14 && total.complete === false) && <p className="sh-lede">{tr(lede)}</p>}<p className="muted">{tr(total.reason)}</p></>}
+          {finalV14 && total.complete === false && <p className="sh-lede">{tr(showDiagnostics
+            ? "请求失败或证据不足的计分项本次计 0 分。请在下方查看原因，已完成未通过的项目会单独标明。"
+            : "本次已结束，以下项目未通过或验证失败；验证失败项本次计0，不代表已经证实能力不支持。")}</p>}{!partialScore && <>{!(finalV14 && total.complete === false) && <p className="sh-lede">{tr(lede)}</p>}<p className="muted">{tr(total.reason)}</p></>}
           {shown.length > 0 && (
             <ul className="sh-findings">
               {shown.map((item, index) => (

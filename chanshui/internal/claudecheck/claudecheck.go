@@ -185,8 +185,12 @@ func binding(ctx context.Context, c Caller, model string, opts Options, timeoutS
 		},
 	}
 	ctx = gateway.WithLogicalRequest(ctx)
-	res, err := c.PostMessagesRaw(ctx, body, bindingBeta, timeoutSeconds)
-	if opts.UseV15ProbeRules && err == nil && (res.Status == 400 || res.Status == 422) && gateway.LogicalRequestAllowed(ctx) && !gateway.RejectsAdaptiveThinking(res.Status, res.Err) && gateway.RejectsRequestOption(res.Err, "effort", "output_config") {
+	fallback := func(status int, reason string) bool {
+		return opts.UseV15ProbeRules && gateway.ParameterRejection(status, reason) &&
+			!gateway.RejectsAdaptiveThinking(status, reason) && gateway.RejectsRequestOption(reason, "effort", "output_config")
+	}
+	res, err := c.PostMessagesRaw(gateway.WithRetryFallback(ctx, fallback), body, bindingBeta, timeoutSeconds)
+	if err == nil && gateway.LogicalRequestAllowed(ctx) && fallback(res.Status, res.Err) {
 		gateway.RecordLogicalFailure(ctx, res.httpFailure())
 		delete(body, "output_config")
 		res, err = c.PostMessagesRaw(ctx, body, bindingBeta, timeoutSeconds)
@@ -307,34 +311,36 @@ func (res Result) completionError(budget int) error {
 // It does not change the request body or seek a different verdict.
 func postWithCompletionValidation(ctx context.Context, c Caller, body map[string]any, beta string, timeoutSeconds int, validate func(Result) error) (Result, error) {
 	ctx = gateway.WithLogicalRequest(ctx)
-	res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
-	if !gateway.UsesHubV14RetryPolicy(ctx) || err != nil || res.Status != 200 {
-		return res, err
-	}
-	completionErr := validate(res)
-	if completionErr == nil {
-		return res, nil
-	}
-	gateway.RecordLogicalFailure(ctx, completionErr.Error())
-	if gateway.ShouldRetryLogicalRequest(ctx, res.Status, completionErr) {
-		again, secondErr := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
-		if secondErr != nil {
-			// The shared raw path already includes both actual failures.
-			return again, secondErr
+	for retry := false; ; retry = true {
+		before := gateway.LogicalRequestAttempts(ctx)
+		res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+		if !gateway.UsesHubV14RetryPolicy(ctx) || err != nil || res.Status != 200 {
+			if retry && !gateway.UsesHubV15RetryPolicy(ctx) && err == nil && res.Status != 200 {
+				return res, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, res.httpFailure(), ""))
+			}
+			return res, err
 		}
-		// A failed attempt to send does not create a second observation.
-		if gateway.LogicalRequestAttempts(ctx) != 2 {
-			return res, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, completionErr.Error(), "后续请求未获准发送"))
-		}
-		if again.Status != 200 {
-			return again, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, again.httpFailure(), ""))
-		}
-		res, completionErr = again, validate(again)
+		completionErr := validate(res)
 		if completionErr == nil {
 			return res, nil
 		}
+		reason := completionErr.Error()
+		if gateway.UsesHubV15RetryPolicy(ctx) {
+			reason = "HTTP 200：" + reason
+		}
+		gateway.RecordLogicalFailure(ctx, reason)
+		stop := ""
+		if gateway.LogicalRequestAttempts(ctx) == before {
+			stop = "后续请求未获准发送"
+		} else if gateway.ShouldRetryLogicalRequest(ctx, res.Status, completionErr) {
+			if waitErr := gateway.WaitHubV15Retry(ctx, res.Status); waitErr == nil {
+				continue
+			} else {
+				stop = waitErr.Error()
+			}
+		}
+		return res, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, reason, stop))
 	}
-	return res, fmt.Errorf("%s", gateway.LogicalFailureDetail(ctx, completionErr.Error(), ""))
 }
 
 func (res Result) interruption() string {

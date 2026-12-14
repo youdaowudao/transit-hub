@@ -83,7 +83,7 @@ func TestV15ProtocolScoringAndRetry(t *testing.T) {
 		{"rejected-invalid", 400, 3, 100, false, false},
 		{"encrypted-check-limited", 400, 3, 100, true, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withRetryClock(func(t *testing.T) {
 			s, o, id, c := astraReport(t, "openai", false, "gpt_official")
 			var calls atomic.Int32
 			tr := fixtureTransport(func(req *http.Request) (*http.Response, error) {
@@ -115,7 +115,11 @@ data: {"type":"response.completed","response":{"id":"resp_test","object":"respon
 			v := asMap(summary["verdict"])
 			p := partOf(t, summary, "gpt_official")
 			usage := asMap(v["usage"])
-			if calls.Load() != 4 || usage["requests"] != float64(4) || summary["attempts"] != float64(4) ||
+			wantCalls := int32(4)
+			if tc.retry {
+				wantCalls++
+			}
+			if calls.Load() != wantCalls || usage["requests"] != float64(wantCalls) || summary["attempts"] != float64(wantCalls) ||
 				p["known"] != (tc.strict != 429) || p["max_points"] != float64(3) || p["points"] != tc.pass ||
 				asMap(v["channel"])["score"] != tc.score || summary["totalScore"] != tc.score || v["capability"] != nil {
 				t.Errorf("calls %d usage %v part %v scores %v %v", calls.Load(), usage, p, summary["totalScore"], asMap(v["channel"])["score"])
@@ -139,7 +143,7 @@ data: {"type":"response.completed","response":{"id":"resp_test","object":"respon
 					t.Error("pending retry still displays final scores")
 				}
 			}
-		})
+		}))
 	}
 }
 

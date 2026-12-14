@@ -14,7 +14,7 @@ import (
 
 func TestReviewedKnowledgeUsesOriginalRequestsAndPersistsFailure(t *testing.T) {
 	for _, blank := range []bool{false, true} {
-		t.Run(fmt.Sprint(blank), func(t *testing.T) {
+		t.Run(fmt.Sprint(blank), withRetryClock(func(t *testing.T) {
 			// 本用例固定 v6 题库，验证旧报告仍按原规则执行。
 			defs := questions.CurrentKnowledge()
 			s, o, id, cred := configuredReport(t, defs, "gpt-6-astra")
@@ -34,7 +34,7 @@ func TestReviewedKnowledgeUsesOriginalRequestsAndPersistsFailure(t *testing.T) {
 					t.Fatal("changed frozen prompt")
 				}
 				n++
-				if blank && n == 1 {
+				if blank && n <= 2 {
 					return fixtureResponse(r, ""), nil
 				}
 				if questions.Text(q.Definition.Parameters, "date") <= "2026-05-18" {
@@ -57,7 +57,11 @@ func TestReviewedKnowledgeUsesOriginalRequestsAndPersistsFailure(t *testing.T) {
 			if k.BoundaryReview == nil || summary.Verdict.Knowledge.BoundaryReview == nil {
 				t.Fatal("lost full-run provenance")
 			}
-			if n != 10 || len(k.Rows) != n {
+			want := 10
+			if blank {
+				want++
+			}
+			if n != want || k.Attempts != want || len(k.Rows) != 10 {
 				t.Fatal("request budget/evidence differs", n, k)
 			}
 			if blank {
@@ -81,7 +85,8 @@ func TestReviewedKnowledgeUsesOriginalRequestsAndPersistsFailure(t *testing.T) {
 					}
 					cursor = page.NextCursor
 				}
-				if item.Status != "error" {
+				result := asMapValue(item.Result)
+				if item.Status != "error" || item.Attempts != 2 || result["runRequests"] != float64(2) || result["autoRetries"] != float64(1) {
 					t.Fatal("cannot retry failed response", item)
 				}
 				retry, e := s.RetryReport(t.Context(), o, store.RetryRequest{ReportID: id, RetryID: strings.Repeat("b", 32), ItemIDs: []string{item.ItemID}})
@@ -105,6 +110,6 @@ func TestReviewedKnowledgeUsesOriginalRequestsAndPersistsFailure(t *testing.T) {
 			} else if k.BoundaryReview.Status != "two_unknown" {
 				t.Fatal("two independent events missing", k)
 			}
-		})
+		}))
 	}
 }

@@ -19,6 +19,10 @@ import (
 )
 
 func TestModelKnowledgeAndRetry(t *testing.T) {
+	withRetryClock(testModelKnowledgeAndRetry)(t)
+}
+
+func testModelKnowledgeAndRetry(t *testing.T) {
 	s, owner, id, credential := configuredReport(t, questions.ModelKnowledge(), "gpt-6.1-sol")
 	if _, err := s.RuntimeDB().ExecContext(t.Context(), `UPDATE hub_reports SET snapshot_json=json_set(snapshot_json,'$.settings.retries',3) WHERE report_id=?`, id); err != nil {
 		t.Fatal(err)
@@ -77,7 +81,7 @@ func TestModelKnowledgeAndRetry(t *testing.T) {
 	for _, id := range append(append([]string{}, group.Know...), group.Newer...) {
 		want["knowledge:"+id] = 1
 	}
-	want[failedID] = 2
+	want[failedID] = 4
 	if !reflect.DeepEqual(counts, want) || len(first.Rows) != 6 || first.BoundaryReview.Method != knowledge.ModelGroupMethod || first.Status != "unknown" || report.Status != "partial" {
 		t.Fatalf("首次核对错误：请求 %v，状态 %s，结果 %+v", calls, report.Status, first)
 	}

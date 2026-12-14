@@ -105,7 +105,8 @@ func originalKnowledge(ctx context.Context, s *store.Store, o store.Owner, id st
 			}
 			row := knowledge.Observe(p, m.Answer, failure)
 			item := callCtx.Value(itemAttemptContextKey{}).(*itemAttempts)
-			result := itemResult{Answer: m.Answer, ThinkingText: m.ThinkingText, Error: failure, Attempts: int(item.Count.Load()), Ms: m.Ms, Metrics: &m, Evidence: map[string]any{"row": row, "prompt": p.Prompt()}, Judgment: questions.Judgment{Status: "reference"}}
+			result := itemResult{Answer: m.Answer, ThinkingText: m.ThinkingText, Error: failure, Ms: m.Ms, Metrics: &m, Evidence: map[string]any{"row": row, "prompt": p.Prompt()}, Judgment: questions.Judgment{Status: "reference"}}
+			item.setCounts(&result, g.UseV15ProbeRules)
 			result.Metrics = trimMetrics(result.Metrics)
 			// An invalid original knowledge measurement is informational, not an HTTP failure.
 			status := "done"

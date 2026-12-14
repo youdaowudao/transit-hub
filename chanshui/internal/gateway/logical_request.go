@@ -21,6 +21,9 @@ type logicalRequest struct {
 	used         atomic.Int32
 	mu           sync.Mutex
 	firstFailure string
+	limited      atomic.Bool
+	fault        atomic.Bool
+	failures     [1 + RetryCount]string
 }
 
 var ErrLogicalAttempts = errors.New("本次请求已用完尝试次数，未再次发送")
@@ -32,7 +35,7 @@ func WithLogicalRetryPolicy(ctx context.Context, retries int) context.Context {
 }
 
 // WithHubV14RetryPolicy reuses the V13 admission budget, with the newer
-// response validation and rate-limit wait semantics enabled only for V14.
+// response validation and rate-limit wait semantics for V14 and later.
 func WithHubV14RetryPolicy(ctx context.Context, retries int) context.Context {
 	return context.WithValue(WithLogicalRetryPolicy(ctx, retries), hubV14RetryPolicyKey{}, true)
 }
@@ -77,6 +80,8 @@ func LogicalRequestAttempts(ctx context.Context) int {
 // RecordLogicalAttempt is called after successful Hub transport admission.
 func RecordLogicalAttempt(ctx context.Context) {
 	if state := requestState(ctx); state != nil {
+		state.limited.Store(false)
+		state.fault.Store(false)
 		state.used.Add(1)
 	}
 }
@@ -98,15 +103,31 @@ func isFinalRequestError(err error) bool {
 // safeRequestError preserves the retry decision while returning only safe text.
 func safeRequestError(err error, message string) error {
 	clean := errors.New(message)
+	if isUpstreamRejection(err) {
+		return rejectUpstream(clean)
+	}
 	if isFinalRequestError(err) {
 		return NoAutomaticRetry(clean)
 	}
 	return clean
 }
 
+// RedactRequestError removes sensitive request details while preserving a
+// transport's explicit instruction to stop (e.g. target or admission limits).
+func RedactRequestError(err error, key string) error {
+	if err == nil {
+		return nil
+	}
+	return safeRequestError(err, UpstreamErrorDetail(err.Error(), key))
+}
+
 // ShouldRetryLogicalRequest covers temporary network/protocol delivery failures.
 // A bad answer in a valid response must not be passed as a transport error.
 func ShouldRetryLogicalRequest(ctx context.Context, status int, err error) bool {
+	if UsesHubV15RetryPolicy(ctx) {
+		return LogicalRequestAttempts(ctx) > 0 && LogicalRequestAllowed(ctx) && !hardStop(err) &&
+			(err != nil || status != 0 && status != http.StatusOK)
+	}
 	if LogicalRequestAttempts(ctx) != 1 || !LogicalRequestAllowed(ctx) || isFinalRequestError(err) {
 		return false
 	}
@@ -126,9 +147,19 @@ func retryableHTTPStatus(status int) bool {
 	return status == 408 || status == 409 || status == 425 || status == 429 || status >= 500
 }
 
-// RecordLogicalFailure retains only the first admitted failure, in the
-// request's existing in-memory scope. It does not retain any reply bodies.
+// RecordLogicalFailure retains bounded diagnostics for admitted attempts only.
 func RecordLogicalFailure(ctx context.Context, reason string) {
+	if UsesHubV15RetryPolicy(ctx) {
+		state := requestState(ctx)
+		if n := LogicalRequestAttempts(ctx); n > 0 && n <= len(state.failures) {
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if state.failures[n-1] == "" {
+				state.failures[n-1] = shortReason(Redact(reason), 630)
+			}
+		}
+		return
+	}
 	if !UsesHubV14RetryPolicy(ctx) || LogicalRequestAttempts(ctx) != 1 {
 		return
 	}
@@ -142,7 +173,7 @@ func RecordLogicalFailure(ctx context.Context, reason string) {
 }
 
 // LogicalFailureDetail formats only actually admitted attempts. Stop describes
-// why a second request was not sent, rather than fabricating a second failure.
+// why a subsequent request could not be sent.
 func LogicalFailureDetail(ctx context.Context, reason, stop string) string {
 	if !UsesHubV14RetryPolicy(ctx) {
 		return reason
@@ -150,6 +181,9 @@ func LogicalFailureDetail(ctx context.Context, reason, stop string) string {
 	state := requestState(ctx)
 	if state == nil {
 		return reason
+	}
+	if UsesHubV15RetryPolicy(ctx) {
+		return state.v15FailureDetail(ctx, reason, stop)
 	}
 	state.mu.Lock()
 	first := state.firstFailure
@@ -194,6 +228,9 @@ func logicalStopReason(err error) string {
 const hubV14RateLimitDelay = 30 * time.Second
 
 func waitLogicalRetry(ctx context.Context, status int, delay time.Duration) error {
+	if UsesHubV15RetryPolicy(ctx) {
+		return WaitHubV15Retry(ctx, status)
+	}
 	if UsesHubV14RetryPolicy(ctx) && status == http.StatusTooManyRequests {
 		delay = hubV14RateLimitDelay
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
@@ -223,8 +260,8 @@ func waitLogicalRetry(ctx context.Context, status int, delay time.Duration) erro
 	}
 }
 
-// RetryRawRequest runs an existing single-send function and, when allowed, one
-// retry. Optional details come from the caller's existing safe response text.
+// RetryRawRequest runs an existing single-send function within the current
+// admission budget. Optional details come from the caller’s safe response text.
 func RetryRawRequest[T any](ctx context.Context, retryMissing bool, call func(context.Context) (T, int, error), details ...func(T) string) (T, error) {
 	ctx = WithLogicalRequest(ctx)
 	if !LogicalRequestAllowed(ctx) {
@@ -237,6 +274,9 @@ func RetryRawRequest[T any](ctx context.Context, retryMissing bool, call func(co
 			return zero, fmt.Errorf("%s: %w", LogicalFailureDetail(ctx, stop, stop), ErrLogicalAttempts)
 		}
 		return zero, ErrLogicalAttempts
+	}
+	if UsesHubV15RetryPolicy(ctx) {
+		return retryRawV15(ctx, call, details)
 	}
 	admittedBefore := LogicalRequestAttempts(ctx)
 	result, status, err := call(ctx)

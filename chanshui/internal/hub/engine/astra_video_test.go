@@ -71,6 +71,10 @@ func TestAstraVideoExecutionGuards(t *testing.T) {
 }
 
 func TestAstraVideoUnsupportedAndRetryAccounting(t *testing.T) {
+	withRetryClock(testAstraVideoUnsupportedAndRetryAccounting)(t)
+}
+
+func testAstraVideoUnsupportedAndRetryAccounting(t *testing.T) {
 	s, o, id, c := astraReport(t, "openai", false, videoItemID)
 	_, original, err := s.LoadRun(t.Context(), o, id)
 	if err != nil {
@@ -82,13 +86,13 @@ func TestAstraVideoUnsupportedAndRetryAccounting(t *testing.T) {
 	tr := fixtureTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
 		raw, _ := io.ReadAll(req.Body)
-		if calls == 1 {
+		if calls <= 2 {
 			return upstreamFixtureResponse(req, 400, "application/json", `{"error":{"message":"unsupported video_read; data:image/jpeg;base64,fixture-encoded"}}`), nil
 		}
 		if req.URL.Path != "/v1/responses" || !strings.Contains(string(raw), `"max_output_tokens":128`) || !strings.Contains(string(raw), q.Prompt) {
 			t.Error("new budget or original question/protocol lost on retry")
 		}
-		if calls == 2 {
+		if calls == 3 {
 			return videoToolResponse(req, videoReference(raw), 1, true), nil
 		}
 		return videoFinalResponse(req, q.Expected), nil
@@ -98,7 +102,7 @@ func TestAstraVideoUnsupportedAndRetryAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, summary := readScoringReport(t, s, o, id)
-	if report.Status != "partial" || calls != 1 || asMap(summary["astraVideo"])["read"] != "unsupported" || summary["totalScore"] != nil {
+	if report.Status != "partial" || calls != 2 || asMap(summary["astraVideo"])["read"] != "unsupported" || summary["totalScore"] != nil {
 		t.Fatalf("wrong unsupported status: %v", summary["astraVideo"])
 	}
 	items, err := s.ListItems(t.Context(), o, id, store.Filters{})
@@ -123,11 +127,11 @@ func TestAstraVideoUnsupportedAndRetryAccounting(t *testing.T) {
 	report, summary = readScoringReport(t, s, o, id)
 	usage := asMap(asMap(summary["verdict"])["usage"])
 	video := asMap(summary["astraVideo"])
-	if report.Status != "done" || calls != 3 || usage["known_requests"] != float64(2) || usage["requests"] != float64(3) || usage["total_tokens"] != float64(30) || video["read"] != "pass" || video["joint"] != "pass" {
+	if report.Status != "done" || calls != 4 || usage["known_requests"] != float64(2) || usage["requests"] != float64(4) || usage["total_tokens"] != float64(30) || video["read"] != "pass" || video["joint"] != "pass" {
 		t.Fatalf("usage=%v, video=%v, calls=%d", usage, video, calls)
 	}
 	items, err = s.ListItems(t.Context(), o, id, store.Filters{})
-	if err != nil || len(items.Items) != 1 || items.Items[0].Attempts != 3 || items.Items[0].Seed != q.Seed || !strings.Contains(string(items.Items[0].Result), `"joint":"pass"`) {
+	if err != nil || len(items.Items) != 1 || items.Items[0].Attempts != 4 || items.Items[0].Seed != q.Seed || !strings.Contains(string(items.Items[0].Result), `"joint":"pass"`) {
 		t.Fatalf("wrong saved retry: %v", err)
 	}
 }
@@ -167,6 +171,22 @@ func TestAstraVideoKeepsOrdinaryScoringAndRetry(t *testing.T) {
 		usage := asMap(asMap(summary["verdict"])["usage"])
 		if video["read"] != "pass" || video["joint"] != "fail" || summary["totalScore"] != score || total.Load() != wantCalls || videoCalls.Load() != 2 || usage["total_tokens"] != float64(15*wantCalls) {
 			t.Errorf("total=%v video=%v calls=%d/%d usage=%v", summary["totalScore"], video, total.Load(), videoCalls.Load(), usage)
+		}
+		page, err := s.ListItems(t.Context(), o, id, store.Filters{})
+		if err != nil || len(page.Items) != 2 {
+			t.Fatal("missing mixed results", err)
+		}
+		for _, item := range page.Items {
+			// The shared preflight belongs to whichever item entered first.
+			// Neither it nor sending the media in round two is a retry.
+			wantRun := item.Attempts
+			if wantCalls == 5 && item.ItemID == "Q10" {
+				wantRun = 1
+			}
+			res := asMapValue(item.Result)
+			if res["runRequests"] != float64(wantRun) || res["autoRetries"] != float64(0) {
+				t.Errorf("unexpected mixed counts for %s: %v/%v, want %d/0", item.ItemID, res["runRequests"], res["autoRetries"], wantRun)
+			}
 		}
 	}
 	check(0, 4)

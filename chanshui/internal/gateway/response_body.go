@@ -1,11 +1,25 @@
 package gateway
 
 import (
-	"fmt"
+	"bufio"
+	"context"
+	"errors"
 	"io"
 )
 
 const maxResponseBytes = 8 << 20
+
+var errResponseLimit = errors.New("上游响应超过8MiB限制，内容不完整")
+
+func v15ReadError(err error) error {
+	switch {
+	case errors.Is(err, errResponseLimit):
+		return NoAutomaticRetry(err)
+	case errors.Is(err, bufio.ErrTooLong):
+		return NoAutomaticRetry(errors.New("上游响应流单行超过4MiB限制，已停止读取"))
+	}
+	return err
+}
 
 // Reading beyond the boundary is intentional: EOF exactly at the boundary is
 // valid, while a complete JSON prefix followed by excess bytes is not.
@@ -22,7 +36,7 @@ func (r *responseReader) Read(p []byte) (int, error) {
 		var sentinel [1]byte
 		n, err := r.source.Read(sentinel[:])
 		if n > 0 {
-			return 0, fmt.Errorf("上游响应超过8MiB限制，内容不完整")
+			return 0, errResponseLimit
 		}
 		return 0, err
 	}
@@ -33,6 +47,10 @@ func (r *responseReader) Read(p []byte) (int, error) {
 	r.left -= n
 	return n, err
 }
-func readResponseBody(source io.Reader) ([]byte, error) {
-	return io.ReadAll(boundedResponseReader(source))
+func readResponseBody(ctx context.Context, source io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(boundedResponseReader(source))
+	if err != nil && UsesHubV15RetryPolicy(ctx) {
+		err = v15ReadError(err)
+	}
+	return body, err
 }

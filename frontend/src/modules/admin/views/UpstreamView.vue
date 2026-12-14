@@ -14,15 +14,13 @@ import { healthNavigationHelp, inventoryHelp, useMainAccountInventoryCheck } fro
 import GroupMarginPopover from '../components/upstream/GroupMarginPopover.vue'
 import { useGroupMarginToday } from '../composables/useGroupMarginToday'
 import { buildMarginPreview, type GroupCardState } from '../utils/groupMargin'
-import SiteAmount from '../components/upstream/SiteAmount.vue'
-import SiteAmountDetails from '../components/upstream/SiteAmountDetails.vue'
 import SiteSettingsModal from '../components/upstream/SiteSettingsModal.vue'
 import type { UpstreamFailure, UpstreamGroupInfo, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
 import type { AdminGroupHealth } from '../types/connectionHealth'
 import type { RealConnection } from '../types/mySites'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { groupCatalogCategoryLabel, groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
-import { isVideoSite, groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, singaporeDay, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
+import { amountMetricDisplay, usdMetricDisplay, isVideoSite, groupCostForDisplay, groupCostObservedTime, nextGroupCostDisplayBoundary, costFailureText, singaporeDay, upstreamAuthPauseHelp, upstreamSiteAuthPaused, upstreamSiteAuthUnconfirmed, sortUpstreamSites, parseUpstreamLink, upstreamWebsiteLink, type UpstreamSortDirection, type UpstreamSortField } from '../utils/upstream'
 
 import { t, te, locale } from '@/locales'
 const router = useRouter()
@@ -706,19 +704,6 @@ const openGroupDestination = async (group: UpstreamGroupInfo) => {
   void router.push({ name: 'AdminConnectionHealth', query: { focusGroupId: ownGroupId || undefined, focusGroupName: ownGroupId ? undefined : ownGroupName || undefined } })
 }
 
-const amountFields = ['balance', 'todayConsume', 'historyRecharge'] as const
-const expandedAmounts = ref(new Set<string>())
-const toggleAmounts = (id: string) => {
-  if (!expandedAmounts.value.delete(id)) expandedAmounts.value.add(id)
-}
-const amountTitle = (site: UpstreamSite, field: UpstreamSortField) => {
-  if (site.platform === 'newapi') {
-    if (field === 'historyRecharge') return '累计获得额度（估算）'
-    if (field === 'todayConsume' && isVideoSite(site)) return '今日净消费'
-  }
-  return t(`admin.upstream.fields.${field}`)
-}
-
 const selectedSiteSyncFailed = computed(() => {
   const site = selectedSiteForGroups.value
   return site != null && (siteDisplayStatus(site) === 'error' || siteSyncStates.value.get(site.id)?.phase === 'error')
@@ -851,7 +836,6 @@ watch(selectedSiteForGroups, (site) => {
 })
 watch(workspaceId, () => {
   closeSiteModal()
-  expandedAmounts.value.clear()
   closeGroupsModal()
   groupSnapshotError.value = ''; groupSiteDeletedMessage.value = ''
   closeSiteSettings()
@@ -977,9 +961,7 @@ onBeforeUnmount(() => {
         <p class="text-xs text-muted-foreground">
           {{ t('admin.upstream.summary', { connected: connectedCount, total: enabledSiteCount }) }}
         </p>
-        <p class="text-xs leading-5 text-muted-foreground">{{ t('admin.upstream.modal.form.websiteLinkHelp') }}
-          <span v-if="upstreamSites.some(site => site.platform === 'newapi')">展开金额说明可核对上游换算和费用，排序按核算金额，不会修改主站。</span>
-        </p>
+        <p class="text-xs leading-5 text-muted-foreground">{{ t('admin.upstream.modal.form.websiteLinkHelp') }}</p>
       </div>
 
       <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
@@ -1035,7 +1017,7 @@ onBeforeUnmount(() => {
       <div
         v-for="site in sortedSites"
         :key="site.id"
-        class="group relative min-w-0 bg-card border border-border/60 rounded-2xl p-3 sm:p-5 hover:border-primary/50 transition-colors shadow-sm hover:shadow-md"
+        class="group relative bg-card border border-border/60 rounded-2xl p-5 hover:border-primary/50 transition-colors shadow-sm hover:shadow-md"
         :class="{ 'opacity-60 hover:opacity-80': !site.enabled }"
       >
         <!-- Sync Progress Overlay -->
@@ -1058,9 +1040,9 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Card Header -->
-        <div class="flex flex-col gap-1 mb-4 border-b border-border/40 pb-3">
-          <div class="flex flex-wrap items-start justify-between gap-2">
-            <div class="flex flex-1 basis-32 items-center gap-3 min-w-0">
+        <div class="flex flex-col gap-4 mb-5 border-b border-border/40 pb-4">
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-center gap-3 min-w-0">
               <div :class="['w-10 h-10 rounded-xl flex items-center justify-center font-bold text-lg shrink-0', site.logoBg]">
                 {{ site.logo }}
               </div>
@@ -1068,13 +1050,10 @@ onBeforeUnmount(() => {
                 <a v-if="!upstreamWebsiteLink(site).disabledReason" :href="upstreamWebsiteLink(site).href" target="_blank" rel="noopener noreferrer" class="font-semibold text-lg text-foreground hover:text-primary transition-colors cursor-pointer truncate" :title="site.name">
                   {{ site.name }}
                 </a>
-                <template v-else><span :title="site.name" class="font-semibold text-lg text-foreground truncate">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></template>
-                <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span class="rounded-md bg-primary/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-primary">
-                    {{ t(`admin.upstream.modal.form.platforms.${site.platform}`) }}
-                  </span>
-                  <span v-if="site.platform === 'newapi' && isVideoSite(site)" class="text-xs text-muted-foreground">视频站</span>
-                </div>
+                <template v-else><span class="font-semibold text-lg text-foreground truncate">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></template>
+                <span class="px-2 py-0.5 mt-1 rounded-md bg-primary/10 text-primary border border-primary/20 text-[10px] font-bold uppercase tracking-wider w-fit">
+                  {{ t(`admin.upstream.modal.form.platforms.${site.platform}`) }}
+                </span>
               </div>
             </div>
 
@@ -1096,22 +1075,40 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-          <SiteAmountDetails
-            v-if="site.platform === 'newapi'" :site="site" :expanded="expandedAmounts.has(site.id)"
-            :sync-failed="!!siteSyncFailureDisplay(site)" @toggle="toggleAmounts(site.id)"
-          />
         </div>
 
         <!-- Card Body (Stats) -->
         <div class="space-y-4">
-          <div class="grid grid-cols-3 gap-1.5">
-            <div v-for="field in amountFields" :key="field" class="grid row-span-2 grid-rows-subgrid items-start gap-1 rounded-xl border border-border/40 bg-surface/50 px-1 py-3">
-              <span class="self-center text-center text-xs text-muted-foreground">{{ amountTitle(site, field) }}</span>
-              <SiteAmount :site="site" :field="field">
-                <span v-if="field === 'balance' && subscriptionExpireDisplay(site)" class="text-[10px] text-muted-foreground">
-                  {{ subscriptionExpireDisplay(site) }}
-                </span>
-              </SiteAmount>
+          <div class="grid grid-cols-3 gap-3">
+            <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
+              <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.balance') }}</span>
+              <span v-if="amountMetricDisplay(site, site.metrics.balance)" class="font-bold text-primary text-sm text-center">
+                {{ amountMetricDisplay(site, site.metrics.balance) }}
+              </span>
+              <span :class="[amountMetricDisplay(site, site.metrics.balance) ? 'text-[10px] font-medium text-primary/70 mt-0.5' : 'font-bold text-primary text-sm', 'text-center']">
+                {{ usdMetricDisplay(site.metrics.balance) }}
+              </span>
+              <span v-if="subscriptionExpireDisplay(site)" class="text-[10px] text-muted-foreground mt-0.5 text-center">
+                {{ subscriptionExpireDisplay(site) }}
+              </span>
+            </div>
+            <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
+              <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.todayConsume') }}</span>
+              <span v-if="amountMetricDisplay(site, site.metrics.todayConsume)" :class="['font-bold text-sm text-center', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? 'text-orange-500' : 'text-foreground']">
+                {{ amountMetricDisplay(site, site.metrics.todayConsume) }}
+              </span>
+              <span :class="[amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-[10px] font-medium mt-0.5' : 'font-bold text-sm', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? (amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-orange-500/70' : 'text-orange-500') : (amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-muted-foreground' : 'text-foreground'), 'text-center']">
+                {{ usdMetricDisplay(site.metrics.todayConsume) }}
+              </span>
+            </div>
+            <div class="flex flex-col items-center justify-center p-3 rounded-xl bg-surface/50 border border-border/40">
+              <span class="text-xs text-muted-foreground mb-1">{{ t('admin.upstream.fields.historyRecharge') }}</span>
+              <span v-if="amountMetricDisplay(site, site.metrics.historyRecharge)" class="font-bold text-foreground text-sm text-center">
+                {{ amountMetricDisplay(site, site.metrics.historyRecharge) }}
+              </span>
+              <span :class="[amountMetricDisplay(site, site.metrics.historyRecharge) ? 'text-[10px] font-medium text-muted-foreground mt-0.5' : 'font-bold text-foreground text-sm', 'text-center']">
+                {{ usdMetricDisplay(site.metrics.historyRecharge) }}
+              </span>
             </div>
           </div>
 
@@ -1125,7 +1122,7 @@ onBeforeUnmount(() => {
           </Button>
 
           <!-- Card Actions (Edit/Delete) -->
-          <div class="flex flex-wrap items-center justify-between gap-3 pt-4 mt-2 border-t border-border/40">
+          <div class="flex items-center justify-between gap-3 pt-4 mt-2 border-t border-border/40">
             <div class="min-w-0 text-left text-[11px] leading-5 text-muted-foreground">
               <span class="block truncate">{{ t('admin.upstream.fields.lastUpdated') }}</span>
               <span class="block truncate font-medium text-foreground/80">{{ lastUpdatedDisplay(site) }}</span>
@@ -1192,13 +1189,13 @@ onBeforeUnmount(() => {
     <!-- Table (List) View -->
     <div v-if="viewMode === 'list'" class="rounded-2xl border border-border/60 bg-card overflow-hidden shadow-sm">
       <div class="overflow-x-auto">
-        <table class="w-full min-w-[64rem] text-sm text-left">
+        <table class="w-full text-sm text-left">
           <thead class="bg-surface/50 text-muted-foreground border-b border-border/40">
             <tr>
               <th class="px-6 py-4 font-medium">{{ t('admin.upstream.fields.siteName') }}</th>
               <th class="px-6 py-4 font-medium">{{ t('admin.upstream.fields.platform') }}</th>
               <th class="px-6 py-4 font-medium">{{ t('admin.upstream.status.connected') }}</th>
-              <th class="px-3 py-4 text-right font-medium" :aria-sort="ariaSort('balance')">
+              <th class="px-6 py-4 font-medium" :aria-sort="ariaSort('balance')">
                 <button type="button" class="inline-flex items-center gap-1 font-medium outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary" @click="toggleSort('balance')">
                   {{ t('admin.upstream.fields.balance') }}
                   <ChevronUp v-if="sortField === 'balance' && sortDirection === 'asc'" class="h-3.5 w-3.5" />
@@ -1206,7 +1203,7 @@ onBeforeUnmount(() => {
                   <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-60" />
                 </button>
               </th>
-              <th class="px-3 py-4 text-right font-medium" :aria-sort="ariaSort('todayConsume')">
+              <th class="px-6 py-4 font-medium" :aria-sort="ariaSort('todayConsume')">
                 <button type="button" class="inline-flex items-center gap-1 font-medium outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary" @click="toggleSort('todayConsume')">
                   {{ t('admin.upstream.fields.todayConsume') }}
                   <ChevronUp v-if="sortField === 'todayConsume' && sortDirection === 'asc'" class="h-3.5 w-3.5" />
@@ -1214,7 +1211,7 @@ onBeforeUnmount(() => {
                   <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-60" />
                 </button>
               </th>
-              <th class="px-3 py-4 text-right font-medium" :aria-sort="ariaSort('historyRecharge')">
+              <th class="px-6 py-4 font-medium" :aria-sort="ariaSort('historyRecharge')">
                 <button type="button" class="inline-flex items-center gap-1 font-medium outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary" @click="toggleSort('historyRecharge')">
                   {{ t('admin.upstream.fields.historyRecharge') }}
                   <ChevronUp v-if="sortField === 'historyRecharge' && sortDirection === 'asc'" class="h-3.5 w-3.5" />
@@ -1232,16 +1229,11 @@ onBeforeUnmount(() => {
                   <div :class="['w-8 h-8 rounded-lg flex items-center justify-center font-bold text-sm shrink-0', site.logoBg]">
                     {{ site.logo }}
                   </div>
-                  <a v-if="!upstreamWebsiteLink(site).disabledReason" :href="upstreamWebsiteLink(site).href" target="_blank" rel="noopener noreferrer" :title="site.name" class="font-medium text-foreground hover:text-primary transition-colors truncate max-w-[150px] inline-block">
+                  <a v-if="!upstreamWebsiteLink(site).disabledReason" :href="upstreamWebsiteLink(site).href" target="_blank" rel="noopener noreferrer" class="font-medium text-foreground hover:text-primary transition-colors truncate max-w-[150px] inline-block">
                     {{ site.name }}
                   </a>
-                  <div v-else class="min-w-0"><span :title="site.name" class="block max-w-[150px] truncate font-medium text-foreground">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></div>
-                  <span v-if="site.platform === 'newapi' && isVideoSite(site)" class="shrink-0 text-xs text-muted-foreground">视频站</span>
+                  <div v-else class="min-w-0"><span class="font-medium text-foreground">{{ site.name }}</span><p class="text-xs text-muted-foreground">{{ upstreamWebsiteLink(site).disabledReason }}</p></div>
                 </div>
-                <SiteAmountDetails
-                  class="min-w-48 max-w-xs" v-if="site.platform === 'newapi'" :site="site" :expanded="expandedAmounts.has(site.id)"
-                  :sync-failed="!!siteSyncFailureDisplay(site)" @toggle="toggleAmounts(site.id)"
-                />
               </td>
               <td class="px-6 py-4">
                 <span class="px-2 py-1 rounded-md bg-primary/10 text-primary border border-primary/20 text-xs font-semibold uppercase tracking-wider">
@@ -1291,12 +1283,38 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
               </td>
-              <td v-for="field in amountFields" :key="field" class="min-w-28 px-3 py-4">
-                <SiteAmount :site="site" :field="field" table>
-                  <span v-if="field === 'balance' && subscriptionExpireDisplay(site)" class="text-xs text-muted-foreground">
+              <td class="px-6 py-4">
+                <div class="flex flex-col gap-0.5">
+                  <span v-if="amountMetricDisplay(site, site.metrics.balance)" class="font-medium text-primary">
+                    {{ amountMetricDisplay(site, site.metrics.balance) }}
+                  </span>
+                  <span :class="[amountMetricDisplay(site, site.metrics.balance) ? 'text-xs font-medium text-primary/70' : 'font-medium text-primary']">
+                    {{ usdMetricDisplay(site.metrics.balance) }}
+                  </span>
+                  <span v-if="subscriptionExpireDisplay(site)" class="text-xs text-muted-foreground">
                     {{ subscriptionExpireDisplay(site) }}
                   </span>
-                </SiteAmount>
+                </div>
+              </td>
+              <td class="px-6 py-4">
+                <div class="flex flex-col gap-0.5">
+                  <span v-if="amountMetricDisplay(site, site.metrics.todayConsume)" :class="['font-medium', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? 'text-orange-500' : 'text-muted-foreground']">
+                    {{ amountMetricDisplay(site, site.metrics.todayConsume) }}
+                  </span>
+                  <span :class="[amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-xs font-medium' : 'font-medium', site.metrics.todayConsume.value && site.metrics.todayConsume.value > 0 ? (amountMetricDisplay(site, site.metrics.todayConsume) ? 'text-orange-500/70' : 'text-orange-500') : 'text-muted-foreground']">
+                    {{ usdMetricDisplay(site.metrics.todayConsume) }}
+                  </span>
+                </div>
+              </td>
+              <td class="px-6 py-4">
+                <div class="flex flex-col gap-0.5">
+                  <span v-if="amountMetricDisplay(site, site.metrics.historyRecharge)" class="font-medium text-muted-foreground">
+                    {{ amountMetricDisplay(site, site.metrics.historyRecharge) }}
+                  </span>
+                  <span :class="[amountMetricDisplay(site, site.metrics.historyRecharge) ? 'text-xs font-medium text-muted-foreground' : 'text-muted-foreground']">
+                    {{ usdMetricDisplay(site.metrics.historyRecharge) }}
+                  </span>
+                </div>
               </td>
               <td class="px-6 py-4 text-right">
                 <div class="flex items-center justify-end gap-2">
@@ -1943,7 +1961,6 @@ onBeforeUnmount(() => {
                 <p class="text-xs text-muted-foreground">
                   {{ t('admin.upstream.modal.form.rechargeRateHelp') }}
                 </p>
-                <SiteAmountDetails v-if="editingSite?.platform === 'newapi' && newSiteForm.platform === 'newapi'" :site="editingSite" editing />
               </div>
 
               <!-- Remark -->

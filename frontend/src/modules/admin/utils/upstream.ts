@@ -1,5 +1,5 @@
 import { t } from '@/locales'
-import type { DisplayCurrency, SiteSyncState, UpstreamGroupInfo, UpstreamMetricValue, UpstreamSite, UpstreamSiteResponse } from '../types/upstream'
+import type { SiteSyncState, UpstreamGroupInfo, UpstreamMetricValue, UpstreamSite, UpstreamSiteResponse } from '../types/upstream'
 
 export const upstreamRefreshRejectedKey = 'admin.upstream.errors.refreshTokenRejected'
 export const upstreamAuthPauseHelp = '上次延长登录有效期时被上游拒绝，本站已暂停自动访问。请点“编辑站点”，用原账号重新登录；原资料和历史费用保留，不会直接修改主站账号。'
@@ -44,19 +44,21 @@ export const upstreamWebsiteLink = (site: { websiteUrl?: string; baseUrl?: strin
 export const isVideoSite = (site: UpstreamSiteResponse): boolean =>
   site.settings?.videoSite ?? (site.metrics?.todayNetConsume != null)
 
-export const verifiedCurrency = (currency?: DisplayCurrency) => {
-  if (!currency?.verifiedAt || currency.verifiedAt < 0 || !Number.isFinite(new Date(currency.verifiedAt).getTime()) ||
-      !currency.rate || !Number.isFinite(currency.rate) || currency.rate <= 0) return
-  const { mode, rate, symbol } = currency
-  if (mode === 'USD' && rate === 1) return { mode, rate, label: '美元' }
-  if (mode === 'CNY') return { mode, rate, label: `人民币 ×${rate}`, symbol: '¥' }
-  if (mode === 'CUSTOM' && symbol?.trim()) return { mode, rate, label: `自定义单位 ×${rate}`, symbol }
-  if (mode === 'TOKENS') return { mode, rate, label: '额度' }
+export const upstreamAmountRate = (site: UpstreamSite): number | null => {
+  const { rechargeRate, platform, metrics } = site
+  if (!Number.isFinite(rechargeRate) || rechargeRate <= 0) return null
+  const currency = metrics.displayCurrency
+  if (platform === 'newapi' && currency?.mode === 'CNY' && (currency.verifiedAt ?? 0) > 0 &&
+      currency.rate != null && Number.isFinite(currency.rate) && currency.rate > 0) {
+    return rechargeRate * currency.rate
+  }
+  return rechargeRate
 }
 
 export const amountMetricDisplay = (site: UpstreamSite, metric: UpstreamMetricValue): string | null => {
-  if (metric.value == null || site.rechargeRate <= 0) return null
-  const amount = metric.value * site.rechargeRate
+  const rate = upstreamAmountRate(site)
+  if (metric.value == null || rate === null) return null
+  const amount = metric.value * rate
   return Number.isFinite(amount) ? t('admin.upstream.currency.amountValue', { amount: amount.toFixed(2) }) : null
 }
 
@@ -65,22 +67,14 @@ export const usdMetricDisplay = (metric: UpstreamMetricValue): string => {
   return t('admin.upstream.currency.usdValue', { amount: metric.display })
 }
 
-export const formatUpstreamAmount = (currency: ReturnType<typeof verifiedCurrency>, value?: number | null, usd?: string): string => {
-  if (!currency || value == null || !Number.isFinite(value)) return '—'
-  const amount = value * currency.rate
-  if (!Number.isFinite(amount)) return '—'
-  if (currency.mode === 'USD') return usd ?? `${value.toFixed(4)} USD`
-  if (currency.mode === 'TOKENS') return `${Math.round(amount)} 点`
-  return `${currency.symbol}${amount.toFixed(2)}`
-}
-
 export type UpstreamSortField = 'balance' | 'todayConsume' | 'historyRecharge'
 export type UpstreamSortDirection = 'asc' | 'desc'
 
 const metricAmountValue = (site: UpstreamSite, field: UpstreamSortField): number | null => {
   const metric = site.metrics[field]
-  if (metric.value === null || !Number.isFinite(metric.value) || site.rechargeRate <= 0 || !Number.isFinite(site.rechargeRate)) return null
-  const value = metric.value * site.rechargeRate
+  const rate = upstreamAmountRate(site)
+  if (metric.value == null || rate === null) return null
+  const value = metric.value * rate
   return Number.isFinite(value) ? value : null
 }
 

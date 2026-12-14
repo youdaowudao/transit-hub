@@ -37,7 +37,7 @@ const siteUpdateForm = (site: ReturnType<typeof netSite>, accessToken = ''): Ups
  rechargeRate: site.rechargeRate, remark: site.remark,
 })
 describe('Singapore site proofs and transient save outcomes', () => {
- it('shows FIT original currency alongside the unchanged accounting amount in both layouts', async () => {
+ it('shows converted amounts and the two-decimal net USD value for a video site in both layouts', async () => {
   const site = netSite(1.039702, Date.now())
   site.baseUrl = 'https://fit.fixture.invalid'
   Object.assign(site.settings, { videoSite: true })
@@ -53,9 +53,12 @@ describe('Singapore site proofs and transient save outcomes', () => {
     await w.get('button[aria-label="列表模式"]').trigger('click')
     await flushPromises()
    }
-   const text = w.get(selector).text().replace(/\s/g, '')
-   for (const amount of ['¥40.84', '¥7.59', '¥50.00', '1.0397USD', '核算1.04']) expect(text).toContain(amount)
-   expect(text).not.toContain('¥5.59')
+   const row = w.get(selector)
+   const cells = selector === 'tbody tr' ? row.findAll('td').slice(3, 6) : row.findAll('.grid-cols-3 > div')
+   expect(cells.map(cell => cell.findAll('span').slice(-2).map(span => span.text()))).toEqual([
+    ['40.84', '5.5939 USD'], ['7.59', '1.04 USD'], ['50.00', '6.8493 USD'],
+   ])
+   expect(row.text()).not.toMatch(/¥|核算|1\.0397 USD/)
   }
  })
  it('offers the video switch inside the NewAPI form and leaves other platforms unchanged', async () => {

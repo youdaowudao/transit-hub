@@ -3311,6 +3311,7 @@ export default {
       errors: {
         invalidAutoPricingConfig: '自动调价配置无效：主上游不在关联上游中，或最低倍率大于最高倍率。',
         request: '导入参数无效，请检查平台和分组后重试。',
+        importCredentialMismatch: '对接未保存。请核对下面两项。',
         importInProgress: '这个上游分组正在导入或绑定，请等待并刷新列表；再次操作前先核对是否已创建账号。',
         importSourceGroupUnavailable: '账号已创建，但无法确认当前上游分组，本地关联未保存。请先检查主站账号和上游 Key，不要再次导入。',
         importGroupsLoadFailed: '无法读取主站分组，请检查主站连接后重试。本次还未创建 Key 或账号。',

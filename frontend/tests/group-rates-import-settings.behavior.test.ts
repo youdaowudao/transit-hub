@@ -1313,6 +1313,28 @@ describe('ordinary import chooses Key and main account independently', () => {
     expect(submitButton(w).element).toHaveProperty('disabled',true)
   })
 
+  it('shows the masked comparison and result in the alert and clears it when the selection changes', async () => {
+    const message = 'admin.mySites.errors.importCredentialMismatch'
+    const detail = 'API 地址一致。主站账号 #101 的 Key（有 sk- 前缀）sk-abc...1234。所选上游 Key #207（无 sk- 前缀）xyzabc...5678。Key 内容不同。主站账号和上游 Key 均未修改。请核对账号正在使用的 Key 后重新选择。'
+    harness.bindingResponse = async () => json(failure({ message, stage: 'validation', cleanup: 'not_needed', retryAllowed: true, upstreamKeyId: undefined, diagnostics: [{ message, stage: 'validation', target: 'local', detail }] }), 400)
+    const wrapper = await openView()
+    await chooseKey(wrapper)
+    await chooseAccount(wrapper)
+    await submit(wrapper)
+
+    const alert = dialog(wrapper).get('[role="alert"]').text()
+    expect(alert).toContain('对接未保存。请核对下面两项。')
+    expect(alert).toContain(detail)
+    expect(dialog(wrapper).text()).not.toContain('请检查平台和分组后重试')
+    expect(dialog(wrapper).find('[data-import-failure]').exists()).toBe(false)
+    expect(dialog(wrapper).find('[data-import-diagnostics]').exists()).toBe(false)
+    expect(acknowledgment(wrapper).element).toHaveProperty('checked', false)
+
+    await dialog(wrapper).findAll('button').find(button => button.text().trim() === '新建 Key')!.trigger('click')
+    expect(dialog(wrapper).text()).not.toContain('sk-abc...1234')
+    expect(dialog(wrapper).text()).not.toContain('对接未保存。请核对下面两项。')
+  })
+
   it('rejects a reused-resource response for the wrong account even when other configuration is valid', async () => {
     harness.bindingResponse=async(req:RealConnectRequest)=>{const result=success(req);return json({...result,connection:{...result.connection,adminAccountId:'999',provisioningMode:'existing'}})}
     const w=await openView()

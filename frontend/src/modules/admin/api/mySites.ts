@@ -169,6 +169,7 @@ const importMessageKeys = new Set([
   'admin.mySites.errors.importSettingsUnsupported', 'admin.mySites.errors.importUpstreamKeyFailed',
   'admin.mySites.errors.importModelSyncFailed', 'admin.mySites.errors.importAccountCreateFailed',
   'admin.mySites.errors.importConfigurationUnavailable', 'admin.mySites.errors.importConfigurationMismatch',
+  'admin.mySites.errors.importCredentialMismatch',
   'admin.mySites.errors.importPersistenceFailed', 'admin.mySites.errors.importPersistencePending',
   'admin.mySites.errors.accountCreationPendingVerification', 'admin.mySites.errors.compensationPendingVerification',
   'admin.mySites.errors.upstreamKeyCleanupPendingVerification', 'admin.mySites.errors.resourcesPendingVerification',

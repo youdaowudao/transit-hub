@@ -139,7 +139,7 @@ export const removeUpstreamSite = async (id: string): Promise<void> => {
 export const updateSiteSettings = async (id: string, settings: SiteSettings): Promise<UpstreamSiteResponse> => (
   requestJson<UpstreamSiteResponse>(`/upstream-sites/${id}/settings`, {
     method: 'PATCH',
-    body: JSON.stringify(settings),
+    body: JSON.stringify({ balanceThreshold: settings.balanceThreshold }),
   })
 )
 

@@ -193,11 +193,13 @@ func (s *PlatformService) LoginWithUserKey(baseURL string, userID string, access
 		return LoginResult{}, identityCheckError(PlatformNewAPI, "读取 Key 所属用户时，上游回复成功但没有合法的用户编号，无法确定 Key 属于哪个账号。请在上游确认 Key 是否有效，或填写用户 ID 后重试；没有保存，不会修改主站。")
 	}
 	session.UserID, session.UserIDConfirmed = actualID, true
-	session.QuotaPerUnit = s.fetchNewAPIQuotaPerUnit(session)
+	unit, currency := s.loginNewAPIStatus(session)
+	session.QuotaPerUnit = unit
 	metrics, err := s.fetchNewAPIMetrics(session, nil, date)
 	if err != nil {
 		return LoginResult{}, err
 	}
+	metrics.DisplayCurrency = currency
 	return LoginResult{Platform: PlatformNewAPI, Session: session, Metrics: metrics}, nil
 }
 
@@ -397,17 +399,8 @@ func (s *PlatformService) VerifyNewAPIAdminContext(ctx context.Context, session 
 // fetchNewAPIQuotaPerUnit 调用 /api/status 获取 new-api 的 quota_per_unit 配置。
 // 失败时返回默认值 500000。
 func (s *PlatformService) fetchNewAPIQuotaPerUnit(session Session) float64 {
-	const defaultQuotaPerUnit = 500000
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/status", newAPIAuthOptions(session))
-	if err != nil {
-		log.Printf("new-api /api/status fetch failed base_url=%s err=%v, using default quota_per_unit", safeHost(session.BaseURL), err)
-		return defaultQuotaPerUnit
-	}
-	data := dataRecord(response.Payload)
-	if qpu := firstNumber(data, []string{"quota_per_unit", "quotaPerUnit"}); qpu != nil && *qpu > 0 {
-		return *qpu
-	}
-	return defaultQuotaPerUnit
+	unit, _ := s.loginNewAPIStatus(session)
+	return unit
 }
 
 func (s *PlatformService) VerifySub2APIAdmin(session Session) error {
@@ -1828,13 +1821,15 @@ func (s *PlatformService) loginNewAPI(baseURL string, username string, password 
 	if strings.TrimSpace(session.UserID) == "" {
 		return LoginResult{}, incompleteNewAPILogin(response, "上游登录响应带有会话，但没有合法的用户编号，无法确认登录账号。请联系上游维护人员核查登录接口返回的账号资料后重试；本次没有保存，不会修改主站。")
 	}
-	session.QuotaPerUnit = s.fetchNewAPIQuotaPerUnit(session)
+	unit, currency := s.loginNewAPIStatus(session)
+	session.QuotaPerUnit = unit
 	metrics, err := s.fetchNewAPIMetrics(session, loginData, date)
 	if err != nil {
 		log.Printf("new-api metrics fetch failed base_url=%s err=%v", safeHost(baseURL), err)
 		metrics = defaultMetrics()
 		metrics.RateNoticeObservation = &RateNoticeObservation{ObservedAt: s.keyUsageNow(), Reason: safeCostReason("登录已成功，但读取网站资料失败：" + costFailureCause(err) + "；本次倍率尚未确认，请重新同步并核查上游网站资料")}
 	}
+	metrics.DisplayCurrency = currency
 	return LoginResult{Platform: PlatformNewAPI, Session: session, Metrics: metrics, MetricsError: err}, nil
 }
 

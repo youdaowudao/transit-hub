@@ -302,6 +302,10 @@ const connectPassthrough = ref(false)
 const connectPoolMode = ref(true)
 const connectProbeEnabled = ref(true)
 const connectFailure = ref<ImportFailure | null>(null)
+const credentialMismatchMessage = 'admin.mySites.errors.importCredentialMismatch'
+const credentialMismatch = computed(() => connectFailure.value?.message === credentialMismatchMessage
+  ? connectFailure.value.diagnostics?.find(item => item.message === credentialMismatchMessage && item.stage === 'validation' && item.target === 'local')?.detail
+  : undefined)
 const connectResult = ref<RealConnectResponse | null>(null)
 const connectRefreshError = ref('')
 const connectGroupSelectionNotice = ref('')
@@ -318,6 +322,10 @@ const eligibleAdminResources = computed(() => {
 })
 watch([selectedKeyId, selectedAdminGroupId, selectedAdminResourceId, connectKeyMode, connectAccountMode], () => {
   replaceAdminCredential.value = false
+  if (connectFailure.value?.message === credentialMismatchMessage) {
+    connectFailure.value = null
+    realConnectError.value = ''
+  }
 })
 let upstreamKeyReadGeneration = 0
 let adminResourceReadGeneration = 0
@@ -3184,10 +3192,13 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           <p v-if="connectOutcome === 'submitting' && adminPlatform === 'sub2api'" role="status" class="text-sm text-muted-foreground">{{ t('admin.groupRates.connect.importResult.submitting') }}</p>
           <div v-if="realConnectError" role="alert" class="flex items-start gap-3 rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning">
             <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
-            <span class="min-w-0 break-words">{{ realConnectError }}</span>
+            <div class="min-w-0 space-y-1 break-words">
+              <p>{{ realConnectError }}</p>
+              <p v-if="credentialMismatch">{{ credentialMismatch }}</p>
+            </div>
           </div>
 
-          <div v-if="connectFailure" class="space-y-2 break-words text-sm text-warning" data-import-failure>
+          <div v-if="connectFailure && !credentialMismatch" class="space-y-2 break-words text-sm text-warning" data-import-failure>
             <p>{{ t('admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${connectFailure.stage}`) }}</p>
             <p>{{ t(`admin.groupRates.connect.importResult.cleanup.${connectFailure.cleanup}`) }}<template v-if="usingExistingKey || usingExistingAccount"> 已选择的已有资源不会被删除。</template></p>
             <p v-if="!connectFailure.diagnostics?.length && connectFailure.reason">{{ importReasonLabel(connectFailure.reason) }}</p>
@@ -3223,7 +3234,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </template>
             <p v-else class="text-sm">{{ displayAccountName(connectResult?.connection.adminAccountName) }} · {{ t('admin.groupRates.connect.importResult.accountId') }} {{ connectResult?.connection.adminAccountId }}</p>
           </section>
-          <div v-if="connectDiagnostics.length" class="space-y-3 break-words text-sm text-warning" data-import-diagnostics>
+          <div v-if="connectDiagnostics.length && !credentialMismatch" class="space-y-3 break-words text-sm text-warning" data-import-diagnostics>
             <div v-for="(diagnostic, index) in connectDiagnostics" :key="index" class="space-y-1">
               <p v-if="diagnostic.stage === 'newapi_group_registration'" class="font-medium">{{ t(diagnostic.message) }}</p>
               <p v-else class="font-medium">{{ t(diagnostic.stage === 'model_sync' ? 'admin.groupRates.connect.importResult.modelHint' : ['account_cleanup', 'key_cleanup'].includes(diagnostic.stage) ? 'admin.groupRates.connect.importResult.cleanupHint' : 'admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${diagnostic.stage}`) }}</p>

@@ -1,4 +1,4 @@
-import { costFailureText, nextSingaporeMidnight, singaporeDay, upstreamRefreshRejectedKey, upstreamSiteAuthUnconfirmed } from '../utils/upstream'
+import { costFailureText, isVideoSite, nextSingaporeMidnight, singaporeDay, upstreamRefreshRejectedKey, upstreamSiteAuthUnconfirmed } from '../utils/upstream'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
 import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useAdminAccounts } from './useAdminAccounts'
@@ -60,6 +60,7 @@ const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | unde
     todayConsumeUpstreamCode: metrics?.todayConsumeUpstreamCode,
     todayConsumeHTTPStatus: metrics?.todayConsumeHTTPStatus,
     todayConsumeFailedAt: metrics?.todayConsumeFailedAt,
+    displayCurrency: metrics?.displayCurrency,
     balance: metrics?.balance ?? emptyMetric(),
     todayConsume: usable ? metrics!.todayConsume : emptyMetric(),
     todayNetConsume: metrics?.todayNetConsume,
@@ -72,23 +73,26 @@ const normalizeMetrics = (metrics: UpstreamSiteResponse['metrics'] | null | unde
 }
 
 const siteForDate = (site: UpstreamSite, singaporeDate: string): UpstreamSite => {
-  const netCost = site.metrics.todayNetConsume
-  if (!netCost) return site
-  const value = netCost.date === singaporeDate ? netCost.value : null
+  if (!isVideoSite(site)) return site
+  const netCost = site.metrics.todayNetConsume?.date === singaporeDate ? site.metrics.todayNetConsume : undefined
+  const value = netCost?.value
   const available = value != null && Number.isFinite(value) && value >= 0
   return { ...site, metrics: {
     ...site.metrics,
+    todayNetConsume: netCost,
     todayConsume: available ? { value, display: value.toFixed(2) } : emptyMetric(),
     todayConsumeStatus: available ? 'ok' : 'unreadable',
     todayConsumeErrorDetail: available ? undefined :
-      (netCost.date === singaporeDate && safeScopedErrorText(netCost.error)) ||
-      '尚未取得今日扣退款，请同步这个站点确认净成本。不会修改主站。',
+      safeScopedErrorText(netCost?.error) ||
+      '尚未取得今日扣费和退款，请点本站的「刷新」查看净消费。不会修改主站。',
   } }
 }
 
 // Only a confirmed amount may supplement a site response for the same account.
 const withNewerNetCost = (site: UpstreamSite, source: UpstreamSite | UpstreamSiteResponse): UpstreamSite => {
-  if (site.id !== source.id || site.baseUrl !== source.baseUrl || site.platform !== source.platform || site.account !== source.account) {
+  // Disabling clears the snapshot. Only a fresh site response can start it again.
+  if (!site.enabled || !site.metrics.todayNetConsume?.checkedAt || source.enabled === false || !isVideoSite(site) || !isVideoSite(source) ||
+      site.id !== source.id || site.baseUrl !== source.baseUrl || site.platform !== source.platform || site.account !== source.account) {
     return site
   }
   const netCost = source.metrics?.todayNetConsume
@@ -99,20 +103,31 @@ const withNewerNetCost = (site: UpstreamSite, source: UpstreamSite | UpstreamSit
   return { ...site, metrics: { ...site.metrics, todayNetConsume: netCost } }
 }
 
-const normalizeSite = (site: UpstreamSiteResponse, logoBg: string): UpstreamSite => ({
-  ...site,
-  syncRetry: normalizeSyncRetry(site.syncRetry),
-  groupRatesWarning: site.groupRatesWarning ? {
-    message: safeScopedErrorText(site.groupRatesWarning.message),
-    detail: safeScopedErrorText(site.groupRatesWarning.detail),
-    next: safeScopedErrorText(site.groupRatesWarning.next),
-  } : undefined,
-  enabled: site.enabled ?? true,
-  metrics: normalizeMetrics(site.metrics),
-  settings: site.settings ?? { balanceThreshold: null },
-  logo: siteLogo(site.name),
-  logoBg,
-})
+const normalizeSite = (site: UpstreamSiteResponse, logoBg: string, current?: UpstreamSite): UpstreamSite => {
+  const settings = { ...(site.settings ?? { balanceThreshold: null }) }
+  // An older response may omit the switch. Never revive a saved opt-out from its cached net amount.
+  if (settings.videoSite == null && current?.settings.videoSite != null) settings.videoSite = current.settings.videoSite
+  const metrics = normalizeMetrics(site.metrics)
+  if (settings.videoSite == null && metrics.todayNetConsume) settings.videoSite = true
+  if (settings.videoSite === false || site.enabled === false) delete metrics.todayNetConsume
+  if (site.platform === 'newapi' && (!Number.isFinite(metrics.balance.value) || !Number.isFinite(metrics.totalConsume?.value))) {
+    metrics.historyRecharge = emptyMetric()
+  }
+  return {
+    ...site,
+    syncRetry: normalizeSyncRetry(site.syncRetry),
+    groupRatesWarning: site.groupRatesWarning ? {
+      message: safeScopedErrorText(site.groupRatesWarning.message),
+      detail: safeScopedErrorText(site.groupRatesWarning.detail),
+      next: safeScopedErrorText(site.groupRatesWarning.next),
+    } : undefined,
+    enabled: site.enabled ?? true,
+    metrics,
+    settings,
+    logo: siteLogo(site.name),
+    logoBg,
+  }
+}
 
 export const useUpstreamSites = () => {
   const notifications = inject(NotificationControllerKey, null)
@@ -184,7 +199,7 @@ export const useUpstreamSites = () => {
     if (index < 0 || removedIds.has(remote.id)) return
     const current = sites.value[index]!
     // 同步不会改置顶；逐站结果保留本地置顶，避免较早的同步结果覆盖刚保存的置顶。
-    const next = withNewerNetCost(normalizeSite({ ...remote, pinned: current.pinned }, current.logoBg), current)
+    const next = withNewerNetCost(normalizeSite({ ...remote, pinned: current.pinned }, current.logoBg, current), current)
     if (preserveWarning && remote.groupRatesWarning === undefined) next.groupRatesWarning = current.groupRatesWarning
     retryReadErrors.value.delete(remote.id)
     const syncState = siteSyncStates.value.get(remote.id)
@@ -218,7 +233,7 @@ export const useUpstreamSites = () => {
           // A stream may start before the initial objects have loaded.
         }
         retryReadErrors.value.delete(remote.id)
-        const next = normalizeSite(remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!)
+        const next = normalizeSite(remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!, current)
         return [current ? withNewerNetCost(next, current) : next]
       })
       const ids = new Set(result.map(site => site.id))
@@ -344,6 +359,7 @@ export const useUpstreamSites = () => {
 
   const updateSite = async (id: string, form: UpstreamSiteForm): Promise<boolean> => {
     const token = beginOperation(id)
+    const readVersion = siteOperationVersions.value.get(id)
     isAdding.value = true
     clearAddFailure()
     try {
@@ -351,7 +367,15 @@ export const useUpstreamSites = () => {
       if (!isCurrent(token)) return false
       const current = sites.value.find(site => site.id === id)
       if (!current || removedIds.has(id)) return false
-      applySite({ ...nextSite, settings: current.settings, enabled: current.enabled })
+      // A later disable can revoke the bill snapshot without cancelling this edit.
+      // Keep the saved fields, but let the next refresh repopulate a cleared bill.
+      const billCleared = readVersion !== siteOperationVersions.value.get(id) &&
+        !current.metrics.todayNetConsume?.checkedAt && nextSite.metrics?.todayNetConsume?.checkedAt
+      applySite({
+        ...nextSite, enabled: current.enabled,
+        metrics: billCleared ? { ...nextSite.metrics, todayNetConsume: undefined } : nextSite.metrics,
+        settings: { ...nextSite.settings, balanceThreshold: current.settings.balanceThreshold },
+      })
       if (nextSite.status === 'connected' && [form.password, form.accessToken, form.refreshToken].some(value => value.trim() !== '') && siteSyncStates.value.get(id)?.errorKey === upstreamRefreshRejectedKey) siteSyncStates.value.delete(id)
       return true
     } catch (error) {
@@ -368,12 +392,12 @@ export const useUpstreamSites = () => {
 
   const saveSiteSettings = async (id: string, settings: SiteSettings): Promise<void> => {
     const token = beginOperation(id, false)
-    const submitted = { ...settings }
+    const submitted = { balanceThreshold: settings.balanceThreshold }
     try {
       await updateSiteSettings(id, submitted)
       if (!sameWorkspace(token)) return
       const site = sites.value.find(site => site.id === id)
-      if (site) site.settings = submitted
+      if (site) site.settings.balanceThreshold = submitted.balanceThreshold
     } finally {
       finishOperation(token)
     }
@@ -452,7 +476,7 @@ export const useUpstreamSites = () => {
         if ((token && isCurrent(token)) || (!token && !siteOperationVersions.value.has(remote.id))) {
           invalidateRead(remote.id)
           retryReadErrors.value.delete(remote.id)
-          const next = normalizeSite(current ? { ...remote, pinned: current.pinned } : remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!)
+          const next = normalizeSite(current ? { ...remote, pinned: current.pinned } : remote, current?.logoBg ?? logoClasses[index % logoClasses.length]!, current)
           result.push(current ? withNewerNetCost(next, current) : next)
         } else if (current) result.push(current.enabled ? withNewerNetCost(current, remote) : current)
       }
@@ -564,6 +588,7 @@ export const useUpstreamSites = () => {
       const current = sites.value.find(site => site.id === id)
       if (!current || removedIds.has(id)) return
       current.enabled = nextSite.enabled ?? true
+      if (!current.enabled) delete current.metrics.todayNetConsume
       notifications?.siteManagementChanged(workspaceId.value, id, current.enabled)
       if (!enabled) {
         current.syncRetry = undefined

@@ -167,6 +167,7 @@ type SnapshotWriter interface {
 }
 
 type Metrics struct {
+	DisplayCurrency       *DisplayCurrency       `json:"displayCurrency,omitempty"`
 	GroupSnapshotAudit    *GroupSnapshotAudit    `json:"-"`
 	RateNoticeObservation *RateNoticeObservation `json:"rateNoticeObservation,omitempty"`
 	Balance               MetricValue            `json:"balance"`
@@ -202,6 +203,7 @@ type CostFetchMeta struct {
 }
 
 type CreateRequest struct {
+	VideoSite *bool `json:"videoSite,omitempty"`
 	// ForceSave only stores an unverified Sub2API token site; it never logs in.
 	ForceSave    bool     `json:"forceSave,omitempty"`
 	Name         string   `json:"name"`
@@ -223,6 +225,7 @@ type CreateRequest struct {
 }
 
 type UpdateRequest struct {
+	VideoSite              *bool    `json:"videoSite,omitempty"`
 	ConfirmDomainMigration bool     `json:"confirmDomainMigration,omitempty"`
 	Name                   string   `json:"name"`
 	SiteURL                string   `json:"siteUrl"`
@@ -249,8 +252,9 @@ type UpdatePinnedRequest struct {
 	Pinned bool `json:"pinned"`
 }
 
-// SiteSettings 站点级预警覆盖配置。nil 表示使用全局默认值。
+// SiteSettings 保存站点视频选择和余额预警覆盖，nil 表示沿用原默认值。
 type SiteSettings struct {
+	VideoSite        *bool    `json:"videoSite,omitempty"`
 	BalanceThreshold *float64 `json:"balanceThreshold"`
 }
 

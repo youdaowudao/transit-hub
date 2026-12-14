@@ -133,6 +133,104 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 	}
 }
 
+func TestImportReuseChecksNewAPICopyPrefixAndExplainsMismatch(t *testing.T) {
+	const sourceKey = "source-fixture-key-5678"
+	const sourceURL = "https://c5-source.invalid"
+	for _, tc := range []struct {
+		name, mainKey, mainURL, changedKey string
+		platform                           upstream.Platform
+		matches                            bool
+		wants                              []string
+	}{
+		{name: "copy prefix", mainKey: "sk-" + sourceKey, mainURL: sourceURL, platform: upstream.PlatformNewAPI, matches: true},
+		{name: "different body", mainKey: "sk-main-fixture-key-1234", mainURL: sourceURL, platform: upstream.PlatformNewAPI, wants: []string{"API 地址一致", "Key 内容不同", "sk-mai...1234", "source...5678"}},
+		{name: "different address", mainKey: "sk-" + sourceKey, mainURL: "https://fixture-user:fixture-password@c5-source.invalid/fixture-path?token=fixture-query", platform: upstream.PlatformNewAPI, wants: []string{"API 地址不同", "完整地址的写法不同", "Key 仅有 sk- 前缀差异"}},
+		{name: "short unrelated key", mainKey: "demo1234", mainURL: sourceURL, platform: upstream.PlatformNewAPI, wants: []string{"****", "Key 内容不同"}},
+		{name: "Sub2API still exact", mainKey: "sk-" + sourceKey, mainURL: sourceURL, platform: upstream.PlatformSub2API, wants: []string{"API 地址一致", "Key 内容不同"}},
+		{name: "literal readback changed", mainKey: "sk-" + sourceKey, mainURL: sourceURL, changedKey: sourceKey, platform: upstream.PlatformNewAPI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := &c5RedTransport{platform: "openai"}
+			svc, repo := c5RedService(t, remote)
+			site := svc.upstreamLookup.(testUpstreamLookup).sites["site-1"]
+			session := platformTestSession(tc.platform, sourceURL)
+			site.Platform, site.Session = tc.platform, &session
+			detail := map[string]any{"id": 22, "name": "existing-account", "platform": "openai", "type": "apikey", "status": "active", "priority": 4, "concurrency": 63, "group_ids": []int{7, 8}, "credentials": map[string]any{"pool_mode": false}}
+			accountReads, writes := 0, 0
+			c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+				switch r.URL.Path {
+				case "/api/v1/admin/accounts":
+					if r.Method == http.MethodGet {
+						return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{detail}, "total": 1, "page": 1, "page_size": 100}}), nil, true
+					}
+				case "/api/v1/admin/accounts/22":
+					if r.Method == http.MethodGet {
+						return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": detail}), nil, true
+					}
+				case "/api/v1/admin/accounts/data":
+					accountReads++
+					key := tc.mainKey
+					if accountReads == 2 && tc.changedKey != "" {
+						key = tc.changedKey
+					}
+					account := map[string]any{"name": "existing-account", "platform": "openai", "type": "apikey", "credentials": map[string]any{"base_url": tc.mainURL, "api_key": key}}
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"accounts": []map[string]any{account}}}), nil, true
+				case "/api/v1/keys/11":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"id": 11, "group_id": 70, "key": sourceKey}}), nil, true
+				case "/api/token/":
+					return c5SafeResponse(r, 200, map[string]any{"success": true, "data": map[string]any{"items": []map[string]any{{"id": 11, "name": "existing-key", "group": "70"}}, "total": 1}}), nil, true
+				case "/api/token/11/key":
+					return c5SafeResponse(r, 200, map[string]any{"success": true, "data": map[string]any{"key": sourceKey}}), nil, true
+				}
+				return nil, nil, false
+			})
+			svc.SetManagedAccountCredentialChanger(reuseChangerFixture(func(context.Context, string, string, upstream.Session, upstream.Sub2APIImportConfiguration, upstream.ProbeCredential, upstream.ProbeCredential, func(context.Context) error) (ManagedAccountCredentialChangeResult, error) {
+				writes++
+				return ManagedAccountCredentialChangeResult{}, errors.New("unexpected credential replacement")
+			}))
+			request := RealConnectRequest{UpstreamSiteID: "site-1", UpstreamGroupID: "70", UpstreamGroupName: "upstream-only", GroupType: "openai", AdminGroupID: "7", AdminResourceID: "22", UpstreamKeyID: "11", OperationID: "existing-key-format"}
+			result, err := svc.RealConnect(t.Context(), "user-1", request)
+			if writes != 0 || remote.keyCreates != 0 || remote.keyDeletes != 0 || remote.accountCreates != 0 || remote.protectedDeletes != 0 {
+				t.Fatal("existing-resource comparison changed remote resources")
+			}
+			if tc.matches {
+				if err != nil || accountReads != 2 || repo.saveCalls != 1 || repo.connection.UpstreamKey != sourceKey || !equalImportIDSets(result.Connection.OwnGroupIDs, []string{"7", "8"}) || result.Connection.UpstreamKeyID != "11" || !result.Connection.PricingMappingEnabled {
+					var failure *ImportFailure
+					if errors.As(err, &failure) {
+						t.Logf("import diagnostics: %+v", failure.Diagnostics)
+					}
+					t.Fatalf("expected a local binding preserving both groups and the chosen Key, got %v", err)
+				}
+				return
+			}
+			var failure *ImportFailure
+			if !errors.As(err, &failure) || repo.saveCalls != 0 {
+				t.Fatalf("expected refusal without saving, got %v", err)
+			}
+			if tc.changedKey != "" {
+				if accountReads != 2 || failure.Stage != "configuration_check" {
+					t.Fatal("did not reject a change between the two account reads")
+				}
+				return
+			}
+			if failure.Message != "admin.mySites.errors.importCredentialMismatch" || !failure.RetryAllowed || len(failure.Diagnostics) != 1 {
+				t.Fatalf("expected actionable mismatch, got %v (%+v)", err, failure.Diagnostics)
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(failure.Diagnostics[0].Detail, want) {
+					t.Errorf("comparison missing %q", want)
+				}
+			}
+			encoded, _ := json.Marshal(failure)
+			for _, private := range []string{sourceKey, tc.mainKey, "fixture-password", "fixture-path", "fixture-query"} {
+				if strings.Contains(string(encoded), private) {
+					t.Fatal("comparison exposed a complete credential or private URL part")
+				}
+			}
+		})
+	}
+}
+
 func TestImportReuseExistingKeyRechecksGroupAfterLock(t *testing.T) {
 	remote := &c5RedTransport{platform: "openai"}
 	svc, repo := c5RedService(t, remote)

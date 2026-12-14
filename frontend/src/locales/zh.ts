@@ -2591,6 +2591,9 @@ export default {
           openSiteHelp: '在新标签页打开上面填写的网站，可在那里登录并获取 Refresh Token；只打开网页，不保存地址，也不会修改主站。',
           openSiteDisabled: '请先填写有效的网站地址，再打开网站获取登录信息。',
           platform: '选择平台',
+          videoSite: '视频站',
+          videoHelp: '视频站会在同步时多查扣费和退款，只影响本页。保存后点『刷新』查看，不会修改主站。',
+          detectVideoHelp: '识别为 New-API 后，可在编辑里开启视频站。',
           platforms: {
             auto: '自动识别',
             sub2api: 'Sub2API',
@@ -3308,6 +3311,7 @@ export default {
       errors: {
         invalidAutoPricingConfig: '自动调价配置无效：主上游不在关联上游中，或最低倍率大于最高倍率。',
         request: '导入参数无效，请检查平台和分组后重试。',
+        importCredentialMismatch: '对接未保存。请核对下面两项。',
         importInProgress: '这个上游分组正在导入或绑定，请等待并刷新列表；再次操作前先核对是否已创建账号。',
         importSourceGroupUnavailable: '账号已创建，但无法确认当前上游分组，本地关联未保存。请先检查主站账号和上游 Key，不要再次导入。',
         importGroupsLoadFailed: '无法读取主站分组，请检查主站连接后重试。本次还未创建 Key 或账号。',

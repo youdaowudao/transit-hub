@@ -37,6 +37,40 @@ const siteUpdateForm = (site: ReturnType<typeof netSite>, accessToken = ''): Ups
  rechargeRate: site.rechargeRate, remark: site.remark,
 })
 describe('Singapore site proofs and transient save outcomes', () => {
+ it('shows FIT original currency alongside the unchanged accounting amount in both layouts', async () => {
+  const site = netSite(1.039702, Date.now())
+  site.baseUrl = 'https://fit.fixture.invalid'
+  Object.assign(site.settings, { videoSite: true })
+  Object.assign(site.metrics, {
+   balance: { value: 5.593874, display: '5.5939' }, totalConsume: { value: 1.255442, display: '1.2554' },
+   historyRecharge: { value: 6.849316, display: '6.8493' },
+   displayCurrency: { mode: 'CNY', rate: 7.3, attemptedAt: Date.now(), verifiedAt: Date.now() },
+  })
+  harness.list.mockResolvedValue([site])
+  const w = await mountSites()
+  for (const selector of ['div.group.bg-card', 'tbody tr']) {
+   if (selector === 'tbody tr') {
+    await w.get('button[aria-label="列表模式"]').trigger('click')
+    await flushPromises()
+   }
+   const text = w.get(selector).text().replace(/\s/g, '')
+   for (const amount of ['¥40.84', '¥7.59', '¥50.00', '1.0397USD', '核算1.04']) expect(text).toContain(amount)
+   expect(text).not.toContain('¥5.59')
+  }
+ })
+ it('offers the video switch inside the NewAPI form and leaves other platforms unchanged', async () => {
+  harness.list.mockResolvedValue([])
+  const w = await mountSites()
+  await w.findAll('button').find(b => b.text().includes('新增站点'))!.trigger('click')
+  const selector = '[role="switch"][aria-label="视频站"]'
+  expect(w.find(selector).exists()).toBe(false)
+  await w.get('#upstream-site-platform').setValue('newapi')
+  expect(w.get(selector).attributes('aria-checked')).toBe('false')
+  await w.get(selector).trigger('click')
+  expect(w.get(selector).attributes('aria-checked')).toBe('true')
+  await w.get('#upstream-site-platform').setValue('sub2api')
+  expect(w.find(selector).exists()).toBe(false)
+ })
  it('expires the net value and its sort position at midnight without fetching', async () => {
   vi.setSystemTime(new Date('2031-02-03T15:59:58Z'))
   const net = netSite(9.99, Date.now())

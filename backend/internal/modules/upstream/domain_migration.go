@@ -118,6 +118,9 @@ func (s *Service) domainMigrationLogin(ctx context.Context, original Site, dto U
 		if err != nil {
 			return LoginResult{}, migrationReuseFailure(withFailureStage(err, "metrics", original.Platform))
 		}
+		if result.Platform == PlatformNewAPI {
+			result.Metrics.DisplayCurrency = s.platformService.refreshDisplayCurrency(ctx, result.Session, nil)
+		}
 	}
 	return result, nil
 }

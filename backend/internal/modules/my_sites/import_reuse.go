@@ -3,13 +3,17 @@ package my_sites
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"time"
 
 	"transithub/backend/internal/modules/upstream"
 )
+
+const errorImportCredentialMismatch = "admin.mySites.errors.importCredentialMismatch"
 
 // Credential replacement is an explicit main-site operation protected by the
 // same account/workspace lease as other health-driven main-site writes.
@@ -186,6 +190,57 @@ func sameImportCredential(a, b upstream.ProbeCredential) bool {
 	return a.BaseURL == b.BaseURL && a.Key == b.Key
 }
 
+func importCredentialMismatchDetail(original, selected upstream.ProbeCredential, accountID, keyID string, keysMatch bool) string {
+	address := "API 地址一致（" + importComparisonAddress(original.BaseURL, original.Key, selected.Key) + "）。"
+	next := "请核对账号正在使用的 Key 后重新选择。"
+	if original.BaseURL != selected.BaseURL {
+		mainAddress := importComparisonAddress(original.BaseURL, original.Key, selected.Key)
+		selectedAddress := importComparisonAddress(selected.BaseURL, original.Key, selected.Key)
+		address = "API 地址不同。主站 " + mainAddress + "，所选上游 " + selectedAddress + "。"
+		if mainAddress == selectedAddress {
+			address += "完整地址的写法不同。"
+		}
+		next = "请到主站账号和上游站点的编辑页核对实际 API 地址后重新选择。"
+	}
+	keyStatus := "Key 内容不同。"
+	if original.Key == selected.Key {
+		keyStatus = "Key 内容一致。"
+	} else if keysMatch {
+		keyStatus = "Key 仅有 sk- 前缀差异。"
+	}
+	return fmt.Sprintf("%s主站账号 #%s 的 Key %s。所选上游 Key #%s %s。%s主站账号和上游 Key 均未修改。%s",
+		address, accountID, importComparisonKeyPreview(original.Key), keyID, importComparisonKeyPreview(selected.Key), keyStatus, next)
+}
+
+func importComparisonAddress(value string, keys ...string) string {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "（地址已隐藏）"
+	}
+	address := parsed.Scheme + "://" + parsed.Host
+	if len(address) > 96 {
+		return "（地址已隐藏）"
+	}
+	for _, key := range keys {
+		if key != "" && strings.Contains(address, key) {
+			return "（地址已隐藏）"
+		}
+	}
+	return address
+}
+
+func importComparisonKeyPreview(key string) string {
+	prefix := "无 sk- 前缀"
+	if strings.HasPrefix(key, "sk-") {
+		prefix = "有 sk- 前缀"
+	}
+	preview := "****"
+	if strings.IndexFunc(key, func(r rune) bool { return r < '!' || r > '~' }) < 0 {
+		preview = safeCredentialPreview(key)
+	}
+	return "（脱敏，" + prefix + "）" + preview
+}
+
 // Reuse doesn't accept a changed workspace/login or site after selection.
 func (s *Service) verifyReuseSource(ctx context.Context, user, workspace string, c connectionContext, req RealConnectRequest, sourceURL string) error {
 	current, err := s.currentAdminAccountID(ctx, user)
@@ -248,7 +303,13 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		}
 	}
 	replacement := upstream.ProbeCredential{BaseURL: sourceURL, Key: credential.Key}
-	changed := !sameImportCredential(original, replacement)
+	keysMatch := original.Key == replacement.Key
+	if req.reusesKey() && c.upstreamSite.Platform == upstream.PlatformNewAPI && c.upstreamSession.Platform == upstream.PlatformNewAPI {
+		// New API copies the visible Key with sk- prepended. Its Key endpoint returns the stored value.
+		unpadded, copied := strings.CutPrefix(original.Key, "sk-")
+		keysMatch = keysMatch || (copied && unpadded != "" && !strings.HasPrefix(replacement.Key, "sk-") && unpadded == replacement.Key)
+	}
+	changed := original.BaseURL != replacement.BaseURL || !keysMatch
 	pending := func(cause error, detail string) *ImportFailure {
 		f := importFailure(ErrorImportConfigurationUnavailable, "configuration_check", "main", "retained", http.StatusConflict, cause)
 		f.AdminResourceID, f.UpstreamKeyID, f.UpstreamResourceName = req.AdminResourceID, credential.ID, resourceName
@@ -263,7 +324,8 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 	}
 	if changed {
 		if !req.ReplaceAdminCredential {
-			return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "所选账号当前使用不同的上游，若要更换请确认只修改上游地址与 Key 后提交；本次未修改账号或 Key"))
+			detail := importCredentialMismatchDetail(original, replacement, observed.ID, credential.ID, keysMatch)
+			return RealConnectResponse{}, importValidationFailure(importInvalid(errorImportCredentialMismatch, detail))
 		}
 		if s.managedCredentialChanger == nil {
 			return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "Hub 当前未接入已有账号凭据修改功能；本次未修改资源，请联系维护者检查启动配置"))
@@ -293,7 +355,7 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 			return RealConnectResponse{}, pending(err, "主站账号的实际配置无法重新确认；本次未修改已有资源，关联未保存，请刷新后再选择")
 		}
 		currentCred, err := s.platformService.ReadSub2APIImportAccountCredentialContext(ctx, c.state.Session, latest)
-		if err != nil || !sameImportCredential(currentCred, replacement) || latest.Type != "apikey" || latest.Platform != observed.Platform || !equalImportIDSets(importedGroupIDs(latest), importedGroupIDs(observed)) {
+		if err != nil || !sameImportCredential(currentCred, original) || latest.Type != "apikey" || latest.Platform != observed.Platform || !equalImportIDSets(importedGroupIDs(latest), importedGroupIDs(observed)) {
 			return RealConnectResponse{}, pending(err, "主站账号凭据或所属分组在核对时已变化，未保存关联；请刷新后再选择")
 		}
 		observed = latest

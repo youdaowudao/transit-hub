@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 const probePrompt = "求最小正整数 n，使 n 除以 17 余 5，除以 19 余 7，除以 23 余 11。请推导并核验，最后给出数值。"
@@ -194,20 +196,27 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			match := signatureModelMatches(model, v.SignedModel)
 			v.SignedModelMatch = &match
 		}
-		replay := func(signature string) (Metrics, error) {
+		replay := func(ctx context.Context, signature string) (Metrics, error) {
 			return c.CallMessages(ctx, CallRequest{
 				Model: model, MaxTokens: 2048,
 				Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: signature, FollowUp: identityPrompt},
 				StopOnInvalidSignature: true,
 			})
 		}
-		run(func() { original, origErr = replay(m.Signature) })
-		run(func() { tampered, tamperErr = replay(tamperSignature(m.Signature)) })
+		run(func() { original, origErr = replay(ctx, m.Signature) })
+		run(func() {
+			tampered, tamperErr = replay(gateway.WithExpectedRejection(ctx, func(status int, reason string) bool {
+				return status == 400 && strings.Contains(strings.ToLower(reason), "signature")
+			}), tamperSignature(m.Signature))
+		})
 	}
 	if opus55 {
 		run(func() {
 			temp := 0.1
-			tr, tempErr = c.CallMessages(ctx, CallRequest{
+			temperature := gateway.WithExpectedRejection(ctx, func(status int, reason string) bool {
+				return temperatureRejected(status, reason, useV15)
+			})
+			tr, tempErr = c.CallMessages(temperature, CallRequest{
 				Model: model, MaxTokens: 8, Temperature: &temp,
 				Messages: []Message{{Role: "user", Content: "Reply OK"}},
 			})
@@ -235,7 +244,7 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 		}
 		v.TamperStatus = tampered.Status
 		v.TamperError = clipText(tampered.Err, 300)
-		localFakeTamper := IsLocalReplayTamperError(tampered.Err)
+		localFakeTamper := (!gateway.UsesHubV15RetryPolicy(ctx) || tamperErr == nil) && IsLocalReplayTamperError(tampered.Err)
 		if localFakeTamper {
 			v.SigForged = true
 			if v.SigForgeReason == "" {
@@ -248,7 +257,7 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 				v.TamperScore = 2
 			}
 		}
-		if tampered.Status == 400 && anatomy.Authentic && !v.SigForged {
+		if (!gateway.UsesHubV15RetryPolicy(ctx) || tamperErr == nil) && tampered.Status == 400 && anatomy.Authentic && !v.SigForged {
 			awsB, detail := bedrockRejection(tampered.Err)
 			v.AwSB = &awsB
 			v.AwSBDetail = detail
@@ -256,17 +265,7 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 	}
 	if opus55 {
 		v.TemperatureError = clipText(tr.Err, 200)
-		lower := strings.ToLower(tr.Err)
-		rejected := strings.Contains(lower, "deprecated")
-		if useV15 {
-			for _, phrase := range []string{"not supported", "does not support", "doesn't support", "unsupported", "removed", "invalid"} {
-				if strings.Contains(lower, phrase) {
-					rejected = true
-					break
-				}
-			}
-		}
-		if tempErr == nil && tr.Status == 400 && strings.Contains(lower, "temperature") && rejected {
+		if tempErr == nil && temperatureRejected(tr.Status, tr.Err, useV15) {
 			v.TemperatureRejected = true
 			if !v.SigForged && !v.ReplayConfessed {
 				v.TemperatureScore = 2
@@ -299,6 +298,20 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 		v.Reason = strings.TrimRight(v.Reason, "。") + "；" + extra + "。"
 	}
 	return v, nil
+}
+
+func temperatureRejected(status int, reason string, useV15 bool) bool {
+	lower := strings.ToLower(reason)
+	rejected := strings.Contains(lower, "deprecated")
+	if useV15 {
+		for _, phrase := range []string{"not supported", "does not support", "doesn't support", "unsupported", "removed", "invalid"} {
+			if strings.Contains(lower, phrase) {
+				rejected = true
+				break
+			}
+		}
+	}
+	return status == 400 && strings.Contains(lower, "temperature") && rejected
 }
 
 // evidenceSuffix summarizes the signature anatomy and the protocol strictness

@@ -49,7 +49,7 @@ export function estimateHubUsage(sections:string[],model:string,conversation:boo
  if(has('kimi_kvv')&&/kimi|moonshot/i.test(model)){min+=3;max+=10}
  return {min,max}
 }
-export function HubEstimate({sections,targets,conversation,iqCount,video}:{sections:string[];targets:{model:string;protocol?:string}[];conversation:boolean;iqCount?:number;video?:{count:number;budget:number}}){
+export function HubEstimate({sections,targets,conversation,iqCount,video,retries}:{retries?:number;sections:string[];targets:{model:string;protocol?:string}[];conversation:boolean;iqCount?:number;video?:{count:number;budget:number}}){
  const {t:tr}=useI18n();
  let low=0,high=0;
  for(const {model,protocol} of targets){
@@ -61,6 +61,7 @@ export function HubEstimate({sections,targets,conversation,iqCount,video}:{secti
  return <div className="hub-note">
    {video && <p>{tr('本次有 {n} 份报告检测视频。按需多轮读取，每轮输出上限为已保存的 {budget} Token，含推理。画面、声音、连通检查和重试可能另计费用。', {n:video.count,budget:video.budget})}</p>}
    {(!video || sections.length > 0) && <p>{tr(video ? '其他项目预计用量' : '预计用量')} ≈ {low.toFixed(0)}–{high.toFixed(0)}k token{iqCount===undefined&&sections.includes('iq')?tr('（题库题数尚未读到，暂按1～32道给出范围）'):''}。{tr('预计用量仅供参考；实测只合计上游已返回的用量，缺失部分无法确认，不代表实际账单金额。')}</p>}
+   {retries !== undefined && <RetryPolicy retries={retries} />}
    {chosenGPT && <p>{tr(GPT_PROTOCOL_NOTE)} {targets.every(t=>t.model) && tr('按当前型号和接口，{n}/{total} 份报告适用。每个已启用的核对项目单独计算。',{n:applicable,total:targets.length})}</p>}
    {sections.includes('injection') && targets.some(t=>!t.model || gptCacheModel(t.model)) && <p>{tr(GPT_INJECTION_NOTE)}</p>}
    {sections.includes('fingerprint_numeric') && <p>{tr(NUMERIC_BUDGET_NOTE)}</p>}
@@ -97,6 +98,12 @@ export function HubQuestionMode({conversation, onChange}: {conversation: boolean
   </fieldset>;
 }
 
+export function RetryPolicy({retries}:{retries:number}) {
+ const {t:tr} = useI18n();
+ if (!Number.isInteger(retries)) return null;
+ return <p className="muted">{tr('当前报告首次请求出错后最多自动重试 {n} 次。设置为 0 仍重试 1 次，单问和旧版本沿用原设置。普通错误约等 5 秒，限流约等 30 秒。停止或达到执行限制会提前结束。重试可能收费，不修改主站。', {n:Math.max(1,Math.min(3,retries))})}</p>;
+}
+
 export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
  const {t:tr}=useI18n();
  return <details className="fold hub-card">
@@ -115,7 +122,8 @@ export function HubExecutionNotes({settings}:{settings:HubSettings|null}){
    <p className="muted">{tr('Token 用量对比')} · {tr(USAGE_COMPARISON_NOTE)}</p>
    <p className="muted">{tr('Claude 协议检查内部最多同时处理四项，深度体检内部最多同时处理三项，其他模型按适用性跳过。部分检查需先取得相应回答、协议结果或缓存证据；这些内部限制不等于实际同时发送的 HTTP 请求数，不是页面可调设置。')}</p>
    <p className="muted">{tr('首次混合检测时，适用的项目共用一次连通检查，两种问法都一样。总请求尝试次数不限时，各项在所需回答齐备后就能开始。设了上限时，仍按原来的阶段执行，同一阶段先发出的请求先用剩余次数。次数用完后，可在报告结束时补测未完成项。')}</p>
-   <p className="muted">{tr('运行中与已排队的新报告使用受理时保存的设置，不受后来编辑影响。补测保留原报告题目、对话选择和接口模式，其他运行设置使用补测受理时已保存的值。新版普通报告每个逻辑请求最多补试一次（重试设为0则不补试）；上游可恢复限流间隔30秒，可能增加用量与耗时。超时或达到内存限制可能中止，已保存回答保留。')}</p>
+   <p className="muted">{tr('运行中与已排队的新报告使用受理时保存的设置，不受后来编辑影响。补测保留原报告题目、对话选择和接口模式，其他运行设置使用补测受理时已保存的值。超时或达到内存限制可能中止，已保存回答保留。')}</p>
+   {settings && <RetryPolicy retries={settings.retries} />}
  </details>;
 }
 export function HubUsage({usage,v14=false}:{usage:Partial<UsageSummary>;v14?:boolean}){

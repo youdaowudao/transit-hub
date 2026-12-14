@@ -85,14 +85,17 @@ func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessag
 		if err := json.Unmarshal([]byte(payload), &e); err != nil {
 			if m.logicalErrors {
 				if upstream := UpstreamResponseError(http.StatusOK, []byte(payload), key, ""); upstream != nil {
+					m.observeResponseError([]byte(payload), "")
 					recordMessagesErrorUsage([]byte(payload), m)
 					return upstream
 				}
 			}
 			return fmt.Errorf("invalid SSE JSON")
 		}
-		if m.logicalErrors && (e.Type == "message_start" || hasAPIError(e.Type, e.Code, e.Error)) {
-			if projected, failed := projectRawAPIError([]byte(payload), "messages"); failed {
+		explicitError := m.hubV15Retry && errorCode(e.Type, e.Code)
+		if m.logicalErrors && (explicitError || e.Type == "message_start" || hasAPIError(e.Type, e.Code, e.Error)) {
+			if projected, failed := projectRawAPIError([]byte(payload), "messages"); failed || explicitError {
+				m.observeError(projected)
 				recordMessagesErrorUsage([]byte(payload), m)
 				if detail := projected.logicalDetail(200, key); detail != "" {
 					return fmt.Errorf("upstream SSE error: %s", detail)
@@ -240,6 +243,10 @@ func parseMessagesStream(body io.Reader, m *Metrics, retain bool, raw *rawMessag
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if m.hubV15Retry {
+			_ = flush()
+			return v15ReadError(err)
+		}
 		return err
 	}
 	if err := flush(); err != nil {

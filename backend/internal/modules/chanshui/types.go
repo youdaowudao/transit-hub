@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -78,6 +79,12 @@ type Job struct {
 	Done                <-chan struct{}
 	stop                func(context.Context) error
 	info                func() ExitInfo
+	retryWait           atomic.Pointer[retryWait]
+}
+
+type retryWait struct {
+	untilMs int64
+	limited bool
 }
 
 func (j *Job) Stop(ctx context.Context) error { return j.stop(ctx) }

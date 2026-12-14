@@ -445,11 +445,12 @@ func TestReviewPreflightForbiddenRequestShapeKeepsSafeUpstreamMessage(t *testing
 					expected = q.Expected
 				}
 			}
-			var calls atomic.Int32
+			var calls, preflights atomic.Int32
 			tr := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				calls.Add(1)
 				prompt, _ := requestPrompt(t, r)
 				if prompt == "hi" {
+					preflights.Add(1)
 					raw, _ := json.Marshal(map[string]any{"error": map[string]string{"type": tc.code, "message": tc.reason + " " + c.Key}})
 					return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(raw))), Request: r}, nil
 				}
@@ -462,7 +463,7 @@ func TestReviewPreflightForbiddenRequestShapeKeepsSafeUpstreamMessage(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			if (calls.Load() == 1) != tc.shouldBlock {
+			if preflights.Load() != 2 || (calls.Load() == 2) != tc.shouldBlock {
 				t.Fatalf("preflight call count=%d", calls.Load())
 			}
 			if !tc.shouldBlock {

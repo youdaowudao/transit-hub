@@ -30,17 +30,25 @@ type numericSampleV15 struct {
 }
 
 func sampleNumericV15(ctx context.Context, g gateway.Client, q Request, ch fingerprint.Challenge, budget, minimum int) numericSampleV15 {
-	m, err := g.CallMessages(ctx, gateway.CallRequest{
+	req := gateway.CallRequest{
 		Model: q.Model, Prompt: ch.Prompt, MaxTokens: budget, Stream: g.ProtocolFor(q.Model) != "messages",
 		TimeoutSeconds: q.Timeout, SuppressDefaultEffort: true,
-	})
+	}
+	if gateway.UsesHubV15RetryPolicy(ctx) {
+		req.Validate = func(m gateway.Metrics) error { return gateway.RequiredAnswerError(m, budget) }
+	}
+	m, err := g.CallMessages(ctx, req)
 	reason := m.Err
 	if err != nil {
 		reason = err.Error()
 	}
 	failed := reason != ""
+	last := reason
+	if gateway.UsesHubV15RetryPolicy(ctx) {
+		last = m.LastFailure()
+	}
 	permanent := failed && (gateway.PermanentRequestError(m.Status) ||
-		gateway.ConfirmedUpstreamRejection(m.Status, reason) || gateway.IsClientGateReply(m.Answer))
+		gateway.ConfirmedUpstreamRejection(m.Status, last) || gateway.IsClientGateReply(m.Answer))
 	count := len(fingerprint.ParseNumbers(m.Answer))
 	if !failed {
 		if incomplete := gateway.IncompleteAnswerError(m, budget); incomplete != nil {

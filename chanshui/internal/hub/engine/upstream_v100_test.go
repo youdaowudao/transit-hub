@@ -37,7 +37,7 @@ func TestUpstream100HubProbes(t *testing.T) {
 		{"unknown output usage", "missing", 1024, 1024, false, true},
 		{"flat output", "flat", 1024, 1024, false, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withRetryClock(func(t *testing.T) {
 			ctx := t.Context()
 			s, owner, _, credential := setup(t, []string{"Q2"}, "anthropic")
 			settings, _ := s.Settings(ctx, owner)
@@ -218,7 +218,7 @@ func TestUpstream100HubProbes(t *testing.T) {
 					t.Errorf("unselected item was overwritten: %s", item.ItemID)
 				}
 			}
-		})
+		}))
 	}
 }
 
@@ -317,7 +317,7 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 		{"escaped error", `fixture-"route\token`, "", 401, false},
 		{"escaped V13 error envelope", `fixture-"protocol/<&>\token🐈`, "", 200, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withRetryClock(func(t *testing.T) {
 			ctx := t.Context()
 			s, owner, _, credential := setup(t, []string{"Q2"}, "anthropic")
 			credential.Key = tc.key
@@ -420,6 +420,6 @@ func TestUpstream100HubStrictEvidencePreservesPublicIdentityAndSafeErrors(t *tes
 				(check["skipped"] != true || !strings.Contains(fmt.Sprint(check["detail"]), "fixture authentication failed")) {
 				t.Error("persisted error envelope lost its unresolved state or readable cause")
 			}
-		})
+		}))
 	}
 }

@@ -19,7 +19,7 @@ import (
 
 func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 	for _, custom := range []bool{true, false} {
-		t.Run(map[bool]string{true: "custom", false: "selected-presets"}[custom], func(t *testing.T) {
+		t.Run(map[bool]string{true: "custom", false: "selected-presets"}[custom], withRetryClock(func(t *testing.T) {
 			defs := questions.ModelKnowledge()[:3]
 			if custom {
 				defs = eventDefinitions([]string{"2020-01-01", "2021-01-01", "2022-01-01", "2100-01-01"})
@@ -50,7 +50,7 @@ func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 				secondSaved := make(chan struct{})
 				var mu sync.Mutex
 				var asked []int
-				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 					prompt, _ := requestPrompt(t, r)
 					i, ok := byPrompt[prompt]
@@ -59,7 +59,8 @@ func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 						return nil, fmt.Errorf("unexpected prompt")
 					}
 					mu.Lock()
-					if slices.Contains(asked, i) {
+					repeat := slices.Contains(asked, i)
+					if repeat && (retry || i >= 2) {
 						mu.Unlock()
 						return nil, fmt.Errorf("duplicate request %d", i)
 					}
@@ -67,10 +68,13 @@ func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 					mu.Unlock()
 					switch i {
 					case 0:
+						if repeat {
+							break
+						}
 						close(first)
 						select {
 						case <-secondSaved:
-						case <-time.After(2 * time.Second):
+						case <-time.After(7 * time.Second):
 							t.Errorf("第 1 题等待回答时，第 2 题未独立完成，补测 %t", retry)
 						}
 					case 1:
@@ -98,9 +102,9 @@ func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 				slices.Sort(asked)
-				want := []int{0, 1, 2}
+				want := []int{0, 0, 1, 1, 2}
 				if retry {
-					want = want[:2]
+					want = []int{0, 1}
 				}
 				if !slices.Equal(asked, want) {
 					t.Fatalf("实际发送 %v，期望 %v", asked, want)
@@ -140,8 +144,9 @@ func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 					case -1:
 						attempts = 0
 					case 0, 1:
+						attempts = 2
 						if retry {
-							attempts = 2
+							attempts = 3
 						} else {
 							status = "error"
 						}
@@ -151,7 +156,7 @@ func TestSelectedKnowledgeParallelAndRetry(t *testing.T) {
 					}
 				}
 			}
-		})
+		}))
 	}
 }
 

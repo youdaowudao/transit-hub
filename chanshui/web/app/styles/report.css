@@ -1244,6 +1244,19 @@ html[data-mode="dark"] .results-loading .skeleton-line::after {
   padding: 6px 10px;
   font-size: 12px;
 }
+.hub-round-progress {
+  margin-bottom: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.hub-round-progress p,
+.hub-report-action-note p {
+  margin: 4px 0;
+}
+.vision-card .hub-video-result {
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
 .hub-main .history-page .probe-grid[hidden] {
   display: none;
 }

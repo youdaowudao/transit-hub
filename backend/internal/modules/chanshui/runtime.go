@@ -216,6 +216,8 @@ func (s *Service) captureRuntime(owner Owner) runtimeSnapshot {
 	return v
 }
 func (s *Service) decorateReadReport(owner Owner, id string, result map[string]any, before runtimeSnapshot) {
+	delete(result, "retryWaitUntilMs")
+	delete(result, "retryRateLimited")
 	after := s.captureRuntime(owner)
 	after.decorate(id, result)
 	result["runtime"] = compactBatchRuntime(after, owner)
@@ -231,6 +233,14 @@ func (s *Service) decorateReadReport(owner Owner, id string, result map[string]a
 		result["executionPhase"] = "unknown"
 		result["finishConfirmed"] = false
 		result["recoveryReason"] = "读取期间检测状态已变化，请重新核查原报告"
+		return
+	}
+	m := after.members[id]
+	if result["reportId"] == id && result["status"] == "running" && result["executionPhase"] == "running" && !m.stopRequested && m.job != nil {
+		if wait := m.job.retryWait.Load(); wait != nil && wait.untilMs > after.now {
+			result["retryWaitUntilMs"] = wait.untilMs
+			result["retryRateLimited"] = wait.limited
+		}
 	}
 }
 

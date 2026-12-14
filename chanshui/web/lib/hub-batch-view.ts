@@ -16,12 +16,14 @@ export const duration = (ms: number, tr: Translator = chinese) => {
   return (hour ? tr('{n}小时', { n: hour }) : '') + (minute ? tr('{n}分', { n: minute }) : '') + tr('{n}秒', { n: second });
 };
 function stamp(value: unknown) { return typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? value : NaN; }
+export const currentRunStart = (started: number, accepted: number, now: number) =>
+  Number.isFinite(started) && started > 0 && started >= accepted && started <= now;
 export function memberTimes(member: HubBatchMember | undefined, createdAt: number, now: number, tr: Translator = chinese) {
   const unknown = { wait: tr('未确认'), elapsed: tr('未确认'), budget: '' };
   if (!member) return unknown;
   const timing = object(member.timing), started = stamp(timing.started_at), finished = stamp(timing.finished_at);
   const retry = Boolean(member.retryId), accepted = retry ? member.retryAcceptedAtMs ?? NaN : createdAt;
-  const startedCurrent = Number.isFinite(started) && started >= accepted && started <= now;
+  const startedCurrent = currentRunStart(started, accepted, now);
   const total = typeof timing.total_ms === 'number' && timing.total_ms >= 0 ? timing.total_ms : NaN;
   const queued = ['queued', 'preparing'].includes(member.phase);
   const time = (ms: number) => duration(ms, tr);

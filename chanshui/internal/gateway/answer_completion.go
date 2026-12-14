@@ -35,7 +35,7 @@ func IncompleteAnswerError(m Metrics, actualBudget int) error {
 	}
 	err := answerDeliveryDetail(m, actualBudget, reason)
 	if terminal {
-		return NoAutomaticRetry(err)
+		return rejectUpstream(err)
 	}
 	return err
 }

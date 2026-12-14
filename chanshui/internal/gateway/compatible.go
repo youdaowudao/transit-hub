@@ -113,12 +113,21 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	m := Metrics{Status: resp.StatusCode, Protocol: protocol, Via: "direct", FirstByteMs: time.Since(start).Milliseconds()}
 	m.logicalErrors = UsesLogicalRetryPolicy(ctx)
 	m.hubV14Completion = UsesHubV14RetryPolicy(ctx)
+	m.hubV15Retry = UsesHubV15RetryPolicy(ctx)
 	m.checkClientGate = c.UseV15ProbeRules
 	defer func() {
+		m.reportError(ctx)
 		c.recordMetrics(finishUsage(m))
 	}()
 	if resp.StatusCode != 200 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if m.hubV15Retry {
+			m.observeResponseError(errBody, protocol)
+			if readErr != nil {
+				m.Err = "读取上游错误响应中断：" + logicalErrorDetail(readErr.Error(), c.Key, 200)
+				return finishUsage(m), safeRequestError(readErr, m.Err)
+			}
+		}
 		if !c.UseV15ProbeRules && resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
 			m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
 			return finishUsage(m), nil
@@ -140,7 +149,7 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 		}
 		if structured != "" {
 			m.Err = fmt.Sprintf("HTTP %d %s", resp.StatusCode, structured)
-		} else if c.PreserveErrorReason {
+		} else if c.PreserveErrorReason || m.hubV15Retry {
 			var detail struct {
 				Message string          `json:"message"`
 				Detail  string          `json:"detail"`
@@ -181,9 +190,12 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	if q.Stream && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		err = parseCompatibleEvents(resp.Body, protocol, &m, c.DiscardSSEFrames, nil, c.Key)
 	} else {
-		raw, err = readResponseBody(resp.Body)
+		raw, err = readResponseBody(ctx, resp.Body)
 		if err == nil {
 			err = parseCompatibleReply(raw, protocol, &m, c.Key, "")
+		} else if m.hubV15Retry {
+			m.observeResponseError(raw, protocol)
+			err = fmt.Errorf("读取上游响应中断，未完整结束：%w", err)
 		}
 	}
 	if err != nil {
@@ -311,6 +323,7 @@ type compatibleReply struct {
 	Code              json.RawMessage
 	Error             json.RawMessage
 	Status            string
+	Response          json.RawMessage
 	IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
 	Fingerprint       string                  `json:"system_fingerprint"`
 	Results           json.RawMessage
@@ -338,7 +351,15 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 	m.observeThoughts(d.UsageMetadata)
 	failed := d.Type == "error" || len(d.Error) > 0 && string(d.Error) != "null"
 	reason := ""
-	if m.logicalErrors && (m.Status >= 400 || hasAPIError(d.Type, d.Code, d.Error)) {
+	if m.hubV15Retry && len(d.Response) != 0 {
+		if nested, present := projectRawAPIError(d.Response, "responses"); present {
+			m.observeError(nested)
+			m.Err = nested.logicalDetail(1200, key)
+			return fmt.Errorf("upstream error: %s", m.Err)
+		}
+	}
+	explicitError := m.hubV15Retry && errorCode(d.Type, d.Code)
+	if m.logicalErrors && (m.Status >= 400 || hasAPIError(d.Type, d.Code, d.Error) || explicitError) {
 		successProtocol := protocol
 		if decodeErr != nil {
 			successProtocol = ""
@@ -346,8 +367,9 @@ func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath 
 			successProtocol = "search"
 		}
 		projected, present := projectRawAPIError(raw, successProtocol)
-		failed = apiErrorForStatus(projected, present, m.Status)
+		failed = apiErrorForStatus(projected, present, m.Status) || explicitError
 		if failed {
+			m.observeError(projected)
 			reason = projected.logicalDetail(1200, key)
 		}
 	} else if failed {
@@ -499,7 +521,7 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 		lines = nil
 		// A relay can put the event type only in the SSE event line.
 		// Keep the wire and accounting projections on the same event.
-		if rawResponses && name != "" && raw != "[DONE]" {
+		if (rawResponses || m.hubV15Retry && (name == "error" || isResponsesTerminalEvent(name))) && name != "" && raw != "[DONE]" {
 			var fields map[string]json.RawMessage
 			if json.Unmarshal([]byte(raw), &fields) == nil && fields != nil && fields["type"] == nil {
 				fields["type"], _ = json.Marshal(name)
@@ -532,16 +554,25 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			if m.logicalErrors {
 				if upstream := UpstreamResponseError(http.StatusOK, []byte(raw), key, ""); upstream != nil {
+					m.observeResponseError([]byte(raw), "")
 					visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
 					return upstream
 				}
 			}
 			return fmt.Errorf("invalid SSE JSON")
 		}
-		failedEvent := d.Type == "error" || d.Type == "response.failed" || len(d.Error) > 0 && string(d.Error) != "null"
+		if m.hubV15Retry && len(d.Response) > 0 && !isResponsesTerminalEvent(d.Type) {
+			if nested, present := projectRawAPIError(d.Response, "responses"); present {
+				m.observeError(nested)
+				visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
+				return compatibleStreamError(nested.logicalDetail(1200, key))
+			}
+		}
+		failedEvent := m.hubV15Retry && errorCode(d.Type, d.Code) || d.Type == "error" || d.Type == "response.failed" || len(d.Error) > 0 && string(d.Error) != "null"
 		if m.logicalErrors && (failedEvent || hasAPIError(d.Type, d.Code, d.Error) || protocol == "responses" && isResponsesTerminalEvent(d.Type)) {
 			projected, present := projectRawAPIError([]byte(raw), protocol)
 			if failedEvent || present {
+				m.observeError(projected)
 				if protocol == "responses" && (d.Type == "response.completed" || d.Type == "response.incomplete") {
 					m.Answer = ""
 				}
@@ -647,7 +678,7 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 			if m.StreamComplete {
 				return nil
 			}
-		} else if rawResponses && strings.HasPrefix(line, "event:") {
+		} else if (rawResponses || m.hubV15Retry) && strings.HasPrefix(line, "event:") {
 			if err := flush(); err != nil || m.StreamComplete {
 				return err
 			}
@@ -663,6 +694,10 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if m.hubV15Retry {
+			_ = flush()
+			return v15ReadError(err)
+		}
 		return err
 	}
 	if err := flush(); err != nil {

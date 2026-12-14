@@ -326,7 +326,8 @@ func testRotatedKnowledgeSerial(t *testing.T, legacy, oversized bool) {
 			}
 			if item.ItemID == oversizedItem {
 				row := asMap(asMap(result.Evidence)["row"])
-				if result.Answer != "" || item.Status != "done" || row["kind"] != "know" ||
+				if result.RunRequests == nil || *result.RunRequests != 1 || result.AutoRetries == nil || *result.AutoRetries != 0 ||
+					result.Answer != "" || item.Status != "done" || row["kind"] != "know" ||
 					!strings.Contains(result.Judgment.Reason, "超过单题保存上限") {
 					t.Fatalf("oversized answer lost its assessment or reported full text: %s %s %v", item.Status, result.Judgment.Reason, row)
 				}
@@ -344,7 +345,7 @@ func testRotatedKnowledgeSerial(t *testing.T, legacy, oversized bool) {
 			}
 			if result.Judgment.Status == "not_asked" {
 				skipped++
-				if item.Attempts != 0 || result.Judgment.Reason != skipReason {
+				if item.Attempts != 0 || result.RunRequests != nil || result.AutoRetries != nil || result.Judgment.Reason != skipReason {
 					t.Fatalf("incorrect skipped result: %+v", item)
 				}
 			}
@@ -646,7 +647,7 @@ func TestCrossYearStopPreservesOnlySavedStatistics(t *testing.T) {
 
 func TestCrossYearSavesSixteenQuestionBudgetAndTruncatedOrInvalidReplies(t *testing.T) {
 	for _, mode := range []string{"wrong", "truncated", "invalid"} {
-		t.Run(mode, func(t *testing.T) {
+		t.Run(mode, withRetryClock(func(t *testing.T) {
 			s, owner, id, cred := configuredReport(t, questions.CurrentKnowledge(), "fixture")
 			_, snap, err := s.LoadRun(t.Context(), owner, id)
 			if err != nil {
@@ -656,14 +657,14 @@ func TestCrossYearSavesSixteenQuestionBudgetAndTruncatedOrInvalidReplies(t *test
 			for _, q := range snap.Questions {
 				byPrompt[q.Prompt] = q
 			}
-			asked := make(map[string]bool)
+			asked := make(map[string]int)
 			fake := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				prompt, _ := requestPrompt(t, r)
 				q := byPrompt[prompt]
-				if q.Definition.ID == "" || asked[q.Definition.ID] {
+				if q.Definition.ID == "" || asked[q.Definition.ID] > 0 && !(mode == "truncated" && len(asked) == 1 && asked[q.Definition.ID] == 1) {
 					t.Fatal("outside the snapshot or repeated prompt")
 				}
-				asked[q.Definition.ID] = true
+				asked[q.Definition.ID]++
 				if len(asked) == 1 {
 					switch mode {
 					case "invalid":
@@ -704,7 +705,7 @@ func TestCrossYearSavesSixteenQuestionBudgetAndTruncatedOrInvalidReplies(t *test
 					t.Fatalf("wrong answers supplied a boundary: %+v", got)
 				}
 			case "truncated":
-				if report.Status != "partial" || got.BoundaryReview.Reason != "main_error" ||
+				if asked["knowledge:"+got.Rows[0].ID] != 2 || report.Status != "partial" || got.BoundaryReview.Reason != "main_error" ||
 					got.Rows[0].Kind != "error" || !strings.Contains(got.Rows[0].Error, "截断") {
 					t.Fatalf("truncated response did not preserve its failure: %+v", got)
 				}
@@ -713,11 +714,15 @@ func TestCrossYearSavesSixteenQuestionBudgetAndTruncatedOrInvalidReplies(t *test
 					t.Fatalf("invalid response did not immediately stop the search: %+v", got)
 				}
 			}
-		})
+		}))
 	}
 }
 
 func TestCrossYearRetriesOnlyTheFailedObservationAndRecomputesTheRange(t *testing.T) {
+	withRetryClock(testCrossYearRetriesOnlyTheFailedObservationAndRecomputesTheRange)(t)
+}
+
+func testCrossYearRetriesOnlyTheFailedObservationAndRecomputesTheRange(t *testing.T) {
 	s, owner, id, cred := configuredReport(t, questions.CurrentKnowledge(), "gpt-6.1-sol")
 	_, snap, err := s.LoadRun(t.Context(), owner, id)
 	if err != nil {
@@ -777,7 +782,7 @@ func TestCrossYearRetriesOnlyTheFailedObservationAndRecomputesTheRange(t *testin
 		t.Fatal(err)
 	}
 	failed := loadKnowledgeProjection(t, failedAgain)
-	if failedAgain.Status != "partial" || !reflect.DeepEqual(retried, []string{failedID}) ||
+	if failedAgain.Status != "partial" || !reflect.DeepEqual(retried, []string{failedID, failedID}) ||
 		failed.BoundaryReview.Reason != "main_error" || failed.Cutoff != "" || failed.BoundaryReview.To != "" ||
 		!strings.Contains(failed.Rows[1].Error, "fixture retry upstream connection reset") {
 		t.Fatalf("failed retry lost its specific failure or exposed a range: %+v", failed)

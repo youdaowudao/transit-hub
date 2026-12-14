@@ -342,7 +342,7 @@ func askSignature(ctx context.Context, c Caller, model, prompt string, timeoutSe
 		"output_config": map[string]string{"effort": "high"},
 		"messages":      []any{map[string]any{"role": "user", "content": prompt}},
 	}
-	res, err := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	res, err := c.PostMessagesRaw(gateway.WithRetryFallback(ctx, gateway.RejectsAdaptiveThinking), body, beta, timeoutSeconds)
 	fallback := res.Status == 400
 	if v13 {
 		fallback = err == nil && gateway.RejectsAdaptiveThinking(res.Status, res.Err)

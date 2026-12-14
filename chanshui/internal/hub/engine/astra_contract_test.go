@@ -92,7 +92,7 @@ func astraReport(t *testing.T, protocol string, conversation bool, selected ...s
 
 func TestAstraExplicitResponsesMissingEndpoint(t *testing.T) {
 	for _, code := range []int{404, 405} {
-		t.Run(fmt.Sprint(code), func(t *testing.T) {
+		t.Run(fmt.Sprint(code), withRetryClock(func(t *testing.T) {
 			s, o, id, c := astraReport(t, "openai", false, "gpt_official")
 			var calls atomic.Int32
 			tr := fixtureTransport(func(req *http.Request) (*http.Response, error) {
@@ -106,14 +106,14 @@ func TestAstraExplicitResponsesMissingEndpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, summary := readScoringReport(t, s, o, id)
-			if calls.Load() != 1 || asMap(summary["verdict"])["scoring_version"] != astraV15 || summary["totalScore"] != float64(0) {
+			if calls.Load() != 2 || asMap(summary["verdict"])["scoring_version"] != astraV15 || summary["totalScore"] != float64(0) {
 				t.Fatalf("missing endpoint was skipped or extra requests sent: calls=%d score=%v", calls.Load(), summary["totalScore"])
 			}
 			part := partOf(t, summary, "gpt_official")
 			if part["applicable"] != true || part["known"] != true || part["points"] != float64(0) || part["max_points"] != float64(1) {
 				t.Errorf("explicit endpoint must be a verified 0/1: %v", part)
 			}
-		})
+		}))
 	}
 }
 
@@ -137,6 +137,10 @@ func TestAstraConversationNoReferenceInAnyRequest(t *testing.T) {
 }
 
 func TestAstraNumericBudget(t *testing.T) {
+	withRetryClock(testAstraNumericBudget)(t)
+}
+
+func testAstraNumericBudget(t *testing.T) {
 	s, o, id, c := astraReport(t, "openai", false, "fingerprint:numeric")
 	var count, wrong atomic.Int32
 	tr := fixtureTransport(func(req *http.Request) (*http.Response, error) {
@@ -153,8 +157,13 @@ func TestAstraNumericBudget(t *testing.T) {
 	if err := RunOne(t.Context(), s, o, id, c, Config{DisableBankSync: true, Transport: tr}); err != nil {
 		t.Fatal(err)
 	}
-	if wrong.Load() != 0 || count.Load() == 0 || count.Load() > 3 {
-		t.Fatalf("budget or permanent-error handling changed: requests=%d wrong=%d", count.Load(), wrong.Load())
+	page, err := s.ListItems(t.Context(), o, id, store.Filters{})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatal("missing numeric result", err)
+	}
+	result := asMapValue(page.Items[0].Result)
+	if wrong.Load() != 0 || count.Load() != 6 || result["runRequests"] != float64(6) || result["autoRetries"] != float64(3) {
+		t.Fatalf("each of three samples must use the same output budget and retry once: requests=%d wrong=%d", count.Load(), wrong.Load())
 	}
 }
 

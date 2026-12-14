@@ -403,6 +403,9 @@ export function translateError(text: string, tr: Translator): string {
 
 function translateRedactedTokens(text: string, tr: Translator): string {
   return text
+    .replace(/剩余任务时长不足以等待([0-9.]+)秒，未继续发送请求/g, (_, n) => tr("剩余任务时长不足以等待{n}秒，未继续发送请求", {n}))
+    .replace(/第([1-4])次：/g, (_, n) => tr("第{n}次：", {n}))
+    .replace(/未取得状态码|未继续发送|已用完本步骤的尝试次数|本次请求未发送|未记录本次失败原因|检测已达到时限|上游未提供具体原因/g, value => tr(value))
     .replace(/\[密钥已隐藏\]/g, tr("[密钥已隐藏]"))
     .replace(/\[已隐藏\]/g, tr("[已隐藏]"));
 }

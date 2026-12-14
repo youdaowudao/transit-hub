@@ -49,7 +49,7 @@ func TestExplicitCustomKnowledgeUsesSelectedItemsWithoutInventingOriginalBoundar
 		{"future-only-no-call", []string{"2100-01-01"}, func(questions.Definition) string { return "A" }, false, "", "", "not_applicable"},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withRetryClock(func(t *testing.T) {
 			defs := eventDefinitions(tc.dates)
 			s, o, id, c := configuredReport(t, defs, "fixture")
 			var calls atomic.Int32
@@ -91,8 +91,12 @@ func TestExplicitCustomKnowledgeUsesSelectedItemsWithoutInventingOriginalBoundar
 					eligible++
 				}
 			}
-			if calls := int(calls.Load()); calls != eligible {
-				t.Fatalf("selected custom items were skipped or repeated: got %d want %d", calls, eligible)
+			wantCalls := eligible
+			if tc.failure {
+				wantCalls *= 2
+			}
+			if calls := int(calls.Load()); calls != wantCalls {
+				t.Fatalf("selected custom items were skipped or repeated: got %d want %d", calls, wantCalls)
 			}
 			if k["lower"] != nil || k["upper"] != nil {
 				t.Fatal("custom collection fabricated original boundaries", k)
@@ -115,6 +119,6 @@ func TestExplicitCustomKnowledgeUsesSelectedItemsWithoutInventingOriginalBoundar
 					t.Fatal("knowledge was added to total score")
 				}
 			}
-		})
+		}))
 	}
 }

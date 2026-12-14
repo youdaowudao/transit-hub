@@ -1008,10 +1008,7 @@ func (r *Runner) Start(ctx context.Context, env Envelope, cred Credential, memor
 	_ = p.output.SetReadDeadline(deadlineCap(startup, 10*time.Second))
 	line, err := readLine(p.reader)
 	stopControlIO()
-	var event struct {
-		V     int    `json:"v"`
-		Event string `json:"event"`
-	}
+	var event runEvent
 	if err != nil || startup.Err() != nil || json.Unmarshal(line, &event) != nil || event.Event != "accepted" {
 		p.stopAndWait()
 		if p.info().Exited {
@@ -1040,10 +1037,12 @@ func (r *Runner) Start(ctx context.Context, env Envelope, cred Credential, memor
 				p.stopAndWait()
 				return
 			}
+			var event runEvent
 			if json.Unmarshal(line, &event) != nil {
 				p.stopAndWait()
 				return
 			}
+			job.observeRetryWait(event)
 			if event.Event == "persisted" {
 				select {
 				case <-p.done:
@@ -1055,6 +1054,18 @@ func (r *Runner) Start(ctx context.Context, env Envelope, cred Credential, memor
 		}
 	}()
 	return job, nil
+}
+
+type runEvent struct {
+	V       int    `json:"v"`
+	Event   string `json:"event"`
+	UntilMs int64  `json:"untilMs"`
+}
+
+func (j *Job) observeRetryWait(event runEvent) {
+	if event.V == 1 && (event.Event == "retry-wait" || event.Event == "retry-limit-wait") {
+		j.retryWait.Store(&retryWait{untilMs: event.UntilMs, limited: event.Event == "retry-limit-wait"})
+	}
 }
 
 func (r *Runner) Recover(ctx context.Context) (err error) {

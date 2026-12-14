@@ -137,7 +137,7 @@ func (p strictProbe) responseError(key string, limit int, protocol string) error
 	}
 	if ((p.status == http.StatusOK || PermanentRequestError(p.status)) && upstream.rejectsRequest()) ||
 		ConfirmedUpstreamRejection(p.status, upstream.rejectionText()) {
-		return NoAutomaticRetry(fmt.Errorf("HTTP %d，上游明确拒绝请求：%s", p.status, p.errorDetail(key, limit)))
+		return rejectUpstream(fmt.Errorf("HTTP %d，上游明确拒绝请求：%s", p.status, p.errorDetail(key, limit)))
 	}
 	if p.status == http.StatusOK {
 		return fmt.Errorf("HTTP 200，上游返回错误：%s", p.errorDetail(key, limit))
@@ -238,6 +238,8 @@ func (c *Client) ProbeStrictness(ctx context.Context, model string, timeoutSecon
 	return out
 }
 
+func strictBadRequest(status int, _ string) bool { return status == http.StatusBadRequest }
+
 func strictUnstable(status int) bool {
 	return status == 429 || status == 408 || status >= 500
 }
@@ -253,7 +255,7 @@ func strictProbeFailure(ctx context.Context, p strictProbe, check StrictnessChec
 
 func (c *Client) paramName(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "param_name", Title: "报错参数名打码"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 1024,
 		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1024},
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
@@ -293,7 +295,7 @@ type strictSpec struct {
 
 func (c *Client) strictStatus(ctx context.Context, spec strictSpec, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: spec.name, Title: spec.title}
-	p, err := c.strictPost(ctx, spec.body, "", timeoutSeconds)
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), spec.body, "", timeoutSeconds)
 	if err != nil {
 		return strictProbeFailure(ctx, p, check, err)
 	}
@@ -313,7 +315,7 @@ func (c *Client) strictStatus(ctx context.Context, spec strictSpec, timeoutSecon
 
 func (c *Client) zeroMaxTokens(ctx context.Context, model string, user []any, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "zero_max_tokens", Title: "max_tokens=0"}
-	p, err := c.strictPostPath(ctx, "/messages", map[string]any{"model": model, "max_tokens": 0, "messages": user}, "", timeoutSeconds, func(p strictProbe) error {
+	p, err := c.strictPostPath(WithExpectedRejection(ctx, strictBadRequest), "/messages", map[string]any{"model": model, "max_tokens": 0, "messages": user}, "", timeoutSeconds, func(p strictProbe) error {
 		content, err := c.strictMessageContent(p)
 		if err != nil || len(content) > 0 {
 			return err
@@ -376,7 +378,7 @@ func (c *Client) zeroMaxTokens(ctx context.Context, model string, user []any, ti
 
 func (c *Client) systemRole(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "system_role", Title: "system role 注入"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 32,
 		"messages": []any{
 			map[string]any{"role": "user", "content": "hi"},
@@ -408,7 +410,7 @@ func (c *Client) systemRole(ctx context.Context, model string, timeoutSeconds in
 // relays that drop images or skip image parsing return HTTP 200.
 func (c *Client) badImage(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "bad_image", Title: "图片结构校验"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 16,
 		"messages": []any{map[string]any{
 			"role": "user",
@@ -448,7 +450,7 @@ func (c *Client) badImage(ctx context.Context, model string, timeoutSeconds int)
 func (c *Client) cacheBreakpointsLimit(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "cache_breakpoints_limit", Title: "缓存断点超 4"}
 	ephemeral := map[string]any{"type": "ephemeral"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 16,
 		"system": []any{
 			map[string]any{"type": "text", "text": "System block one.", "cache_control": ephemeral},
@@ -485,7 +487,7 @@ func (c *Client) cacheBreakpointsLimit(ctx context.Context, model string, timeou
 // deprecated on newer models). Any genuine Anthropic upstream rejects with 400.
 func (c *Client) temperatureRange(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "temperature_range", Title: "temperature 越界"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 16, "temperature": 2.5,
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
 	}, "", timeoutSeconds)
@@ -536,7 +538,7 @@ func (c *Client) assistantPrefill(ctx context.Context, model string, timeoutSeco
 		check.Detail = "该型号允许 assistant 预填，跳过"
 		return strictOutcome{check: check}
 	}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 16,
 		"messages": []any{
 			map[string]any{"role": "user", "content": "Say hello"},
@@ -575,7 +577,8 @@ func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSec
 		}},
 		map[string]any{"role": "user", "content": "Reply OK"},
 	}
-	p, err := c.strictPost(ctx, map[string]any{
+	ctx = WithExpectedRejection(ctx, rejectsRandomSignature)
+	p, err := c.strictPost(WithRetryFallback(ctx, RejectsAdaptiveThinking), map[string]any{
 		"model": model, "max_tokens": 64,
 		"thinking": map[string]any{"type": "adaptive"},
 		"messages": msgs,
@@ -607,11 +610,7 @@ func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSec
 		check.Skipped = true
 		check.Detail = fmt.Sprintf("上游不可用/限流（HTTP %d），按不定处理", p.status)
 	case v13 && (p.status == 400 || p.status == 422):
-		reason := strings.ToLower(p.errorMessage())
-		check.Pass = !RejectsCredentialsOrModel(reason) &&
-			(strings.Contains(reason, "signature") || strings.Contains(reason, "签名")) &&
-			(strings.Contains(reason, "invalid") || strings.Contains(reason, "malformed") || strings.Contains(reason, "verification failed") ||
-				strings.Contains(reason, "not valid") || strings.Contains(reason, "无效"))
+		check.Pass = rejectsRandomSignature(p.status, p.errorMessage())
 		if !check.Pass {
 			check.Skipped = true
 			check.Detail = fmt.Sprintf("HTTP %d 未确认乱码签名被拒绝：%s", p.status, p.errorDetail(c.Key, 160))
@@ -632,6 +631,14 @@ func (c *Client) randomThinkingSig(ctx context.Context, model string, timeoutSec
 		check.Detail = fmt.Sprintf("随机乱码签名返回 HTTP %d，未校验 thinking 签名", p.status)
 	}
 	return strictOutcome{check: check}
+}
+
+func rejectsRandomSignature(status int, reason string) bool {
+	reason = strings.ToLower(reason)
+	return ParameterRejection(status, reason) && !RejectsCredentialsOrModel(reason) &&
+		(strings.Contains(reason, "signature") || strings.Contains(reason, "签名")) &&
+		(strings.Contains(reason, "invalid") || strings.Contains(reason, "malformed") || strings.Contains(reason, "verification failed") ||
+			strings.Contains(reason, "not valid") || strings.Contains(reason, "无效"))
 }
 
 const CountTokensCheckName = "count_tokens"
@@ -725,7 +732,7 @@ func (c *Client) responseFields(ctx context.Context, model string, timeoutSecond
 
 func (c *Client) betaDocs(ctx context.Context, model string, timeoutSeconds int) strictOutcome {
 	check := StrictnessCheck{Name: "beta_docs_link", Title: "报错文档链接"}
-	p, err := c.strictPost(ctx, map[string]any{
+	p, err := c.strictPost(WithExpectedRejection(ctx, strictBadRequest), map[string]any{
 		"model": model, "max_tokens": 32,
 		"messages": []any{map[string]any{"role": "user", "content": "reply OK"}},
 	}, "invalid-beta-flag-9999", timeoutSeconds)
@@ -934,7 +941,12 @@ func (c *Client) strictPostPath(ctx context.Context, path string, body map[strin
 			if countTokens && result.inputTokens <= 0 {
 				successProtocol = ""
 			}
-			err = result.responseError(c.Key, 160, successProtocol)
+			if UsesHubV15RetryPolicy(attemptCtx) {
+				err = ObserveResponseError(attemptCtx, result.status, []byte(result.body), successProtocol, c.Key)
+			}
+			if err == nil {
+				err = result.responseError(c.Key, 160, successProtocol)
+			}
 			if err == nil && result.status == http.StatusOK && len(checkReply) > 0 {
 				if replyErr := checkReply[0](result); replyErr != nil {
 					err = fmt.Errorf("HTTP 200 响应无法验证：%w。请核查上游回包后补测", replyErr)
@@ -1001,9 +1013,10 @@ func (c *Client) strictPostOnce(ctx context.Context, path string, body map[strin
 		return out, safeRequestError(err, strictDetail(err.Error(), c.Key, 300))
 	}
 	defer resp.Body.Close()
-	payload, readErr := readResponseBody(resp.Body)
+	payload, readErr := readResponseBody(ctx, resp.Body)
 	out.status = resp.StatusCode
 	if readErr != nil {
+		_ = ObserveResponseError(ctx, out.status, payload, "", c.Key)
 		c.recordRawUsage(nil, "messages", false, out.status)
 		return out, safeRequestError(readErr, fmt.Sprintf("读取协议校验响应中断：%s；本项结果和完整用量尚未确认，请核查后补测", strictDetail(readErr.Error(), c.Key, 200)))
 	}

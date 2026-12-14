@@ -16,8 +16,9 @@ const finite = (value: unknown): value is number => typeof value === 'number' &&
 const earnedIQNote = '百分制按各题实际得到的分数计算。逐题可以查看得分、半分和保留的模型回答。';
 
 export const isV14HubReport = (report: HubReport) => isHubV14(object(object(report.summary).verdict).scoring_version);
+export const isV15HubReport = (report: HubReport) => object(object(report.summary).verdict).scoring_version === HUB_SCORING_VERSION_V15;
 export function hubReportStatus(report: HubReport) {
-  return report.status === 'partial' && object(report.summary?.astraVideo).joint === 'unknown'
+  return report.status === 'partial' && (isV15HubReport(report) || object(report.summary?.astraVideo).joint === 'unknown')
     ? '检测已结束，部分项目未确认' : reportStatus(report.status, isV14HubReport(report));
 }
 export function isVerifiedHubReport(report: HubReport): boolean {
@@ -56,6 +57,39 @@ export function canRetryHubItem(item: HubItem): boolean {
   return !isBlockedHubItem(item) && !isInapplicableModelItem(item) &&
     (item.status === 'error' || Boolean(item.result?.error) || itemJudgment(item).status === 'unknown' || ['queued', 'running'].includes(item.status));
 }
+// The server accepts unfinished items or an unknown judgment. A message alone
+// (for example on an older saved result) does not grant a retry.
+export function canSubmitHubItem(item: HubItem, v15: boolean) {
+  return canRetryHubItem(item) && (!v15 || ['error', 'queued', 'running'].includes(item.status) || itemJudgment(item).status === 'unknown');
+}
+export function retryCandidates(items: HubItem[], v15: boolean) {
+  return Array.from(new Map(items.filter(item => canSubmitHubItem(item, v15)).map(item => [item.itemId, item])).values());
+}
+
+export function v15ItemLabel(item: HubItem, parentStatus: string): string {
+  if (isBlockedHubItem(item)) return '未发送请求';
+  if (['queued','running'].includes(item.status)) {
+    if (isHubTerminal(parentStatus)) return item.status === 'queued' ? '本次未执行' : '未完成';
+    return item.status === 'queued' ? '等待中' : '检测中';
+  }
+  const j = itemJudgment(item), e = object(item.result?.evidence);
+  if (j.status === 'not_asked') return '本次未提问';
+  if (j.status === 'not_applicable') return '不适用';
+  if (item.status === 'error' || item.result?.error) {
+    return item.result?.runRequests === 0 || item.attempts === 0 ? '未发送请求' : '请求失败';
+  }
+  if (j.status === 'unknown') return '证据不足';
+  if (item.definition.kind === ASTRA_VIDEO) {
+    const {label} = videoStates(e);
+    return label === '未通过' ? '已完成未通过' : label;
+  }
+  if (item.definition.kind === 'token_inflation' && usageConcern(e)) return '需核实';
+  if (item.definition.kind === 'fingerprint_numeric' && e.match_state === 'unavailable') return '仅供参考';
+  if (item.definition.kind === 'knowledge' && (e.kind === 'wrong' || object(e.row).kind === 'wrong')) return '已完成未通过';
+  if (hubV14Losses([item]).some(loss => loss.label === '未通过')) return '已完成未通过';
+  return itemLabel(item, parentStatus, true);
+}
+
 export function itemLabel(item: HubItem, parentStatus: string, v14 = false): string {
   const j = itemJudgment(item);
   if (j.status === 'not_asked') return '本次未提问';
@@ -189,13 +223,14 @@ function legacyHubReportView(report: HubReport, items: HubItem[], complete: bool
     for (const key of probeKeys) (v as any)[key] = null;
     v.blacklist = object(summary.blacklist || saved.blacklist);
   }
+  const labelFor = (item: HubItem) => isV15HubReport(report) ? v15ItemLabel(item, report.status) : itemLabel(item, report.status, v14);
   const probes: Probe[] = items.map(item => {
-    const label = itemLabel(item, report.status, v14), j = itemJudgment(item);
+    const label = labelFor(item), j = itemJudgment(item);
     const status = ['not_asked', 'not_applicable'].includes(j.status ?? '') ? 'queued' : label === '未完成' ? 'cancelled' : ['请求失败','验证失败'].includes(label) ? 'error' : item.status;
     return { id: item.itemId, name: hubItemTitle(item.definition.kind, item.definition.title), status, ms: typeof item.result?.ms === 'number' ? item.result.ms : Math.max(0, (item.completedAtMs ?? 0) - (item.startedAtMs ?? 0)), error: item.result?.error };
   });
   const statusTexts = Object.fromEntries(items.map(item => {
-    const label = itemLabel(item, report.status, v14);
+    const label = labelFor(item);
     return [item.itemId, label === '未完成' && item.status === 'queued' ? '本次未执行' : label];
   }));
   const counts = report.itemCounts;
@@ -237,7 +272,11 @@ export function hasOriginalItemDTO(item: HubItem): boolean {
 /** Native reports preserve the original probe DTOs and original summary.
  * Legacy reports are displayed as saved, never regraded into a fake new verdict. */
 export function hubReportView(report: HubReport, savedItems: HubItem[], complete: boolean, readFailed = false) {
- const items = savedItems.filter(item => !isInapplicableModelItem(item));
+ // RetryReport keeps the previous result until this execution saves a new
+ // one. In V15 never use that payload to grade, diagnose or count a pending item.
+ const v15 = isV15HubReport(report);
+ const items = savedItems.filter(item => !isInapplicableModelItem(item)).map(item =>
+   v15 && ['queued','running'].includes(item.status) && item.result ? {...item, result:undefined} : item);
  const verified = isVerifiedHubReport(report);
  const view=legacyHubReportView(report,items,complete,verified);
  const summary=object(report.summary), saved=object(summary.verdict);
@@ -329,18 +368,23 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
   const ended=isHubTerminal(report.status), pending=rows.some(x=>x.status==='running'||x.status==='queued');
   const observed=rows.some(x=>['done','error'].includes(x.status) && !(kind === 'knowledge' && modelBank && ['not_asked','not_applicable'].includes(itemJudgment(x).status ?? '')));
   const failed=!(kind === ASTRA_VIDEO && pending) && rows.some(x=>x.status==='error'||x.result?.error || v14 && itemJudgment(x).status === 'unknown') || kind==='knowledge' && object(v.knowledge).status==='error';
+  const key = individual ? item.itemId : kind;
+  if (v15) {
+    const labels = rows.map(row => v15ItemLabel(row, report.status));
+    const label = ['检测中','等待中','未完成','本次未执行','请求失败','证据不足','已完成未通过'].find(value => labels.includes(value))
+      ?? (labels.every(value => value === labels[0]) ? labels[0] : '完成');
+    statusTexts[key] = label;
+    nativeProbes.push({id:key,name:individual?item.definition.title:(sectionNames[kind]??hubItemTitle(kind,item.definition.title)),
+      status:pending ? ended ? 'cancelled' : rows.some(x => x.status === 'running') ? 'running' : 'queued' : label === '请求失败' ? 'error' : 'done',
+      ms:0, error:!pending && label === '请求失败' ? rows.find(x=>x.result?.error)?.result?.error : undefined});
+    continue;
+  }
   if (blocked || rows.every(isBlockedHubItem)) statusTexts[individual?item.itemId:kind] = '未发送请求';
   else if (kind === 'gpt_official' && rows.every(row=>itemJudgment(row).status === 'not_applicable')) statusTexts[kind] = '不适用';
   else if (ended && pending) statusTexts[individual ? item.itemId : kind] = rows.every(row => row.status === 'queued') ? '本次未执行' : '未完成';
   else if (kind === ASTRA_VIDEO) statusTexts[kind] = itemLabel(item, report.status, v14);
   else if (isUnconfirmedSelfReport(item)) statusTexts[item.itemId] = v14 ? '验证失败' : '尚未确认';
   else if (v14 && failed) statusTexts[individual ? item.itemId : kind] = '验证失败';
-  else if (saved.scoring_version === HUB_SCORING_VERSION_V15 && !pending) {
-    if (kind === 'token_inflation' && usageConcern(v.token_inflation)) statusTexts[kind] = '需核实';
-    if (kind === 'gpt_official' && v.gpt_official && v.gpt_official.status !== 'official') statusTexts[kind] = '未通过';
-    if (kind === 'fingerprint' && v.fingerprint?.match_state === 'unavailable') statusTexts[kind] = '仅供参考';
-    if (kind === 'fingerprint' && v.fingerprint?.match_state === 'mismatch') statusTexts[kind] = '未通过';
-  }
   const status=pending&&!ended?(observed||rows.some(x=>x.status==='running')?'running':'queued'):failed?'error':pending?'cancelled':'done';
   nativeProbes.push({id:individual?item.itemId:kind,name:individual?item.definition.title:(sectionNames[kind]??hubItemTitle(kind,item.definition.title)),status,ms:rows.reduce((sum,x)=>sum+(Number(x.result?.ms)||0),0),error:failed?rows.find(x=>x.result?.error)?.result?.error:undefined});
  }
@@ -349,6 +393,18 @@ export function hubReportView(report: HubReport, savedItems: HubItem[], complete
 
 }
 
+
+export function v15Losses(items: HubItem[], parentStatus: string) {
+  const existing = new Map(hubV14Losses(items).map(entry => [entry.item.itemId, entry]));
+  return items.flatMap(item => {
+    if (isBlockedHubItem(item)) return [];
+    const label = v15ItemLabel(item, parentStatus);
+    const loss = existing.get(item.itemId);
+    const pending = ['queued','running'].includes(item.status);
+    if (!pending && !loss && !['请求失败','未发送请求','证据不足','已完成未通过'].includes(label)) return [];
+    return [{item:pending ? {...item,result:undefined} : item, label, reason:pending ? '' : loss?.reason || item.result?.error || itemJudgment(item).reason || ''}];
+  });
+}
 
 export function hubV14Losses(items: HubItem[]) {
   const entries: { item: HubItem; label: string; reason: string }[] = [];

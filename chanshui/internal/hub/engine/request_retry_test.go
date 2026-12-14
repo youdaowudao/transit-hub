@@ -52,6 +52,7 @@ func TestV13LogicalRequestRetriesOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
+			freezeScoringVersion(t, s, id, api.HubScoringVersionV13)
 			var calls atomic.Int32
 			transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
 				calls.Add(1)
@@ -204,6 +205,14 @@ func TestLogicalAttemptAdmissionOnlyCountsRegisteredRequests(t *testing.T) {
 }
 
 func TestV13CompatibleStreamsPersistOnlyObservedUsage(t *testing.T) {
+	checkStreamUsage(t, api.HubScoringVersionV13)
+}
+
+func TestV15CompatibleStreamsPersistOnlyObservedUsage(t *testing.T) {
+	checkStreamUsage(t, api.HubScoringVersionV15)
+}
+
+func checkStreamUsage(t *testing.T, version string) {
 	intValue := func(n int) *int { return &n }
 	type observation struct{ input, output, read *int }
 	full := observation{intValue(100), intValue(1), intValue(30)}
@@ -237,7 +246,7 @@ func TestV13CompatibleStreamsPersistOnlyObservedUsage(t *testing.T) {
 	}
 	for _, tc := range cases {
 		for _, mode := range []string{"chat", "openai"} {
-			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+			t.Run(mode+"/"+tc.name, withRetryClock(func(t *testing.T) {
 				s, owner, id, cred := setupReport(t, []string{"Q2"}, mode, func(s *store.Store, owner store.Owner) {
 					limit := 1
 					if tc.outcome == "interrupted" {
@@ -245,6 +254,7 @@ func TestV13CompatibleStreamsPersistOnlyObservedUsage(t *testing.T) {
 					}
 					setFixtureRetries(t, s, owner, limit)
 				})
+				freezeScoringVersion(t, s, id, version)
 				answer := "最终答案: " + frozenIQAnswer(t, s, owner, id, "Q2")
 				path := "/chat/completions"
 				input, output, details := "prompt_tokens", "completion_tokens", "prompt_tokens_details"
@@ -330,8 +340,17 @@ func TestV13CompatibleStreamsPersistOnlyObservedUsage(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := saved.Verdict.Usage
-				if calls != tc.want.Requests || item.Attempts != calls {
-					t.Errorf("requests=%d saved attempts=%d want %d", calls, item.Attempts, tc.want.Requests)
+				want := tc.want
+				if version == api.HubScoringVersionV15 && (tc.outcome == "refused" || tc.outcome == "interrupted") {
+					// Each of the two failed sends produced the same observation.
+					want.Requests = 2
+					want.InputTokens *= 2
+					want.OutputTokens *= 2
+					want.CacheReadTokens *= 2
+					want.TotalTokens *= 2
+				}
+				if calls != want.Requests || item.Attempts != calls {
+					t.Errorf("requests=%d saved attempts=%d want %d", calls, item.Attempts, want.Requests)
 				}
 				if tc.outcome == "refused" || tc.outcome == "interrupted" {
 					if item.Status != "error" || !strings.Contains(string(item.Result), tc.marker) || report.Status != "partial" {
@@ -340,15 +359,25 @@ func TestV13CompatibleStreamsPersistOnlyObservedUsage(t *testing.T) {
 				} else if report.Status != "done" || item.Status != "done" {
 					t.Errorf("success outcome lost: report=%s item=%s", report.Status, item.Status)
 				}
-				if got != tc.want {
-					t.Errorf("actual persisted usage=%+v, expected %+v", got, tc.want)
+				if got != want {
+					t.Errorf("actual persisted usage=%+v, expected %+v", got, want)
 				}
-			})
+			}))
 		}
 	}
 }
 
 func TestV13DeepSeekReportPreservesExplicitRejectionBeforeReadFailure(t *testing.T) {
+	checkDeepSeekStreamRejection(t, api.HubScoringVersionV13, 1)
+}
+
+func TestV15DeepSeekReportPreservesExplicitRejectionBeforeReadFailure(t *testing.T) {
+	withRetryClock(func(t *testing.T) {
+		checkDeepSeekStreamRejection(t, api.HubScoringVersionV15, 2)
+	})(t)
+}
+
+func checkDeepSeekStreamRejection(t *testing.T, version string, wantStreamCalls int32) {
 	s, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -363,6 +392,7 @@ func TestV13DeepSeekReportPreservesExplicitRejectionBeforeReadFailure(t *testing
 		SelectedQuestionIDs: []string{"deepseek_official"}, Target: store.Target{BaseURL: credential.BaseURL, Protocol: credential.Protocol}}); err != nil {
 		t.Fatal(err)
 	}
+	freezeScoringVersion(t, s, id, version)
 	var calls, streamCalls atomic.Int32
 	transport := fixtureTransport(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
@@ -400,7 +430,7 @@ func TestV13DeepSeekReportPreservesExplicitRejectionBeforeReadFailure(t *testing
 		t.Fatal(err)
 	}
 	usage := savedUsage(summary)
-	if streamCalls.Load() != 1 || item.Attempts != int(calls.Load()) || usage != (gateway.UsageSnapshot{Requests: item.Attempts}) ||
+	if streamCalls.Load() != wantStreamCalls || item.Attempts != int(calls.Load()) || usage != (gateway.UsageSnapshot{Requests: item.Attempts}) ||
 		report.Status != "partial" || strings.Contains(string(item.Result), credential.Key) {
 		t.Fatalf("unexpected persisted outcome: stream=%d, all=%d, item attempts=%d, usage=%+v, status=%s",
 			streamCalls.Load(), calls.Load(), item.Attempts, usage, report.Status)

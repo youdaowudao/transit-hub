@@ -14,6 +14,10 @@ import (
 // Keep the ordinary reasoning and GPT protocol replies in flight. Both the
 // video tool round trip and the one cache conversation must finish meanwhile.
 func TestAstraIndependentChecksFinishWhileIQAndProtocolWait(t *testing.T) {
+	withRetryClock(testAstraIndependentChecksFinishWhileIQAndProtocolWait)(t)
+}
+
+func testAstraIndependentChecksFinishWhileIQAndProtocolWait(t *testing.T) {
 	s, o, id, cred := astraReport(t, "openai", false, "Q2", "gpt_official", videoItemID, "cache")
 	_, snap, err := s.LoadRun(t.Context(), o, id)
 	if err != nil {
@@ -115,7 +119,7 @@ func TestAstraIndependentChecksFinishWhileIQAndProtocolWait(t *testing.T) {
 	}
 	_, summary := readScoringReport(t, s, o, id)
 	results := asMap(summary["astraVideo"])
-	if ctx.Err() != nil || preflight.Load() != 1 || iq.Load() != 1 || gpt.Load() != 1 || video.Load() != 2 || cache.Load() != 6 || results["read"] != "pass" || results["joint"] != "pass" || partOf(t, summary, "gpt_official")["points"] != float64(0) {
+	if ctx.Err() != nil || preflight.Load() != 1 || iq.Load() != 1 || gpt.Load() != 2 || video.Load() != 2 || cache.Load() != 6 || results["read"] != "pass" || results["joint"] != "pass" || partOf(t, summary, "gpt_official")["points"] != float64(0) {
 		t.Fatalf("preflight=%d iq=%d protocol=%d video=%d cache=%d results=%v context=%v", preflight.Load(), iq.Load(), gpt.Load(), video.Load(), cache.Load(), results, ctx.Err())
 	}
 }

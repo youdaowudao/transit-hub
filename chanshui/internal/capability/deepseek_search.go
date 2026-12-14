@@ -96,6 +96,9 @@ func deepSeekSearchOnce(ctx context.Context, c gateway.Client, endpoint string, 
 				r.Reason = "等待 Search 请求机会超时，未发起请求。请稍后补测。"
 			}
 		}
+		if gateway.UsesHubV15RetryPolicy(ctx) {
+			return r, 0, gateway.RedactRequestError(err, c.Key)
+		}
 		return r, 0, err
 	}
 	defer resp.Body.Close()
@@ -103,6 +106,13 @@ func deepSeekSearchOnce(ctx context.Context, c gateway.Client, endpoint string, 
 		c.Usage.Record(0, 0, 0, 0)
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if upstreamErr := gateway.ObserveResponseError(ctx, resp.StatusCode, raw, "search", c.Key); upstreamErr != nil && readErr == nil {
+		r.Reason = "原生 Search 未取得结果。" + upstreamErr.Error()
+		return r, resp.StatusCode, upstreamErr
+	}
+	if gateway.UsesHubV15RetryPolicy(ctx) {
+		readErr = gateway.RedactRequestError(readErr, c.Key)
+	}
 	inspectRejection := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound ||
 		resp.StatusCode >= 400 && !gateway.PermanentRequestError(resp.StatusCode)
 	if logical && readErr == nil && inspectRejection {
@@ -153,7 +163,7 @@ func deepSeekSearchOnce(ctx context.Context, c gateway.Client, endpoint string, 
 	}
 	var parsed deepSeekSearchResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		if logical && !json.Valid(raw) {
+		if logical && (!json.Valid(raw) || gateway.UsesHubV15RetryPolicy(ctx)) {
 			r.Reason = "Search 返回的 JSON 无法完整解析：" + gateway.UpstreamErrorDetail(err.Error(), c.Key) + "。请核对上游响应后补测。"
 			return r, resp.StatusCode, err
 		}

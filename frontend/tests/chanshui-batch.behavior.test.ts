@@ -224,14 +224,14 @@ it('视频专项答错有两行和逐轮范围，三段声音只能推断第四�
   for (const part of ['按 2、1、3、4 声的顺序','19 72 38 46','72 19 38 46','6 次请求','取到 4/4 段数字画面，完整返回 3/4 段声音','剩余一段的声数可以推断',
       '第 2 轮','请求范围 0–8 秒','0, 2, 4, 6','160, 60, 320, 240','声音范围 0–6 秒','回传已确认','已尝试回传，尚未确认','只收到请求']) expect(detail.textContent).toContain(part)
   expect(detail.textContent).not.toMatch(/完整返回 4\/4 段声音|补测此项|人工判为|原始检测证据/)
-  expect(container.querySelector('[aria-label="未通过或验证失败项目"]')?.textContent).toContain('数字或顺序与参考答案不符')
+  expect(container.querySelector('[aria-label="未通过或需要核实的项目"]')?.textContent).toContain('数字或顺序与参考答案不符')
 })
 it('视频专项未确认可以从明细和失败清单补测原项目，没有错误数字分或人工判分',async()=>{
   const onRetry=await showVideo('unknown')
   expect(container.querySelector('.probe-state')?.textContent).toContain('未确认')
   expect(container.querySelector('.timeline')?.textContent).not.toContain('部分项目验证失败')
   expect(container.querySelector('.score-hero')?.textContent).not.toMatch(/视频专项\s*\d\/2/)
-  const loss=container.querySelector('[aria-label="未通过或验证失败项目"]')!
+  const loss=container.querySelector('[aria-label="未通过或需要核实的项目"]')!
   expect(loss.textContent).toContain(videoFailure)
   await act(()=>loss.querySelector('summary')!.click())
   for(const scope of [loss,container.querySelector('.hub-video-result')!]){
@@ -930,4 +930,13 @@ it('localizes available and queued audit actions and keeps batch filter values a
   await click('Clear filters')
   expect(container.querySelectorAll('[data-batch-report-id]')).toHaveLength(2)
   expect(sent).toHaveLength(1)
+})
+
+it('已知视频在普通进度重读和补测期间都保留位置，不显示上次通过', async () => {
+  for (const retry of [undefined, {id:'r',expectedRetryId:'',itemIds:['astra_video'],attemptsBefore:6,acceptedAtMs:1}]) {
+    await showVideo('pass', {status:'running', executionPhase:'running',finishConfirmed:false,retry}, {}, false)
+    expect(container.textContent).toContain('视频专项')
+    expect(container.textContent).not.toMatch(/视频专项 2\/2|音视频联合推理通过/)
+    expect(container.querySelector('.hub-video-result')).not.toBeNull()
+  }
 })

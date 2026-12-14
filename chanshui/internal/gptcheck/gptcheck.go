@@ -109,7 +109,11 @@ func Run(ctx context.Context, c gateway.Client, model string, timeoutSeconds int
 	}
 	// Never send dependent probes once the upstream explicitly denies
 	// access. Other checks retain the results of their own logical requests.
-	if ctx.Err() != nil || res.Status == 401 || res.Status == 403 || gateway.RejectsCredentialsOrModel(wire.Detail) || gateway.IsClaudeCodeClientGateText(wire.Detail) || gateway.IsCodexClientGateText(wire.Detail) {
+	wireReason := wire.Detail
+	if gateway.UsesHubV15RetryPolicy(ctx) {
+		wireReason = res.Err
+	}
+	if ctx.Err() != nil || res.Status == 401 || res.Status == 403 || gateway.RejectsCredentialsOrModel(wireReason) || gateway.IsClaudeCodeClientGateText(wireReason) || gateway.IsCodexClientGateText(wireReason) {
 		for _, chk := range []*Check{strict, effort} {
 			if !chk.NotApplicable {
 				chk.skip("主检查请求未完成，已停止后续请求。请核对上游提示后补测本项。", false)
@@ -193,6 +197,11 @@ func (chk *Check) probe(ctx context.Context, c gateway.Client, model string, tim
 		limit = 45
 		body["input"], body["store"], body["include"] = "What is 19*23?", false, []string{"reasoning.encrypted_content"}
 		body["reasoning"], body["max_output_tokens"] = map[string]string{"effort": "low"}, 64
+	}
+	if chk.Name == "param_strictness" || chk.Name == "reasoning_effort" {
+		ctx = gateway.WithExpectedRejection(ctx, func(status int, reason string) bool {
+			return gateway.ParameterRejection(status, reason) && !isRateLimit400(status, nil, reason)
+		})
 	}
 	res, err := c.PostChatRaw(ctx, "/responses", body, probeTimeout(timeoutSeconds, limit))
 	if chk.unavailable(res, err, c.Key) {

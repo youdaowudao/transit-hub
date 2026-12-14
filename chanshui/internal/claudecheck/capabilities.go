@@ -49,7 +49,8 @@ func structuredOutput(ctx context.Context, c Caller, model string, timeoutSecond
 		},
 	}
 	msgs := []any{map[string]any{"role": "user", "content": "Compute 17 + 25 and respond strictly matching the JSON schema."}}
-	res, err := postWithCompletionValidation(ctx, c, map[string]any{
+	first := gateway.WithRetryFallback(ctx, func(_ int, reason string) bool { return structuredFormatRejected(reason) })
+	res, err := postWithCompletionValidation(first, c, map[string]any{
 		"model": model, "max_tokens": 64,
 		"output_config": map[string]any{"format": schema},
 		"messages":      msgs,

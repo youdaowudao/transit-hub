@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
@@ -180,9 +182,9 @@ func (s *session) appendResults(ctx context.Context, m *movie, output []json.Raw
 	return nil
 }
 
-var hidden = regexp.MustCompile(`(?i)(?:https?://|data:|file:|(?:[a-z]:)?[\\/])[^\s"'<>]*|(?:bearer|api[_-]?key|token|password|secret|session|signature|video_id|call_id|base64)["'\s:=]+[^\s,;"']+|sk-[\w-]+|[A-Za-z0-9+/_-]{48,}={0,2}`)
+var hidden = regexp.MustCompile(`(?i)(?:https?://|data:|file:|(?:[a-z]:)?[\\/])[^\s"'<>；]*|(?:bearer|api[_-]?key|token|password|secret|session|signature|video_id|call_id|base64)["'\s:=]+[^\s,;；"']+|sk-[\w-]+|[A-Za-z0-9+/_-]{48,}={0,2}`)
 var bodyEcho = regexp.MustCompile(`(?i)\{|(?:request[_ ]?body|请求正文|payload|input|reasoning|encrypted_content|cookie|authorization)["'\s]*[:=]\s*`)
-var clippedValue = regexp.MustCompile(`[A-Za-z0-9+/_=-]{4,}(?:”|$)`)
+var clippedValue = regexp.MustCompile(`[A-Za-z0-9+/_=-]{4,}(?:[”；…]|$)`)
 
 // A relay may append its client restriction after an echoed JSON body.
 // Keep the suffix only if we can identify the exact end of the body.
@@ -218,9 +220,9 @@ func (s *session) safe(text string) string {
 	text = gateway.RedactSecret(text, s.key)
 	text = redactBody(text)
 	// Gateway diagnostics can end in a partial ID or ciphertext, including
-	// inside the quoted upstream message of a client restriction.
+	// inside a client restriction or at the end of an earlier attempt.
 	text = clippedValue.ReplaceAllStringFunc(text, func(token string) string {
-		part := strings.TrimSuffix(token, "”")
+		part := strings.TrimRight(token, "”；…")
 		for _, v := range s.private {
 			if strings.HasPrefix(v, part) {
 				return "[已隐藏]" + token[len(part):]
@@ -266,16 +268,28 @@ func (s *session) requestError(res gateway.ChatRawResult, sendErr error, timeout
 		reason = sendErr.Error()
 	}
 	if reason == "" {
-		reason = fmt.Sprintf("上游返回 HTTP %d，原因尚未确认", res.Status)
+		reason = "上游请求未完成，原因尚未确认"
 	}
 	reason = s.safe(reason)
+	code := "未取得状态码"
+	if res.Status > 0 {
+		code = fmt.Sprintf("HTTP %d", res.Status)
+	}
+	if !strings.Contains(reason, code) {
+		reason = code + "，" + reason
+	}
+	// Classify only the final reply. Earlier failures can have different causes.
+	last := s.safe(res.Err)
+	if res.Status == 0 && last == "" {
+		last = reason
+	}
 	if (res.Status == http.StatusOK || gateway.PermanentRequestError(res.Status)) &&
 		res.Status != http.StatusUnauthorized && res.Status != http.StatusForbidden &&
-		gateway.MatchesRejectedRequestOption(reason, videoOption.MatchString) {
+		gateway.MatchesRejectedRequestOption(last, videoOption.MatchString) {
 		s.Read = "unsupported"
 		return fmt.Errorf("上游拒绝视频读取，提示为『%s』。请核对账号是否支持视频工具后补测。", reason)
 	}
-	if strings.Contains(reason, "context deadline exceeded") || strings.Contains(reason, "Client.Timeout") {
+	if strings.Contains(last, "context deadline exceeded") || strings.Contains(last, "Client.Timeout") {
 		return fmt.Errorf("等待超过 %d 秒。%s。请核对超时设置后补测。", timeout, reason)
 	}
 	return errors.New(reason)
@@ -285,7 +299,7 @@ func (s *session) diagnostic(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, errMemory):
 		return fmt.Errorf("%s%w，已停止后续请求。%s。请核查读取范围和内存设置后补测。", s.step, errMemory, s.sent())
-	case ctx.Err() != nil:
+	case ctx.Err() != nil && (!gateway.UsesHubV15RetryPolicy(ctx) || err == nil || errors.Is(err, ctx.Err())):
 		reason := "检测已取消"
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			reason = "已达到任务总时限"
@@ -365,26 +379,8 @@ func (s *session) exchange(ctx context.Context, g gateway.Client, m *movie, mode
 			return "", errMemory
 		}
 		body["input"] = s.input
-		roundCtx := gateway.WithLogicalRequest(ctx)
-		res, sendErr := g.PostChatRaw(roundCtx, "/responses", body, timeout)
 		next := len(s.Reads)
-		if res.Status != 0 || gateway.LogicalRequestAttempts(roundCtx) > 0 {
-			for i := pending; i < next; i++ {
-				s.Reads[i].State = "sent"
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if sendErr != nil || res.Status != http.StatusOK || res.Err != "" {
-			return "", s.requestError(res, sendErr, timeout)
-		}
-		output, err := s.completed(res, tokens)
-		if err != nil {
-			return "", err
-		}
-		s.step = fmt.Sprintf("核对第 %d 轮视频响应", round)
-		calls, text, err := s.parse(output, round)
+		output, calls, text, err := s.sendRound(gateway.WithLogicalRequest(ctx), g, body, timeout, tokens, round, pending)
 		if err != nil {
 			return "", err
 		}
@@ -398,6 +394,66 @@ func (s *session) exchange(ctx context.Context, g gateway.Client, m *movie, mode
 		s.step = fmt.Sprintf("准备第 %d 轮视频读取结果", round)
 		if err := s.appendResults(ctx, m, output, calls, pending); err != nil {
 			return "", err
+		}
+	}
+}
+
+// PostChatRaw handles transport failures. An invalid completed reply belongs
+// to the same round, so retry only that input and keep its admission budget.
+func (s *session) sendRound(ctx context.Context, g gateway.Client, body map[string]any, timeout, tokens, round, pending int) ([]json.RawMessage, []call, string, error) {
+	v15 := gateway.UsesHubV15RetryPolicy(ctx)
+	for {
+		s.step = fmt.Sprintf("第 %d 轮视频请求", round)
+		before := gateway.LogicalRequestAttempts(ctx)
+		res, sendErr := g.PostChatRaw(ctx, "/responses", body, timeout)
+		admitted := gateway.LogicalRequestAttempts(ctx) > before
+		if res.Status != 0 || admitted {
+			for i := pending; i < len(s.Reads); i++ {
+				s.Reads[i].State = "sent"
+			}
+		}
+		if sendErr != nil || res.Status != http.StatusOK || res.Err != "" {
+			return nil, nil, "", s.requestError(res, sendErr, timeout)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, "", err
+		}
+		s.step = fmt.Sprintf("核对第 %d 轮视频响应", round)
+		output, err := s.completed(res, tokens)
+		if err == nil {
+			if !v15 {
+				calls, text, err := s.parse(output, round)
+				return output, calls, text, err
+			}
+			// A later invalid instruction must not reserve an earlier call ID
+			// or imply that any of the requested media was actually read.
+			trial := *s
+			trial.seen, trial.Reads = maps.Clone(s.seen), slices.Clone(s.Reads)
+			calls, text, parseErr := trial.parse(output, round)
+			s.private = trial.private
+			err = parseErr
+			if err == nil && len(calls) == 0 && strings.TrimSpace(text) == "" {
+				err = errors.New("上游没有返回视频读取指令或正文回答")
+			}
+			if err == nil {
+				s.seen, s.Reads = trial.seen, trial.Reads
+				return output, calls, text, nil
+			}
+		}
+		if !v15 || !admitted {
+			return nil, nil, "", err
+		}
+		reason := fmt.Sprintf("HTTP %d，%s", res.Status, s.safe(err.Error()))
+		gateway.RecordLogicalFailure(ctx, reason)
+		if !gateway.ShouldRetryLogicalRequest(ctx, res.Status, err) {
+			return nil, nil, "", errors.New(gateway.LogicalFailureDetail(ctx, reason, ""))
+		}
+		if waitErr := gateway.WaitHubV15Retry(ctx, res.Status); waitErr != nil {
+			stop := ""
+			if ctx.Err() == nil {
+				stop = waitErr.Error()
+			}
+			return nil, nil, "", errors.New(gateway.LogicalFailureDetail(ctx, reason, stop))
 		}
 	}
 }

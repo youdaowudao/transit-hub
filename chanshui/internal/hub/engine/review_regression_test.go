@@ -15,6 +15,10 @@ import (
 )
 
 func TestReviewSummaryAndReadJSONRedactProviderKeyInEverySavedUpdate(t *testing.T) {
+	withRetryClock(testReviewSummaryAndReadJSONRedactProviderKeyInEverySavedUpdate)(t)
+}
+
+func testReviewSummaryAndReadJSONRedactProviderKeyInEverySavedUpdate(t *testing.T) {
 	ids := []string{}
 	for _, q := range questions.Presets() {
 		if q.Kind == "knowledge" {

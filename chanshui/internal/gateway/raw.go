@@ -89,7 +89,7 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 		return out, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
 	}
 	defer resp.Body.Close()
-	payload, readErr := readResponseBody(resp.Body)
+	payload, readErr := readResponseBody(ctx, resp.Body)
 	out.Status = resp.StatusCode
 	stream := rawEventStream(resp.Header.Get("Content-Type"), payload, body, out.Status)
 	usage := Metrics{
@@ -97,6 +97,7 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 		CacheRequired: len(requireCache) > 0 && requireCache[0],
 		logicalErrors: UsesLogicalRetryPolicy(ctx),
 	}
+	usage.hubV15Retry = UsesHubV15RetryPolicy(ctx)
 	var evidence rawMessagesEvidence
 	if _, hasContext := body["context_management"]; hasContext {
 		var sent struct {
@@ -122,6 +123,12 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 			err = fmt.Errorf("%s", usage.Err)
 		}
 	}
+	if usage.hubV15Retry {
+		if !stream && out.Status != http.StatusOK {
+			usage.observeResponseError(payload, usage.Protocol)
+		}
+		usage.reportError(ctx)
+	}
 	if readErr != nil {
 		readErr = c.rawBodyReadError(usage, err, readErr)
 	}
@@ -142,11 +149,16 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 	}
 	if err != nil && (stream || out.Status == http.StatusOK) {
 		out.Err = rawParseError(err, stream, c.Key)
+		if usage.hubV15Retry {
+			return out, safeRequestError(err, out.Err)
+		}
 		return out, fmt.Errorf("%s", out.Err)
 	}
 	if out.Status != http.StatusOK {
 		out.Err = usage.Err
-		if out.Err == "" || err != nil {
+		if usage.hubV15Retry && (out.Err == "" || err != nil) {
+			out.Err = UpstreamResponseDetail(payload, c.Key)
+		} else if out.Err == "" || err != nil {
 			out.Err = trunc(Redact(RedactSecret(strings.TrimSpace(string(payload)), c.Key)), 300)
 			if usage.logicalErrors {
 				out.Err = logicalErrorDetail(string(payload), c.Key, 300)
@@ -274,14 +286,14 @@ type ChatRawResult struct {
 func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (ChatRawResult, error) {
 	result, err := RetryRawRequest(ctx, false, func(attemptCtx context.Context) (ChatRawResult, int, error) {
 		result, err := c.postChatRawOnce(attemptCtx, path, body, timeoutSeconds)
-		if path == "/responses" && result.Status == http.StatusOK && err != nil {
+		if path == "/responses" && result.Status == http.StatusOK && err != nil && !hardStop(err) {
 			// An explicit rejection in an HTTP 200 error envelope is not
 			// evidence that the malformed input was accepted. Repeating the
 			// same deliberately invalid input cannot improve its delivery.
 			reason := strings.ToLower(err.Error())
 			if strings.Contains(reason, "invalid_request_error") ||
 				RejectsRequestOption(reason, "temperature", "top_p", "reasoning.effort") {
-				err = NoAutomaticRetry(err)
+				err = rejectUpstream(err)
 			}
 		}
 		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
@@ -295,7 +307,7 @@ func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]a
 
 func rawRejectionError(ctx context.Context, status int, reason string, err error) error {
 	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(status) && ConfirmedUpstreamRejection(status, reason) {
-		return NoAutomaticRetry(fmt.Errorf("%s", reason))
+		return rejectUpstream(fmt.Errorf("%s", reason))
 	}
 	return err
 }
@@ -331,13 +343,14 @@ func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[stri
 		return out, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
 	}
 	defer resp.Body.Close()
-	payload, readErr := readResponseBody(resp.Body)
+	payload, readErr := readResponseBody(ctx, resp.Body)
 	out.Ms = time.Since(start).Milliseconds()
 	out.Status = resp.StatusCode
 	out.ContentType = resp.Header.Get("Content-Type")
 	stream := rawEventStream(out.ContentType, payload, body, out.Status)
 	usage := Metrics{Status: out.Status, Protocol: "chat", StreamExpected: stream}
 	usage.logicalErrors = UsesLogicalRetryPolicy(ctx)
+	usage.hubV15Retry = UsesHubV15RetryPolicy(ctx)
 	if path == "/responses" {
 		usage.Protocol = "responses"
 		usage.hubV14Completion = true
@@ -356,6 +369,12 @@ func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[stri
 		}, c.Key)
 	} else {
 		parseErr = parseCompatibleReply(payload, usage.Protocol, &usage, c.Key, path)
+	}
+	if usage.hubV15Retry {
+		if !stream && out.Status != http.StatusOK {
+			usage.observeResponseError(payload, usage.Protocol)
+		}
+		usage.reportError(ctx)
 	}
 	if readErr != nil {
 		readErr = c.rawBodyReadError(usage, parseErr, readErr)
@@ -379,12 +398,29 @@ func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[stri
 	if parseErr != nil && (stream || out.Status == http.StatusOK) {
 		out.SSEData = nil
 		out.Err = rawParseError(parseErr, stream, c.Key)
+		if usage.hubV15Retry {
+			return out, safeRequestError(parseErr, out.Err)
+		}
 		return out, fmt.Errorf("%s", out.Err)
+	}
+	// Only Kimi's positive schema probe requires an answer. Leave schema
+	// correctness and the deliberately invalid format to the probe.
+	if usage.hubV15Retry && path == "/chat/completions" && out.Status == http.StatusOK {
+		if format, _ := body["response_format"].(map[string]any); format["type"] == "json_schema" {
+			budget, ok := body["max_tokens"].(int)
+			if !ok {
+				budget, _ = body["max_completion_tokens"].(int)
+			}
+			if err := RequiredAnswerError(usage, budget); err != nil {
+				out.Err = Redact(redactKey(err.Error(), c.Key))
+				return out, safeRequestError(err, out.Err)
+			}
+		}
 	}
 	out.Body = payload
 	if out.Status != http.StatusOK {
 		out.Err = usage.Err
-		if out.Err == "" && usage.logicalErrors {
+		if usage.hubV15Retry || out.Err == "" && usage.logicalErrors {
 			out.Err = fmt.Sprintf("HTTP %d：%s", out.Status, UpstreamResponseDetail(payload, c.Key))
 		}
 		if out.Err == "" {
@@ -454,7 +490,7 @@ func (c *Client) rawBodyReadError(m Metrics, parseErr, readErr error) error {
 			refusal = parseErr.Error()
 		}
 		if ConfirmedUpstreamRejection(m.Status, refusal) {
-			return NoAutomaticRetry(fmt.Errorf("上游明确拒绝请求：%s；%s", logicalErrorDetail(refusal, c.Key, 220), reason))
+			return rejectUpstream(fmt.Errorf("上游明确拒绝请求：%s；%s", logicalErrorDetail(refusal, c.Key, 220), reason))
 		}
 	}
 	return safeRequestError(readErr, reason)

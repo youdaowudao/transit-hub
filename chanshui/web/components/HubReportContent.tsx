@@ -12,6 +12,7 @@ import {object, videoScoreText} from '../lib/hub-report-view';
 import {translateError} from '../lib/error-i18n';
 import type {Metrics} from '../lib/api';
 import ProbeTimeline from './ProbeTimeline';
+import { retryRound } from './HubBatchView';
 import { ItemExecution, ReportProgress } from './ElapsedTime';
 import HubQuestionDetails from './HubQuestionDetails';
 import { HubProbeEvidence, VideoResults } from './ProbeEvidence';
@@ -418,7 +419,7 @@ export default function HubReportContent({
     {!blocked && !currentReport && !view.native && ended && <p className="muted">这是旧版接入保存的报告；已有回答保留，但当时未保存的原版诊断不能补回。如需新版检测，请新建一份。</p>}
     {!currentReport && <p className="hub-note">{tr('这是升级前的报告，保留原题和原分数；如需新版检测，请新建一份。')}</p>}
     {blocked && <p className="error-box">名单判零、未发检测请求。此地址命中上游项目列出的作假名单；来源与原因可在逐题明细查看。</p>}
-    <ProbeTimeline v14={v14} v15={v15} probes={probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel}
+    <ProbeTimeline key={retryRound(report)} v14={v14} v15={v15} probes={probes} status={presentationStatus} executionPhase={displayPhase} pendingLabel={pendingLabel}
       timing={v15 ? undefined : view.native ? view.verdict.timing || timing : timing} progress={progress} collapsible retryActive={retryActive}>
       {v15 && <ReportProgress report={report} items={items} ready={ready} paused={paused}/>}
     </ProbeTimeline>

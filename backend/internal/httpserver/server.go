@@ -263,6 +263,8 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	connection_health.RegisterRoutes(server.mux, connHealthService)
 	server.connectionHealthService = connHealthService
 	server.chanshuiService = chanshui.NewService(cfg, adminAccountsService, connHealthService)
+	server.chanshuiService.SetSessionAuthenticator(authService)
+	server.chanshuiService.SetReportDB(db)
 	chanshui.RegisterRoutes(server.mux, server.chanshuiService)
 
 	userActivityRepository := user_activity.NewRepository(db)
@@ -306,6 +308,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 			panic(err)
 		}
 		connHealthService.StartScheduler(context.Background())
+		server.chanshuiService.StartMaintenance()
 	}
 
 	// 策略设置变更时通知上游服务更新定时同步配置。
@@ -534,11 +537,15 @@ func (w groupRateSnapshotWriter) SaveSiteSnapshot(ctx context.Context, userID st
 func (s *Server) Handler() http.Handler {
 	// 非 /api 路径交给静态文件服务，支持 Vue history 路由回退
 	static := staticHandler(s.cfg.PublicDir)
+	var chanshuiPage http.Handler
+	if s.chanshuiService != nil {
+		chanshuiPage = s.chanshuiService.StaticHandler()
+	}
 
 	return s.logRequests(s.cors(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.setSecurityHeaders(w, r)
-		if s.chanshuiService != nil && (r.URL.Path == "/chanshui" || strings.HasPrefix(r.URL.Path, "/chanshui/")) {
-			s.chanshuiService.StaticHandler().ServeHTTP(w, r)
+		if chanshuiPage != nil && (r.URL.Path == "/chanshui" || strings.HasPrefix(r.URL.Path, "/chanshui/")) {
+			chanshuiPage.ServeHTTP(w, r)
 			return
 		}
 		if !strings.HasPrefix(r.URL.Path, apiPrefix) {

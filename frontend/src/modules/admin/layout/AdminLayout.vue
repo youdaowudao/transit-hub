@@ -12,7 +12,7 @@ import RateReportInbox from '../components/notifications/RateReportInbox.vue'
 import NotificationDrawer from '../components/notifications/NotificationDrawer.vue'
 import NotificationSummary from '../components/notifications/NotificationSummary.vue'
 import NotificationCriticalDialog from '../components/notifications/NotificationCriticalDialog.vue'
-import { clearAccessToken } from '@/modules/auth/api/auth'
+import { signOutWithChanshui } from '../api/chanshui'
 import { getSystemVersion } from '../api/system'
 import type { SystemVersionResponse } from '../api/system'
 import logoUrl from '@/assets/logo.png'
@@ -173,11 +173,11 @@ const findMenuLabel = (path: string): string | undefined => {
   return undefined
 }
 const pageTitle = computed(() => (route.path === '/admin' ? t('admin.menu.dashboard') : findMenuLabel(route.path) ?? ''))
-const handleLogout = () => {
+const handleLogout = async () => {
   showUserMenu.value = false
   closeMobileSidebar()
   notifications.stop()
-  clearAccessToken()
+  await signOutWithChanshui()
   router.push('/login')
 }
 

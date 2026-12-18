@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func cacheMetric(read, write, input, output int) gateway.Metrics {
@@ -442,4 +443,385 @@ func TestReadOnlyZeroReadIsZeroNotUnknown(t *testing.T) {
 	if r.ThirdReadBaseline != 0 || r.Samples[1].HitRate == nil || ratioText(r.Samples[1].HitRate) != "0.00" {
 		t.Fatal("zero read invented a write baseline")
 	}
+}
+
+func TestPrefixSentencesMatchesModelMinimums(t *testing.T) {
+	for _, m := range []string{"claude-opus-4-6", "claude-opus-4-5-20251101", "claude-haiku-4-5-20251001"} {
+		n := prefixSentences(m)
+		if n < 360 {
+			t.Errorf("prefixSentences(%q) = %d, want >= 360", m, n)
+		}
+		if text := cacheSystemText(n); len(text) < 20000 {
+			t.Errorf("cacheSystemText(%d) len = %d, want >= 20000 for 4096-min model %q", n, len(text), m)
+		}
+	}
+	for _, m := range []string{"claude-opus-4-7", "claude-opus-4-8", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-preview", "gpt-6-sol"} {
+		if n := prefixSentences(m); n != 170 {
+			t.Errorf("prefixSentences(%q) = %d, want 170", m, n)
+		}
+	}
+}
+
+func TestCollectSetsPerSessionPromptCacheKeyForResponsesWithFallback(t *testing.T) {
+	t.Run("stable_key_on_responses_omitted_elsewhere", func(t *testing.T) {
+		var keys []string
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			k, _ := body["prompt_cache_key"].(string)
+			keys = append(keys, k)
+			turn := len(keys)
+			read := 0
+			if turn > 1 {
+				read = 2048
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "completed",
+				"output": []any{map[string]any{"type": "message", "content": []any{map[string]string{"type": "output_text", "text": "OK"}}}},
+				"usage": map[string]any{
+					"input_tokens":         2200,
+					"output_tokens":        2,
+					"input_tokens_details": map[string]int{"cached_tokens": read},
+				},
+			})
+		}))
+		defer s.Close()
+
+		r, err := Measure(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "openai", RetryDelay: time.Millisecond}, "gpt-5.4", 10)
+		if err != nil || r.Pass == nil || !*r.Pass {
+			t.Fatalf("responses Collect failed: r=%+v err=%v", r, err)
+		}
+		if len(keys) != cacheTurns || len(keys[0]) < 16 || strings.Contains(strings.ToLower(keys[0]), "chanshui") {
+			t.Fatalf("unexpected prompt_cache_key list: %v", keys)
+		}
+		for i := 1; i < len(keys); i++ {
+			if keys[i] != keys[0] {
+				t.Fatalf("prompt_cache_key drifted on turn %d: got %q want %q", i+1, keys[i], keys[0])
+			}
+		}
+	})
+
+	t.Run("falls_back_when_upstream_rejects_prompt_cache_key", func(t *testing.T) {
+		var sawKey, sawWithoutKey int
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if k, _ := body["prompt_cache_key"].(string); k != "" {
+				sawKey++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"Unknown parameter: 'prompt_cache_key'."}}`))
+				return
+			}
+			sawWithoutKey++
+			read := 0
+			if sawWithoutKey > 1 {
+				read = 2048
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "completed",
+				"output": []any{map[string]any{"type": "message", "content": []any{map[string]string{"type": "output_text", "text": "OK"}}}},
+				"usage": map[string]any{
+					"input_tokens":         2200,
+					"output_tokens":        2,
+					"input_tokens_details": map[string]int{"cached_tokens": read},
+				},
+			})
+		}))
+		defer s.Close()
+
+		r, err := Measure(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "openai", RetryDelay: time.Millisecond}, "gpt-5.4", 10)
+		if err != nil || r.Pass == nil || !*r.Pass {
+			t.Fatalf("expected fallback after prompt_cache_key 400: r=%+v err=%v", r, err)
+		}
+		if sawKey == 0 || sawWithoutKey != cacheTurns {
+			t.Fatalf("sawKey=%d sawWithoutKey=%d, want >0 and %d", sawKey, sawWithoutKey, cacheTurns)
+		}
+	})
+}
+
+func TestReadOnlyLongChainToleratesSingleIsolatedShardDrop(t *testing.T) {
+	makeReadOnly := func(reads [][2]int) []gateway.Metrics {
+		out := make([]gateway.Metrics, len(reads))
+		for i, pair := range reads {
+			out[i] = gateway.Metrics{
+				Protocol:           "responses",
+				UsagePresent:       true,
+				CacheReadReported:  true,
+				CacheWriteReported: false,
+				CacheRead:          pair[0],
+				InputTokens:        pair[1],
+				OutputTokens:       4,
+				OutputReported:     true,
+			}
+		}
+		return out
+	}
+
+	// 14 turns (official Codex shape): 1 cold + 12 warm hits (~96%) + 1 isolated shard drop at turn 8 -> turn 9 re-hits -> PASS.
+	longOneDrop := [][2]int{
+		{0, 6000}, {5888, 220}, {6016, 220}, {6144, 220}, {6272, 220},
+		{6400, 220}, {6528, 220}, {0, 6800}, {6656, 220}, {6784, 220},
+		{6912, 220}, {7040, 220}, {7168, 220}, {7296, 220},
+	}
+	r := FromMetrics(makeReadOnly(longOneDrop), "prefix", "responses", false)
+	if r.Status != "pass" || r.Pass == nil || !*r.Pass {
+		t.Fatalf("14-turn read-only chain with 1 isolated drop (>=85%% + re-hit) should pass: status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+	}
+
+	// 10 turns boundary: 1 cold + 8 warm hits (~97%) + 1 isolated drop at turn 6 -> turn 7 re-hits -> overall ~86% >= 85% -> PASS.
+	tenOneDrop := [][2]int{
+		{0, 6000}, {5888, 150}, {6016, 150}, {6144, 150}, {6272, 150},
+		{0, 6500}, {6400, 150}, {6528, 150}, {6656, 150}, {6784, 150},
+	}
+	r10 := FromMetrics(makeReadOnly(tenOneDrop), "prefix", "responses", false)
+	if r10.Status != "pass" || r10.Pass == nil || !*r10.Pass {
+		t.Fatalf("10-turn boundary with 1 isolated drop (>=85%% + re-hit) should pass: status=%s pass=%v reason=%s", r10.Status, r10.Pass, r10.Reason)
+	}
+
+	// 2 drops in 14 turns must still FAIL (mismatch).
+	longTwoDrops := append([][2]int(nil), longOneDrop...)
+	longTwoDrops[10] = [2]int{0, 7100}
+	r2 := FromMetrics(makeReadOnly(longTwoDrops), "prefix", "responses", false)
+	if r2.Status != "mismatch" || r2.Pass == nil || *r2.Pass {
+		t.Fatalf("2 drops in 14 turns must mismatch: status=%s pass=%v reason=%s", r2.Status, r2.Pass, r2.Reason)
+	}
+
+	// Low overall hit rate (<85%) with 1 drop must still FAIL (mismatch).
+	lowRate := [][2]int{
+		{0, 6000}, {4200, 1800}, {4200, 1800}, {4200, 1800}, {4200, 1800},
+		{0, 6000}, {4200, 1800}, {4200, 1800}, {4200, 1800}, {4200, 1800},
+	}
+	rLow := FromMetrics(makeReadOnly(lowRate), "prefix", "responses", false)
+	if rLow.Status != "mismatch" || rLow.Pass == nil || *rLow.Pass {
+		t.Fatalf("overall hit rate <85%% with 1 drop must mismatch: status=%s pass=%v reason=%s", rLow.Status, rLow.Pass, rLow.Reason)
+	}
+
+	// Drop on final turn (no subsequent turn to re-hit) must FAIL (mismatch).
+	lastDrop := append([][2]int(nil), longOneDrop...)
+	lastDrop[7] = [2]int{6656, 220}
+	lastDrop[13] = [2]int{0, 7500}
+	rLast := FromMetrics(makeReadOnly(lastDrop), "prefix", "responses", false)
+	if rLast.Status != "mismatch" || rLast.Pass == nil || *rLast.Pass {
+		t.Fatalf("final turn drop without re-hit must mismatch: status=%s pass=%v reason=%s", rLast.Status, rLast.Pass, rLast.Reason)
+	}
+
+	// Short 6-turn chain (<10) with a mid-chain drop must NOT be tolerated -> mismatch.
+	shortDrop := [][2]int{{0, 6000}, {5888, 150}, {0, 6100}, {6016, 150}, {6144, 150}, {6272, 150}}
+	rShort := FromMetrics(makeReadOnly(shortDrop), "prefix", "responses", false)
+	if rShort.Status != "mismatch" || rShort.Pass == nil || *rShort.Pass {
+		t.Fatalf("short 6-turn chain with drop must mismatch: status=%s pass=%v reason=%s", rShort.Status, rShort.Pass, rShort.Reason)
+	}
+}
+
+func TestImplicitZeroWriteResponsesCacheStepUp(t *testing.T) {
+	makeImplicit := func(pairs [][2]int) []gateway.Metrics {
+		out := make([]gateway.Metrics, len(pairs))
+		for i, p := range pairs {
+			// p = {read, uncached_input} with CacheWriteReported=true, Write=0
+			// (mirrors OpenAI GPT-6.x Responses returning cache_write_tokens: 0).
+			out[i] = gateway.Metrics{
+				Protocol:           "responses",
+				UsagePresent:       true,
+				CacheReadReported:  true,
+				CacheWriteReported: true,
+				CacheRead:          p[0],
+				InputTokens:        p[1],
+				OutputTokens:       24,
+				OutputReported:     true,
+			}
+		}
+		return out
+	}
+
+	t.Run("cold_start_final_turn_128_step_up_passes", func(t *testing.T) {
+		m := makeImplicit([][2]int{
+			{0, 6524}, {5888, 658}, {5888, 680}, {5888, 702}, {5888, 724}, {6016, 618},
+		})
+		r := FromMetrics(m, "prefix", "responses", false)
+		if r.Status != "pass" || r.Pass == nil || !*r.Pass || r.Delta != 128 {
+			t.Fatalf("expected pass for +128 implicit step-up, got status=%s pass=%v delta=%d reason=%s", r.Status, r.Pass, r.Delta, r.Reason)
+		}
+	})
+
+	t.Run("warm_start_two_128_step_ups_pass", func(t *testing.T) {
+		m := makeImplicit([][2]int{
+			{5888, 636}, {6016, 530}, {6016, 552}, {6016, 574}, {6016, 596}, {6144, 490},
+		})
+		r := FromMetrics(m, "prefix", "responses", false)
+		if r.Status != "pass" || r.Pass == nil || !*r.Pass || r.Delta != 128 {
+			t.Fatalf("expected pass for warm implicit step-ups, got status=%s pass=%v delta=%d reason=%s", r.Status, r.Pass, r.Delta, r.Reason)
+		}
+	})
+
+	t.Run("warm_start_growth_only_on_final_turn_passes", func(t *testing.T) {
+		m := makeImplicit([][2]int{
+			{5888, 636}, {5888, 658}, {5888, 680}, {5888, 702}, {5888, 724}, {6016, 618},
+		})
+		r := FromMetrics(m, "prefix", "responses", false)
+		if r.Status != "pass" || r.Pass == nil || !*r.Pass {
+			t.Fatalf("expected pass when warm implicit cache crosses 128-token boundary on final turn, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_drop_below_slack_still_fails", func(t *testing.T) {
+		m := makeImplicit([][2]int{
+			{0, 6524}, {5888, 658}, {5888, 680}, {5888, 702}, {5888, 724}, {5760, 874},
+		})
+		r := FromMetrics(m, "prefix", "responses", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("expected mismatch on -128 cache drop, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_fabricated_read_exceeding_prior_total_fails", func(t *testing.T) {
+		m := makeImplicit([][2]int{
+			{0, 6524}, {5888, 658}, {5888, 680}, {5888, 702}, {5888, 724}, {7000, 100},
+		})
+		r := FromMetrics(m, "prefix", "responses", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("expected mismatch when read exceeds prior total, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_explicit_write_chain_overread_still_fails", func(t *testing.T) {
+		m := []gateway.Metrics{
+			cacheMetric(0, 4600, 8, 1),
+			cacheMetric(4600, 100, 500, 1),
+			cacheMetric(4900, 0, 200, 1), // delta = +200 > 64 despite explicit write chain
+		}
+		r := FromMetrics(m, "prefix", "messages", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("explicit write chain with +200 overread must still mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+}
+
+func TestPromptCacheMissBlockAlignedChain(t *testing.T) {
+	makeMissChain := func(pairs [][2]int) []gateway.Metrics {
+		out := make([]gateway.Metrics, len(pairs))
+		for i, p := range pairs {
+			// p = {prompt_cache_hit_tokens, prompt_cache_miss_tokens}
+			out[i] = gateway.Metrics{
+				Protocol:                "chat",
+				UsagePresent:            true,
+				CacheReadReported:       true,
+				CacheWriteReported:      true,
+				PromptCacheMissReported: true,
+				CacheRead:               p[0],
+				CacheCreation5m:         p[1],
+				InputTokens:             0,
+				OutputTokens:            32,
+				OutputReported:          true,
+			}
+		}
+		return out
+	}
+
+	t.Run("official_deepseek_warm_256_block_step_passes", func(t *testing.T) {
+		// Real official DeepSeek V4.1-Flash-1214 shape (256-token KV page step on turn 3, delta=-101 on turn 6).
+		m := makeMissChain([][2]int{
+			{1681, 253}, {1681, 279}, {1937, 49}, {1937, 75}, {1937, 101}, {1937, 127},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "pass" || r.Pass == nil || !*r.Pass || r.Delta != -101 {
+			t.Fatalf("expected pass for official DeepSeek 256-block cache, got status=%s pass=%v delta=%d reason=%s", r.Status, r.Pass, r.Delta, r.Reason)
+		}
+		for _, tr := range r.Transitions {
+			if tr.Pass == nil || !*tr.Pass {
+				t.Fatalf("expected all transitions passing on official 256-block chain, got %+v", tr)
+			}
+		}
+	})
+
+	t.Run("official_deepseek_cold_128_block_step_passes", func(t *testing.T) {
+		// Real official DeepSeek V4.1-Flash-1214 shape (cold start -> 1792 -> +128 step to 1920, delta=-118).
+		m := makeMissChain([][2]int{
+			{0, 1934}, {1792, 168}, {1792, 194}, {1792, 220}, {1792, 246}, {1920, 144},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "pass" || r.Pass == nil || !*r.Pass || r.Delta != -118 {
+			t.Fatalf("expected pass for official DeepSeek 128-block cache, got status=%s pass=%v delta=%d reason=%s", r.Status, r.Pass, r.Delta, r.Reason)
+		}
+	})
+
+	t.Run("official_deepseek_cold_256_final_step_passes", func(t *testing.T) {
+		m := makeMissChain([][2]int{
+			{0, 1935}, {1757, 204}, {1757, 230}, {1757, 256}, {1757, 282}, {2013, 52},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "pass" || r.Pass == nil || !*r.Pass || r.Delta != -26 {
+			t.Fatalf("expected pass for official DeepSeek final-turn 256-block step, got status=%s pass=%v delta=%d reason=%s", r.Status, r.Pass, r.Delta, r.Reason)
+		}
+	})
+
+	t.Run("negative_mid_chain_partial_drop_fails", func(t *testing.T) {
+		m := makeMissChain([][2]int{
+			{0, 1934}, {1792, 168}, {1024, 962}, {1792, 220}, {1792, 246}, {1920, 144},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("mid-chain partial drop must mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_mid_chain_eviction_to_zero_fails", func(t *testing.T) {
+		m := makeMissChain([][2]int{
+			{0, 1934}, {1792, 168}, {0, 1986}, {1792, 220}, {1792, 246}, {1920, 144},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("mid-chain zero eviction must mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_final_turn_drop_fails", func(t *testing.T) {
+		m := makeMissChain([][2]int{
+			{0, 1934}, {1792, 168}, {1920, 66}, {1920, 92}, {1920, 118}, {1792, 272},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("final turn drop 1920->1792 must mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_shared_system_only_large_miss_fails", func(t *testing.T) {
+		m := makeMissChain([][2]int{
+			{0, 1934}, {1024, 936}, {1024, 962}, {1024, 988}, {1024, 1014}, {1024, 1040},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("large uncached gap (-1014) must mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_fabricated_overread_fails", func(t *testing.T) {
+		m := makeMissChain([][2]int{
+			{0, 1934}, {1792, 168}, {1792, 194}, {1792, 220}, {1792, 246}, {2200, 0},
+		})
+		r := FromMetrics(m, "prefix", "chat", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("fabricated read above prior total must mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
+
+	t.Run("negative_explicit_anthropic_write_stale_prefix_still_fails", func(t *testing.T) {
+		// Explicit cache_creation_input_tokens (PromptCacheMissReported=false) with -101/-172 delta must STILL fail.
+		m := []gateway.Metrics{
+			cacheMetric(0, 4244, 4, 1),
+			cacheMetric(4244, 43, 4, 1),
+			cacheMetric(4287, 43, 4, 1),
+			cacheMetric(4244, 129, 4, 1),
+			cacheMetric(4244, 172, 4, 1),
+			cacheMetric(4244, 215, 4, 1),
+		}
+		r := FromMetrics(m, "prefix", "messages", false)
+		if r.Status != "mismatch" || r.Pass == nil || *r.Pass {
+			t.Fatalf("explicit Anthropic stale-prefix chain must still mismatch, got status=%s pass=%v reason=%s", r.Status, r.Pass, r.Reason)
+		}
+	})
 }

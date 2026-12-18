@@ -4,6 +4,7 @@ import { visitorID } from "@/lib/visitor";
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "";
 export interface DetectRequest {
   protocol?: "auto" | "chat" | "anthropic" | "openai";
+  preset?: "fast" | "standard" | "deep";
   base_url: string;
   key: string;
   model: string;
@@ -13,6 +14,7 @@ export interface DetectRequest {
   conversation?: boolean;
   claude_deep?: boolean;
   force_cache?: boolean;
+  pelican?: boolean;
   iq_vision_only?: boolean;
 }
 export interface Metrics {
@@ -89,17 +91,7 @@ export interface KnowledgeRow {
   answer: string;
   error?: string;
 }
-export interface BoundaryReview {
-  method?: string;
-  from?: string;
-  to?: string;
-  anchor_id?: string;
-  check_id?: string;
-  status: 'not_needed' | 'two_unknown' | 'unconfirmed';
-  reason: string;
-}
 export interface KnowledgeVerdict {
-  boundary_review?: BoundaryReview;
   status: string;
   cutoff?: string;
   label?: string;
@@ -107,13 +99,14 @@ export interface KnowledgeVerdict {
   total?: number;
   web_suspect?: string;
   gap_note?: string;
+  expected_min?: string;
+  baseline_note?: string;
   raw?: string;
   reason: string;
   protocol: string;
   attempts?: number;
   thinking_used?: boolean;
   rows?: KnowledgeRow[];
-  guessed?: KnowledgeRow[];
   error?: string;
 }
 export interface IntegrityVerdict {
@@ -138,15 +131,24 @@ export interface TotalPart {
   contribution: number;
 }
 export interface TotalVerdict {
-  score: number | null;
-  complete?: boolean;
+  mode?: "channel" | "ability" | string;
+  score: number;
   max: number;
   reason: string;
   parts: TotalPart[];
 }
+export interface CapabilitySummary {
+  score: number;
+  max: number;
+  iq_score?: number;
+  iq_complete?: boolean;
+  vision_score?: number;
+  vision_read?: number;
+  vision_read_max?: number;
+  low_alert?: boolean;
+  note?: string;
+}
 export interface VisionVerdict {
-  chart_version?: string;
-  plausible?: boolean;
   score: number | null;
   max: number;
   recognized: boolean;
@@ -159,12 +161,99 @@ export interface VisionVerdict {
   earned?: number;
   question_max?: number;
   skipped?: boolean;
+  chart_version?: string;
   question?: Question;
   note?: string;
   error?: string;
 }
+export interface PelicanKLineBinding {
+  mode: "kline_vision" | "dynamic_code" | string;
+  expected?: string;
+  vision_answer?: string;
+  found: boolean;
+  placement: "integrated" | "caption_only" | "missing" | string;
+  status:
+    | "integrated"
+    | "integrated_model_sum"
+    | "corrected"
+    | "caption_only"
+    | "missing"
+    | "dynamic_integrated"
+    | string;
+}
+export interface PelicanJEVFlag {
+  code: string;
+  severity: "warn" | "confirmed" | string;
+  title: string;
+  detail: string;
+}
+export interface PelicanMatchBrief {
+  report_id: string;
+  model: string;
+  similarity: number;
+  skeleton_similarity?: number;
+  same_model: boolean;
+  score?: number | null;
+  created_at?: string;
+}
+export interface PelicanPromptElement {
+  category: string;
+  label: string;
+}
+export interface PelicanVerdict {
+  status: "ok" | "invalid_svg" | "blocked" | "error" | string;
+  has_svg: boolean;
+  has_animation: boolean;
+  element_count: number;
+  html_bytes: number;
+  viewbox?: string;
+  ms: number;
+  protocol?: string;
+  palette?: string[];
+  prompt_elements?: PelicanPromptElement[];
+  kline_binding: PelicanKLineBinding;
+  jev_flags?: PelicanJEVFlag[];
+  confirmed_static_replay?: boolean;
+  best_match?: PelicanMatchBrief | null;
+  same_model_count: number;
+  external_stripped?: boolean;
+  stop_reason?: string;
+  truncated?: boolean;
+  note?: string;
+  error?: string;
+}
+export interface PelicanSlide {
+  report_id: string;
+  model: string;
+  created_at: string;
+  score?: number | null;
+  similarity?: number | null;
+  skeleton_similarity?: number | null;
+  same_model: boolean;
+  has_svg: boolean;
+  has_animation: boolean;
+  element_count: number;
+  html_bytes: number;
+  ms?: number;
+  palette?: string[];
+  prompt_elements?: PelicanPromptElement[];
+  kline_status?: string;
+  kline_expected?: string;
+  kline_binding?: PelicanKLineBinding | null;
+  jev_flags?: PelicanJEVFlag[];
+  stop_reason?: string;
+  truncated?: boolean;
+  html: string;
+}
+export interface PelicanGalleryResponse {
+  report_id: string;
+  model: string;
+  mine: PelicanSlide;
+  best_match?: PelicanSlide | null;
+  peers: PelicanSlide[];
+  same_model_total: number;
+}
 export interface ConversationTurn {
- read_reported?:boolean;write_reported?:boolean;input_reported?:boolean;output_reported?:boolean;
   index: number;
   kind: "opener" | "question" | "smalltalk";
   id?: string;
@@ -174,7 +263,7 @@ export interface ConversationTurn {
   input: number;
   output: number;
   hit_rate: number | null;
-  expected?: number | null;
+  expected?: number;
   dropped: boolean;
   ms: number;
   error?: string;
@@ -200,15 +289,12 @@ export interface AntiCheatVerdict {
   confirmed_count: number;
   penalized_parts?: string[];
   signals: AntiCheatSignal[];
+  warnings?: AntiCheatSignal[];
   summary?: string;
 }
 export interface TokenInflationRound {
   index: number;
   range: string;
-  role?: string;
-  thinking_tokens_reported?: boolean;
-  reasoning_unattributed?: boolean;
-  pool_hop?: boolean;
   target_input: number;
   target_output: number;
   input_chars: number;
@@ -232,19 +318,17 @@ export interface TokenInflationRound {
   cache_write?: number;
   ms: number;
   error?: string;
+  role?: "anchor" | "generate" | "echo" | "payload" | "confirm" | string;
+  thinking_tokens_reported?: boolean;
+  has_reasoning_block?: boolean;
+  reasoning_unattributed?: boolean;
+  pool_hop?: boolean;
+  first_byte_ms?: number;
 }
 export interface TokenInflationVerdict {
   status: "normal" | "elevated" | "inflated" | "unknown" | "blocked" | string;
   reason: string;
   method?: string;
-  echo_status?: string;
-  echo_effective_output?: number;
-  echo_visible_tokens?: number;
-  payload_status?: string;
-  payload_reported_delta?: number;
-  payload_expected_input?: number;
-  pool_hop_detected?: boolean;
-  fixed_overhead?: number;
   formula?: string;
   protocol?: string;
   total_estimated_input: number;
@@ -259,9 +343,24 @@ export interface TokenInflationVerdict {
   rounds: TokenInflationRound[];
   note?: string;
   error?: string;
+  tokenizer_family?: string;
+  calibrated_rate?: number;
+  fixed_overhead?: number | null;
+  echo_visible_tokens?: number | null;
+  echo_reported_output?: number | null;
+  echo_thinking_tokens?: number | null;
+  echo_effective_output?: number | null;
+  echo_output_inflation_pct?: number | null;
+  echo_status?: "normal" | "elevated" | "inflated" | "unattributed_reasoning" | "pool_hop" | "unknown" | string;
+  payload_expected_input?: number | null;
+  payload_reported_delta?: number | null;
+  payload_input_inflation_pct?: number | null;
+  payload_status?: "normal" | "elevated" | "inflated" | "pool_hop" | "unknown" | string;
+  pool_hop_detected?: boolean;
+  confirm_turn_used?: boolean;
+  effort_used?: string;
 }
 export interface UsageSummary {
- known_requests?:number;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens?: number;
@@ -275,7 +374,6 @@ export interface DeepSeekOfficialCheck {
   status?: number;
   pass: boolean;
   skipped?: boolean;
-  not_applicable?: boolean;
   soft?: boolean;
   detail?: string;
 }
@@ -301,7 +399,6 @@ export interface KimiKVVCheck {
   status?: number;
   pass: boolean;
   skipped?: boolean;
-  not_applicable?: boolean;
   soft?: boolean;
   detail?: string;
 }
@@ -323,44 +420,197 @@ export interface KimiKVVVerdict {
   checks: KimiKVVCheck[];
   error?: string;
 }
-export interface DetectVerdict {
-  blacklist?: { domain?: string; reason?: string; confirmed_at?: string };
+export interface GPTOfficialCheck {
+  name: string;
+  title: string;
+  pass: boolean;
+  skipped?: boolean;
+  soft?: boolean;
+  status?: number;
+  detail?: string;
+}
+export interface GPTOfficialVerdict {
+  model?: string;
+  status: "official" | "suspicious" | "unofficial" | "unknown" | string;
+  channel_mode?: "official_api" | "official_codex" | "unknown" | string;
+  service_tier?: string;
+  echoed_model?: string;
+  softland_detected?: boolean;
+  effort_clamped?: boolean;
+  hard_passed: number;
+  hard_total: number;
+  legacy_total_score?: number;
+  checks?: GPTOfficialCheck[];
+  summary?: string;
+  reason?: string;
+  error?: string;
+}
+export interface TokenizerClassScore {
+  id: string;
+  lab?: string;
+  lab_name?: string;
+  series?: string;
+  series_zh?: string;
+  exact: number;
+  related: number;
+  matched: number;
+  compared: number;
+  overhead: number;
+}
+export interface TokenizerLabScore {
+  lab: string;
+  lab_name: string;
+  total: number;
+}
+export interface TokenizerVerdict {
+  status: "consistent" | "inconsistent" | "uncertain" | "observed" | "skipped" | string;
+  kind?: "exact" | "related" | "unknown" | string;
+  top_class?: string;
+  top_lab?: string;
+  top_lab_name?: string;
+  top_series?: string;
+  top_series_zh?: string;
+  confidence?: number;
+  unknown_prob?: number;
+  matched?: number;
+  compared?: number;
+  overhead?: number;
+  baseline_drift?: boolean;
+  answered?: number;
+  bank_classes?: number;
+  expected_classes?: string[];
+  expected_vendor?: string;
+  first_party?: boolean;
+  claim_probability?: number;
+  claim_status?: "consistent" | "inconsistent" | "uncertain" | string;
+  top_classes?: TokenizerClassScore[];
+  top_labs?: TokenizerLabScore[];
+  reason?: string;
+  note?: string;
+  error?: string;
+}
+export interface IdentitySignalCheck {
+  name: string;
+  title: string;
+  status?: number;
+  pass: boolean;
+  skipped?: boolean;
+  soft?: boolean;
+  detail?: string;
+}
+export interface IdentitySignalsVerdict {
+  family?: "claude" | "gpt" | "gemini" | string;
+  status: "consistent" | "contradiction" | "named_other" | "split" | "sanitized" | "swallowed" | "no_info" | "skipped" | string;
+  named_model?: string;
+  split_models?: string[];
+  strength?: string;
+  candidates?: string[];
+  sanitized?: boolean;
+  swallowed?: boolean;
+  output_cap?: number;
+  sig_models?: string[];
+  sig_compact_count?: number;
+  short_tokens?: number | null;
+  checks?: IdentitySignalCheck[];
+  reason?: string;
+  note?: string;
+}
+export interface StealthTurnRecord {
+  turn: number;
+  role: string;
+  status: number;
+  ms: number;
+  est_in: number;
+  billed_in: number;
+  input_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  output_tokens: number;
+  has_sig?: boolean;
+  sig_len?: number;
+  msg_id_prefix?: string;
+  resp_model?: string;
+  err?: string;
+}
+export interface StealthSessionVerdict {
+  status: "normal" | "pool_hop" | "split_confirmed" | "skipped" | string;
+  reason: string;
+  protocol?: string;
+  sticky_established?: boolean;
+  negative_token_jump?: boolean;
+  sticky_sig_flip?: boolean;
+  pool_named_model?: string;
+  turns?: StealthTurnRecord[];
+  note?: string;
+}
+export interface CertMeta {
+  cert_no: string;
+  sig: string;
+  verify_url: string;
+  issued_at?: string;
+  expires_at?: number;
+  issuer?: string;
+}
+export interface VerifyReportResponse {
+  verified: boolean;
+  tampered: boolean;
+  issuer?: string;
+  cert_no?: string;
+  report_id?: string;
+  model?: string;
+  score?: number;
+  mode?: string;
   scoring_version?: string;
+  issued_at?: string;
+  expires_at?: number;
+  sig?: string;
+  verify_url?: string;
+  status?: string;
+  error?: string;
+  /** true when sig matches the original issuance but the report was rescored afterwards; score is the new value. */
+  superseded?: boolean;
+  original_score?: number;
+  original_scoring_version?: string;
+  rescored_at?: string;
+}
+export interface RescoreInfo {
+  version: string;
+  at: string;
+  mode: "anticheat" | "full" | string;
+  from_score: number;
+  from_scoring_version: string;
+  to_score: number;
+  /** anticheat signal codes newly hit by the rescore */
+  added?: string[] | null;
+  /** anticheat signal codes cleared by the rescore */
+  removed?: string[] | null;
+}
+export interface DetectVerdict {
   timing?: { started_at: string; finished_at?: string; total_ms: number; last_run_ms: number; runs: number };
   usage?: UsageSummary | null;
   protocol?: string;
+  abort_error?: string;
+  client_mimic?: "claude_code" | "codex_cli" | string;
+  client_mimic_note?: string;
   sections?: string[];
   tools?: CapabilityResult | null;
   web?: CapabilityResult | null;
   deepseek_official?: DeepSeekOfficialVerdict | null;
-  gpt_official?: {
-    status: string;
-    summary: string;
-    hard_passed?: number;
-    hard_total?: number;
-    softland_detected?: boolean;
-    checks?: DeepSeekOfficialCheck[];
-    error?: string;
-  } | null;
   kimi_kvv?: KimiKVVVerdict | null;
+  gpt_official?: GPTOfficialVerdict | null;
+  tokenizer?: TokenizerVerdict | null;
+  identity_signals?: IdentitySignalsVerdict | null;
+  stealth_session?: StealthSessionVerdict | null;
   knowledge?: KnowledgeVerdict | null;
   token_inflation?: TokenInflationVerdict | null;
   vision?: VisionVerdict | null;
+  pelican?: PelicanVerdict | null;
   conversation?: ConversationVerdict | null;
   integrity?: IntegrityVerdict | null;
   anticheat?: AntiCheatVerdict | null;
+  rescore?: RescoreInfo | null;
   total?: TotalVerdict | null;
-  channel?: TotalVerdict | null;
-  capability?: {
-    score: number;
-    max: number;
-    iq_score?: number;
-    iq_complete?: boolean;
-    vision_score?: number;
-    vision_read?: number;
-    vision_read_max?: number;
-    low_alert?: boolean;
-  } | null;
+  capability?: CapabilitySummary | null;
   cache?: {
     samples?: CacheSample[];
     transitions?: {
@@ -400,7 +650,6 @@ export interface DetectVerdict {
     mode?: string;
     threshold?: number;
     nominal?: number;
-    threshold_probe?: DetectVerdict['injection'];
     note: string;
     points: {
       round?: number;
@@ -452,8 +701,6 @@ export interface DetectVerdict {
   } | null;
   fingerprint: {
     basis?: "numeric" | "behavioral";
-    match_state?: "match" | "mismatch" | "unconfirmed" | "unavailable";
-    groups?: { top_model: string; top_prob: number | null; valid: boolean }[];
     family: string;
     family_name: string;
     family_prob: number;
@@ -494,7 +741,7 @@ export interface DetectVerdict {
     error?: string;
   } | null;
   claude_deep?: {
-    checks: { name: string; title: string; pass: boolean; skipped?: boolean; not_applicable?: boolean; not_observable?: boolean; status?: number; detail?: string }[];
+    checks: { name: string; title: string; pass: boolean; soft?: boolean; skipped?: boolean; status?: number; detail?: string }[];
     note: string;
     error?: string;
   } | null;
@@ -525,7 +772,7 @@ export interface DetectVerdict {
     sig_timestamp?: number;
     sig_age_seconds?: number;
     sig_fresh?: boolean;
-    strictness?: { name: string; title?: string; status: number; pass: boolean; skipped?: boolean; not_applicable?: boolean; detail?: string }[];
+    strictness?: { name: string; title?: string; status: number; pass: boolean; skipped?: boolean; detail?: string }[];
     source?: string;
     original_replay?: boolean;
     tamper_rejected?: boolean;
@@ -575,6 +822,7 @@ export interface DetectTask {
   created_at: string;
   probes: Probe[];
   verdict: DetectVerdict;
+  cert?: CertMeta | null;
   history_id?: number;
   report_id?: string;
   warning?: string;
@@ -691,7 +939,7 @@ async function request<T>(
   const publicRead = isGet && /^\/api\/(detect\/|reports\/|history(?:\?|\/|$)|bank\/stats|stats(?:\?|$))/.test(path);
   // Report, history and stats reads carry validators and explicit cache headers.
   // Polling endpoints stay uncached so progress never comes from a stale browser entry.
-  const httpCacheable = isGet && /^\/api\/(reports\/|history(?:\?|\/|$)|bank\/stats|stats(?:\?|$))/.test(path);
+  const httpCacheable = isGet && /^\/api\/(reports\/(?!.*\/verify(?:\?|$))|history(?:\?|\/|$)|bank\/stats|stats(?:\?|$))/.test(path);
   const cacheableRead = publicRead;
   const snapshotKey = token ? path + "::authorized" : path;
   const snapshot = cacheableRead ? readSnapshots.get(snapshotKey) : undefined;
@@ -776,12 +1024,34 @@ export const startDetect = (q: DetectRequest) =>
     control_token: string;
     expires_at: number;
   }>("/api/detect", q);
+export const retryDetect = (id: string, key: string, token: string) =>
+  request<{ task_id: string }>(
+    "/api/detect/" + encodeURIComponent(id) + "/retry",
+    { key },
+    token,
+  );
 export const getDetect = (id: string, signal?: AbortSignal, token?: string) =>
   request<DetectTask>("/api/detect/" + encodeURIComponent(id), undefined, token, signal);
 export const getBankStats = (signal?: AbortSignal) =>
   request<BankStats>("/api/bank/stats", undefined, undefined, signal);
 export const getSiteStats = (signal?: AbortSignal) =>
   request<SiteStats>("/api/stats", undefined, undefined, signal);
+export interface ReleaseItem {
+  tag: string;
+  title: string;
+  published_at: string;
+  date: string;
+  url: string;
+  items: string[];
+}
+export interface ReleasesResponse {
+  source: "github" | "bundled" | string;
+  repo_url: string;
+  fetched_at: string;
+  releases: ReleaseItem[];
+}
+export const getReleases = (signal?: AbortSignal) =>
+  request<ReleasesResponse>("/api/releases", undefined, undefined, signal);
 export const getHistory = (limit = 10, before?: number, signal?: AbortSignal) =>
   request<HistorySummary[]>(
     "/api/history?limit=" + limit + (before ? "&before=" + before : ""),
@@ -798,11 +1068,28 @@ export interface SavedReport {
   created_at: string;
   model: string;
   verdict_json: DetectVerdict;
+  cert?: CertMeta | null;
 }
 export const getDetection = (id: number, signal?: AbortSignal, token?: string) =>
   request<SavedReport>("/api/history/" + id, undefined, token, signal);
 export const getReport = (id: string, signal?: AbortSignal, token?: string) =>
   request<SavedReport>("/api/reports/" + encodeURIComponent(id), undefined, token, signal);
+export const getReportPelican = (id: string, signal?: AbortSignal) =>
+  request<PelicanGalleryResponse>(
+    `/api/reports/${encodeURIComponent(id)}/pelican`,
+    undefined,
+    undefined,
+    signal,
+  );
+export const verifyReport = (id: string, sig?: string, signal?: AbortSignal) =>
+  request<VerifyReportResponse>(
+    `/api/reports/${encodeURIComponent(id)}/verify${sig ? "?sig=" + encodeURIComponent(sig) : ""}`,
+    undefined,
+    undefined,
+    signal,
+  );
+export const reportBadgeURL = (id: string): string =>
+  `${API_BASE}/api/reports/${encodeURIComponent(id)}/badge.svg`;
 export const getModels = (q: Pick<DetectRequest, "base_url" | "key" | "protocol">) =>
   request<{ models: string[]; upstream_count: number }>("/api/models", {
     base_url: q.base_url,

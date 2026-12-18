@@ -8,13 +8,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
-const DefaultUA = "claude-cli/2.1.284 (external, claude-desktop-3p, agent-sdk/0.3.284)"
+const (
+	DefaultUA           = "claude-cli/" + DefaultCLIVersion + " (external, cli)"
+	DefaultCompatibleUA = "openai-go/1.0"
+)
 
 type ThinkingConfig struct {
 	Type         string `json:"type"`
@@ -59,7 +61,6 @@ type CallRequest struct {
 	Prompt                 string
 	Images                 []Image
 	PromptCacheControl     *CacheControl
-	PromptCacheKey         string
 	UserPrefix             []TextBlock
 	History                []ConversationMessage
 	System                 []SystemBlock
@@ -74,11 +75,12 @@ type CallRequest struct {
 	// Betas are extra anthropic-beta flags the caller asked for. They are
 	// merged with the flags this client adds itself, never replaced.
 	Betas []string
+	// PromptCacheKey is forwarded as body["prompt_cache_key"] on OpenAI
+	// /v1/responses requests to keep multi-turn probes pinned to one cache lane.
+	PromptCacheKey string
 	// TimeoutSeconds overrides the per-request timeout when > 0. When 0 the
 	// request runs under the context deadline only.
 	TimeoutSeconds int
-	// CaptureCacheUsage records field provenance for verified cache reports.
-	CaptureCacheUsage bool
 }
 
 // thinkingDisplayUpdatesBeta gates thinking.display="updates". Without it the
@@ -104,7 +106,7 @@ func betaHeader(req CallRequest) string {
 	for _, b := range req.Betas {
 		add(b)
 	}
-	if req.PriorSignature != "" {
+	if req.PriorSignature != "" && req.Thinking != nil && req.Thinking.Type == "enabled" {
 		add("interleaved-thinking-2025-05-14")
 	}
 	if req.Thinking != nil && req.Thinking.Display == "updates" {
@@ -116,60 +118,52 @@ func betaHeader(req CallRequest) string {
 type ConversationMessage struct {
 	Role         string
 	Content      string
+	Images       []Image
 	CacheControl *CacheControl
 }
 
 type Metrics struct {
-	cacheWriteFive, cacheWriteHour CacheCount
-	reportedThinkingOrTotal        bool
-	logicalErrors                  bool
-	hubV15Retry                    bool
-	rateLimited, upstreamFault     bool
-	hubV14Completion               bool
-	checkClientGate                bool
-	incompleteReason               string
-	lastFailure                    string
-	UsageInvalid                   bool `json:"-"`
-	ReceivedAtMs                   int64
-	UsageKnown                     bool
-	StreamExpected                 bool `json:"-"`
-	CacheRequired                  bool `json:"-"`
-	ToolCalls                      []ToolCall
-	WebSearchInvoked               bool
-	WebSearchCompleted             bool
-	SearchURLs                     []string
-	Attempts                       int
-	Protocol                       string
+	ToolCalls          []ToolCall
+	WebSearchInvoked   bool
+	WebSearchCompleted bool
+	SearchURLs         []string
+	Attempts           int
+	Protocol           string
 	// Effort is the reasoning effort actually sent on the final attempt; an
 	// empty value means the request went out without one. EffortFallback marks
 	// a retry that dropped the site default because the upstream rejected it.
-	Effort             string
-	EffortFallback     bool
-	CacheReadReported  bool
-	CacheWriteReported bool
-	CacheUsage         *CacheUsage `json:"-"`
-	Status             int
-	Ms                 int64
-	Err                string
-	Answer             string
-	Blocks             []string
-	StopReason         string
-	RefusalCategory    string
-	InputTokens        int
-	OutputTokens       int
-	OutputReported     bool
-	// ThinkingTokens is the reported thinking or reasoning token count.
-	ThinkingTokens    int
-	HasReasoningBlock bool `json:"-"`
-	CacheCreation5m   int
-	CacheCreation1h   int
-	CacheRead         int
-	ThinkLen          int
-	SigLen            int
-	ThinkingText      string
-	Signature         string
+	Effort                  string
+	EffortFallback          bool
+	CacheReadReported       bool
+	CacheWriteReported      bool
+	PromptCacheMissReported bool
+	Status                  int
+	Ms                      int64
+	Err                     string
+	Answer                  string
+	Blocks                  []string
+	StopReason              string
+	RefusalCategory         string
+	InputTokens             int
+	RawInputTokens          int
+	OutputTokens            int
+	OutputReported          bool
+	// ThinkingTokens comes from usage.output_tokens_details.thinking_tokens.
+	ThinkingTokens         int
+	ThinkingTokensReported bool
+	HasReasoningBlock      bool
+	CacheCreation5m        int
+	CacheCreation1h        int
+	CacheRead              int
+	promptCacheMissTokens  int
+	ThinkLen               int
+	SigLen                 int
+	ThinkingText           string
+	Signature              string
 	// CacheHeader is the first non-empty of x-cache / cf-cache-status.
-	CacheHeader string
+	CacheHeader   string
+	ResponseID    string
+	ResponseModel string
 	// Via is "direct" for plain HTTP transport, "proxy" once a proxy
 	// transport is installed on Client.HTTP.
 	Via string
@@ -181,30 +175,24 @@ type Metrics struct {
 }
 
 type Client struct {
-	// Optional observers attach persistence to a complete original call. They
-	// never select prompts, change retries, or replace response classification.
-	BeforeCall func(context.Context, CallRequest) (context.Context, error)
-	AfterCall  func(context.Context, CallRequest, Metrics, error) error
-
-	// Optional Hub limits leave standalone defaults unchanged.
-	RetryLimit          *int
-	AnthropicAuth       string
-	DiscardSSEFrames    bool
-	PreserveErrorReason bool
-	UseV12ProbeRules    bool
-	UseV15ProbeRules    bool
-
-	Mode string
+	Mode          string
+	AnthropicAuth string
 	// DefaultEffort is used when a request does not set one. Detection runs at
 	// "medium"; a rejected effort falls back to sending nothing.
-	DefaultEffort string
-	NoRetry       bool
-	RetryDelay    time.Duration
-	BaseURL       string
-	Key           string
-	HTTP          *http.Client
-	UA            string
-	Usage         *UsageTracker
+	DefaultEffort   string
+	NoRetry         bool
+	RetryDelay      time.Duration
+	BaseURL         string
+	Key             string
+	HTTP            *http.Client
+	UA              string
+	sdkUA           string
+	Usage           *UsageTracker
+	Telemetry       *TelemetryTracker
+	ClaudeCodeMimic bool
+	CodexCLIMimic   bool
+	ClientDeviceID  string
+	ClientSessionID string
 }
 
 func apiBase(raw string) string {
@@ -233,11 +221,16 @@ type wireThinking struct {
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
+type wireMetadata struct {
+	UserID string `json:"user_id"`
+}
+
 type wireRequest struct {
 	Temperature  *float64          `json:"temperature,omitempty"`
 	Tools        []any             `json:"tools,omitempty"`
 	ToolChoice   any               `json:"tool_choice,omitempty"`
 	OutputConfig map[string]string `json:"output_config,omitempty"`
+	Metadata     *wireMetadata     `json:"metadata,omitempty"`
 	Model        string            `json:"model"`
 	MaxTokens    int               `json:"max_tokens"`
 	Stream       bool              `json:"stream"`
@@ -255,7 +248,17 @@ func (c *Client) ua() string {
 	if c.UA != "" {
 		return c.UA
 	}
-	return DefaultUA
+	if c.ClaudeCodeMimic {
+		return DefaultUA
+	}
+	return c.defaultSDKUA()
+}
+
+func (c *Client) compatibleUA() string {
+	if c.UA != "" {
+		return c.UA
+	}
+	return DefaultCompatibleUA
 }
 
 func (c *Client) http() *http.Client {
@@ -278,7 +281,13 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		Messages:  make([]wireMessage, 0, len(req.History)+1),
 	}
 	for _, message := range req.History {
-		wire.Messages = append(wire.Messages, wireMessage{Role: message.Role, Content: messageContent(message.Content, message.CacheControl)})
+		var content any
+		if len(message.Images) > 0 {
+			content = userContent(nil, message.Content, message.CacheControl, message.Images)
+		} else {
+			content = messageContent(message.Content, message.CacheControl)
+		}
+		wire.Messages = append(wire.Messages, wireMessage{Role: message.Role, Content: content})
 	}
 	if req.PriorSignature != "" {
 		priorText := strings.TrimSpace(req.PriorAnswer)
@@ -321,6 +330,10 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 	}
 	wire.Temperature = req.Temperature
 	wire.Tools, wire.ToolChoice = toolWire(req, "messages")
+	if c.ClaudeCodeMimic {
+		wire.Metadata = &wireMetadata{UserID: c.metadataUserID()}
+		wire.System = c.prependMimicWireSystem(wire.System, firstUserTextFromWire(wire.Messages))
+	}
 	body, err := json.Marshal(wire)
 	if err != nil {
 		return Metrics{}, fmt.Errorf("marshal request: %w", err)
@@ -337,36 +350,45 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 	if err != nil {
 		return Metrics{}, fmt.Errorf("build request: %w", err)
 	}
-	if c.AnthropicAuth == "bearer" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.Key)
-	} else {
-		httpReq.Header.Set("x-api-key", c.Key)
-	}
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	httpReq.Header.Set("content-type", "application/json")
-	httpReq.Header.Set("user-agent", c.ua())
-	if beta := betaHeader(req); beta != "" {
-		httpReq.Header.Set("anthropic-beta", beta)
-	}
+	c.applyClaudeHeaders(httpReq, betaHeader(req), "/messages")
 
 	start := time.Now()
 	httpResp, err := c.http().Do(httpReq)
 	if err != nil {
-		return Metrics{Ms: time.Since(start).Milliseconds()}, safeRequestError(err, "do request: "+Redact(redactKey(err.Error(), c.Key)))
+		return Metrics{Ms: time.Since(start).Milliseconds()}, fmt.Errorf("do request: %s", Redact(err.Error()))
 	}
 	defer httpResp.Body.Close()
 
 	m := Metrics{
 		Status: httpResp.StatusCode, Protocol: "messages",
-		Ms: time.Since(start).Milliseconds(), Via: "direct",
-		logicalErrors: UsesLogicalRetryPolicy(ctx), hubV15Retry: UsesHubV15RetryPolicy(ctx),
+		Ms:  time.Since(start).Milliseconds(),
+		Via: "direct",
 	}
-	m.CacheUsage = &CacheUsage{}
-	m.StreamExpected = req.Stream && strings.Contains(httpResp.Header.Get("Content-Type"), "text/event-stream")
-	m.CacheRequired = req.CaptureCacheUsage
 	defer func() {
-		m.reportError(ctx)
-		c.recordMetrics(finishUsage(m))
+		cacheWrite := m.CacheCreation5m + m.CacheCreation1h
+		c.recordUsage(m.InputTokens, m.OutputTokens, m.CacheRead, cacheWrite)
+		if c.Telemetry != nil {
+			estIn, hasImg, hasTools, hasPriorSig := estimateCallRequestShape(req)
+			c.recordTelemetry(ProbeCallEvent{
+				Probe:        ProbeTag(ctx),
+				Protocol:     m.Protocol,
+				MsgIDPrefix:  ClassifyMsgIDPrefix(m.ResponseID),
+				RespModel:    m.ResponseModel,
+				ErrWrapper:   ClassifyErrWrapper(m.Err),
+				Status:       m.Status,
+				BilledIn:     m.InputTokens + m.CacheRead + cacheWrite,
+				InputTokens:  m.InputTokens,
+				CacheRead:    m.CacheRead,
+				CacheWrite:   cacheWrite,
+				OutputTokens: m.OutputTokens,
+				EstIn:        estIn,
+				Ms:           m.Ms,
+				UsagePresent: m.UsagePresent,
+				HasImage:     hasImg,
+				HasTools:     hasTools,
+				HasPriorSig:  hasPriorSig,
+			})
+		}
 	}()
 	m.CacheHeader = firstNonEmpty(httpResp.Header.Get("x-cache"), httpResp.Header.Get("cf-cache-status"))
 
@@ -374,51 +396,27 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		if req.Stream && httpResp.StatusCode == 200 && strings.Contains(httpResp.Header.Get("Content-Type"), "text/event-stream") {
 			return c.readStream(httpResp.Body, &m)
 		}
-		raw, err := readResponseBody(ctx, httpResp.Body)
-		if m.hubV15Retry && (err != nil || m.Status != 200) {
-			m.observeResponseError(raw, "messages")
-		}
+		raw, err := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
 		if err != nil {
-			if m.hubV15Retry {
-				m.Err = "读取上游响应中断：" + logicalErrorDetail(err.Error(), c.Key, 200)
-				m.upstreamFault = true
-			}
 			return err
 		}
-		_, err = parseMessagesJSON(raw, &m, nil, c.Key)
-		if err != nil && c.UseV15ProbeRules && (m.Status >= 400 || isGatePayload(raw)) {
-			m.Err = fmt.Sprintf("HTTP %d %s", m.Status, UpstreamResponseDetail(raw, c.Key))
-		}
-		if err != nil && m.logicalErrors && m.Status >= 400 {
-			if refusal := UpstreamResponseError(m.Status, raw, c.Key, "messages"); refusal != nil {
-				m.Err = refusal.Error()
-				return refusal
-			}
-		}
-		return err
+		return parseMessagesBody(raw, &m)
 	}()
-	if !c.UseV15ProbeRules && httpResp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(httpResp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(httpResp.Header.Get("server")), "cloudflare") {
+	if httpResp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(httpResp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(httpResp.Header.Get("server")), "cloudflare") {
 		m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
 	}
 	m.FirstByteMs = m.Ms
 	m.Ms = time.Since(start).Milliseconds()
 	if readErr != nil {
 		if m.Err == "" {
-			reason := trunc(Redact(redactKey(readErr.Error(), c.Key)), 200)
-			if m.logicalErrors {
-				reason = logicalErrorDetail(readErr.Error(), c.Key, 200)
-			}
-			m.Err = "HTTP " + itoa(httpResp.StatusCode) + " read: " + reason
+			m.Err = "HTTP " + itoa(httpResp.StatusCode) + " read: " + trunc(Redact(readErr.Error()), 200)
 		}
-		if UsesLogicalRetryPolicy(ctx) && isFinalRequestError(readErr) {
-			return finishUsage(m), safeRequestError(readErr, m.Err)
-		}
-		return finishUsage(m), nil
+		return m, nil
 	}
 	if m.Err == "" && httpResp.StatusCode != 200 {
 		m.Err = "HTTP " + itoa(httpResp.StatusCode)
 	}
-	return finishUsage(m), nil
+	return m, nil
 }
 
 func messageContent(text string, cache *CacheControl) any {
@@ -474,295 +472,26 @@ func userPlain(q CallRequest) string {
 	return b.String()
 }
 
-// readStream consumes Messages events and optionally retains decoded frames
-// up to the terminal event. Error frames are returned as a redacted reason.
+// readStream consumes an SSE body: every `data: ` payload is kept verbatim in
+// Metrics.SSEFrames until the [DONE] sentinel or EOF. The [DONE] sentinel
+// itself is not recorded. Non-`data:` lines (event names, blank separators,
+// comments) are skipped.
 func (c *Client) readStream(body io.Reader, m *Metrics) error {
-	return parseMessagesStream(body, m, !c.DiscardSSEFrames, nil, c.Key)
+	return parseStream(body, m)
+}
+
+type apiErrorBody struct {
+	Type  string         `json:"type"`
+	Error *apiErrorInner `json:"error"`
 }
 
 type apiErrorInner struct {
 	Type    string `json:"type"`
-	Code    any    `json:"code"`
 	Message string `json:"message"`
 }
 
-func hasAPIError(errorType string, code, nested json.RawMessage) bool {
-	if errorType == "error" || errorType == "response.failed" || RejectsCredentialsOrModel(errorType) || len(nested) > 0 && string(nested) != "null" {
-		return true
-	}
-	var identifier string
-	return json.Unmarshal(code, &identifier) == nil && RejectsCredentialsOrModel(identifier)
-}
-
-func hasSuccessPayload(fields map[string]json.RawMessage, protocol string) bool {
-	switch protocol {
-	case "count_tokens":
-		var tokens int
-		return json.Unmarshal(fields["input_tokens"], &tokens) == nil && tokens > 0
-	case "messages":
-		return hasMessageContent(fields["content"]) || hasMessagesStreamResult(fields)
-	case "chat":
-		var choices []compatibleChoice
-		if json.Unmarshal(fields["choices"], &choices) != nil {
-			return false
-		}
-		for _, choice := range choices {
-			for _, reply := range [...]compatibleContent{choice.Message, choice.Delta} {
-				if strings.TrimSpace(reply.Content) != "" || strings.TrimSpace(reply.ReasoningContent) != "" || hasToolCall(reply.ToolCalls) {
-					return true
-				}
-			}
-		}
-	case "responses":
-		var output []struct {
-			Type, Name, Status string
-			Content            json.RawMessage
-		}
-		if json.Unmarshal(fields["output"], &output) == nil {
-			for _, item := range output {
-				if hasMessageContent(item.Content) ||
-					item.Type == "function_call" && strings.TrimSpace(item.Name) != "" ||
-					item.Type == "web_search_call" && item.Status == "completed" {
-					return true
-				}
-			}
-		}
-		var eventType, text string
-		_ = json.Unmarshal(fields["type"], &eventType)
-		return eventType == "response.output_text.delta" &&
-			json.Unmarshal(fields["delta"], &text) == nil && strings.TrimSpace(text) != ""
-	case "search":
-		var results []NativeSearchResult
-		if json.Unmarshal(fields["results"], &results) != nil {
-			return false
-		}
-		for _, item := range results {
-			if item.Usable() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// NativeSearchResult is the result shape used by both rejection handling and the Search probe.
-type NativeSearchResult struct {
-	RerankScore float64 `json:"rerank_score"`
-	Title       string  `json:"title"`
-	URL         string  `json:"url"`
-	Snippet     string  `json:"snippet"`
-	Summary     string  `json:"summary"`
-	Content     string  `json:"content"`
-	SiteName    string  `json:"site_name"`
-}
-
-func (r NativeSearchResult) Usable() bool {
-	if strings.TrimSpace(r.Title) == "" || strings.TrimSpace(r.Snippet) == "" && strings.TrimSpace(r.Summary) == "" {
-		return false
-	}
-	u, err := url.Parse(strings.TrimSpace(r.URL))
-	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")
-}
-
-func hasMessagesStreamResult(fields map[string]json.RawMessage) bool {
-	var eventType string
-	_ = json.Unmarshal(fields["type"], &eventType)
-	raw := fields["content_block"]
-	switch eventType {
-	case "content_block_start":
-	case "content_block_delta":
-		raw = fields["delta"]
-	default:
-		return false
-	}
-	var block struct{ Text, Thinking, PartialJSON string }
-	return json.Unmarshal(raw, &block) == nil &&
-		(strings.TrimSpace(block.Text) != "" || strings.TrimSpace(block.Thinking) != "" || strings.TrimSpace(block.PartialJSON) != "")
-}
-
-func hasMessageContent(raw json.RawMessage) bool {
-	var blocks []struct{ Type, Text, Thinking, Name, Refusal, Data string }
-	if json.Unmarshal(raw, &blocks) != nil {
-		return false
-	}
-	for _, b := range blocks {
-		switch b.Type {
-		case "text", "output_text":
-			if strings.TrimSpace(b.Text) != "" {
-				return true
-			}
-		case "thinking":
-			if strings.TrimSpace(b.Thinking) != "" {
-				return true
-			}
-		case "redacted_thinking":
-			if strings.TrimSpace(b.Data) != "" {
-				return true
-			}
-		case "tool_use", "server_tool_use":
-			if strings.TrimSpace(b.Name) != "" {
-				return true
-			}
-		case "refusal":
-			if strings.TrimSpace(b.Refusal) != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasToolCall(raw json.RawMessage) bool {
-	var calls []struct{ Function struct{ Name string } }
-	if json.Unmarshal(raw, &calls) == nil {
-		for _, call := range calls {
-			if strings.TrimSpace(call.Function.Name) != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func decodeAPIError(raw json.RawMessage) apiErrorInner {
-	var detail apiErrorInner
-	if len(raw) > 0 && json.Unmarshal(raw, &detail) != nil {
-		_ = json.Unmarshal(raw, &detail.Message)
-	}
-	return detail
-}
-
-func projectAPIError(fields map[string]json.RawMessage, protocol string) (apiErrorInner, bool) {
-	var outerType string
-	_ = json.Unmarshal(fields["type"], &outerType)
-	detail, present := projectErrorFields(fields, protocol, outerType)
-	var wrapped json.RawMessage
-	switch {
-	case outerType == "message_start":
-		wrapped = fields["message"]
-	case isResponsesTerminalEvent(outerType):
-		wrapped = fields["response"]
-	}
-	if len(wrapped) > 0 {
-		// Project an error even when other fields in its envelope cannot be decoded.
-		var payload map[string]json.RawMessage
-		if json.Unmarshal(wrapped, &payload) == nil {
-			var payloadType string
-			_ = json.Unmarshal(payload["type"], &payloadType)
-			successProtocol := protocol
-			switch {
-			case outerType == "response.failed":
-				successProtocol = ""
-			case protocol == "messages" && hasAPIError(payloadType, payload["code"], payload["error"]):
-				if json.Unmarshal(wrapped, new(messagesResponse)) != nil {
-					successProtocol = ""
-				}
-			case protocol == "responses" && hasAPIError(payloadType, payload["code"], payload["error"]):
-				if json.Unmarshal(wrapped, new(compatibleReply)) != nil {
-					successProtocol = ""
-				}
-			}
-			direct, hasError := projectErrorFields(payload, successProtocol, payloadType)
-			hasCause := outerType == "response.failed" && (direct.Code != nil || direct.Message != "")
-			if (hasError || hasCause) && (direct.rejectsRequest() || !detail.rejectsRequest()) {
-				return direct, true
-			}
-		}
-	}
-	return detail, present
-}
-
-func isResponsesTerminalEvent(kind string) bool {
-	return kind == "response.failed" || kind == "response.completed" || kind == "response.incomplete"
-}
-
-func projectErrorFields(fields map[string]json.RawMessage, protocol, outerType string) (apiErrorInner, bool) {
-	rawError := fields["error"]
-	responseFailed := outerType == "response.failed"
-	present := outerType == "error" || responseFailed || len(rawError) > 0 && string(rawError) != "null"
-	if !present && hasAPIError(outerType, fields["code"], rawError) {
-		present = !hasSuccessPayload(fields, protocol)
-	}
-	if !present && len(fields["code"]) == 0 && len(fields["message"]) == 0 && len(fields["detail"]) == 0 {
-		return apiErrorInner{}, false
-	}
-
-	detail := decodeAPIError(rawError)
-	if detail.Type == "" && outerType != "error" && !responseFailed {
-		detail.Type = outerType
-	}
-	if detail.Code == nil || detail.Code == "" {
-		_ = json.Unmarshal(fields["code"], &detail.Code)
-	}
-	for _, field := range []string{"message", "detail"} {
-		var more string
-		_ = json.Unmarshal(fields[field], &more)
-		if more == "" || more == detail.Message {
-			continue
-		}
-		if detail.Message != "" {
-			detail.Message += "；"
-		}
-		detail.Message += more
-	}
-	return detail, present
-}
-
-func projectRawAPIError(raw []byte, protocol string) (apiErrorInner, bool) {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
-		return apiErrorInner{}, false
-	}
-	return projectAPIError(fields, protocol)
-}
-
-func apiErrorForStatus(errorInfo apiErrorInner, present bool, status int) bool {
-	return present || status >= 400 && (errorInfo.Code != nil || errorInfo.Message != "")
-}
-
-func (e apiErrorInner) rejectsRequest() bool {
-	return RejectsCredentialsOrModel(e.rejectionText())
-}
-
-func (e apiErrorInner) rejectionText() string {
-	code, _ := e.Code.(string)
-	return strings.Join([]string{e.Type, code, e.Message}, " ")
-}
-
-func (e apiErrorInner) detail(limit int, key string) string {
-	return e.formatDetail(trunc(Redact(RedactSecret(e.Message, key)), limit), key)
-}
-
-func (e apiErrorInner) logicalDetail(limit int, key string) string {
-	return e.formatDetail(logicalErrorDetail(e.Message, key, limit), key)
-}
-
-func (e apiErrorInner) formatDetail(message, key string) string {
-	code, _ := e.Code.(string)
-	category := strings.TrimSpace(e.Type)
-	if code != "" && code != category {
-		// Delimit the protocol code so a value like invalid_api_key
-		// cannot be mistaken for an authorization label in the message.
-		category = strings.TrimSpace(category + " (" + code + ")")
-	}
-	for _, suffix := range [...]string{"api_key", "api-key", "apikey"} {
-		if strings.HasSuffix(strings.ToLower(category), suffix) {
-			category = "(" + category + ")"
-			break
-		}
-	}
-	return strings.TrimSpace(Redact(RedactSecret(category, key)) + " " + message)
-}
-
-func apiErrorDetail(raw json.RawMessage, limit int, key string) string {
-	var detail apiErrorInner
-	if json.Unmarshal(raw, &detail) != nil {
-		return ""
-	}
-	return detail.detail(limit, key)
-}
-
 type messagesResponse struct {
+	ID          string         `json:"id"`
 	Content     []contentBlock `json:"content"`
 	Model       string         `json:"model"`
 	StopReason  string         `json:"stop_reason"`
@@ -783,8 +512,6 @@ type contentBlock struct {
 	Signature string          `json:"signature"`
 }
 
-// usageBlock preserves Messages wire-type validation before acting on
-// counters. Reported values are projected only by the shared usage accumulator.
 type usageBlock struct {
 	InputTokens   int `json:"input_tokens"`
 	OutputTokens  int `json:"output_tokens"`
@@ -799,79 +526,113 @@ type usageBlock struct {
 	} `json:"output_tokens_details"`
 }
 
-// parseMessagesBody fills Metrics from a Messages API JSON body, handling
-// both success payloads and {"error":{...}} error bodies.
-func parseMessagesBody(raw []byte, m *Metrics) error {
-	_, err := parseMessagesJSON(raw, m, nil, "")
-	return err
+// extractFlatErrorMessage extracts an error summary from flat JSON error bodies
+// ({"message":...}, {"detail":...}, {"msg":...}, {"error":"..."}) or falls back
+// to a redacted body snippet so non-Anthropic 401/403/4xx responses are never
+// masked as "invalid Messages response: content missing".
+func extractFlatErrorMessage(status int, obj map[string]json.RawMessage, raw []byte) string {
+	for _, key := range []string{"message", "detail", "msg", "error_description", "error"} {
+		v, ok := obj[key]
+		if !ok || len(v) == 0 {
+			continue
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+			return fmt.Sprintf("HTTP %s %s", itoa(status), trunc(Redact(strings.TrimSpace(s)), 512))
+		}
+	}
+	if snippet := strings.TrimSpace(string(raw)); snippet != "" {
+		return fmt.Sprintf("HTTP %s %s", itoa(status), trunc(Redact(snippet), 512))
+	}
+	return "HTTP " + itoa(status)
 }
 
-func parseMessagesJSON(raw []byte, m *Metrics, evidence *rawMessagesEvidence, key string) (bool, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return false, err
-	}
-	var usageFields map[string]json.RawMessage
-	json.Unmarshal(obj["usage"], &usageFields)
-	messagesUsage(usageFields, m, false)
-	var resp messagesResponse
-	decodeErr := json.Unmarshal(raw, &resp)
-	rawError := obj["error"]
-	failed := string(obj["type"]) == `"error"` || len(rawError) > 0 && string(rawError) != "null"
-	reason := ""
-	if m.logicalErrors {
-		protocol := "messages"
-		if decodeErr != nil {
-			protocol = ""
-		}
-		details, present := projectAPIError(obj, protocol)
-		failed = apiErrorForStatus(details, present, m.Status) || m.hubV15Retry && errorCode(details.Type, obj["code"])
-		if failed {
-			m.observeError(details)
-			reason = details.logicalDetail(200, key)
-		}
-	} else if failed {
-		reason = apiErrorDetail(rawError, 200, key)
-	}
-	if failed {
-		if reason == "" {
-			reason = "上游 Messages 返回错误"
-		}
-		m.Err = fmt.Sprintf("HTTP %d %s", m.Status, reason)
-		return false, nil
-	}
-	if content := obj["content"]; (len(content) == 0 || string(content) == "null") && !m.StreamExpected && evidence == nil {
-		return false, fmt.Errorf("invalid Messages response: content missing")
-	}
-	if decodeErr != nil {
-		return false, decodeErr
-	}
-	sampleSeen := m.hasReportedUsage(usageFields) || resp.StopReason != ""
-	for _, block := range resp.Content {
-		sampleSeen = sampleSeen || block.Type != ""
-	}
-	if evidence != nil {
-		evidence.StopReason = resp.StopReason
-		evidence.readMessagesFields(obj, resp.Content)
-		if sampleSeen || evidence.HasInputTransformations || evidence.AppliedEdits > 0 {
-			return true, nil
-		}
-		return false, fmt.Errorf("Messages response has no usable content or usage")
+// parseMessagesBody fills Metrics from a Messages API JSON body, handling
+// both success payloads and error bodies (nested {"error":{...}}, flat JSON
+// {"message"/"detail"/"msg"/"error":...}, and non-JSON >=400 error bodies).
+func parseMessagesBody(raw []byte, m *Metrics) error {
+	var apiErr apiErrorBody
+	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != nil {
+		m.Err = fmt.Sprintf("HTTP %s %s %s", itoa(m.Status), apiErr.Error.Type, trunc(Redact(apiErr.Error.Message), 512))
 	}
 	extractToolEvidence(raw, "messages", m)
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		if m.Status >= 400 && m.Err == "" {
+			if snippet := strings.TrimSpace(string(raw)); snippet != "" {
+				m.Err = fmt.Sprintf("HTTP %s %s", itoa(m.Status), trunc(Redact(snippet), 512))
+			} else {
+				m.Err = "HTTP " + itoa(m.Status)
+			}
+			return nil
+		}
+		return err
+	}
+	if m.Status >= 400 && m.Err == "" {
+		m.Err = extractFlatErrorMessage(m.Status, obj, raw)
+	}
+	if _, ok := obj["content"]; !ok && m.Err == "" {
+		return fmt.Errorf("invalid Messages response: content missing")
+	}
+	_, m.UsagePresent = obj["usage"]
+	var usageFields map[string]json.RawMessage
+	json.Unmarshal(obj["usage"], &usageFields)
+	_, m.CacheReadReported = usageFields["cache_read_input_tokens"]
+	_, m.CacheWriteReported = usageFields["cache_creation_input_tokens"]
+	if string(usageFields["cache_creation_input_tokens"]) == "null" {
+		m.CacheWriteReported = false
+	}
+	if string(usageFields["cache_read_input_tokens"]) == "null" {
+		m.CacheReadReported = false
+	}
+	if string(usageFields["input_tokens"]) == "null" || usageFields["input_tokens"] == nil {
+		m.UsagePresent = false
+	}
+	m.OutputReported = usageFields["output_tokens"] != nil && string(usageFields["output_tokens"]) != "null"
+	var creationFields map[string]json.RawMessage
+	if json.Unmarshal(usageFields["cache_creation"], &creationFields) == nil {
+		for _, field := range []string{"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
+			if v := creationFields[field]; v != nil && string(v) != "null" {
+				m.CacheWriteReported = true
+			}
+		}
+	}
+	var outputDetailFields map[string]json.RawMessage
+	if json.Unmarshal(usageFields["output_tokens_details"], &outputDetailFields) == nil {
+		for _, field := range []string{"thinking_tokens", "reasoning_tokens"} {
+			if v := outputDetailFields[field]; v != nil && string(v) != "null" {
+				m.ThinkingTokensReported = true
+			}
+		}
+	}
+	var resp messagesResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		if m.Err != "" {
+			return nil
+		}
+		return err
+	}
+	var thinkBlocks []thinkingBlock
 	for _, b := range resp.Content {
 		m.Blocks = append(m.Blocks, b.Type)
 		switch b.Type {
 		case "thinking", "redacted_thinking":
 			m.HasReasoningBlock = true
-			m.ThinkingText += b.Thinking
-			m.Signature += b.Signature
-			m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
-			m.SigLen = len(m.Signature)
+			thinkBlocks = append(thinkBlocks, thinkingBlock{thinking: b.Thinking, signature: b.Signature})
 		case "text":
 			m.Answer += b.Text
 		}
 	}
+	if len(thinkBlocks) > 0 {
+		m.ThinkingText, m.Signature = selectThinkingBlock(thinkBlocks)
+		m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
+		m.SigLen = len(m.Signature)
+		if m.ThinkLen > 0 || m.SigLen > 0 {
+			m.HasReasoningBlock = true
+		}
+	}
+	m.ResponseID = firstNonEmpty(resp.ID, m.ResponseID)
+	m.ResponseModel = firstNonEmpty(resp.Model, m.ResponseModel)
 	m.StopReason = resp.StopReason
 	if resp.StopDetails != nil {
 		if resp.StopDetails.Category != "" {
@@ -880,8 +641,60 @@ func parseMessagesJSON(raw []byte, m *Metrics, evidence *rawMessagesEvidence, ke
 			m.RefusalCategory = "refusal"
 		}
 	}
-	// A real message_start may carry only its normal message metadata.
-	return sampleSeen || string(obj["type"]) == `"message"` || resp.Model != "", nil
+	m.InputTokens = resp.Usage.InputTokens
+	m.RawInputTokens = resp.Usage.InputTokens
+	m.OutputTokens = resp.Usage.OutputTokens
+	if resp.Usage.CacheCreation != nil {
+		m.CacheCreation5m = resp.Usage.CacheCreation.Ephemeral5m
+		m.CacheCreation1h = resp.Usage.CacheCreation.Ephemeral1h
+	}
+	if resp.Usage.CacheCreationInputTokens > m.CacheCreation5m+m.CacheCreation1h {
+		m.CacheCreation5m = resp.Usage.CacheCreationInputTokens - m.CacheCreation1h
+	}
+	m.CacheRead = resp.Usage.CacheReadInputTokens
+	if resp.Usage.OutputTokensDetails != nil {
+		m.ThinkingTokens = resp.Usage.OutputTokensDetails.ThinkingTokens
+	}
+	return nil
+}
+
+type thinkingBlock struct {
+	thinking  string
+	signature string
+}
+
+// selectThinkingBlock picks one intact (thinking, signature) pair from one or
+// more thinking blocks without concatenating distinct signatures together.
+// Signed blocks always outrank unsigned ones; ties prefer longer thinking text,
+// then longer signature, then earlier appearance.
+func selectThinkingBlock(blocks []thinkingBlock) (thinking, signature string) {
+	bestIdx := -1
+	for i, b := range blocks {
+		if b.thinking == "" && b.signature == "" {
+			continue
+		}
+		if bestIdx < 0 {
+			bestIdx = i
+			continue
+		}
+		best := blocks[bestIdx]
+		bSigned := b.signature != ""
+		bestSigned := best.signature != ""
+		if bSigned && !bestSigned {
+			bestIdx = i
+			continue
+		}
+		if bSigned != bestSigned {
+			continue
+		}
+		if len(b.thinking) > len(best.thinking) || (len(b.thinking) == len(best.thinking) && len(b.signature) > len(best.signature)) {
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return "", ""
+	}
+	return blocks[bestIdx].thinking, blocks[bestIdx].signature
 }
 
 func firstNonEmpty(vals ...string) string {

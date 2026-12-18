@@ -1,13 +1,7 @@
 {
-  "repository": "Ikaleio/dubias",
-  "commit": "dbd87fdc57e20a7f4409e54f24009154968ee680",
+  "repository": "xqy2006/ModelTrace",
+  "commit": "6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2",
   "path": "data/unified_bank.json",
-  "upstream_sha256": "b0b76b0c7b192b7e8a3fea3becb1245fd321e0f2c7c5e90215a7861d90690845",
-  "trimmed": "models[].frequency_references removed; all other fields verbatim",
-  "trimmed_sha256": "5ad83493ecaa7555ac2dce1c51ac111ffa084903cb8c1ea50ca0fa0e15d2a6a6",
-  "detector_path": "data/shared_detector.bin",
-  "detector_sha256": "0dd5c242c23eeda1b936e200faaf665e54fca95e2787065127c005e6dd346236",
-  "reference_sha256": "c447ce39c38479082a890d59f14cbec2b7a816a5fc42c27c4f374bb86e7eb3cb",
-  "synced_at": "2026-12-13T09:55:29.260Z",
-  "built_at": "2026-12-11T19:13:40.366Z"
+  "synced_at": "2026-11-12T16:15:31.532Z",
+  "built_at": "2026-10-09T06:24:27.469312+00:00"
 }

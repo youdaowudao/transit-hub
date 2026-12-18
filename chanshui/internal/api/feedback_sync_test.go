@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
@@ -56,7 +57,7 @@ func TestUpstreamOnlyCachedBankKeepsLocalReference(t *testing.T) {
 }
 
 func (f syncTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-func TestReviewedBankIgnoresModelTraceSyncAndCache(t *testing.T) {
+func TestAutomaticSyncValidatedSwapAndPersistence(t *testing.T) {
 	db, e := history.Open(filepath.Join(t.TempDir(), "sync.db"))
 	if e != nil {
 		t.Fatal(e)
@@ -68,44 +69,56 @@ func TestReviewedBankIgnoresModelTraceSyncAndCache(t *testing.T) {
 	}
 	defer s.Close()
 	old := s.currentBank()
-	if old.Source["repository"] != "Ikaleio/dubias" {
-		t.Fatalf("embedded bank source %v", old.Source)
-	}
+	sha := strings.Repeat("a", 40)
 	count := 0
 	client := &http.Client{Transport: syncTransport(func(r *http.Request) (*http.Response, error) {
 		count++
-		return nil, io.ErrUnexpectedEOF
+		var v any
+		if strings.Contains(r.URL.Path, "/commits/") {
+			v = map[string]string{"sha": sha}
+		} else if strings.Contains(r.URL.Path, sha+"/data/tokenizer_bank.json") {
+			v = s.currentTokenizerBank()
+		} else {
+			if !strings.Contains(r.URL.Path, sha+"/data/unified_bank.json") {
+				t.Error(r.URL.Path)
+			}
+			v = old.Numeric
+		}
+		raw, _ := json.Marshal(v)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw)), Header: http.Header{}}, nil
 	})}
-	if e = s.syncBank(context.Background(), client); e != nil || count != 0 || s.currentBank() != old {
-		t.Fatal("reviewed bank was synced from ModelTrace", e, count)
-	}
-	// A cache left by an earlier ModelTrace sync must not come back after restart.
-	stale, e := fingerprint.CloneBank(old)
-	if e != nil {
+	if e = s.syncBank(context.Background(), client); e != nil {
 		t.Fatal(e)
 	}
-	stale.Source = map[string]string{"repository": modelTraceRepository, "commit": strings.Repeat("a", 40)}
-	raw, _ := json.Marshal(stale)
-	if e = db.SaveRuntimeState(context.Background(), bankStateKey, raw); e != nil {
-		t.Fatal(e)
+	if s.currentBank() == old || old.Source["commit"] == sha || s.currentBank().Source["commit"] != sha {
+		t.Fatal("bank snapshot mutation")
 	}
-	next, e := New(db, Options{})
-	if e != nil {
-		t.Fatal(e)
+	if count != 3 {
+		t.Fatal(count)
 	}
-	defer next.Close()
-	if next.currentBank().Source["repository"] != old.Source["repository"] || next.currentBank().Source["commit"] != old.Source["commit"] {
-		t.Fatal("stale ModelTrace cache replaced the embedded bank")
+	if e = s.syncBank(context.Background(), client); e != nil || count != 4 {
+		t.Fatal("unchanged commit redownloaded", e, count)
 	}
-	raw, _ = json.Marshal(s.currentBank())
+	raw, _ := json.Marshal(s.currentBank())
 	var invalid fingerprint.Bank
 	json.Unmarshal(raw, &invalid)
 	invalid.Numeric.Robust.OrderedBlocks.Centroids[0] = []float64{1}
 	if e = s.publishBank(context.Background(), &invalid); e == nil {
 		t.Fatal("invalid matrix accepted")
 	}
-	if s.currentBank() != old {
+	if s.currentBank().Source["commit"] != sha {
 		t.Fatal("bad update replaced verified bank")
+	}
+	next, e := New(db, Options{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer next.Close()
+	if next.currentBank().Source["commit"] != sha {
+		t.Fatal("verified cache not loaded")
+	}
+	if next.currentBank().NumericModel("gpt-6-astra") == nil {
+		t.Fatal("enrolled model lost after restart")
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {

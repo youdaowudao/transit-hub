@@ -301,7 +301,7 @@ func TestRollbackSignalHandlerRestoresPartialSwitch(t *testing.T) {
 func TestRollbackArmsRecoveryBeforeArtifactMutations(t *testing.T) {
 	script := readProjectFileForUpgradeTest(t, "deploy/rollback-source.sh")
 	start := strings.Index(script, "# 前后端产物都构建成功后才落位")
-	end := strings.Index(script[start:], "\nsudo systemctl restart")
+	end := strings.Index(script[start:], "\nsudo systemctl stop \"$SERVICE\"")
 	if start < 0 || end < 0 {
 		t.Fatal("unable to extract artifact switch section")
 	}
@@ -454,7 +454,7 @@ func runArtifactSignalAfterMutation(t *testing.T, stage string) (string, string,
 	signalStart := strings.Index(script, "on_signal() {")
 	signalEnd := strings.Index(script[signalStart:], "\n}\n\nacquire_maintenance_lock()")
 	switchStart := strings.Index(script, "# 前后端产物都构建成功后才落位")
-	switchEnd := strings.Index(script[switchStart:], "\nsudo systemctl restart")
+	switchEnd := strings.Index(script[switchStart:], "\nsudo systemctl stop \"$SERVICE\"")
 	if restoreStart < 0 || restoreEnd < 0 || signalStart < 0 || signalEnd < 0 || switchStart < 0 || switchEnd < 0 {
 		t.Fatal("unable to extract rollback signal test sections")
 	}

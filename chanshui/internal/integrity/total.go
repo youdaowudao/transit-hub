@@ -21,6 +21,7 @@ type Part struct {
 type Total struct {
 	Score  int    `json:"score"`
 	Max    int    `json:"max"`
+	Mode   string `json:"mode,omitempty"`
 	Parts  []Part `json:"parts"`
 	Reason string `json:"reason"`
 }
@@ -49,7 +50,8 @@ var sectionWeight = map[string]int{
 	// DeepSeek official channel verification (runs automatically on deepseek-* models).
 	"deepseek_official": 10,
 	// Kimi Vendor Verifier (KVV) contract suite (runs automatically on kimi-* / moonshot-* models).
-	"kimi_kvv":     10,
+	"kimi_kvv": 10,
+	// GPT official protocol fidelity suite (runs automatically on GPT/Codex/o-series models).
 	"gpt_official": 10,
 }
 
@@ -101,7 +103,7 @@ func Compose(parts []Part) Total {
 		Score:  score,
 		Max:    100,
 		Parts:  out,
-		Reason: "总分 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分，其余情况不参与评分。缓存未开启、非 Claude 思维链、Chat Completions 无法核联网时，这些项不占分，其余按原权重重分配，全通过仍是 100。Claude 的协议校验、深度体检、强制缓存按通过项计分，已选且适用但暂时失败或证据不足的项目保留占比，总分尚未确认。知识截止日期只展示，不计入。",
+		Reason: "总分 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分，其余情况不参与评分。缓存未开启、非 Claude 思维链、Chat Completions 无法核联网时，这些项不占分，其余按原权重重分配，全通过仍是 100。Claude 的协议校验、深度体检、强制缓存按通过项计分，上游不稳（全部跳过）时不占分。未完成的适用项按 0 分计入。知识截止日期只展示，不计入。",
 	}
 }
 

@@ -12,7 +12,7 @@ export default defineConfig({
   server: {
     port: 5444,
     proxy: {
-      '/chanshui': { target: 'http://127.0.0.1:5555', changeOrigin: true },
+      '/chanshui': { target: 'http://127.0.0.1:5555', changeOrigin: false },
       '/api': {
         target: 'http://127.0.0.1:5555',
         changeOrigin: true,

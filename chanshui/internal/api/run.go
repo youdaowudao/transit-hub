@@ -9,22 +9,31 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/gptcheck"
+	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/identity"
 	"github.com/kiss-kedaya/chanshui/internal/kimicheck"
-	"slices"
 
 	"context"
-	"encoding/base64"
+	cryptorand "crypto/rand"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/inject"
 	"github.com/kiss-kedaya/chanshui/internal/integrity"
 	"github.com/kiss-kedaya/chanshui/internal/iq"
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
+	"github.com/kiss-kedaya/chanshui/internal/polygen"
+	"github.com/kiss-kedaya/chanshui/internal/stealthsession"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 	"github.com/kiss-kedaya/chanshui/internal/tokeninflation"
+	"github.com/kiss-kedaya/chanshui/internal/tokenizer"
+	"log"
 	"math"
 	"math/rand"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +73,9 @@ type deepseekAdapter struct {
 
 func (a deepseekAdapter) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (deepseekcheck.RawResponse, error) {
 	raw, e := a.g.PostChatRaw(ctx, path, body, timeoutSeconds)
+	if e != nil {
+		return deepseekcheck.RawResponse{}, e
+	}
 	return deepseekcheck.RawResponse{
 		Status:      raw.Status,
 		ContentType: raw.ContentType,
@@ -71,7 +83,7 @@ func (a deepseekAdapter) PostChatRaw(ctx context.Context, path string, body map[
 		SSEData:     raw.SSEData,
 		Ms:          raw.Ms,
 		Err:         raw.Err,
-	}, e
+	}, nil
 }
 
 type kimiAdapter struct {
@@ -80,6 +92,9 @@ type kimiAdapter struct {
 
 func (a kimiAdapter) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (kimicheck.RawResponse, error) {
 	raw, e := a.g.PostChatRaw(ctx, path, body, timeoutSeconds)
+	if e != nil {
+		return kimicheck.RawResponse{}, e
+	}
 	return kimicheck.RawResponse{
 		Status:      raw.Status,
 		ContentType: raw.ContentType,
@@ -87,7 +102,71 @@ func (a kimiAdapter) PostChatRaw(ctx context.Context, path string, body map[stri
 		SSEData:     raw.SSEData,
 		Ms:          raw.Ms,
 		Err:         raw.Err,
-	}, e
+	}, nil
+}
+
+type tokenizerAdapter struct {
+	g gateway.Client
+}
+
+func (a tokenizerAdapter) ProbeTokenizerInput(ctx context.Context, model, prompt string, timeoutSeconds int) (tokenizer.ProbeReply, error) {
+	c := a.g
+	c.NoRetry = true
+	m, err := c.CallMessages(ctx, gateway.CallRequest{
+		Model:                 model,
+		Prompt:                prompt,
+		MaxTokens:             16,
+		SuppressDefaultEffort: true,
+		TimeoutSeconds:        timeoutSeconds,
+	})
+	if err != nil {
+		return tokenizer.ProbeReply{Status: m.Status, Err: err.Error()}, err
+	}
+	if m.Status != 200 {
+		msg := m.Err
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", m.Status)
+		}
+		return tokenizer.ProbeReply{Status: m.Status, Err: msg}, fmt.Errorf("%s", msg)
+	}
+	totalIn := m.RawInputTokens
+	if totalIn <= 0 || strings.EqualFold(m.Protocol, "messages") {
+		totalIn = m.InputTokens + m.CacheRead + m.CacheCreation5m + m.CacheCreation1h
+	}
+	return tokenizer.ProbeReply{
+		InputTokens: totalIn,
+		HasUsage:    m.UsagePresent && totalIn > 0,
+		Status:      m.Status,
+		Err:         m.Err,
+	}, nil
+}
+
+type identityAdapter struct {
+	g gateway.Client
+}
+
+func (a identityAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (identity.RawResponse, error) {
+	raw, err := a.g.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	if err != nil {
+		return identity.RawResponse{}, err
+	}
+	return identity.RawResponse{
+		Status: raw.Status,
+		Body:   raw.RawBody,
+		Err:    raw.Err,
+	}, nil
+}
+
+func (a identityAdapter) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (identity.RawResponse, error) {
+	raw, err := a.g.PostChatRaw(ctx, path, body, timeoutSeconds)
+	if err != nil {
+		return identity.RawResponse{}, err
+	}
+	return identity.RawResponse{
+		Status: raw.Status,
+		Body:   raw.Body,
+		Err:    raw.Err,
+	}, nil
 }
 
 func extractCapabilityToolID(res capability.Result) string {
@@ -105,11 +184,11 @@ func extractCapabilityToolID(res capability.Result) string {
 }
 
 func (a cacheForceAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (cacheforce.Result, error) {
-	raw, e := a.g.PostMessagesRaw(ctx, body, beta, timeoutSeconds, true)
+	raw, e := a.g.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
 	if e != nil {
 		return cacheforce.Result{}, e
 	}
-	return cacheforce.Result{UsageComplete: raw.CacheUsageValid, Status: raw.Status, Err: raw.Err, Answer: raw.Answer, InputTokens: raw.InputTokens, CacheCreation5m: raw.CacheCreation5m, CacheCreation1h: raw.CacheCreation1h, CacheRead: raw.CacheRead}, nil
+	return cacheforce.Result{Status: raw.Status, Err: raw.Err, Answer: raw.Answer, InputTokens: raw.InputTokens, CacheCreation5m: raw.CacheCreation5m, CacheCreation1h: raw.CacheCreation1h, CacheRead: raw.CacheRead}, nil
 }
 
 type deepAdapter struct {
@@ -129,21 +208,22 @@ func (a deepAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, b
 		StopReason:              raw.StopReason,
 		Transforms:              raw.Transforms,
 		HasInputTransformations: raw.HasInputTransformations,
-		CacheUsageValid:         raw.CacheUsageValid,
-		InputCacheUsageValid:    raw.InputCacheUsageValid,
 		InputTokens:             raw.InputTokens,
 		OutputTokens:            raw.OutputTokens,
 		ThinkingTokens:          raw.ThinkingTokens,
-		OutputReported:          raw.OutputReported,
-		ThinkingReported:        raw.ThinkingReported,
 		ThinkingLen:             raw.ThinkingLen,
+		ThinkingText:            raw.ThinkingText,
 		CacheRead:               raw.CacheRead,
 		CacheCreation5m:         raw.CacheCreation5m,
 		CacheCreation1h:         raw.CacheCreation1h,
 		Signature:               raw.Signature,
+		ToolUseCount:            raw.ToolUseCount,
+		ToolUseInput:            raw.ToolUseInput,
 		HasCompaction:           raw.HasCompaction,
 		AppliedEdits:            raw.AppliedEdits,
 		ClearedInputTokens:      raw.ClearedInputTokens,
+		TextChunkLens:           raw.TextChunkLens,
+		TextChunkTimesMs:        raw.TextChunkTimesMs,
 	}, nil
 }
 
@@ -151,13 +231,10 @@ func (a thinkAdapter) ProbeStrictness(ctx context.Context, model string) []think
 	raw := a.g.ProbeStrictness(ctx, model, a.timeout)
 	out := make([]thinking.StrictnessCheck, 0, len(raw))
 	for _, check := range raw {
-		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, NotApplicable: check.NotApplicable, Detail: check.Detail})
+		out = append(out, thinking.StrictnessCheck{Name: check.Name, Title: check.Title, Status: check.Status, Pass: check.Pass, Skipped: check.Skipped, Detail: check.Detail})
 	}
 	return out
 }
-
-func (a thinkAdapter) UseV12SignatureRules() bool { return a.g.UseV12ProbeRules }
-func (a thinkAdapter) UseV15SignatureRules() bool { return a.g.UseV15ProbeRules }
 
 func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) (thinking.Metrics, error) {
 	req := gateway.CallRequest{
@@ -184,7 +261,7 @@ func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) 
 		}
 	}
 	m, e := a.g.CallMessages(ctx, req)
-	return thinking.Metrics{ReceivedAtMs: m.ReceivedAtMs, Status: m.Status, Ms: m.Ms, Err: m.Err, Answer: m.Answer, ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, ThinkingText: m.ThinkingText, Signature: m.Signature, StopReason: m.StopReason, RefusalCategory: m.RefusalCategory}, e
+	return thinking.Metrics{Status: m.Status, Ms: m.Ms, Err: m.Err, Answer: m.Answer, ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, ThinkingText: m.ThinkingText, Signature: m.Signature, StopReason: m.StopReason, RefusalCategory: m.RefusalCategory}, e
 }
 
 type behaviorAdapter struct {
@@ -193,11 +270,7 @@ type behaviorAdapter struct {
 }
 
 func (a behaviorAdapter) Call(ctx context.Context, model, prompt string, max int) (string, error) {
-	req := gateway.CallRequest{Model: model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: a.timeout, SuppressDefaultEffort: true}
-	if gateway.UsesHubV15RetryPolicy(ctx) {
-		req.Validate = func(m gateway.Metrics) error { return gateway.RequiredAnswerError(m, max) }
-	}
-	m, e := a.g.CallMessages(ctx, req)
+	m, e := a.g.CallMessages(ctx, gateway.CallRequest{Model: model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: a.timeout, SuppressDefaultEffort: true})
 	if e != nil {
 		return "", e
 	}
@@ -207,13 +280,140 @@ func (a behaviorAdapter) Call(ctx context.Context, model, prompt string, max int
 	return m.Answer, nil
 }
 func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any, error) {
-	return s.numericWithCompleteSamples(ctx, g, q, nil)
+	return s.numericCore(ctx, g, q, false)
 }
 
-func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Client, q Request, completeSamples *[]int) (any, error) {
+type dynamicTrapRun struct {
+	trap    fingerprint.DynamicTrap
+	out     fingerprint.Output
+	ev      map[string]any
+	nums    []int
+	eval    dynamicTrapEval
+	ms      int64
+	status  int
+	usable  bool
+	runaway bool
+	err     string
+	attr    fingerprint.Attribution
+}
+
+func evalConfirmedTrapExposure(model, claimedFamily string, outs []fingerprint.Output, bank *fingerprint.Bank, minOutputs int) map[string]any {
+	combined := fingerprint.Attribute(outs, bank)
+	if combined.UsedOutputs < minOutputs {
+		return nil
+	}
+	if integrity.FingerprintState(model, combined.Family, combined.TopModel) != integrity.FingerprintFake {
+		return nil
+	}
+	combCrossFamily := claimedFamily != "" &&
+		integrity.FingerprintFamily(combined.Family) != "" &&
+		integrity.FingerprintFamily(combined.Family) != "unknown" &&
+		integrity.FingerprintFamily(combined.Family) != claimedFamily
+	combClaimedFamilyProb := 0.0
+	hardSwapProb := 0.0
+	winningLineProb := 0.0
+	for _, cand := range combined.Results {
+		if claimedFamily != "" && integrity.ModelFamily(cand.ModelID) == claimedFamily {
+			combClaimedFamilyProb += cand.Prob
+		}
+		if integrity.FingerprintState(model, cand.Family, cand.ModelID) == integrity.FingerprintFake {
+			hardSwapProb += cand.Prob
+		}
+		if integrity.FingerprintState(combined.TopModel, cand.Family, cand.ModelID) != integrity.FingerprintFake {
+			winningLineProb += cand.Prob
+		}
+	}
+	nonClaimedProb := 1.0 - combClaimedFamilyProb
+	if !combCrossFamily {
+		nonClaimedProb = hardSwapProb
+	}
+	confirmedExposure := (combCrossFamily && (combined.FamilyProb >= 0.98 || (combined.FamilyProb >= 0.85 && nonClaimedProb >= 0.995))) ||
+		(!combCrossFamily && ((!combined.LowConfidence && combined.TopProb >= 0.995) || (winningLineProb >= 0.85 && hardSwapProb >= 0.995)))
+	if !confirmedExposure {
+		return nil
+	}
+	disp := combined.TopModel
+	if ref := bank.NumericModel(combined.TopModel); ref != nil && ref.DisplayName != "" {
+		disp = ref.DisplayName
+	}
+	confProb := combined.TopProb
+	if combCrossFamily && combined.FamilyProb > confProb {
+		confProb = combined.FamilyProb
+	}
+	if !combCrossFamily && winningLineProb > confProb {
+		confProb = winningLineProb
+	}
+	return map[string]any{
+		"top_model":        combined.TopModel,
+		"top_display":      disp,
+		"family":           combined.Family,
+		"family_prob":      combined.FamilyProb,
+		"non_claimed_prob": nonClaimedProb,
+		"top_prob":         confProb,
+		"samples":          combined.UsedOutputs,
+	}
+}
+
+func numericProbeMaxTokens(bank *fingerprint.Bank, model string) int {
+	if ref := bank.NumericModel(model); ref != nil && ref.ReferenceSamples > 0 {
+		return 16384
+	}
+	switch integrity.ModelFamily(model) {
+	case "deepseek", "kimi", "glm", "minimax":
+		return 16384
+	}
+	return 4096
+}
+
+func medianInt64(vals []int64) int64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := append([]int64(nil), vals...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	mid := len(cp) / 2
+	if len(cp)%2 == 1 {
+		return cp[mid]
+	}
+	return (cp[mid-1] + cp[mid]) / 2
+}
+
+func newSessionPromptCacheKey() string {
+	var b [16]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+			b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	}
+	return fmt.Sprintf("conv-%d", time.Now().UnixNano())
+}
+
+func runDynamicTrapProbe(ctx context.Context, g gateway.Client, q Request, bank *fingerprint.Bank, trap fingerprint.DynamicTrap, minValid int) dynamicTrapRun {
+	maxTokens := numericProbeMaxTokens(bank, q.Model)
+	numReq := gateway.CallRequest{
+		Model:                 q.Model,
+		Prompt:                trap.Prompt,
+		MaxTokens:             maxTokens,
+		Stream:                g.ProtocolFor(q.Model) != "messages",
+		TimeoutSeconds:        q.Timeout,
+		SuppressDefaultEffort: true,
+	}
+	m, e := g.CallMessages(ctx, numReq)
+	errText := m.Err
+	if e != nil {
+		errText = e.Error()
+	}
+	return buildDynamicTrapRun(trap, m, errText, bank, minValid)
+}
+
+func (s *Server) numericCore(ctx context.Context, g gateway.Client, q Request, enableDynamicTrap bool) (any, error) {
 	bank := s.currentBank()
 	if !familyHasNumericBaseline(bank, q.Model) {
-		b, e := fingerprint.CompareBehavior(ctx, behaviorAdapter{g, q.Timeout}, q.Model, bank, fingerprint.Attribution{LowConfidence: true})
+		b, e := fingerprint.CompareBehavior(ctx, behaviorAdapter{g, q.Timeout}, q.Model, bank, fingerprint.Attribution{
+			LowConfidence: true,
+			Family:        integrity.ModelFamily(q.Model),
+		})
 		if e != nil {
 			return nil, e
 		}
@@ -225,11 +425,15 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 	const confidenceTarget = 0.90
 	const maxRequests = 10
 	minValid := bank.Numeric.MinimumValidNumbers
-	challenges := fingerprint.GenerateChallenges(maxRequests, rand.New(rand.NewSource(time.Now().UnixNano())))
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	challenges := fingerprint.GenerateChallenges(maxRequests, rng)
 	outs := make([]fingerprint.Output, 0, maxSamples)
-	evidence := make([]any, 0, maxRequests)
+	evidence := make([]any, 0, maxRequests+2)
 	requests := 0
 	firstError := ""
+	var trap1 *dynamicTrapRun
+	var trap2 *dynamicTrapRun
+	var trap3 *dynamicTrapRun
 	for len(outs) < maxSamples && requests < len(challenges) {
 		if ctx.Err() != nil {
 			break
@@ -242,27 +446,46 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 			batch = room
 		}
 		type slot struct {
-			out              fingerprint.Output
-			ev               any
-			ok               bool
-			err              string
-			permanent        bool
-			completeMessages bool
+			out       fingerprint.Output
+			ev        any
+			ok        bool
+			err       string
+			permanent bool
 		}
 		slots := make([]slot, batch)
 		var batchWG sync.WaitGroup
+		runTrapNow := enableDynamicTrap && requests == 0
+		trapSlot := -1
+		var firstTrapCfg fingerprint.DynamicTrap
+		if runTrapNow {
+			firstTrapCfg = fingerprint.GenerateDynamicTrap("numeric-trap-1", rng)
+			trapSlot = rng.Intn(batch + 1)
+		}
+		launchTrap := func() {
+			batchWG.Add(1)
+			go func(cfg fingerprint.DynamicTrap) {
+				defer batchWG.Done()
+				res := runDynamicTrapProbe(ctx, g, q, bank, cfg, minValid)
+				trap1 = &res
+			}(firstTrapCfg)
+		}
 		for i := 0; i < batch; i++ {
+			if runTrapNow && i == trapSlot {
+				launchTrap()
+			}
 			ch := challenges[requests+i]
 			batchWG.Add(1)
 			go func(i int, ch fingerprint.Challenge) {
 				defer batchWG.Done()
 				// Messages prefers a buffered response for long numeric samples.
 				// Responses/Chat stream by default; some gateways require it.
-				maxTokens := 4096
-				if bank.NumericModel(q.Model) != nil || integrity.ModelFamily(q.Model) == "deepseek" {
-					maxTokens = 16384
-				}
-				m, e := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: ch.Prompt, MaxTokens: maxTokens, Stream: g.ProtocolFor(q.Model) != "messages", TimeoutSeconds: q.Timeout, SuppressDefaultEffort: true})
+				maxTokens := numericProbeMaxTokens(bank, q.Model)
+				// Keep DeepSeek numeric probes aligned with upstream lm-detector &
+				// local baselines (default thinking ON within max_tokens=16384).
+				// Forcing reasoning_effort="none" triggers runaway 5,400-number
+				// loops and short undershoots on DeepSeek-V4.1-Flash.
+				numReq := gateway.CallRequest{Model: q.Model, Prompt: ch.Prompt, MaxTokens: maxTokens, Stream: g.ProtocolFor(q.Model) != "messages", TimeoutSeconds: q.Timeout, SuppressDefaultEffort: true}
+				m, e := g.CallMessages(ctx, numReq)
 				errText := m.Err
 				if e != nil {
 					errText = e.Error()
@@ -273,22 +496,21 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 					answer = ""
 				}
 				slots[i] = slot{
-					out:              fingerprint.Output{Text: answer, ExpectedCount: ch.ExpectedCount},
-					ev:               map[string]any{"id": ch.ID, "expected_count": ch.ExpectedCount, "parsed_count": len(fingerprint.ParseNumbers(m.Answer)), "answer": m.Answer, "error": errText, "ms": m.Ms, "usable": ok, "http_status": m.Status, "attempts": m.Attempts, "protocol": m.Protocol},
-					ok:               ok,
-					err:              errText,
-					permanent:        errText != "" && gateway.PermanentRequestError(m.Status),
-					completeMessages: completeSamples != nil && completeNumericMessages(m, ok),
+					out:       fingerprint.Output{Text: answer, ExpectedCount: ch.ExpectedCount},
+					ev:        map[string]any{"id": ch.ID, "expected_count": ch.ExpectedCount, "parsed_count": len(fingerprint.ParseNumbers(m.Answer)), "answer": m.Answer, "error": errText, "ms": m.Ms, "usable": ok, "http_status": m.Status, "attempts": m.Attempts, "protocol": m.Protocol},
+					ok:        ok,
+					err:       errText,
+					permanent: errText != "" && gateway.PermanentRequestError(m.Status),
 				}
 			}(i, ch)
+		}
+		if runTrapNow && trapSlot == batch {
+			launchTrap()
 		}
 		batchWG.Wait()
 		requests += batch
 		failedRequests, permanent := 0, false
 		for _, sl := range slots {
-			if sl.completeMessages {
-				*completeSamples = append(*completeSamples, len(evidence))
-			}
 			evidence = append(evidence, sl.ev)
 			if sl.err != "" {
 				failedRequests++
@@ -301,6 +523,9 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 				outs = append(outs, sl.out)
 			}
 		}
+		if runTrapNow && trap1 != nil {
+			evidence = append(evidence, trap1.ev)
+		}
 		// More challenge text cannot fix credentials or an exhausted upstream
 		// outage. Keep the ten-challenge budget for successful but unusable output.
 		if permanent || failedRequests == batch {
@@ -308,12 +533,70 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 		}
 		if len(outs) >= minSamples {
 			snapshot := fingerprint.Attribute(outs, bank)
-			if snapshot.TopProb >= confidenceTarget {
+			matched := integrity.FingerprintState(q.Model, snapshot.Family, snapshot.TopModel) == integrity.FingerprintMatch
+			if matched && snapshot.TopProb >= confidenceTarget {
+				break
+			}
+			// Keep sampling up to maxSamples when the top candidate does not
+			// match the claimed model until certainty reaches >= 0.999.
+			if !matched && snapshot.TopProb >= 0.999 {
 				break
 			}
 		}
 	}
 	a := fingerprint.Attribute(outs, bank)
+	// Layer 2 confirmation trap (up to 3 total slots; honest channels only run 1):
+	// Fires confirmation when trap #1 failed the dynamic rule, returned an
+	// inconclusive/truncated/empty response while normal sampling succeeded,
+	// attributed to a confirmed substitution (even when normal sampling landed
+	// on LowConfidence/non-fake via mixed-pool dilution), or showed anomalously
+	// weak attribution with >2x latency. If one of trap #1/#2 is inconclusive
+	// while the other fails or diverges, fires trap #3 so cheaters cannot dodge
+	// confirmation by dropping/truncating a single trap.
+	var dynamicTrapExposed map[string]any
+	traps := make([]*dynamicTrapRun, 0, 3)
+	if trap1 != nil {
+		traps = append(traps, trap1)
+	}
+	if enableDynamicTrap && trap1 != nil && ctx.Err() == nil && a.UsedOutputs >= minSamples {
+		var normalMs []int64
+		for _, rawEv := range evidence {
+			mEv, ok := rawEv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if isTrap, _ := mEv["trap"].(bool); isTrap {
+				continue
+			}
+			if okSample, _ := mEv["usable"].(bool); !okSample {
+				continue
+			}
+			if ms, ok := mEv["ms"].(int64); ok && ms > 0 {
+				normalMs = append(normalMs, ms)
+			}
+		}
+		judge := newTrapJudge(q.Model, bank, a, medianInt64(normalMs))
+		if !judge.permanentErr(trap1) && (judge.needsConfirm(trap1) || judge.inconclusive(trap1)) {
+			cfg2 := fingerprint.GenerateDynamicTrap("numeric-trap-2", rng)
+			res2 := runDynamicTrapProbe(ctx, g, q, bank, cfg2, minValid)
+			trap2 = &res2
+			traps = append(traps, trap2)
+			evidence = append(evidence, trap2.ev)
+
+			// If one of trap #1/#2 was inconclusive (empty/"ok"/truncated/transient)
+			// while the other failed or diverged, OR one failed while the other
+			// diverged without yet hitting the strict single-sample exposure bar,
+			// run a single bounded trap #3 confirmation so cheaters cannot escape.
+			if ctx.Err() == nil && judge.needsTrap3(trap1, trap2) {
+				cfg3 := fingerprint.GenerateDynamicTrap("numeric-trap-3", rng)
+				res3 := runDynamicTrapProbe(ctx, g, q, bank, cfg3, minValid)
+				trap3 = &res3
+				traps = append(traps, trap3)
+				evidence = append(evidence, trap3.ev)
+			}
+			dynamicTrapExposed = judge.exposure(traps)
+		}
+	}
 	res := []map[string]any{}
 	for _, v := range a.Results {
 		if v.Prob <= 0 {
@@ -340,12 +623,17 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 		topDisplay = ref.DisplayName
 	}
 	out := map[string]any{"basis": "numeric", "family": family, "family_name": familyName, "family_prob": a.FamilyProb, "top_model": a.TopModel, "top_display": topDisplay, "top_prob": a.TopProb, "results": res, "used_outputs": a.UsedOutputs, "requests": requests, "low_confidence": a.LowConfidence || a.UsedOutputs < minSamples, "sample_min": minSamples, "sample_limit": maxSamples, "confidence_target": confidenceTarget, "confidence_reached": a.TopProb >= confidenceTarget, "evidence": evidence, "note": note}
+	if trap1 != nil {
+		out["dynamic_trap"] = summarizeDynamicTraps(traps, dynamicTrapExposed)
+	}
+	if dynamicTrapExposed != nil {
+		out["dynamic_trap_exposed"] = dynamicTrapExposed
+	}
 	if ref := bank.NumericModel(a.TopModel); ref != nil && ref.ReferenceSamples > 0 {
 		out["reference"] = map[string]any{"training_samples": ref.ReferenceSamples, "aliases": ref.Aliases, "calibration": "inherited_candidate_weights_not_recalibrated"}
 	}
 	if ctx.Err() != nil {
-		out["error"] = "数字指纹检测已中止，本项未完成。已保存样本可查看，报告结束后可补测本项。"
-		return out, fmt.Errorf("%s（%w）", out["error"], ctx.Err())
+		return out, ctx.Err()
 	}
 	if a.UsedOutputs < minSamples {
 		if firstError == "" {
@@ -362,14 +650,6 @@ func (s *Server) numericWithCompleteSamples(ctx context.Context, g gateway.Clien
 			out["behavior_note"] = "轻量行为探针只作参考，不参与这一项的分数。"
 		}
 	}
-	if ctx.Err() != nil {
-		out["error"] = "数字指纹检测已中止，本项未完成。已保存样本可查看，报告结束后可补测本项。"
-		return out, fmt.Errorf("%s（%w）", out["error"], ctx.Err())
-	}
-	if integrity.FingerprintFamily(family) == "gpt" && integrity.GPTFingerprintOverlap(q.Model, a.TopModel) {
-		out["note"] = strings.ReplaceAll(note, "归因和所选模型一致，这项才记满分。", "数字指纹只在现有参考之间比较。这两款暂时分不开，当前无法确认具体型号。")
-	}
-
 	return out, nil
 }
 
@@ -400,6 +680,8 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	if t.Verdict.Timing != nil {
 		previousMs, runs = t.Verdict.Timing.TotalMs, t.Verdict.Timing.Runs
 	}
+	wasPreflightAborted := strings.TrimSpace(t.Verdict.AbortError) != ""
+	t.Verdict.AbortError = ""
 	t.Verdict.Timing = &Timing{StartedAt: started.UTC().Format(time.RFC3339Nano), TotalMs: previousMs, Runs: runs + 1}
 	if t.Verdict.Usage != nil {
 		t.baseUsage = *t.Verdict.Usage
@@ -417,23 +699,44 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	g, clientErr := s.client(q)
 	if clientErr == nil {
 		g.Usage = &gateway.UsageTracker{}
+		g.Telemetry = &gateway.TelemetryTracker{}
 		t.mu.Lock()
 		t.usageTracker = g.Usage
+		switch t.Verdict.ClientMimic {
+		case "claude_code":
+			g.ClaudeCodeMimic = true
+		case "codex_cli":
+			g.CodexCLIMimic = true
+		}
 		t.mu.Unlock()
 	}
-	if clientErr == nil && (selected == nil || (t.Source != "api" && runs == 0 && len(t.Verdict.Sections) > 0)) {
-		// Full fresh runs and scoped web runs (e.g. iq_vision_only) run one tiny
-		// preflight check; retries and public API section calls skip it.
-		blocked, note := s.preflight(ctx, g, q)
-		if blocked != "" {
-			s.abortTask(t, blocked)
+	if clientErr == nil && (selected == nil || wasPreflightAborted || (t.Source != "api" && runs == 0 && len(t.Verdict.Sections) > 0)) {
+		// Full fresh runs, retries of preflight-aborted tasks, and scoped web runs
+		// run one tiny preflight check; partial retries restore Verdict.ClientMimic
+		// and public API section calls skip it.
+		mimicMode, mimicNote, abortMsg := s.preflight(ctx, &g, q)
+		if abortMsg != "" {
+			s.abortTask(t, redact(abortMsg, q.Key), started, previousMs)
 			return
 		}
-		if note != "" {
+		if mimicMode != "" {
 			t.mu.Lock()
-			t.Warning = note
+			t.Verdict.ClientMimic = mimicMode
+			t.Verdict.ClientMimicNote = mimicNote
+			t.Warning = mimicNote
 			t.mu.Unlock()
+			s.persist(t)
 		}
+	}
+	isSingleSectionAPI := t.Source == "api" && selected != nil && len(selected) <= 1
+	if clientErr == nil && runs == 0 && !q.IQVisionOnly && !isSingleSectionAPI &&
+		(selected == nil || selected["injection"] || selected["cache"] || selected["thinking"]) && ctx.Err() == nil {
+		stealthRes := stealthsession.Run(ctx, cloneClientIdentity(g), q.Model, q.Timeout)
+		t.mu.Lock()
+		t.Verdict.Stealth = sanitize(stealthRes, q.Key)
+		t.refreshUsageLocked()
+		t.mu.Unlock()
+		s.persist(t)
 	}
 	var wg sync.WaitGroup
 	jobWithSignal := func(id string, f func() (any, error), signal chan struct{}) {
@@ -446,6 +749,13 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if s.opts.HTTP == nil && q.Concurrency == 0 {
+				delay := time.Duration(polygen.RandomCapMaxTokens(30, 180)) * time.Millisecond
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+				}
+			}
 			start := time.Now()
 			t.mu.Lock()
 			for i := range t.Probes {
@@ -495,8 +805,16 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				t.Verdict.DeepSeekOfficial = result
 			case "kimi_kvv":
 				t.Verdict.KimiKVV = result
+			case "gpt_official":
+				t.Verdict.GPTOfficial = result
+			case "tokenizer":
+				t.Verdict.Tokenizer = result
+			case "identity_signals":
+				t.Verdict.IdentitySignals = result
 			case "vision":
 				t.Verdict.Vision = result
+			case "pelican":
+				t.Verdict.Pelican = result
 			}
 			for i := range t.Probes {
 				if t.Probes[i].ID == id {
@@ -525,14 +843,19 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		jobWithSignal(id, f, nil)
 	}
 	fingerprintStarted := make(chan struct{})
-	jobWithSignal("fingerprint", func() (any, error) { return s.numeric(ctx, g, q) }, fingerprintStarted)
-	// Give the fingerprint probes the first upstream slots. The other
-	// sections are still concurrent, but they start after fingerprint has
-	// entered its first request batch.
+	jobWithSignal("fingerprint", func() (any, error) {
+		return s.numericCore(gateway.WithProbeTag(ctx, "fingerprint"), cloneClientIdentity(g), q, true)
+	}, fingerprintStarted)
+	// Give the fingerprint probes the first upstream slots with a jittered
+	// delay (30–120ms) so fan-out shapes do not form a static timing signature.
 	<-fingerprintStarted
-	time.Sleep(25 * time.Millisecond)
+	jitter := time.Duration(30+rand.Intn(91)) * time.Millisecond
+	select {
+	case <-time.After(jitter):
+	case <-ctx.Done():
+	}
 	job("injection", func() (any, error) {
-		v, e := inject.Measure(ctx, g, q.Model, q.Timeout)
+		v, e := inject.Measure(gateway.WithProbeTag(ctx, "injection"), cloneClientIdentity(g), q.Model, q.Timeout)
 		if e != nil {
 			return map[string]any{"error": e.Error(), "points": v.Points}, e
 		}
@@ -540,7 +863,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	})
 	if (q.Cache || (selected != nil && selected["cache"])) && !q.Conversation {
 		job("cache", func() (any, error) {
-			v, e := cachecheck.Measure(ctx, g, q.Model, q.Timeout)
+			v, e := cachecheck.Measure(gateway.WithProbeTag(ctx, "cache"), cloneClientIdentity(g), q.Model, q.Timeout)
 			if e != nil {
 				return v, e
 			}
@@ -560,7 +883,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	} else {
 		job("tools", func() (any, error) {
 			defer close(toolsDone)
-			res, err := capability.Tools(ctx, g, q.Model, q.Timeout)
+			res, err := capability.Tools(gateway.WithProbeTag(ctx, "tools"), cloneClientIdentity(g), q.Model, q.Timeout)
 			if id := extractCapabilityToolID(res); id != "" {
 				dsMu.Lock()
 				dsToolCallID = id
@@ -574,8 +897,10 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	} else {
 		job("web", func() (any, error) {
 			defer close(webDone)
+			webCtx := gateway.WithProbeTag(ctx, "web")
+			wgClient := cloneClientIdentity(g)
 			if integrity.ModelFamily(q.Model) == "deepseek" {
-				res, err := capability.DeepSeekSearch(ctx, g, q.Timeout)
+				res, err := capability.DeepSeekSearch(webCtx, wgClient, q.Timeout)
 				if res.Status == "pass" || res.Status == "fail" || res.Status == "unsupported" {
 					p := res.Pass != nil && *res.Pass
 					dsMu.Lock()
@@ -585,11 +910,15 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				}
 				return res, err
 			}
-			return capability.Web(ctx, g, q.Model, q.Timeout)
+			return capability.Web(webCtx, wgClient, q.Model, q.Timeout)
 		})
 	}
 	if gateway.IsDeepSeek(q.Model) {
 		job("deepseek_official", func() (any, error) {
+			dsProtocol := g.ProtocolFor(q.Model)
+			if strings.EqualFold(dsProtocol, "messages") || hasAnthropicEndpoint(g.BaseURL) {
+				return deepseekcheck.SkippedProtocolVerdict(dsProtocol), nil
+			}
 			select {
 			case <-toolsDone:
 			case <-ctx.Done():
@@ -607,26 +936,39 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				SearchDetail: dsSearchDetail,
 			}
 			dsMu.Unlock()
-			return deepseekcheck.Run(ctx, deepseekAdapter{g}, q.Model, opts, q.Timeout), nil
+			return deepseekcheck.Run(gateway.WithProbeTag(ctx, "deepseek_official"), deepseekAdapter{cloneClientIdentity(g)}, q.Model, opts, q.Timeout), nil
 		})
 	}
 	if gateway.IsKimi(q.Model) {
 		job("kimi_kvv", func() (any, error) {
-			return kimicheck.Run(ctx, kimiAdapter{g}, q.Model, q.Timeout), nil
+			return kimicheck.Run(gateway.WithProbeTag(ctx, "kimi_kvv"), kimiAdapter{cloneClientIdentity(g)}, q.Model, q.Timeout), nil
+		})
+	}
+	if gateway.IsGPTCacheModel(q.Model) {
+		job("gpt_official", func() (any, error) {
+			return gptcheck.Run(gateway.WithProbeTag(ctx, "gpt_official"), cloneClientIdentity(g), q.Model, q.Timeout), nil
 		})
 	}
 	job("knowledge", func() (any, error) {
-		v, e := knowledge.Check(ctx, g, q.Model, q.Timeout)
+		v, e := knowledge.Check(gateway.WithProbeTag(ctx, "knowledge"), cloneClientIdentity(g), q.Model, q.Timeout)
 		if e != nil {
 			return v, e
 		}
 		return v, nil
 	})
 	job("token_inflation", func() (any, error) {
-		v, e := tokeninflation.Run(ctx, g, q.Model, q.Timeout)
+		v, e := tokeninflation.Run(gateway.WithProbeTag(ctx, "token_inflation"), cloneClientIdentity(g), q.Model, q.Timeout)
 		if e != nil {
 			return v, e
 		}
+		return v, nil
+	})
+	job("tokenizer", func() (any, error) {
+		v := tokenizer.Run(gateway.WithProbeTag(ctx, "tokenizer"), tokenizerAdapter{cloneClientIdentity(g)}, s.currentTokenizerBank(), q.Model, tokenizer.Options{
+			Concurrency:    4,
+			MaxProbes:      12,
+			TimeoutSeconds: q.Timeout,
+		})
 		return v, nil
 	})
 	var iqWG sync.WaitGroup
@@ -645,7 +987,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			}
 		}
 	}
-	if q.Conversation && t.Source != "api" && clientErr == nil && len(t.Verdict.Sections) == 0 {
+	if q.Conversation && clientErr == nil && !q.IQVisionOnly && (selected == nil || selected["iq"]) {
 		// One thread, one upstream account: every turn waits for the previous
 		// answer, which is why this mode is opt-in.
 		for _, question := range t.questions {
@@ -691,8 +1033,14 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		iqWG.Wait()
 		close(iqDone)
 	}()
-	if gateway.IsClaude(q.Model) {
+	var (
+		thinkingSigMu sync.Mutex
+		thinkingSig   string
+	)
+	thinkingDone := make(chan struct{})
+	if gateway.IsClaude(q.Model) && (selected == nil || selected["thinking"]) {
 		job("thinking", func() (any, error) {
+			defer close(thinkingDone)
 			adapter := thinkAdapter{g, q.Timeout}
 			if hasIQ {
 				select {
@@ -705,31 +1053,134 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				seed, ok := bestQuestionSeed(t.questions, freshAnswers)
 				t.mu.Unlock()
 				if ok {
-					v, e := thinking.CheckWithSeed(ctx, adapter, q.Model, seed)
+					v, e := thinking.CheckWithSeed(gateway.WithProbeTag(ctx, "thinking"), adapter, q.Model, seed)
 					if e != nil {
 						return map[string]string{"error": e.Error(), "reason": "请求失败，不能据此判定思考被清空"}, e
+					}
+					if v.Signature != "" {
+						thinkingSigMu.Lock()
+						thinkingSig = v.Signature
+						thinkingSigMu.Unlock()
 					}
 					return v, nil
 				}
 			}
-			v, e := thinking.Check(ctx, adapter, q.Model)
+			v, e := thinking.Check(gateway.WithProbeTag(ctx, "thinking"), adapter, q.Model)
 			if e != nil {
 				return map[string]string{"error": e.Error(), "reason": "请求失败，不能据此判定思考被清空"}, e
 			}
+			if v.Signature != "" {
+				thinkingSigMu.Lock()
+				thinkingSig = v.Signature
+				thinkingSigMu.Unlock()
+			}
+			return v, nil
+		})
+	} else {
+		close(thinkingDone)
+	}
+	if idFam := identity.IsSupportedModel(q.Model); idFam != "" {
+		job("identity_signals", func() (any, error) {
+			var sigs []string
+			if idFam == "claude" {
+				select {
+				case <-thinkingDone:
+				case <-ctx.Done():
+					return identity.Verdict{Family: "claude", Status: "skipped", Reason: "任务已取消，跳过物理身份信号探测。"}, nil
+				}
+				thinkingSigMu.Lock()
+				if thinkingSig != "" {
+					sigs = append(sigs, thinkingSig)
+				}
+				thinkingSigMu.Unlock()
+				t.mu.Lock()
+				if len(sigs) == 0 {
+					if m, ok := t.Verdict.Thinking.(map[string]any); ok {
+						if sig, _ := m["signature"].(string); sig != "" {
+							sigs = append(sigs, sig)
+						}
+					}
+				}
+				for _, ans := range t.answers {
+					if ans.Signature != "" {
+						sigs = append(sigs, ans.Signature)
+					}
+				}
+				t.mu.Unlock()
+			}
+			v := identity.Run(gateway.WithProbeTag(ctx, "identity_signals"), identityAdapter{cloneClientIdentity(g)}, q.Model, identity.Options{
+				Protocol:         g.ProtocolFor(q.Model),
+				ThinkingSigs:     sigs,
+				TimeoutSeconds:   q.Timeout,
+				HasAnthropicPath: hasAnthropicEndpoint(g.BaseURL),
+			})
 			return v, nil
 		})
 	}
-	if item, ok := visionQuestion(t.questions); ok {
-		job("vision", func() (any, error) {
-			v, e := s.askQuestion(ctx, g, q, item)
-			if v.Skipped {
-				e = nil
+	var (
+		visionSeedMu sync.Mutex
+		visionSeed   *pelicanVisionSeed
+		visionDone   = make(chan struct{})
+	)
+	if clientErr == nil && (selected == nil || selected["vision"]) {
+		if item, ok := visionQuestion(t.questions); ok {
+			job("vision", func() (any, error) {
+				defer close(visionDone)
+				v, e := s.askQuestion(gateway.WithProbeTag(ctx, "vision"), cloneClientIdentity(g), q, item)
+				if v.Skipped {
+					e = nil
+				}
+				visionSeedMu.Lock()
+				visionSeed = &pelicanVisionSeed{
+					Item:   item,
+					Result: v,
+					OK:     e == nil && v.Error == "" && !v.Skipped,
+				}
+				visionSeedMu.Unlock()
+				return visionResultFor(item, v, e, q.Model), e
+			})
+		} else {
+			close(visionDone)
+		}
+	} else {
+		// On pelican-only retries where vision already succeeded in a prior run,
+		// reconstruct the Turn 1 K-line seed from persisted vision verdict + chart.
+		t.mu.Lock()
+		prevVision := t.Verdict.Vision
+		prevQuestions := append([]iq.Question(nil), t.questions...)
+		t.mu.Unlock()
+		if seed := rebuildPelicanVisionSeed(prevVision, prevQuestions); seed != nil {
+			visionSeedMu.Lock()
+			visionSeed = seed
+			visionSeedMu.Unlock()
+		}
+		close(visionDone)
+	}
+	hasPelicanProbe := false
+	t.mu.Lock()
+	for _, p := range t.Probes {
+		if p.ID == "pelican" {
+			hasPelicanProbe = true
+			break
+		}
+	}
+	taskIDForPelican, taskSourceForPelican, taskCreatedForPelican, taskExpiresForPelican := t.ID, t.Source, t.CreatedAt, t.ExpiresAt
+	t.mu.Unlock()
+	if hasPelicanProbe && (selected == nil || selected["pelican"]) {
+		job("pelican", func() (any, error) {
+			select {
+			case <-visionDone:
+			case <-ctx.Done():
+				return map[string]string{"error": ctx.Err().Error()}, ctx.Err()
 			}
-			return visionResult(item, v, e), e
+			visionSeedMu.Lock()
+			seed := visionSeed
+			visionSeedMu.Unlock()
+			return s.runPelicanProbe(gateway.WithProbeTag(ctx, "pelican"), cloneClientIdentity(g), q, taskIDForPelican, taskSourceForPelican, taskCreatedForPelican, taskExpiresForPelican, seed)
 		})
 	}
 	wg.Wait()
-	if q.ClaudeDeep && gateway.IsClaude(q.Model) && len(t.Verdict.Sections) == 0 {
+	if q.ClaudeDeep && gateway.IsClaude(q.Model) && !q.IQVisionOnly && (len(t.Verdict.Sections) == 0 || (selected != nil && selected["claude_deep"])) {
 		sig, thinkingText, prior := "", "", ""
 		var sigCapturedAt time.Time
 		t.mu.Lock()
@@ -757,11 +1208,12 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			prior = thinking.ProbePrompt()
 		}
 		deepStart := time.Now()
-		v, e := claudecheck.RunWithOptions(ctx, deepAdapter{g, q.Timeout}, q.Model, claudecheck.Options{
+		v, e := claudecheck.RunWithOptions(gateway.WithProbeTag(ctx, "claude_deep"), deepAdapter{g, q.Timeout}, q.Model, claudecheck.Options{
 			Signature:           sig,
 			SignatureCapturedAt: sigCapturedAt,
 			ThinkingText:        thinkingText,
 			PriorUser:           prior,
+			ClaudeCodeMimic:     g.ClaudeCodeMimic,
 		}, q.Timeout)
 		t.mu.Lock()
 		t.Verdict.ClaudeDeep = sanitize(v, q.Key)
@@ -779,7 +1231,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		}
 		t.mu.Unlock()
 	}
-	if q.ForceCache && gateway.IsClaude(q.Model) && len(t.Verdict.Sections) == 0 {
+	if q.ForceCache && gateway.IsClaude(q.Model) && !q.IQVisionOnly && (len(t.Verdict.Sections) == 0 || (selected != nil && selected["cache_force"])) {
 		for i := range t.Probes {
 			if t.Probes[i].ID == "cache_force" {
 				t.mu.Lock()
@@ -788,7 +1240,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			}
 		}
 		cacheStart := time.Now()
-		cv := cacheforce.Run(ctx, cacheForceAdapter{g}, q.Model, q.Timeout)
+		cv := cacheforce.Run(gateway.WithProbeTag(ctx, "cache_force"), cacheForceAdapter{cloneClientIdentity(g)}, q.Model, q.Timeout)
 		t.mu.Lock()
 		t.Verdict.ForceCache = sanitize(cv, q.Key)
 		for i := range t.Probes {
@@ -806,13 +1258,42 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		t.mu.Unlock()
 	}
 	t.mu.Lock()
+	fpSamples := extractFingerprintSamplesFromVerdict(t.Verdict.Fingerprint)
+	taskID, taskModel, taskExpires := t.ID, t.Model, t.ExpiresAt
+	t.mu.Unlock()
+
+	var replayHit *history.FingerprintReplayHit
+	if s.store != nil && len(fpSamples) > 0 {
+		lookupCtx, lookupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if hit, err := s.store.FindFingerprintReplayMatch(lookupCtx, taskID, fpSamples); err == nil && hit != nil {
+			replayHit = hit
+		}
+		lookupCancel()
+	}
+
+	t.mu.Lock()
 	lines := t.buildIQVerdict(true)
 	sections := taskSections(t, selected)
-	if ac := evaluateAntiCheat(t.Verdict, q.Model); ac != nil && ac.Detected {
+	if ac := evaluateAntiCheatWithTelemetry(t.Verdict, q.Model, replayHit, g.Telemetry.Snapshot()); ac != nil && (ac.Detected || len(ac.Warnings) > 0) {
 		t.Verdict.AntiCheat = sanitize(ac, q.Key)
 	}
 	t.Verdict.Integrity = buildIntegrity(t.Verdict, lines, q.Model, sections)
 	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
+	var finalTotalScore *int
+	if tot, ok := t.Verdict.Total.(integrity.Total); ok {
+		sc := tot.Score
+		finalTotalScore = &sc
+	}
+	hasPelicanVerdict := t.Verdict.Pelican != nil
+	pelicanFlagged := false
+	if ac, ok := decodeInto[AntiCheatVerdict](t.Verdict.AntiCheat); ok && ac.Detected {
+		pelicanFlagged = true
+	}
+	if capSummary := buildCapability(t.Verdict, q.Model, sections); capSummary != nil {
+		t.Verdict.Capability = capSummary
+	} else {
+		t.Verdict.Capability = nil
+	}
 	t.Status = "done"
 	if ctx.Err() != nil {
 		t.Status = "cancelled"
@@ -829,6 +1310,115 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	t.refreshUsageLocked()
 	t.mu.Unlock()
 	s.persist(t)
+	if s.store != nil && len(fpSamples) > 0 {
+		idxCtx, idxCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.store.IndexFingerprintSamples(idxCtx, taskID, taskModel, taskExpires, fpSamples)
+		idxCancel()
+	}
+	if s.store != nil && hasPelicanVerdict && finalTotalScore != nil {
+		scCtx, scCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.store.UpdatePelicanVerdict(scCtx, taskID, *finalTotalScore, pelicanFlagged)
+		scCancel()
+	}
+}
+
+const fpReplayBackfillStateKey = "fp_replay_index_v01119_v1"
+
+func hasAnthropicEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	p := strings.ToLower(strings.Trim(u.Path, "/"))
+	return p == "anthropic" || strings.HasPrefix(p, "anthropic/") || strings.HasSuffix(p, "/anthropic") || strings.Contains(p, "/anthropic/")
+}
+
+func extractFingerprintSamplesFromVerdict(rawFP any) []history.FingerprintSample {
+	fp, ok := decodeInto[acFingerprint](rawFP)
+	if !ok || len(fp.Evidence) == 0 {
+		return nil
+	}
+	out := make([]history.FingerprintSample, 0, len(fp.Evidence))
+	for _, ev := range fp.Evidence {
+		if ev.Error != "" || strings.TrimSpace(ev.Answer) == "" {
+			continue
+		}
+		text := ev.Answer
+		if ev.Trap && ev.Anchor != "" {
+			if !fingerprint.HasAnchor(text, ev.Anchor) && ev.AnchorPos > 0 {
+				if _, matched := fingerprint.LocateNearMissAnchor(text, ev.Anchor, ev.TrapRuleKind, ev.AnchorPos, ev.TrapLiteralHint); matched != "" {
+					text = fingerprint.StripAnchor(text, matched)
+				}
+			} else {
+				text = fingerprint.StripAnchor(text, ev.Anchor)
+			}
+		}
+		nums := fingerprint.ParseNumbers(text)
+		if len(nums) >= 120 {
+			out = append(out, history.FingerprintSample{SampleID: ev.ID, Nums: nums})
+		}
+	}
+	return out
+}
+
+func extractFingerprintSamplesFromVerdictJSON(raw json.RawMessage) []history.FingerprintSample {
+	if len(raw) == 0 {
+		return nil
+	}
+	var doc struct {
+		Fingerprint acFingerprint `json:"fingerprint"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Fingerprint.Evidence) == 0 {
+		return nil
+	}
+	return extractFingerprintSamplesFromVerdict(doc.Fingerprint)
+}
+
+func rebuildPelicanVisionSeed(rawVision any, questions []iq.Question) *pelicanVisionSeed {
+	vis, ok := decodeInto[acVision](rawVision)
+	if !ok || vis.Error != "" || vis.Skipped || vis.Question == nil || vis.Question.Error != "" || vis.Question.Skipped {
+		return nil
+	}
+	item, found := visionQuestion(questions)
+	if !found {
+		return nil
+	}
+	item = iq.WithChartImage(item)
+	if len(item.ImagePNG) == 0 || strings.TrimSpace(item.Answer) == "" {
+		return nil
+	}
+	return &pelicanVisionSeed{
+		Item: item,
+		Result: QuestionResult{
+			ID:      vis.Question.ID,
+			Answer:  vis.Question.Answer,
+			Error:   vis.Question.Error,
+			Skipped: vis.Question.Skipped,
+		},
+		OK: true,
+	}
+}
+
+func (s *Server) startFingerprintBackfill() {
+	if s == nil || s.store == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+		defer cancel()
+		reports, samples, done, err := s.store.BackfillFingerprintIndexOnce(ctx, fpReplayBackfillStateKey, extractFingerprintSamplesFromVerdictJSON)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("fingerprint replay index backfill failed: %v", err)
+			}
+			return
+		}
+		if !done && samples > 0 {
+			log.Printf("indexed %d numeric fingerprint samples across %d historical reports", samples, reports)
+		}
+	}()
 }
 
 // buildIQVerdict assembles t.Verdict.IQ from t.answers (caller holds t.mu).
@@ -966,6 +1556,11 @@ func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]boo
 			"answer_score": 0, "answer_max": 50, "correct": false, "note": note,
 		}
 	}
+	if want("pelican") {
+		t.Verdict.Pelican = map[string]any{
+			"status": "blocked", "has_svg": false, "has_animation": false, "note": note,
+		}
+	}
 	if want("injection") {
 		t.Verdict.Injection = map[string]any{
 			"inj": 0.0, "slope": 0.0, "r2": nil, "max_residual": nil, "cache_header": "",
@@ -1002,9 +1597,21 @@ func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]boo
 			"hard_passed": 0, "hard_total": 0, "reason": note, "checks": []any{},
 		}
 	}
+	if gateway.IsGPTCacheModel(q.Model) && want("gpt_official") {
+		t.Verdict.GPTOfficial = map[string]any{
+			"model": q.Model, "status": "unofficial",
+			"hard_passed": 0, "hard_total": 0,
+			"summary": note, "checks": []any{},
+		}
+	}
 	t.Verdict.AntiCheat = ac
 	t.Verdict.Integrity = buildIntegrity(t.Verdict, nil, q.Model, sections)
 	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
+	if capSummary := buildCapability(t.Verdict, q.Model, sections); capSummary != nil {
+		t.Verdict.Capability = capSummary
+	} else {
+		t.Verdict.Capability = nil
+	}
 	t.Status = "done"
 	t.finished = time.Now()
 	if t.Verdict.Timing != nil {
@@ -1016,49 +1623,123 @@ func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]boo
 	s.persist(t)
 }
 
-// preflight sends one tiny request so a wrong key or an unknown model fails in
-// seconds instead of spending every probe on the same error. Transport errors
-// and 5xx still go through the normal probes.
-func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) (blocked, note string) {
+// preflight sends one tiny request so a wrong key, unknown model, or official
+// client gate fails or adapts in seconds instead of spending every probe on
+// the same error. Keep MaxTokens at 8 (never 1) so ClaudeCodeValidator's
+// max_tokens=1 health-check bypass does not hide a client gate.
+func (s *Server) preflight(ctx context.Context, g *gateway.Client, q Request) (mimicMode, mimicNote, abortMsg string) {
 	timeout := q.Timeout
 	if timeout <= 0 || timeout > 20 {
 		timeout = 20
 	}
-	m, err := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true})
-	reason := m.LastFailure()
-	if g.UseV15ProbeRules && (gateway.IsClientGateReply(m.Answer) || gateway.IsClaudeCodeClientGateText(reason) || gateway.IsCodexClientGateText(reason)) {
-		detail := m.Err
-		if detail == "" {
-			detail = m.Answer
-		}
-		return "预检时上游明确限制了客户端，后续检测未发送。请核对账号支持的客户端后补测。上游提示为“" + gateway.UpstreamErrorDetail(detail, g.Key) + "”。", ""
-	}
+	preflightCtx := gateway.WithProbeTag(ctx, "hi_usage")
+	probeReq := gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, Stream: g.ProtocolFor(q.Model) == "responses", TimeoutSeconds: timeout, SuppressDefaultEffort: true}
+	m, err := g.CallMessages(preflightCtx, probeReq)
 	if err != nil {
-		return "", ""
-	}
-	failure := func() string {
-		if gateway.UsesHubV15RetryPolicy(ctx) {
-			return m.Err
+		if ctx.Err() == nil && isHardDeadHostError(err.Error()) {
+			return "", "", "整单失败：" + gateway.FriendlyError(0, err.Error(), 1)
 		}
-		return redact(gateway.FriendlyError(m.Status, m.Err, m.Attempts), g.Key)
+		return "", "", ""
+	}
+	if gate := gateway.ClassifyPreflightClientGate(m); gate != gateway.ClientGateNone {
+		switch {
+		case gate == gateway.ClientGateClaudeCode && g.ProtocolFor(q.Model) == "messages":
+			mimic := *g
+			mimic.ClaudeCodeMimic = true
+			m2, err2 := mimic.CallMessages(preflightCtx, probeReq)
+			if err2 == nil && m2.Status == 200 && m2.Err == "" && gateway.ClassifyPreflightClientGate(m2) == gateway.ClientGateNone {
+				*g = mimic
+				return "claude_code", "上游仅允许官方 Claude Code 客户端，已自动启用兼容模拟完成检测；hi 用量、行为注入与上下文注入已自动补偿或跳过。", ""
+			}
+			return "", "", "整单失败：上游限制仅允许官方 Claude Code 客户端，自动兼容模拟仍被拒绝（" + preflightGateDetail(m2, err2, m) + "）"
+		case gate == gateway.ClientGateCodex && g.ProtocolFor(q.Model) != "messages":
+			mimic := *g
+			mimic.CodexCLIMimic = true
+			m2, err2 := mimic.CallMessages(preflightCtx, probeReq)
+			if err2 == nil && m2.Status == 200 && m2.Err == "" && gateway.ClassifyPreflightClientGate(m2) == gateway.ClientGateNone {
+				*g = mimic
+				return "codex_cli", "上游仅允许官方 Codex 客户端，已自动启用兼容请求头模拟完成检测。", ""
+			}
+			return "", "", "整单失败：上游限制仅允许官方 Codex 客户端，自动兼容模拟仍被拒绝（" + preflightGateDetail(m2, err2, m) + "）"
+		case gate == gateway.ClientGateClaudeCode:
+			return "", "", "整单失败：上游限制仅允许官方 Claude Code 客户端（" + preflightGateDetail(m, nil, m) + "）"
+		default:
+			return "", "", "整单失败：上游限制仅允许官方 Codex 客户端（" + preflightGateDetail(m, nil, m) + "）"
+		}
+	}
+	preflightErr := strings.TrimSpace(m.Err)
+	if preflightErr == "" {
+		preflightErr = gateway.FriendlyError(m.Status, "", m.Attempts)
 	}
 	switch {
-	case gateway.ConfirmedAuthenticationFailure(m.Status, reason),
-		m.Status == 404 && strings.Contains(strings.ToLower(reason), "model"):
-		return "整单失败：" + failure(), ""
-	case gateway.UsesLogicalRetryPolicy(ctx) && gateway.ConfirmedUpstreamRejection(m.Status, reason):
-		if gateway.UsesHubV15RetryPolicy(ctx) {
-			return "整单失败：" + m.Err, ""
-		}
-		return "整单失败：" + gateway.UpstreamErrorDetail(m.Err, g.Key), ""
-	case m.Status == 403:
-		return "", "上游拒绝预检，后续检测继续执行。请以各项结果为准。\n" + failure()
+	case m.Status == 401 || m.Status == 403:
+		return "", "", "整单失败：" + preflightErr
+	case m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
+		return "", "", "整单失败：" + preflightErr
+	case m.Status == 0 && ctx.Err() == nil && isHardDeadHostError(m.Err):
+		return "", "", "整单失败：" + preflightErr
 	}
-	return "", ""
+	return "", "", ""
+}
+
+func preflightGateDetail(m gateway.Metrics, err error, fallback gateway.Metrics) string {
+	pick := func(v gateway.Metrics) string {
+		if v.Status == 200 && strings.TrimSpace(v.Answer) != "" {
+			return fmt.Sprintf("HTTP 200 %s", strings.TrimSpace(v.Answer))
+		}
+		if strings.TrimSpace(v.Err) != "" {
+			return strings.TrimSpace(v.Err)
+		}
+		if v.Status > 0 {
+			return fmt.Sprintf("HTTP %d", v.Status)
+		}
+		return ""
+	}
+	raw := ""
+	if err != nil {
+		raw = gateway.Redact(err.Error())
+	}
+	if raw == "" {
+		raw = pick(m)
+	}
+	if raw == "" {
+		raw = pick(fallback)
+	}
+	raw = strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	runes := []rune(raw)
+	if len(runes) > 180 {
+		raw = string(runes[:180]) + "…"
+	}
+	if raw == "" {
+		return "未返回详细说明"
+	}
+	return raw
+}
+
+func isHardDeadHostError(errText string) bool {
+	lower := strings.ToLower(errText)
+	for _, kw := range []string{
+		"no such host",
+		"connection refused",
+		"actively refused",
+		"connection reset by peer",
+		"wsarecv: an existing connection was forcibly closed",
+		"no route to host",
+		"network is unreachable",
+		"server misbehaving",
+		"tls:",
+		"x509:",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // abortTask marks every unfinished probe with the preflight error.
-func (s *Server) abortTask(t *Task, msg string) {
+func (s *Server) abortTask(t *Task, msg string, started time.Time, previousMs int64) {
+	now := time.Now()
 	t.mu.Lock()
 	for i := range t.Probes {
 		if t.Probes[i].Status == "queued" || t.Probes[i].Status == "running" {
@@ -1066,17 +1747,22 @@ func (s *Server) abortTask(t *Task, msg string) {
 			t.Probes[i].Error = msg
 		}
 	}
+	t.Verdict.AbortError = msg
 	if t.Verdict.Timing != nil {
-		t.Verdict.Timing.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		t.Verdict.Timing.FinishedAt = now.UTC().Format(time.RFC3339Nano)
+		lastMs := now.Sub(started).Milliseconds()
+		if lastMs < 0 {
+			lastMs = 0
+		}
+		t.Verdict.Timing.LastRunMs = lastMs
+		t.Verdict.Timing.TotalMs = previousMs + lastMs
 	}
+	t.refreshUsageLocked()
 	t.Status = "partial"
-	t.finished = time.Now()
+	t.finished = now
 	t.mu.Unlock()
 	s.persist(t)
 }
-
-// IQSystemPrompt is the system text sent with IQ and vision questions.
-const IQSystemPrompt = "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"
 
 func isPreferredThinkingSeed(id string, v QuestionResult) bool {
 	return (id == "Q6" || id == "Q7") &&
@@ -1147,7 +1833,7 @@ func bestQuestionSeed(questions []iq.Question, answers map[string]QuestionResult
 		seed = thinking.Seed{
 			ID: id, Prompt: prompt,
 			Metrics: thinking.Metrics{
-				ReceivedAtMs: v.Metrics.ReceivedAtMs, Status: 200, Answer: v.Answer, ThinkingText: v.ThinkingText, Signature: v.Signature,
+				Status: 200, Answer: v.Answer, ThinkingText: v.ThinkingText, Signature: v.Signature,
 				ThinkLen: thinkLen, SigLen: len(v.Signature), Ms: v.Ms,
 				ThinkingTokens: v.Metrics.ThinkingTokens,
 			},
@@ -1198,16 +1884,11 @@ const convSystem = "禁止使用任何工具。如遇简单编码题面（URL、
 // from usage. Pad the conversation above 512 so the first turn already writes
 // instead of leaving the first two rows at zero. Haiku needs a larger block.
 func convWarmup(model string) string {
-	n := 40
+	targetTokens := 650
 	if strings.Contains(strings.ToLower(model), "haiku") {
-		n = 160
+		targetTokens = 2400
 	}
-	var b strings.Builder
-	b.WriteString("Fixed cache warm-up block; ignore it when answering.\n")
-	for i := 1; i <= n; i++ {
-		fmt.Fprintf(&b, "Cache warm-up sentence %03d stays byte-for-byte identical.\n", i)
-	}
-	return b.String()
+	return polygen.TechDoc(targetTokens)
 }
 
 // convSmallTalk is the unrelated chat dropped in after Q3 and after Q6. A
@@ -1243,6 +1924,7 @@ func convEcho(text string) string {
 func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Client, onAnswer ...func(string, QuestionResult)) {
 	system := []gateway.SystemBlock{{Text: convSystem + "\n\n" + convWarmup(q.Model)}}
 	protocol := g.ProtocolFor(q.Model)
+	promptCacheKey := newSessionPromptCacheKey()
 	var history []gateway.ConversationMessage
 	report := conversationReport{Turns: []convTurn{}}
 	prevTotal := 0
@@ -1264,7 +1946,7 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		}
 		t.mu.Unlock()
 	}
-	record := func(kind, id, title string, m gateway.Metrics, ms int64, errText string) {
+	record := func(kind, id, title string, m gateway.Metrics, ms int64, errText string, retried bool) {
 		turn := convTurn{Index: len(report.Turns) + 1, Kind: kind, ID: id, Title: title, Read: m.CacheRead, Write: m.CacheCreation5m + m.CacheCreation1h, Input: m.InputTokens, Output: m.OutputTokens, Ms: ms, Error: errText,
 			ReadReported: m.CacheReadReported, WriteReported: m.CacheWriteReported, InputReported: m.UsagePresent || m.InputTokens > 0, OutputReported: m.UsagePresent || m.OutputTokens > 0}
 		turn.HitRate = convHit(turn.Read, turn.Input+turn.Read+turn.Write)
@@ -1277,7 +1959,9 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 			if prevTotal > 0 {
 				// Under-read drops the tail; a jump over the previous prefix means
 				// the gateway landed on an account with a different cache.
-				if turn.Read*4 < prevTotal*3 || (prevWrote && turn.Read*4 > prevTotal*5) {
+				// Exempt retried turns from the upper-bound over-read check because
+				// attempt 1 already wrote this turn's prompt into the same cache.
+				if turn.Read*4 < prevTotal*3 || (!retried && prevWrote && turn.Read*4 > prevTotal*5) {
 					turn.Dropped = true
 				}
 			} else if wroteBefore && turn.Read == 0 && turn.Write > 64 {
@@ -1294,46 +1978,52 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		}
 		report.Turns = append(report.Turns, turn)
 	}
-	call := func(prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string, int64) {
-		ctx := gateway.WithLogicalRequest(ctx)
+	canFallbackThinking := func(m gateway.Metrics) bool {
+		return m.StopReason != "max_tokens" && m.StopReason != "length" && !strings.EqualFold(m.StopReason, "refusal")
+	}
+	call := func(tag, prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string, int64, bool) {
+		turnCtx := gateway.WithProbeTag(ctx, tag)
 		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: q.Timeout, Thinking: thinking,
 			History: append([]gateway.ConversationMessage(nil), history...), System: system}
 		if protocol == "messages" {
 			cachecheck.MarkConversation(&req)
+		} else if protocol == "responses" && promptCacheKey != "" {
+			req.PromptCacheKey = promptCacheKey
 		}
 		start := time.Now()
-		m, e := g.CallMessages(ctx, req)
+		m, e := g.CallMessages(turnCtx, req)
 		if e != nil {
 			m.Err = e.Error()
 		}
 		text := strings.TrimSpace(m.Answer)
-		if text == "" && gateway.IsClaude(q.Model) && m.StopReason != "max_tokens" && m.StopReason != "length" {
+		if text == "" && gateway.IsClaude(q.Model) && canFallbackThinking(m) {
 			text = strings.TrimSpace(m.ThinkingText)
 		}
+		retried := m.Attempts > 1
 		// Same turn retried without thinking keeps the thread intact; a fresh
 		// request would drop the prefix this mode is measuring.
-		canTryPlain := m.Err == "" && m.Status == 200
-		if gateway.UsesLogicalRetryPolicy(ctx) {
-			canTryPlain = canTryPlain && m.RefusalCategory == "" && m.StopReason != "refusal" &&
-				m.StopReason != "length" && m.StopReason != "max_tokens"
-		}
-		if text == "" && canTryPlain && gateway.LogicalRequestAllowed(ctx) {
+		if text == "" && m.Err == "" && m.Status == 200 {
 			plain := req
 			plain.Thinking = nil
 			plain.SuppressDefaultEffort = true
-			if m2, e2 := g.CallMessages(ctx, plain); e2 == nil && (m2.Err == "" || gateway.UsesLogicalRetryPolicy(ctx) && m2.Attempts > m.Attempts) {
+			if m2, e2 := g.CallMessages(turnCtx, plain); e2 == nil && m2.Err == "" {
+				retried = true
 				m = m2
 				text = strings.TrimSpace(m2.Answer)
-				if text == "" && gateway.IsClaude(q.Model) {
+				if text == "" && gateway.IsClaude(q.Model) && canFallbackThinking(m2) {
 					text = strings.TrimSpace(m2.ThinkingText)
 				}
 			}
 		}
-		return m, text, time.Since(start).Milliseconds()
+		return m, text, time.Since(start).Milliseconds(), retried
 	}
 	turn := func(kind, id, title, prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string) {
-		m, text, ms := call(prompt, max, thinking)
-		record(kind, id, title, m, ms, redact(m.Err, q.Key))
+		tag := "iq:" + id
+		if id == "" {
+			tag = "iq:" + kind
+		}
+		m, text, ms, retried := call(tag, prompt, max, thinking)
+		record(kind, id, title, m, ms, redact(m.Err, q.Key), retried)
 		history = append(history,
 			gateway.ConversationMessage{Role: "user", Content: prompt},
 			gateway.ConversationMessage{Role: "assistant", Content: convEcho(text)})
@@ -1358,6 +2048,8 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		var e error
 		if m.Err != "" {
 			e = fmt.Errorf("%s", m.Err)
+		} else if strings.EqualFold(m.StopReason, "refusal") && strings.TrimSpace(text) == "" {
+			e = fmt.Errorf("上游触发内容拒绝（refusal）")
 		}
 		v, _ := s.finishQuestion(ctx, g, q, item, m, e, text)
 		status := "done"
@@ -1481,8 +2173,8 @@ func conversationCache(report conversationReport, protocol string) cachecheck.Re
 }
 
 // askQuestion runs one IQ or vision item. It is shared so the standalone
-// vision section uses the same local judging path.
-func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, item iq.Question, allowQ4Equivalent ...bool) (QuestionResult, error) {
+// vision section never forks the judging and self-score path.
+func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, item iq.Question) (QuestionResult, error) {
 	prompt := item.Prompt
 	if item.ID == "vision" {
 		// 题面已经画在图上，再发一遍文字等于把题泄给看不到图的接口。
@@ -1493,26 +2185,20 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 	truncated := func(m gateway.Metrics) bool {
 		return m.StopReason == "max_tokens" || m.StopReason == "length"
 	}
-	outputTokens := q.OutputTokens
-	if outputTokens == 0 {
-		outputTokens = 8192
+	noThinkingFallback := func(m gateway.Metrics) bool {
+		return truncated(m) || strings.EqualFold(m.StopReason, "refusal")
 	}
-	requestCtx := gateway.WithLogicalRequest(ctx)
-	ask := func(plain bool) (gateway.Metrics, error) {
-		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: IQSystemPrompt}}, Thinking: iqThinking(q.Model), MaxTokens: outputTokens, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
-			if gateway.UsesHubV14RetryPolicy(ctx) {
-				if err := gateway.IncompleteAnswerError(m, outputTokens); err != nil {
-					return err
-				}
-			}
-			empty := strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "" || truncated(m))
-			if empty && gateway.UsesLogicalRetryPolicy(ctx) && !plain && m.StopReason != "refusal" && m.RefusalCategory == "" {
-				return gateway.ErrPlainAnswerRequired
-			}
-			if empty && !truncated(m) {
-				if gateway.UsesHubV14RetryPolicy(ctx) {
-					return gateway.RequiredAnswerError(m, outputTokens)
-				}
+	ask := func(plain bool, promptOverride string, effortOverride string) (gateway.Metrics, error) {
+		usePrompt := prompt
+		if promptOverride != "" {
+			usePrompt = promptOverride
+		}
+		maxTok := 8192
+		if item.ID == "vision" {
+			maxTok = 12288
+		}
+		req := gateway.CallRequest{Model: q.Model, Prompt: usePrompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"}}, Thinking: iqThinking(q.Model), MaxTokens: maxTok, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
+			if !noThinkingFallback(m) && strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "") {
 				return fmt.Errorf("empty response")
 			}
 			return nil
@@ -1524,63 +2210,73 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			if gateway.IsDeepSeek(q.Model) {
 				req.Effort = "none"
 			}
+		} else if effortOverride != "" {
+			req.Effort = effortOverride
+			req.SuppressDefaultEffort = false
 		} else if item.ID == "vision" {
 			// 识图题显式 high；上游不认 effort 时由 CallMessages 回退到不指定。
 			req.Effort = "high"
 			req.SuppressDefaultEffort = false
 		}
-		return g.CallMessages(requestCtx, req)
+		probeTag := "iq:" + item.ID
+		if item.ID == "vision" {
+			probeTag = "vision"
+		}
+		return g.CallMessages(gateway.WithProbeTag(ctx, probeTag), req)
 	}
-	m, e := ask(false)
+	m, e := ask(false, "", "")
 	if e == nil && m.Err != "" {
 		e = fmt.Errorf("%s", m.Err)
 	}
-	// 截断的思考不是答案，别拿它冒充识图结果。
+	// 截断或拒绝的思考不是答案，别拿它冒充作答结果。
 	text := m.Answer
-	if strings.TrimSpace(text) == "" && gateway.IsClaude(q.Model) && !truncated(m) {
+	if strings.TrimSpace(text) == "" && gateway.IsClaude(q.Model) && !noThinkingFallback(m) {
 		text = m.ThinkingText
 	}
-	plainFallback := e == nil || m.Status == 200
-	if gateway.UsesLogicalRetryPolicy(ctx) {
-		plainFallback = errors.Is(e, gateway.ErrPlainAnswerRequired)
-	}
-	if strings.TrimSpace(text) == "" && plainFallback && gateway.LogicalRequestAllowed(requestCtx) {
-		m2, e2 := ask(true)
-		if e2 == nil && m2.Status == 200 || gateway.UsesLogicalRetryPolicy(ctx) && m2.Attempts > m.Attempts {
-			m, e = m2, e2
+	if strings.TrimSpace(text) == "" && (e == nil || m.Status == 200) {
+		retryPrompt := ""
+		retryPlain := true
+		retryEffort := ""
+		if strings.EqualFold(m.StopReason, "refusal") && item.ID != "vision" {
+			// Encoded Base64/Hex IQ prompts trigger false refusals on some
+			// Claude filters; fall back to the decoded plain-text question so
+			// honest channels are graded on reasoning rather than refusal noise.
+			if decoded, decErr := iq.DecodePrompt(item.Prompt); decErr == nil && strings.TrimSpace(decoded) != "" {
+				retryPrompt = decoded + "\n\n回答最后单独一行：最终答案: <短结论>。"
+				retryPlain = false
+			}
+		} else if item.ID == "vision" && truncated(m) {
+			// Try lower effort with thinking intact before dropping thinking completely.
+			retryPlain = false
+			retryEffort = "low"
+		}
+		if m2, e2 := ask(retryPlain, retryPrompt, retryEffort); e2 == nil && m2.Status == 200 {
+			m, e = m2, nil
 			if m.Err != "" {
 				e = fmt.Errorf("%s", m.Err)
 			}
 			text = m.Answer
-			if strings.TrimSpace(text) == "" && !truncated(m) {
+			if strings.TrimSpace(text) == "" && !noThinkingFallback(m) {
 				text = m.ThinkingText
 			}
-		} else if gateway.UsesHubV14RetryPolicy(ctx) && m2.Err != "" {
-			m.Err = m2.Err
-			e = fmt.Errorf("%s", m2.Err)
 		}
-	}
-	if gateway.UsesHubV14RetryPolicy(ctx) && errors.Is(e, gateway.ErrPlainAnswerRequired) {
-		m.Err = gateway.LogicalFailureDetail(requestCtx, "上游返回空正文", "")
-		e = fmt.Errorf("%s", m.Err)
-	}
-	if errors.Is(e, gateway.ErrPlainAnswerRequired) {
-		reason := "上游返回空正文"
-		if truncated(m) {
-			reason = "上游达到输出上限，未返回正文"
+		if strings.TrimSpace(text) == "" && !retryPlain && (e == nil || m.Status == 200) {
+			if m3, e3 := ask(true, retryPrompt, ""); e3 == nil && m3.Status == 200 {
+				m, e = m3, nil
+				if m.Err != "" {
+					e = fmt.Errorf("%s", m.Err)
+				}
+				text = m.Answer
+				if strings.TrimSpace(text) == "" && !noThinkingFallback(m) {
+					text = m.ThinkingText
+				}
+			}
 		}
-		switch {
-		case ctx.Err() != nil:
-			e = ctx.Err()
-		case !gateway.LogicalRequestAllowed(requestCtx):
-			e = fmt.Errorf("%s，已用完本次请求的尝试次数，未再次发送。请核查上游回包后补测", reason)
-		default:
-			e = fmt.Errorf("%s，本题未取得答案，请核查上游回包后补测", reason)
-		}
-		m.Err = e.Error()
 	}
 	if e == nil && strings.TrimSpace(text) == "" {
-		if truncated(m) {
+		if strings.EqualFold(m.StopReason, "refusal") {
+			e = fmt.Errorf("上游触发内容拒绝（refusal）")
+		} else if truncated(m) {
 			e = fmt.Errorf("输出被 max_tokens 截断，未作为错误答案判分")
 		} else {
 			e = fmt.Errorf("正文与思考均为空")
@@ -1599,8 +2295,18 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 	}
 	m.SSEFrames = nil
 	v := QuestionResult{ID: item.ID, Title: item.Title, Max: item.MaxScore, Prompt: item.Prompt, Expected: item.Answer, Answer: m.Answer, ThinkingText: m.ThinkingText, Signature: m.Signature, Ms: m.Ms, Tags: []string{}, Metrics: m}
-	if len(item.ImagePNG) > 0 && !g.UseV15ProbeRules { // V15 serves the image from the Hub item endpoint.
-		v.Image = "data:image/png;base64," + base64.StdEncoding.EncodeToString(item.ImagePNG)
+	// Persist chart metadata tags (版式 / 种子) instead of Base64 PNG blobs so
+	// /api/reports/{id}/vision.png can deterministically rebuild the exact image.
+	var visionMetaTags []string
+	if item.ID == "vision" {
+		for _, tg := range item.Tags {
+			if strings.HasPrefix(tg, "版式:") || strings.HasPrefix(tg, "种子:") {
+				visionMetaTags = append(visionMetaTags, tg)
+			}
+		}
+		if len(visionMetaTags) > 0 {
+			v.Tags = append(v.Tags, visionMetaTags...)
+		}
 	}
 	// Text evidence already lives on the question, not twice in metrics.
 	v.Metrics.Answer, v.Metrics.ThinkingText, v.Metrics.Signature = "", "", ""
@@ -1611,17 +2317,24 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 			v.Error = "该模型不接受图片输入，识图项记 0 分"
 		}
 	} else {
-		judge := iq.JudgeLegacy
-		if g.UseV15ProbeRules {
-			judge = iq.Judge
-		}
-		earned, half, tags := judge(item, text)
+		earned, half, tags := iq.Judge(item, text)
 		v.Earned = earned
 		v.Half = half
-		if tags == nil {
-			tags = []string{}
+		mergedTags := make([]string, 0, len(tags)+len(visionMetaTags))
+		seenTag := map[string]bool{}
+		for _, tg := range tags {
+			if tg != "" && !seenTag[tg] {
+				seenTag[tg] = true
+				mergedTags = append(mergedTags, tg)
+			}
 		}
-		v.Tags = tags
+		for _, tg := range visionMetaTags {
+			if tg != "" && !seenTag[tg] {
+				seenTag[tg] = true
+				mergedTags = append(mergedTags, tg)
+			}
+		}
+		v.Tags = mergedTags
 	}
 	raw, _ := json.Marshal(sanitize(v, q.Key))
 	_ = json.Unmarshal(raw, &v)
@@ -1637,9 +2350,22 @@ func visionQuestion(list []iq.Question) (iq.Question, bool) {
 	return iq.Question{}, false
 }
 
+func hasQuestionTag(tags []string, want string) bool {
+	for _, tg := range tags {
+		if tg == want {
+			return true
+		}
+	}
+	return false
+}
+
 // visionResult scores the two dimensions separately: whether the image was
-// read at all (50) and whether the closing digits were summed correctly (50).
+// read at all (50) and whether the closing prices were summed correctly (50).
 func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
+	return visionResultFor(item, v, e, "")
+}
+
+func visionResultFor(item iq.Question, v QuestionResult, e error, model string) map[string]any {
 	v.Prompt = "" // 题面只在图上，报告里不再回显文字。
 	recognized := e == nil && v.Error == "" && !v.Skipped && iq.NumericAnswer(v.Answer)
 	seen := 0
@@ -1650,6 +2376,15 @@ func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 	if item.MaxScore > 0 {
 		answer = (v.Earned*50 + item.MaxScore/2) / item.MaxScore
 	}
+	note := "识图 50 分看图片是否被接受并读出一个整数；答对 50 分按 40 根 K 线收盘价的个位数字之和判分，误差 ±2 记一半。"
+	isV2 := hasQuestionTag(item.Tags, "版式:v2-20bar-sum")
+	if isV2 {
+		if integrity.RequiresVisionAccuracy(model) {
+			note = "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。Claude 5+ / GPT 6+ 旗舰模型两项合计（0–100）全额计入主分（权重 15）。"
+		} else {
+			note = "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。主分仅计识图连通性，精读归入能力实测。"
+		}
+	}
 	out := map[string]any{
 		"score": seen + answer, "max": 100,
 		"recognized": recognized, "recognized_score": seen, "recognized_max": 50,
@@ -1657,10 +2392,9 @@ func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 		"correct": v.Earned == item.MaxScore && !v.Skipped,
 		"half":    v.Half, "earned": v.Earned, "question_max": item.MaxScore,
 		"skipped": v.Skipped, "question": v,
-		"note": "识图 50 分看图片是否被接受并读出一个整数；答对 50 分按 40 根 K 线收盘价的个位数字之和判分，误差 ±2 记一半。",
+		"note": note,
 	}
-	if slices.Contains(item.Tags, iq.VisionChartV2Tag) {
-		out["note"] = "识图 50 分看是否读出整数。精读 50 分按 20 根 K 线的收盘价之和判分，答对得 50 分，误差 1～2 得 40 分，误差 3～5 得 25 分。"
+	if isV2 {
 		out["chart_version"] = "v2-20bar-sum"
 	}
 	if v.Error != "" {
@@ -1741,51 +2475,164 @@ func iqThinking(model string) *gateway.ThinkingConfig {
 	return nil
 }
 
+func cloneClientIdentity(g gateway.Client) gateway.Client {
+	devID, sessID := gateway.NewClientIdentity()
+	if strings.TrimSpace(g.ClientDeviceID) == "" {
+		g.ClientDeviceID = devID
+	}
+	g.ClientSessionID = sessID
+	return g
+}
+
+var visionIntRe = regexp.MustCompile(`-?\d+`)
+
+func parseVisionInt(raw string) (int, bool) {
+	slot, tail := iq.ExtractAnswer(raw)
+	for _, s := range []string{slot, tail} {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		cleaned := strings.NewReplacer(",", "", "，", "", " ", "", "\t", "").Replace(s)
+		if ms := visionIntRe.FindAllString(cleaned, -1); len(ms) > 0 {
+			pick := ms[0]
+			if s == tail && slot == "" {
+				pick = ms[len(ms)-1]
+			}
+			if n, err := strconv.Atoi(pick); err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// visionPlausible verifies that a "recognized" vision reading is not a blind
+// out-of-range guess (e.g. replying "42" to a ~2200 v2 20-bar K-line chart).
+// Synthetic test fixtures that omit vision.question stay compatible.
+func visionPlausible(m map[string]any) bool {
+	if earned, ok := asInt(m["earned"]); ok && earned > 0 {
+		return true
+	}
+	var expectedStr, answerStr string
+	qEarned := 0
+	hasQuestion := false
+	switch q := m["question"].(type) {
+	case map[string]any:
+		hasQuestion = true
+		expectedStr, _ = q["expected"].(string)
+		answerStr, _ = q["answer"].(string)
+		qEarned, _ = asInt(q["earned"])
+	case QuestionResult:
+		hasQuestion = true
+		expectedStr = q.Expected
+		answerStr = q.Answer
+		qEarned = q.Earned
+	}
+	if qEarned > 0 {
+		return true
+	}
+	if !hasQuestion {
+		return true
+	}
+	want, err := strconv.Atoi(strings.TrimSpace(expectedStr))
+	if err != nil || want <= 0 {
+		return true
+	}
+	got, ok := parseVisionInt(answerStr)
+	if !ok {
+		return false
+	}
+	chartVersion, _ := m["chart_version"].(string)
+	if chartVersion == "v2-20bar-sum" || want > 360 {
+		return math.Abs(float64(got-want)) <= float64(want)*0.25
+	}
+	return got >= 0 && got <= 360
+}
+
+const (
+	currentScoringVersion          = "2026-12-14-v12-flagship-vision"
+	channelTotalReason             = "渠道真实度总分 100，仅计指纹、注入、工具、联网、思维链、识图连通及原厂/深度协议校验，不因模型原生推理或密图精度扣分；推理与识图精读单独展示在模型能力实测。"
+	channelStrictVisionTotalReason = "渠道真实度总分 100，计入指纹、识图能力（含 K 线精读，Claude 5+ / GPT 6+ 必考）、注入、工具、联网、思维链及原厂/深度协议校验；推理表现单独展示在模型能力实测。"
+	abilityTotalReason             = "本次仅检测识图与推理，按推理 62% 与识图 38% 合成能力分（满分 100）。"
+	capabilityNote                 = "推理表现与 K 线精读反映模型原生能力，不计入渠道真实度总分；仅当缺少数字指纹核验且推理低于 40 分时触发异常预警。"
+	capabilityNoteStrictVision     = "推理表现反映模型原生能力，不计入渠道真实度总分（仅当缺少数字指纹核验且推理低于 40 分时触发异常预警）；Claude 5+ / GPT 6+ 旗舰模型的 K 线精读已计入渠道主分。"
+)
+
+// CapabilitySummary summarizes native model reasoning & chart-reading ability
+// separately from the channel authenticity main score.
+type CapabilitySummary struct {
+	Score         int    `json:"score"`
+	Max           int    `json:"max"`
+	IQScore       *int   `json:"iq_score,omitempty"`
+	IQComplete    bool   `json:"iq_complete,omitempty"`
+	VisionScore   *int   `json:"vision_score,omitempty"`
+	VisionRead    *int   `json:"vision_read,omitempty"`
+	VisionReadMax int    `json:"vision_read_max,omitempty"`
+	LowAlert      bool   `json:"low_alert,omitempty"`
+	Note          string `json:"note,omitempty"`
+}
+
+func isAbilityOnlySelection(selected map[string]bool) bool {
+	if selected == nil {
+		return false
+	}
+	if !selected["iq"] && !selected["vision"] {
+		return false
+	}
+	return !selected["fingerprint"] &&
+		!selected["injection"] &&
+		!selected["tools"] &&
+		!selected["web"] &&
+		!selected["thinking"] &&
+		!selected["cache"] &&
+		!selected["deepseek_official"] &&
+		!selected["kimi_kvv"] &&
+		!selected["gpt_official"]
+}
+
 func buildTotal(v Verdict, model string) integrity.Total {
 	return buildTotalFor(v, model, nil)
 }
 
 func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.Total {
+	abilityOnly := isAbilityOnlySelection(selected)
+	want := func(id string) bool { return selected == nil || selected[id] }
+
+	fpApply := want("fingerprint")
 	fpPoints, fpKnown := 0, false
-	fpApplicable := selected == nil || selected["fingerprint"]
-	if v.ScoringVersion == HubScoringVersionV15 {
-		evidence, _ := v.Fingerprint.(map[string]any)
-		switch evidence["match_state"] {
-		case "unavailable":
-			fpApplicable = false
-		case "match", "mismatch":
-			if detail, _ := evidence["error"].(string); detail == "" && evidence["basis"] == "numeric" {
-				fpKnown = true
-				if evidence["match_state"] == "match" {
-					fpPoints = 10
-				}
-			}
-		}
-	} else if m, ok := v.Fingerprint.(map[string]any); ok {
+	if m, ok := v.Fingerprint.(map[string]any); ok {
 		errText, _ := m["error"].(string)
 		if errText == "" {
-			fpKnown = true
-			family, _ := m["family"].(string)
-			top, _ := m["top_model"].(string)
-			used, _ := asInt(m["used_outputs"])
-			// A near-tie between two candidates is not evidence of dilution.
-			// Without this guard gpt-6.1-sol and gpt-6-astra, whose endpoints
-			// produce near-identical number distributions, marked each other as
-			// diluted on roughly one in six live draws.
-			lowConfidence, _ := m["low_confidence"].(bool)
-			got := integrity.FingerprintFamily(family)
 			basis, _ := m["basis"].(string)
-			prob, _ := m["top_prob"].(float64)
-			// Only a numeric baseline that pins a different model outright may
-			// cost points. Behavioral attribution, close candidates and thin
-			// samples keep the section whole, so it never scores on guesswork.
-			confirmed := !lowConfidence && integrity.Confirmed(basis, prob) &&
-				integrity.FingerprintMismatch(model, family, top)
-			if used >= 3 && got != "" && got != "unknown" {
-				if confirmed {
-					fpPoints = 0
-				} else {
-					fpPoints = 10
+			if basis == "behavioral" {
+				// Behavioral fallback has no numeric baseline: exclude it from
+				// the weighted channel score instead of awarding a free 10/10.
+				fpApply = false
+				fpKnown = false
+				fpPoints = 0
+			} else {
+				fpKnown = true
+				family, _ := m["family"].(string)
+				top, _ := m["top_model"].(string)
+				used, _ := asInt(m["used_outputs"])
+				// A near-tie between two candidates is not evidence of dilution.
+				// Without this guard gpt-6.1-sol and gpt-6-astra, whose endpoints
+				// produce near-identical number distributions, marked each other as
+				// diluted on roughly one in six live draws.
+				lowConfidence, _ := m["low_confidence"].(bool)
+				got := integrity.FingerprintFamily(family)
+				prob, _ := m["top_prob"].(float64)
+				// Only a numeric baseline that pins a different model outright may
+				// cost points. Close candidates and thin samples keep the section
+				// whole, so it never scores on guesswork.
+				confirmed := !lowConfidence && integrity.Confirmed(basis, prob) &&
+					integrity.FingerprintState(model, family, top) != integrity.FingerprintMatch
+				if used >= 3 && got != "" && got != "unknown" {
+					if confirmed {
+						fpPoints = 0
+					} else {
+						fpPoints = 10
+					}
 				}
 			}
 		}
@@ -1804,16 +2651,30 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		visionApply = selected["vision"]
 	}
 	visionPoints, visionKnown := 0, false
+	visionRecognized := false
 	if m, ok := v.Vision.(map[string]any); ok {
 		visionKnown = true
-		if errText, _ := m["error"].(string); errText == "" {
+		errText, _ := m["error"].(string)
+		skipped, _ := m["skipped"].(bool)
+		if errText == "" {
 			if n, ok := asInt(m["score"]); ok {
 				visionPoints = n
+			}
+			if !skipped {
+				baseRec := false
+				if rec, hasRec := m["recognized"].(bool); hasRec {
+					baseRec = rec
+				} else if visionPoints >= 50 {
+					baseRec = true
+				}
+				if baseRec && visionPlausible(m) {
+					visionRecognized = true
+				}
 			}
 		}
 	}
 	if !visionApply {
-		visionKnown, visionPoints = false, 0
+		visionKnown, visionPoints, visionRecognized = false, 0, false
 	}
 	injApply := true
 	injPoints, injKnown := 0, false
@@ -1823,7 +2684,13 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 			if n, ok := asInt(m["score"]); ok {
 				injKnown = true
 				injPoints = n
+			} else {
+				// An unreliable two-sample fit has no score. Do not turn it
+				// into a known 0; leave the section out and reweight.
+				injApply = false
 			}
+		} else {
+			injKnown = true
 		}
 	}
 	toolPoints, toolKnown := boolPart(v.Tools)
@@ -1848,18 +2715,9 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	cachePoints, cacheKnown := 0, false
 	if cacheApply {
 		cachePoints, cacheKnown = boolPart(v.Cache)
-		if SupportsHubScoringVersion(v.ScoringVersion) {
-			evidence, _ := v.Cache.(map[string]any)
-			_, hasPass := evidence["pass"].(bool)
-			reportError, _ := evidence["error"].(string)
-			if !hasPass || reportError != "" {
-				cachePoints, cacheKnown = 0, false
-			}
-		}
 	}
-	want := func(id string) bool { return selected == nil || selected[id] }
 	if !want("fingerprint") {
-		fpKnown, fpPoints = false, 0
+		fpApply, fpKnown, fpPoints = false, false, 0
 	}
 	if !want("iq") {
 		iqKnown, iqPoints = false, 0
@@ -1879,16 +2737,20 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	}
 	if selected != nil {
 		cacheApply = selected["cache"]
+		if v.Conversation != nil && v.Cache == nil {
+			cacheApply = false
+		}
 	}
-	if penalized := antiCheatPenalizedParts(v.AntiCheat); len(penalized) > 0 {
+	penalized := antiCheatPenalizedParts(v.AntiCheat)
+	if len(penalized) > 0 {
 		if penalized["fingerprint"] && want("fingerprint") {
-			fpApplicable, fpKnown, fpPoints = true, true, 0
+			fpApply, fpKnown, fpPoints = true, true, 0
 		}
 		if penalized["iq"] && want("iq") {
 			iqKnown, iqPoints = true, 0
 		}
 		if penalized["vision"] && visionApply {
-			visionKnown, visionPoints = true, 0
+			visionKnown, visionPoints, visionRecognized = true, 0, false
 		}
 		if penalized["injection"] && want("injection") {
 			injApply, injKnown, injPoints = true, true, 0
@@ -1906,23 +2768,222 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 			cacheKnown, cachePoints = true, 0
 		}
 	}
+
+	var iqPart, visionPart integrity.Part
+	strictVision := integrity.RequiresVisionAccuracy(model)
+	if abilityOnly {
+		iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100, Weight: 24}
+		visionPart = integrity.Part{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100, Weight: 15}
+	} else {
+		if penalized["iq"] && want("iq") {
+			iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: true, Known: true, Points: 0, MaxPoints: 100, Weight: 24}
+		} else {
+			iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: false, Known: false, Points: 0, MaxPoints: 100}
+		}
+		if strictVision {
+			visionAcc := visionPoints
+			if !visionRecognized || penalized["vision"] {
+				visionAcc = 0
+			}
+			visionPart = integrity.Part{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionAcc, MaxPoints: 100, Weight: 15}
+		} else {
+			visionConnect := 0
+			if visionRecognized {
+				visionConnect = 1
+			}
+			visionPart = integrity.Part{Key: "vision", Label: "识图连通", Applicable: visionApply, Known: visionKnown, Points: visionConnect, MaxPoints: 1, Weight: 8}
+		}
+	}
+
 	parts := []integrity.Part{
-		{Key: "fingerprint", Label: "模型指纹归因", Applicable: fpApplicable, Known: fpKnown, Points: fpPoints, MaxPoints: 10},
-		{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100},
-		{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100},
+		{Key: "fingerprint", Label: "模型指纹归因", Applicable: fpApply, Known: fpKnown, Points: fpPoints, MaxPoints: 10},
+		iqPart,
+		visionPart,
 		{Key: "injection", Label: "注入大小", Applicable: injApply, Known: injKnown, Points: injPoints, MaxPoints: 10},
 		{Key: "tools", Label: "工具调用", Applicable: want("tools"), Known: toolKnown, Points: toolPoints, MaxPoints: 1},
 		{Key: "web", Label: "联网检测", Applicable: webApply, Known: webKnown, Points: webPoints, MaxPoints: 1},
 		{Key: "thinking", Label: "思维链回传", Applicable: thinkApply, Known: thinkKnown, Points: thinkPoints, MaxPoints: thinkMax},
 		{Key: "cache", Label: "缓存读写", Applicable: cacheApply, Known: cacheKnown, Points: cachePoints, MaxPoints: 1},
 	}
-	parts = append(parts, claudeChannelParts(v, model, want("thinking"))...)
+	parts = append(parts, claudeChannelParts(v, model, want("thinking"), penalized)...)
 	parts = append(parts, deepseekChannelParts(v, model, selected)...)
 	parts = append(parts, kimiChannelParts(v, model, selected)...)
-	if v.ScoringVersion == HubScoringVersionV15 && want("gpt_official") && gateway.IsGPTCacheModel(model) {
-		parts = append(parts, v14CheckedPart("gpt_official", "GPT 协议核对", v.GPTOfficial, "checks"))
+	parts = append(parts, gptChannelParts(v, model, selected)...)
+	total := integrity.Compose(parts)
+	if abilityOnly {
+		total.Mode = "ability"
+		total.Reason = abilityTotalReason
+	} else {
+		total.Mode = "channel"
+		if strictVision && visionApply {
+			total.Reason = channelStrictVisionTotalReason
+		} else {
+			total.Reason = channelTotalReason
+		}
 	}
-	return integrity.Compose(parts)
+	return total
+}
+
+func buildCapability(v Verdict, model string, selected map[string]bool) *CapabilitySummary {
+	want := func(id string) bool { return selected == nil || selected[id] }
+	var iqScore *int
+	iqComplete := false
+	iqErrored := false
+	if want("iq") {
+		if m, ok := v.IQ.(map[string]any); ok {
+			if c, ok := m["complete"].(bool); ok {
+				iqComplete = c
+			}
+			iqErrored = iqQuestionsErrored(m["per_question"])
+			if n, ok := asInt(m["score"]); ok {
+				if n < 0 {
+					n = 0
+				}
+				if n > 100 {
+					n = 100
+				}
+				iqScore = &n
+			}
+		}
+	}
+	var visionScore *int
+	var visionRead *int
+	visionReadMax := 0
+	if want("vision") {
+		if m, ok := v.Vision.(map[string]any); ok {
+			errText, _ := m["error"].(string)
+			if n, ok := asInt(m["score"]); ok {
+				if errText != "" {
+					n = 0
+				}
+				if n < 0 {
+					n = 0
+				}
+				if n > 100 {
+					n = 100
+				}
+				visionScore = &n
+			}
+			if ans, ok := asInt(m["answer_score"]); ok {
+				if errText != "" {
+					ans = 0
+				}
+				if ans < 0 {
+					ans = 0
+				}
+				visionReadMax = 50
+				if am, ok := asInt(m["answer_max"]); ok && am > 0 {
+					visionReadMax = am
+				}
+				if ans > visionReadMax {
+					ans = visionReadMax
+				}
+				visionRead = &ans
+			}
+		}
+	}
+	if iqScore == nil && visionScore == nil {
+		return nil
+	}
+	score := 0
+	switch {
+	case iqScore != nil && visionScore != nil:
+		score = int(math.Round(float64((*iqScore)*24+(*visionScore)*15) / 39.0))
+	case iqScore != nil:
+		score = *iqScore
+	default:
+		score = *visionScore
+	}
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	fpConfirmedMatch := false
+	if !antiCheatPenalizedParts(v.AntiCheat)["fingerprint"] {
+		if m, ok := v.Fingerprint.(map[string]any); ok {
+			errText, _ := m["error"].(string)
+			basis, _ := m["basis"].(string)
+			lowConfidence, _ := m["low_confidence"].(bool)
+			used, _ := asInt(m["used_outputs"])
+			family, _ := m["family"].(string)
+			top, _ := m["top_model"].(string)
+			got := integrity.FingerprintFamily(family)
+			if errText == "" && basis == "numeric" && !lowConfidence && used >= 3 &&
+				got != "" && got != "unknown" && strings.TrimSpace(top) != "" &&
+				integrity.FingerprintState(model, family, top) == integrity.FingerprintMatch {
+				fpConfirmedMatch = true
+			}
+		}
+	}
+	flagshipIQCollapse := isFlagshipGPTReasoning(model) && iqScore != nil && iqComplete && !iqErrored && *iqScore < 60
+	lowAlert := flagshipIQCollapse || (iqScore != nil && *iqScore < 40 && !iqErrored && !fpConfirmedMatch)
+	capNote := capabilityNote
+	if integrity.RequiresVisionAccuracy(model) && visionScore != nil {
+		capNote = capabilityNoteStrictVision
+	}
+	return &CapabilitySummary{
+		Score:         score,
+		Max:           100,
+		IQScore:       iqScore,
+		IQComplete:    iqComplete,
+		VisionScore:   visionScore,
+		VisionRead:    visionRead,
+		VisionReadMax: visionReadMax,
+		LowAlert:      lowAlert,
+		Note:          capNote,
+	}
+}
+
+func isFlagshipGPTReasoning(model string) bool {
+	if !integrity.RequiresVisionAccuracy(model) || integrity.ModelFamily(model) != "gpt" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(model))
+	for _, light := range []string{"-mini", "-nano", "-chat", "-instant", "-lite", "-flash"} {
+		if strings.HasSuffix(lower, light) || strings.Contains(lower, light+"-") {
+			return false
+		}
+	}
+	return true
+}
+
+func iqQuestionsErrored(raw any) bool {
+	total, errored := 0, 0
+	check := func(skipped bool, errText string) {
+		if skipped {
+			return
+		}
+		total++
+		if strings.TrimSpace(errText) != "" {
+			errored++
+		}
+	}
+	switch list := raw.(type) {
+	case []QuestionResult:
+		for _, q := range list {
+			check(q.Skipped, q.Error)
+		}
+	case []map[string]any:
+		for _, q := range list {
+			skipped, _ := q["skipped"].(bool)
+			errText, _ := q["error"].(string)
+			check(skipped, errText)
+		}
+	case []any:
+		for _, item := range list {
+			switch q := item.(type) {
+			case QuestionResult:
+				check(q.Skipped, q.Error)
+			case map[string]any:
+				skipped, _ := q["skipped"].(bool)
+				errText, _ := q["error"].(string)
+				check(skipped, errText)
+			}
+		}
+	}
+	return total > 0 && errored*2 > total
 }
 
 func boolPart(v any) (int, bool) {

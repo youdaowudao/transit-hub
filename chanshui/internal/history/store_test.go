@@ -229,6 +229,18 @@ func TestListHidesZeroScoresButKeepsOpenAndLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = s.db.Exec("UPDATE detections SET status='running' WHERE id=?", openID); err != nil {
+		t.Fatal(err)
+	}
+	aborted := sampleRecord(1)
+	aborted.IQScore = nil
+	abortedID, err := s.Save(aborted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("UPDATE detections SET status='partial' WHERE id=?", abortedID); err != nil {
+		t.Fatal(err)
+	}
 	good := sampleRecord(2)
 	good.IQScore = intPtr(80)
 	goodID, err := s.Save(good)
@@ -246,12 +258,16 @@ func TestListHidesZeroScoresButKeepsOpenAndLookup(t *testing.T) {
 	for _, item := range list {
 		got[item.ID] = true
 	}
-	if got[zeroID] || !got[openID] || !got[goodID] {
-		t.Fatalf("list ids = %v, want open %d and good %d only", got, openID, goodID)
+	if got[zeroID] || got[abortedID] || !got[openID] || !got[goodID] {
+		t.Fatalf("list ids = %v, want open %d and good %d only (excluding zero %d and aborted %d)", got, openID, goodID, zeroID, abortedID)
 	}
 	rec, err := s.Get(zeroID)
 	if err != nil || rec.IQScore == nil || *rec.IQScore != 0 {
 		t.Fatalf("zero report lookup = %+v %v", rec, err)
+	}
+	abortedRec, err := s.Get(abortedID)
+	if err != nil || abortedRec.Status != "partial" {
+		t.Fatalf("aborted report direct lookup = %+v %v", abortedRec, err)
 	}
 }
 
@@ -273,5 +289,37 @@ func TestListReadsFingerprintForPresentedScore(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].TopModel != "gpt-5.6-luna" || list[0].FingerprintContribution != 32 || list[0].FingerprintCoefficient != 32 || list[0].TotalScore == nil || *list[0].TotalScore != 85 {
 		t.Fatalf("stored list view = %+v %v", list, err)
+	}
+}
+
+func TestListExtractsTotalTokens(t *testing.T) {
+	s := tempDB(t)
+	legacy := sampleRecord(0)
+	legacy.IQScore = intPtr(80)
+	legacyID, err := s.Save(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withUsage := sampleRecord(1)
+	withUsage.IQScore = intPtr(92)
+	withUsage.Verdict = json.RawMessage(`{"usage":{"input_tokens":12000,"output_tokens":3400,"cache_read_tokens":20000,"cache_write_tokens":6000,"total_tokens":41400,"requests":35}}`)
+	usageID, err := s.Save(withUsage)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := s.List(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("len(list) = %d, want 2", len(list))
+	}
+	if list[0].ID != usageID || list[0].TotalTokens == nil || *list[0].TotalTokens != 41400 {
+		t.Fatalf("list[0] = %+v, want id=%d total_tokens=41400", list[0], usageID)
+	}
+	if list[1].ID != legacyID || list[1].TotalTokens != nil {
+		t.Fatalf("list[1] = %+v, want id=%d total_tokens=nil", list[1], legacyID)
 	}
 }

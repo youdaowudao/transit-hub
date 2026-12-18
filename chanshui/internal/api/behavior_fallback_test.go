@@ -42,3 +42,40 @@ func TestBehaviorFallbackWithoutCandidates(t *testing.T) {
 		t.Fatalf("empty fallback %+v", out)
 	}
 }
+
+func TestBehaviorFallbackRejectsCrossFamilyTightMargin(t *testing.T) {
+	bank := &fingerprint.Bank{
+		Behavioral: fingerprint.BehavioralBank{
+			Models: make([]fingerprint.BehavioralModel, 34),
+		},
+	}
+	// Previously, cross-family >=0.85 skipped margin checks even when top1 and
+	// top2 were nearly tied (30% collision rate in positive-orthant cosine).
+	res := &fingerprint.BehaviorResult{Top3: []fingerprint.BehaviorMatch{
+		{ModelID: "openai/gpt-4o", DisplayName: "GPT-4o", Family: "openai", Similarity: 0.95},
+		{ModelID: "deepseek/deepseek-v4-flash", DisplayName: "DeepSeek V4 Flash", Family: "deepseek", Similarity: 0.93},
+	}}
+	out := behaviorFallback("claude-opus-4-6", bank, res)
+	if out["low_confidence"] != true {
+		t.Fatalf("tight cross-family margin must stay low_confidence=true: %+v", out)
+	}
+}
+
+func TestFamilyHasNumericBaselineChecksDirectNumericModelFirst(t *testing.T) {
+	bank := &fingerprint.Bank{
+		Numeric: fingerprint.NumericBank{
+			Models: []fingerprint.ModelDef{
+				{ID: "orphan-custom-x1", Family: "exotic-unmapped-family"},
+			},
+		},
+	}
+	if !familyHasNumericBaseline(bank, "orphan-custom-x1") {
+		t.Fatal("enrolled numeric model must bypass family lookup and return true")
+	}
+	if familyHasNumericBaseline(bank, "completely-unknown-model") {
+		t.Fatal("unknown model not in numeric bank should return false")
+	}
+	if familyHasNumericBaseline(nil, "orphan-custom-x1") {
+		t.Fatal("nil bank should return false")
+	}
+}

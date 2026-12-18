@@ -1,9 +1,6 @@
 package gateway
 
-import (
-	"sync/atomic"
-	"time"
-)
+import "sync/atomic"
 
 // UsageSnapshot summarizes upstream token usage accumulated across one audit run.
 type UsageSnapshot struct {
@@ -13,7 +10,6 @@ type UsageSnapshot struct {
 	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 	TotalTokens      int `json:"total_tokens"`
 	Requests         int `json:"requests"`
-	KnownRequests    int `json:"known_requests"`
 }
 
 // UsageTracker records upstream token consumption safely across concurrent probes.
@@ -23,7 +19,6 @@ type UsageTracker struct {
 	cacheReadTokens  atomic.Int64
 	cacheWriteTokens atomic.Int64
 	requests         atomic.Int64
-	knownRequests    atomic.Int64
 }
 
 // Record adds one upstream HTTP call's token counts. InputTokens is expected to
@@ -63,7 +58,7 @@ func (u *UsageTracker) Snapshot() UsageSnapshot {
 		CacheReadTokens:  cr,
 		CacheWriteTokens: cw,
 		TotalTokens:      in + out + cr + cw,
-		Requests:         int(u.requests.Load()), KnownRequests: int(u.knownRequests.Load()),
+		Requests:         int(u.requests.Load()),
 	}
 }
 
@@ -72,43 +67,4 @@ func (c *Client) recordUsage(in, out, cacheRead, cacheWrite int) {
 		return
 	}
 	c.Usage.Record(in, out, cacheRead, cacheWrite)
-}
-
-func (c *Client) recordMetrics(m Metrics) {
-	if c == nil || c.Usage == nil {
-		return
-	}
-	c.Usage.Record(m.InputTokens, m.OutputTokens, m.CacheRead, m.CacheCreation5m+m.CacheCreation1h)
-	if m.UsageKnown {
-		c.Usage.knownRequests.Add(1)
-	}
-}
-func finishUsage(m Metrics) Metrics {
-	m.ReceivedAtMs = time.Now().UnixMilli()
-	if !m.StreamExpected {
-		m.StreamComplete = true
-	}
-	u := m.CacheUsage
-	if u != nil && u.Input.State == CacheCountValid && (m.Protocol == "chat" || m.Protocol == "responses") {
-		if _, valid := u.inclusiveCacheCounts(); !valid {
-			// The metrics keep the inclusive input for accounting. Retain the
-			// raw fields for the cache diagnostic's individual count checks.
-			m.UsageInvalid = true
-		}
-	}
-	if u != nil && u.Input.State == CacheCountValid && u.Output.State == CacheCountValid && inputOutputCacheZero(m) && m.reportedThinkingOrTotal {
-		m.UsageInvalid = true
-	}
-	m.UsageKnown = !m.UsageInvalid && u != nil && u.Input.State == CacheCountValid && u.Output.State == CacheCountValid && u.Read.State != CacheCountInvalid && u.Write.State != CacheCountInvalid && u.Thinking.State != CacheCountInvalid && m.StreamComplete && m.Err == "" && m.Status >= 200 && m.Status < 300
-	if m.CacheRequired && (u == nil || u.Read.State != CacheCountValid || u.Write.State != CacheCountValid) {
-		m.UsageKnown = false
-	}
-	return m
-}
-func ZeroTokenConfirmed(m Metrics) bool {
-	return m.UsageKnown && m.StreamComplete && inputOutputCacheZero(m) && m.ThinkingTokens == 0 && !m.reportedThinkingOrTotal
-}
-
-func inputOutputCacheZero(m Metrics) bool {
-	return m.InputTokens == 0 && m.OutputTokens == 0 && m.CacheRead == 0 && m.CacheCreation5m == 0 && m.CacheCreation1h == 0
 }

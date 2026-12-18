@@ -1,12 +1,17 @@
 "use client";
-import type { CSSProperties, ReactNode } from "react";
-import AnimatedNumber from "./AnimatedNumber";
-import Hint from "./Hint";
-import { DetectVerdict } from "../lib/api";
-import { translateError } from "../lib/error-i18n";
-import { channelChips, deepseekChannelChips, FingerprintState, hasSavedPartialHubScore, HUB_SCORING_VERSION_V13, HUB_SCORING_VERSION_V15, isHubV14, visibleHubV14Score, kimiChannelChips, reportVerdict, usesHubV12ProbeRules } from "../lib/report-view";
-import { formatLocaleNumber, useI18n } from "../lib/i18n";
-import { formatTokenTotal } from "../lib/token-usage";
+import { useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
+import AnimatedNumber from "@/components/AnimatedNumber";
+import ElapsedTime, { DetectionTiming } from "@/components/ElapsedTime";
+import Hint from "@/components/Hint";
+import Icon from "@/components/Icon";
+import RescoreNotice from "@/components/RescoreNotice";
+import ResultSkeleton from "@/components/ResultSkeleton";
+import { DetectVerdict, Probe } from "@/lib/api";
+import { translateError } from "@/lib/error-i18n";
+import { channelChips, channelChipTip, deepseekChannelChips, detectVisionHiddenCheat, detectVisionOCRInjection, FingerprintState, gptChannelChips, hasDecisiveAntiCheat, isUnscoredAntiCheatSignal, kimiChannelChips, reportVerdict } from "@/lib/report-view";
+import { formatLocaleNumber, useI18n } from "@/lib/i18n";
+import { formatTokenTotal } from "@/lib/token-usage";
 
 const HEADLINE = {
   ok: "未发现掺水迹象",
@@ -22,6 +27,10 @@ const LEDE = {
 } as const;
 const SHOWN = 4;
 
+function clipText(text: string, n: number): string {
+  return text.length > n ? text.slice(0, n) + "…" : text;
+}
+
 function translateFindingVars(
   vars: Record<string, string | number> | undefined,
   tr: (source: string, vars?: Record<string, string | number>) => string,
@@ -29,8 +38,8 @@ function translateFindingVars(
   if (!vars) return vars;
   const out: Record<string, string | number> = {};
   for (const [key, value] of Object.entries(vars)) {
-    if (typeof value === "string" && key !== "model") {
-      out[key] = key === "detail" ? translateError(value, tr) : tr(value);
+    if (typeof value === "string" && key !== "model" && key !== "models") {
+      out[key] = key === "detail" ? clipText(translateError(value, tr), 88) : tr(value);
     } else {
       out[key] = value;
     }
@@ -46,86 +55,258 @@ export default function ScoreHero({
   fp,
   claude,
   loading,
-  finished = false,
-  videoScore = "",
+  progress,
+  probes,
+  timing,
+  model,
 }: {
   verdict: DetectVerdict;
   fp: FingerprintState;
   claude: boolean;
   loading: boolean;
-  finished?: boolean;
-  videoScore?: string;
+  progress?: { done: number; total: number };
+  probes?: Probe[];
+  timing?: DetectionTiming;
+  model?: string;
 }) {
   const { t: tr, lang, locale } = useI18n();
-  const blocked = Boolean(verdict.blacklist);
-  const hubV12 = !blocked && usesHubV12ProbeRules(verdict.scoring_version);
+  const [showAllFindings, setShowAllFindings] = useState(false);
+  const highlightTimersRef = useRef<Map<HTMLElement, ReturnType<typeof setTimeout>>>(new Map());
+  useEffect(() => {
+    const timers = highlightTimersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
   const total = verdict.total;
   const usage = verdict.usage;
-  const result = reportVerdict(verdict, fp);
+  const result = reportVerdict(verdict, fp, model);
   if (!total || !result) {
     if (!loading) return null;
-    // ProbeTimeline is the single source of visible progress.
+    // Keep the slot (no layout jump when the verdict lands) and show how far
+    // the audit is, so progress is visible without scrolling to the timeline.
+    const pendingRatio =
+      progress && progress.total > 0
+        ? Math.min(1, Math.max(0, progress.done / progress.total))
+        : 0;
+    const pendingR = 14;
+    const pendingC = 2 * Math.PI * pendingR;
+    const runningProbes = (probes || []).filter((p) => p.status === "running").slice(0, 3);
+    const failedCount = (probes || []).filter((p) => p.status === "error").length;
     return (
       <section className="result-card score-hero is-pending" aria-busy="true">
         <h2 className="sh-kicker">{tr("检测结论")}</h2>
-        <p className="sh-lede">{tr("检测完成后在这里给出结论")}</p>
+        {progress && progress.total > 0 ? (
+          <>
+            <div className="sh-pending-head">
+              <svg className="sh-pending-ring" viewBox="0 0 36 36" aria-hidden="true">
+                <circle
+                  className="sh-pending-track"
+                  cx="18"
+                  cy="18"
+                  r={pendingR}
+                  fill="none"
+                  strokeWidth="3"
+                />
+                <circle
+                  className="sh-pending-fill"
+                  cx="18"
+                  cy="18"
+                  r={pendingR}
+                  fill="none"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeDasharray={pendingC}
+                  strokeDashoffset={pendingC * (1 - pendingRatio)}
+                  transform="rotate(-90 18 18)"
+                />
+              </svg>
+              <p className="sh-headline">
+                {tr("正在收集证据")}
+                <span className="sh-count">
+                  {progress.done} / {progress.total}
+                </span>
+              </p>
+            </div>
+            <div
+              className="progress-track is-pill"
+              role="progressbar"
+              aria-label={tr("已完成探针")}
+              aria-valuemin={0}
+              aria-valuemax={progress.total}
+              aria-valuenow={progress.done}
+            >
+              <div style={{ transform: "scaleX(" + Math.min(1, progress.done / progress.total) + ")" }} />
+            </div>
+            {(timing || runningProbes.length > 0 || failedCount > 0) && (
+              <div className="sh-pending-live">
+                {timing && (
+                  <span className="sh-pending-elapsed">
+                    <ElapsedTime timing={timing} active={loading} />
+                  </span>
+                )}
+                {runningProbes.length > 0 && (
+                  <span className="sh-pending-running">
+                    {tr("正在跑：{items}", {
+                      items: runningProbes.map((p) => tr(p.name)).join(" · "),
+                    })}
+                  </span>
+                )}
+                {failedCount > 0 && (
+                  <span className="sh-pending-err">
+                    {tr("{n} 项失败", { n: failedCount })}
+                  </span>
+                )}
+              </div>
+            )}
+            <p className="sh-lede">{tr("检测完成后在这里给出结论")}</p>
+          </>
+        ) : (
+          <ResultSkeleton label={tr("检测完成后在这里给出结论")} />
+        )}
       </section>
     );
   }
-  const v14 = isHubV14(verdict.scoring_version);
-  const finalV14 = visibleHubV14Score(verdict.scoring_version, total.score, finished);
-  const showDiagnostics = finalV14 && !blocked && verdict.scoring_version === HUB_SCORING_VERSION_V15;
-  const channel = showDiagnostics && typeof verdict.channel?.score === "number" ? verdict.channel : null;
-  const capability = showDiagnostics && typeof verdict.capability?.score === "number" ? verdict.capability : null;
-  const partialScore = finished && hasSavedPartialHubScore(verdict.scoring_version, total.score, total.complete);
-  const withVideo = (score: ReactNode) => videoScore
-    ? <div className="hub-score-line">{score}<strong className="sh-chip hub-video-score">{videoScore}</strong></div> : score;
-  if ((verdict.scoring_version === HUB_SCORING_VERSION_V13 || v14) && total.complete === true && finished &&
-      total.score === null && total.parts.every(part => !part.applicable)) {
-    return <section className="result-card score-hero">{withVideo(<h2>{tr("本次不计总分")}</h2>)}{v14 && <p>{tr("没有选择适用的计分项。")}</p>}</section>;
-  }
-  if (v14 && !finalV14 || total.score === null || (!finalV14 && !partialScore && (total.complete === false || total.parts.some(p => p.applicable && !p.known)))) {
-    return <section className="result-card score-hero is-pending">
-      {withVideo(<h2>{tr(v14 ? "本轮不公布最终分" : "总分尚未确认")}</h2>)}
-      <p>{tr(v14 ? "已保存的逐项结果仍可查看。" : "仍有已选且适用的项目未完成或证据不足，请查看逐题明细；未知不当作通过。")}</p>
-      <p className="muted">{hubV12 ? tr(total.reason) : total.reason}</p>
-      <ul className="sh-parts">{total.parts.filter(p => p.applicable).map(p => (
-        <li key={p.key} className="sh-part"><span>{tr(p.label)}</span><b>{p.known ? p.contribution + " / " + p.coefficient : tr(v14 ? "未完成验证" : "尚未确认")}</b></li>
-      ))}</ul>
-    </section>;
-  }
   const real = result.findings.filter((item) => item.tone !== "note").length;
-  const shown = blocked ? [] : result.findings.slice(0, SHOWN);
-  const more = blocked ? 0 : result.findings.length - shown.length;
+  const shown = showAllFindings ? result.findings : result.findings.slice(0, SHOWN);
+  const more = result.findings.length - shown.length;
   const parts = (total.parts ?? []).filter((item) => item.applicable);
+  const isChannelMode = total.mode === "channel";
   const sectionSet = verdict.sections && verdict.sections.length > 0 ? new Set(verdict.sections) : null;
   const scopedAbilityOnly = Boolean(
-    sectionSet &&
+    total.mode === "ability" ||
+    (sectionSet &&
       !sectionSet.has("fingerprint") &&
       !sectionSet.has("injection") &&
       !sectionSet.has("tools") &&
-      !sectionSet.has("thinking"),
+      !sectionSet.has("thinking")),
   );
+  const lowAlertFinding = result.findings.some((item) => item.text === "能力实测异常偏低：推理 {n}/100");
+  const capability = (() => {
+    if (!isChannelMode) return null;
+    const defaultNote =
+      "推理表现与 K 线精读反映模型原生能力，不计入渠道真实度总分；仅当缺少数字指纹核验且推理低于 40 分时触发异常预警。";
+    const iqFallback =
+      verdict.iq && !verdict.iq.error && typeof verdict.iq.score === "number"
+        ? verdict.iq.score
+        : undefined;
+    const visionFallbackScore =
+      verdict.vision &&
+      !verdict.vision.error &&
+      !verdict.vision.skipped &&
+      typeof verdict.vision.score === "number"
+        ? verdict.vision.score
+        : undefined;
+    const visionFallbackRead =
+      verdict.vision &&
+      !verdict.vision.error &&
+      !verdict.vision.skipped &&
+      typeof verdict.vision.answer_score === "number"
+        ? verdict.vision.answer_score
+        : undefined;
+    const visionFallbackMax = verdict.vision?.answer_max || 50;
+
+    if (verdict.capability) {
+      const c = verdict.capability;
+      return {
+        score: c.score,
+        max: c.max || 100,
+        iqScore: typeof c.iq_score === "number" ? c.iq_score : iqFallback,
+        visionRead: typeof c.vision_read === "number" ? c.vision_read : visionFallbackRead,
+        visionReadMax: c.vision_read_max || visionFallbackMax,
+        lowAlert: Boolean(c.low_alert) || lowAlertFinding,
+        note: c.note || defaultNote,
+      };
+    }
+    if (!verdict.iq && !verdict.vision) return null;
+    if (iqFallback === undefined && visionFallbackScore === undefined) return null;
+    const score =
+      iqFallback !== undefined && visionFallbackScore !== undefined
+        ? Math.round((iqFallback * 24 + visionFallbackScore * 15) / 39)
+        : iqFallback !== undefined
+          ? Math.round(iqFallback)
+          : Math.round(visionFallbackScore!);
+    return {
+      score,
+      max: 100,
+      iqScore: iqFallback,
+      visionRead: visionFallbackRead,
+      visionReadMax: visionFallbackMax,
+      lowAlert: lowAlertFinding,
+      note: defaultNote,
+    };
+  })();
   const showClaudeChannel =
-    !blocked && claude && (!sectionSet || sectionSet.has("thinking") || Boolean(verdict.thinking || verdict.claude_deep || verdict.force_cache));
+    claude && (!sectionSet || sectionSet.has("thinking") || Boolean(verdict.thinking || verdict.claude_deep || verdict.force_cache));
   const chips = showClaudeChannel ? channelChips(verdict) : [];
   const dsChips = verdict.deepseek_official ? deepseekChannelChips(verdict) : [];
   const kimiChips = verdict.kimi_kvv ? kimiChannelChips(verdict) : [];
-  const cheated = Boolean(verdict.anticheat?.detected || verdict.thinking?.sig_forged || verdict.thinking?.replay_confessed);
-  const headlineText = blocked ? tr("名单判零、未发检测请求") : cheated
+  const gptChips = verdict.gpt_official ? gptChannelChips(verdict) : [];
+  const cheated = Boolean(
+    hasDecisiveAntiCheat(verdict.anticheat) ||
+      verdict.thinking?.sig_forged ||
+      verdict.thinking?.replay_confessed ||
+      detectVisionOCRInjection(verdict.vision) ||
+      detectVisionHiddenCheat(verdict.vision),
+  );
+  const acSignals = verdict.anticheat?.signals ?? [];
+  const pelicanEvidenceOnly =
+    acSignals.length > 0 &&
+    acSignals.every((sig) => isUnscoredAntiCheatSignal(sig)) &&
+    !verdict.thinking?.sig_forged &&
+    !verdict.thinking?.replay_confessed &&
+    !detectVisionOCRInjection(verdict.vision) &&
+    !detectVisionHiddenCheat(verdict.vision);
+  const headlineText = cheated
     ? tr("检测到针对性作假")
     : tr(HEADLINE[result.level], { n: Math.max(1, real) });
-  let lede: string = LEDE[result.level];
-  if (blocked) lede = "此地址命中上游项目列出的作假名单；本次未向该地址发送检测请求，0分来自名单规则。";
-  else if (hubV12 && (cheated || result.level === "fake")) lede = "已记录回包异常。展开可查看依据，分数以报告中保存的结果为准。";
-  else if (cheated) lede = "探针原始证据命中回放、伪造签名或查表特征，对应作假板块已按 0 分计入。";
-  else if (showDiagnostics && result.level === "ok") lede = "本次仅汇总已检测项目，请结合逐项结果核实型号。";
-  else if (result.level === "ok" && scopedAbilityOnly) lede = "本次仅检测识图与推理，未发现异常。这不是型号证明。";
-  const scoreExplanation = blocked
-    ? "本报告按上游名单规则判0分，不代表已执行各项探测；名单来源和原因保存在逐题明细。"
-    : hubV12
-      ? total.reason || "总分按本报告适用项目的分数汇总。展开项目可查看依据。"
-      : "总分按各板块权重加权，没有适用的板块不占分，其余按比例补足到 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分。知识截止日期与 Token 用量对比只展示，不计分。";
+  const ledeText = cheated
+    ? pelicanEvidenceOnly
+      ? tr("作假证据仅来自鹈鹕画图，该板块不计入渠道总分，请结合其他板块复核。")
+      : tr("探针原始证据命中回放、伪造签名或查表特征，对应作假板块已按 0 分计入。")
+    : result.level === "ok" && scopedAbilityOnly
+      ? tr("本次仅检测识图与推理，未发现异常。这不是型号证明。")
+      : tr(LEDE[result.level]);
+  const decision =
+    cheated || result.level === "fake" || total.score < 60
+      ? { tone: "bad", text: "高危掺水，建议立即留证维权" }
+      : result.level === "caution" || result.level === "unknown"
+        ? { tone: "warn", text: "建议慎买或重点复核疑点项" }
+        : { tone: "ok", text: "可放心用于生产" };
+  function jumpToEvidenceCard(partKey: string) {
+    if (typeof document === "undefined") return;
+    const aliasMap: Record<string, string> = {
+      force_cache: "card-forcecache",
+      claude_deep: "card-deep",
+      hidden: "card-injection",
+      anticheat: "card-anticheat",
+      "anticheat-warnings": "card-anticheat-warnings",
+      identity_signals: "card-identity_signals",
+      stealth_session: "card-stealth_session",
+      "probe-timeline": "probe-timeline",
+    };
+    const el =
+      document.getElementById(partKey) ||
+      document.getElementById(`card-${partKey}`) ||
+      (aliasMap[partKey] ? document.getElementById(aliasMap[partKey]) : null);
+    if (!el) return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
+    el.classList.remove("is-jump-highlight");
+    void el.offsetWidth;
+    el.classList.add("is-jump-highlight");
+    const prevTimer = highlightTimersRef.current.get(el);
+    if (prevTimer) clearTimeout(prevTimer);
+    const nextTimer = setTimeout(() => {
+      el.classList.remove("is-jump-highlight");
+      highlightTimersRef.current.delete(el);
+    }, 1250);
+    highlightTimersRef.current.set(el, nextTimer);
+  }
   const scoreMax = total.max || 100;
   const scoreRatio = Math.min(1, Math.max(0, total.score / scoreMax));
   const gaugeR = 58;
@@ -135,10 +316,18 @@ export default function ScoreHero({
     <section className="result-card score-hero" data-level={result.level} aria-labelledby="score-hero-title">
       <div className="sh-top">
         <h2 className="sh-kicker" id="score-hero-title">
-          {tr("检测结论")}
+          {isChannelMode ? tr("渠道真实度") : tr("检测结论")}
           <Hint
-            label="总分说明"
-            text={scoreExplanation}
+            label={isChannelMode ? tr("渠道真实度说明") : "总分说明"}
+            text={
+              isChannelMode
+                ? total.reason
+                  ? tr(total.reason)
+                  : tr(
+                      "渠道真实度总分 100，仅计指纹、注入、工具、联网、思维链、识图连通及原厂/深度协议校验，不因模型原生推理或密图精度扣分；推理与识图精读单独展示在模型能力实测。",
+                    )
+                : "总分按各板块权重加权，没有适用的板块不占分，其余按比例补足到 100。指纹只在数字基线 99.9% 以上确认是别的模型时才扣分。知识截止日期与 Token 膨胀检测只展示，不计分。"
+            }
           />
         </h2>
       </div>
@@ -156,14 +345,13 @@ export default function ScoreHero({
               strokeDasharray={`${gaugeArc} ${gaugeC}`}
               transform="rotate(135 72 72)"
             />
-            <circle
+            <path
               className="sh-arc-ticks"
-              cx="72"
-              cy="72"
-              r={49}
+              d="M 37.35 106.65 A 49 49 0 1 1 106.65 106.65"
               fill="none"
-              strokeWidth="1"
-              strokeDasharray="1.5 6"
+              strokeWidth="1.25"
+              strokeLinecap="round"
+              strokeDasharray="1.5 6.15"
             />
             <circle
               className="sh-arc-fill"
@@ -187,56 +375,153 @@ export default function ScoreHero({
           </div>
         </div>
         <div className="sh-summary">
-          {withVideo(<p className="sh-headline">{finalV14 ? tr("检测已结束，本次得分 {n}/{max}", {n:total.score,max:scoreMax}) : partialScore ? tr("本次得分含未验证项") : headlineText}</p>)}
-          {finalV14 && total.complete === false && <p className="sh-lede">{tr(showDiagnostics
-            ? "请求失败或证据不足的计分项本次计 0 分。请在下方查看原因，已完成未通过的项目会单独标明。"
-            : "本次已结束，以下项目未通过或验证失败；验证失败项本次计0，不代表已经证实能力不支持。")}</p>}{!partialScore && <>{!(finalV14 && total.complete === false) && <p className="sh-lede">{tr(lede)}</p>}<p className="muted">{tr(total.reason)}</p></>}
+          <p className="sh-headline">{headlineText}</p>
+          <p className="sh-lede">{ledeText}</p>
+          <RescoreNotice rescore={verdict.rescore} />
           {shown.length > 0 && (
             <ul className="sh-findings">
-              {shown.map((item, index) => (
-                <li key={index} data-tone={item.tone}>
-                  {tr(item.text, translateFindingVars(item.vars, tr))}
-                </li>
-              ))}
+              {shown.map((item, index) => {
+                const target = item.targetCard;
+                const label = tr(item.text, translateFindingVars(item.vars, tr));
+                if (target) {
+                  return (
+                    <li
+                      key={index}
+                      className="sh-finding is-clickable"
+                      data-target={target}
+                      role="button"
+                      tabIndex={0}
+                      title={tr("点击跳转至对应证据卡片")}
+                      onClick={() => jumpToEvidenceCard(target)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          jumpToEvidenceCard(target);
+                        }
+                      }}
+                      data-tone={item.tone}
+                    >
+                      {label}
+                      <Icon name="arrow" width="12" height="12" className="sh-finding-jump" />
+                    </li>
+                  );
+                }
+                return (
+                  <li key={index} data-tone={item.tone}>
+                    {label}
+                  </li>
+                );
+              })}
               {more > 0 && (
-                <li data-tone="note">{tr("另有 {n} 项，见下方各卡片", { n: more })}</li>
+                <li data-tone="note" className="sh-findings-more-item">
+                  <button
+                    type="button"
+                    className="sh-findings-toggle"
+                    aria-expanded="false"
+                    onClick={() => setShowAllFindings(true)}
+                  >
+                    <span>{tr("另有 {n} 项，见下方各卡片", { n: more })}</span>
+                    <Icon name="chevron" width="12" height="12" />
+                  </button>
+                </li>
+              )}
+              {showAllFindings && result.findings.length > SHOWN && (
+                <li data-tone="note" className="sh-findings-more-item">
+                  <button
+                    type="button"
+                    className="sh-findings-toggle is-expanded"
+                    aria-expanded="true"
+                    onClick={() => setShowAllFindings(false)}
+                  >
+                    <span>{tr("收起多余疑点")}</span>
+                    <Icon name="chevron" width="12" height="12" />
+                  </button>
+                </li>
               )}
             </ul>
           )}
         </div>
       </div>
-      {(channel || capability) && (
-        <div className="sh-channel">
-          {channel && <span className="sh-chip is-pill"><i>{tr("渠道表现")}</i><b>{channel.score} / {channel.max}</b></span>}
-          {capability && <span className="sh-chip is-pill"><i>{tr("能力实测")}</i><b>{capability.score} / {capability.max}</b></span>}
-          <p className="sh-hint">{tr(channel
-            ? "渠道表现查看接口、指纹和识图连通情况。能力实测看推理和读图精度。仅供排查，不会改主站。"
-            : "能力实测看推理和读图精度。仅供排查，不会改主站。")}</p>
-          {capability?.low_alert && <p className="tone-warn">{tr("推理得分较低，数字指纹也未确认，请复测。")}</p>}
-        </div>
-      )}
+      <div className="sh-decision" data-decision={decision.tone}>
+        <span className="sh-decision-tag">{tr("买前建议")}</span>
+        <strong className="sh-decision-text">{tr(decision.text)}</strong>
+      </div>
       {parts.length > 0 && (
         <ul className="sh-parts">
           {parts.map((item, index) => {
             const ratio = item.coefficient > 0 ? Math.min(1, Math.max(0, item.contribution / item.coefficient)) : 0;
-            const showContribution = finalV14 || item.known || (partialScore && item.key === "strictness");
-            const state = !showContribution ? "none" : ratio >= 1 ? "full" : ratio >= 0.5 ? "half" : "low";
+            const state = !item.known ? "none" : ratio >= 1 ? "full" : ratio >= 0.5 ? "half" : "low";
             return (
               <li
                 className="sh-part"
                 key={item.key}
                 data-state={state}
+                data-part={item.key}
+                role="button"
+                tabIndex={0}
+                title={tr("点击跳转至对应证据卡片")}
+                onClick={() => jumpToEvidenceCard(item.key)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    jumpToEvidenceCard(item.key);
+                  }
+                }}
                 style={{ "--r": ratio, "--n": index } as CSSProperties}
-              >
-                <span>{tr(item.label)}</span>
-                <b>{showContribution ? item.contribution + "/" + item.coefficient : "—"}</b>
-                <i className="is-pill" aria-hidden="true" />
-              </li>
+              ><span>{tr(item.label)}</span><b>{item.known ? item.contribution + "/" + item.coefficient : "—"}</b><i className="is-pill" aria-hidden="true" /></li>
             );
           })}
         </ul>
       )}
-      {!v14 && usage && usage.total_tokens > 0 && (
+      {capability && (
+        <div
+          className="sh-capability"
+          data-alert={capability.lowAlert ? "warn" : "none"}
+          aria-label={tr("模型能力实测")}
+        >
+          <div className="sh-cap-head">
+            <span className="sh-cap-title">
+              {tr("模型能力实测")}
+              <Hint
+                label={tr("模型能力实测说明")}
+                text={tr(capability.note)}
+              />
+            </span>
+            <span className="sh-cap-badge is-pill">{tr("不计入渠道总分")}</span>
+          </div>
+          <div className="sh-cap-metrics">
+            <div className="sh-cap-primary">
+              <strong className="sh-cap-score">
+                <AnimatedNumber value={capability.score} />
+              </strong>
+              <span className="sh-cap-max">/ {capability.max}</span>
+            </div>
+            {(capability.iqScore !== undefined || capability.visionRead !== undefined) && (
+              <div className="sh-cap-items">
+                {capability.iqScore !== undefined && (
+                  <span className="sh-cap-item">
+                    <i>{tr("推理表现")}</i>
+                    <b>
+                      {capability.iqScore}
+                      <small> / 100</small>
+                    </b>
+                  </span>
+                )}
+                {capability.visionRead !== undefined && (
+                  <span className="sh-cap-item">
+                    <i>{tr("识图精读")}</i>
+                    <b>
+                      {capability.visionRead}
+                      <small> / {capability.visionReadMax}</small>
+                    </b>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {usage && usage.total_tokens > 0 && (
         <div className="sh-usage" aria-label={tr("实测 token 消耗")}>
           <span className="sh-usage-label">
             {tr("实测消耗")}
@@ -274,37 +559,80 @@ export default function ScoreHero({
       {showClaudeChannel && (
         <div className="sh-channel">
           <span className="sh-channel-label">{tr("Claude 渠道")}</span>
-          {chips.map((chip) => (
-            <span className="sh-chip is-pill" key={chip.key} data-state={chip.state}>
-              <i>{tr(chip.label)}</i>
-              <b>{tr(chip.value)}</b>
-            </span>
-          ))}
+          {chips.map((chip) => {
+            const tip = channelChipTip("claude", chip.key);
+            return (
+              <span
+                className="sh-chip is-pill"
+                key={chip.key}
+                title={tip ? tr(tip) : undefined}
+                data-state={chip.state}
+              >
+                <i>{tr(chip.label)}</i>
+                <b>{tr(chip.value)}</b>
+              </span>
+            );
+          })}
           {!verdict.claude_deep && (
-            <p className="sh-hint">{tr("勾选「Claude 深度体检」可得到现签、0 注入、ccmax 结论。")}</p>
+            <p className="sh-hint">{tr("勾选「Claude 深度体检」可得到现签、0 注入、ccmax、正文绑定与反劫持结论。")}</p>
           )}
         </div>
       )}
       {dsChips.length > 0 && (
         <div className="sh-channel">
           <span className="sh-channel-label">{tr("DeepSeek 渠道")}</span>
-          {dsChips.map((chip) => (
-            <span className="sh-chip is-pill" key={chip.key} data-state={chip.state}>
-              <i>{tr(chip.label)}</i>
-              <b>{tr(chip.value)}</b>
-            </span>
-          ))}
+          {dsChips.map((chip) => {
+            const tip = channelChipTip("deepseek", chip.key);
+            return (
+              <span
+                className="sh-chip is-pill"
+                key={chip.key}
+                title={tip ? tr(tip) : undefined}
+                data-state={chip.state}
+              >
+                <i>{tr(chip.label)}</i>
+                <b>{tr(chip.value)}</b>
+              </span>
+            );
+          })}
         </div>
       )}
       {kimiChips.length > 0 && (
         <div className="sh-channel">
           <span className="sh-channel-label">{tr("Kimi KVV")}</span>
-          {kimiChips.map((chip) => (
-            <span className="sh-chip is-pill" key={chip.key} data-state={chip.state}>
-              <i>{tr(chip.label)}</i>
-              <b>{tr(chip.value)}</b>
-            </span>
-          ))}
+          {kimiChips.map((chip) => {
+            const tip = channelChipTip("kimi", chip.key);
+            return (
+              <span
+                className="sh-chip is-pill"
+                key={chip.key}
+                title={tip ? tr(tip) : undefined}
+                data-state={chip.state}
+              >
+                <i>{tr(chip.label)}</i>
+                <b>{tr(chip.value)}</b>
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {gptChips.length > 0 && (
+        <div className="sh-channel">
+          <span className="sh-channel-label">{tr("GPT 渠道")}</span>
+          {gptChips.map((chip) => {
+            const tip = channelChipTip("gpt", chip.key);
+            return (
+              <span
+                className="sh-chip is-pill"
+                key={chip.key}
+                title={tip ? tr(tip) : undefined}
+                data-state={chip.state}
+              >
+                <i>{tr(chip.label)}</i>
+                <b>{tr(chip.value)}</b>
+              </span>
+            );
+          })}
         </div>
       )}
     </section>

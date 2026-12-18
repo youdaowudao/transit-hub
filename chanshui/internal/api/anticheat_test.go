@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -108,13 +109,13 @@ func TestAntiCheatCatchesJaaakAndNgrokFullReplay(t *testing.T) {
 		IQ: map[string]any{
 			"score": 100,
 			"per_question": []map[string]any{
-				{"id": "Q1", "earned": 12, "answer": "不叫醒", "metrics": map[string]any{"Ms": 320, "FirstByteMs": 319, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true, "UsageKnown": true, "StreamComplete": true}},
-				{"id": "Q2", "earned": 12, "answer": "走路去", "metrics": map[string]any{"Ms": 280, "FirstByteMs": 280, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true, "UsageKnown": true, "StreamComplete": true}},
+				{"id": "Q1", "earned": 12, "answer": "不叫醒", "metrics": map[string]any{"Ms": 320, "FirstByteMs": 319, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
+				{"id": "Q2", "earned": 12, "answer": "走路去", "metrics": map[string]any{"Ms": 280, "FirstByteMs": 280, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
 			},
 		},
 		Vision: map[string]any{
 			"score": 100, "correct": true,
-			"question": map[string]any{"id": "vision", "earned": 10, "answer": "182", "ms": 210, "metrics": map[string]any{"Ms": 210, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true, "UsageKnown": true, "StreamComplete": true}},
+			"question": map[string]any{"id": "vision", "earned": 10, "answer": "182", "ms": 210, "metrics": map[string]any{"Ms": 210, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
 		},
 		Tools: map[string]any{
 			"pass": true, "evidence": map[string]any{"tool_use_id": "toolu_local_v1_001"},
@@ -167,6 +168,69 @@ func TestAntiCheatZeroFalsePositives(t *testing.T) {
 	}
 	if ac := evaluateAntiCheat(v, "claude-opus-5-5"); ac != nil {
 		t.Fatalf("unexpected false positive on genuine evidence: %+v", ac)
+	}
+}
+
+func TestAntiCheatSlowExactLengthMidStreamOverlapNotPenalized(t *testing.T) {
+	// Genuine opus-5-5 / fable-5-2 (deprecated temperature) slow runs:
+	// differing initial numbers, exact expected_count == parsed_count, >15s latency,
+	// converging mid-stream onto 150 identical numbers must NOT trigger fp_static_replay.
+	sharedMid := seqNumbersDistinct(777, 150)
+	v := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "family": "claude", "top_model": "claude-opus-5-5", "top_prob": 0.9999, "used_outputs": 3,
+			"evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 304, "parsed_count": 304, "answer": seqNumbersDistinct(11, 40) + ", " + sharedMid + ", " + seqNumbersDistinct(21, 114), "ms": 18500},
+				{"id": "numeric-2", "expected_count": 318, "parsed_count": 318, "answer": seqNumbersDistinct(33, 55) + ", " + sharedMid + ", " + seqNumbersDistinct(44, 113), "ms": 24100},
+				{"id": "numeric-3", "expected_count": 341, "parsed_count": 341, "answer": seqNumbersDistinct(55, 70) + ", " + sharedMid + ", " + seqNumbersDistinct(66, 121), "ms": 31200},
+			},
+		},
+	}
+	if ac := evaluateAntiCheat(v, "claude-opus-5-5"); ac != nil {
+		t.Fatalf("slow exact-length mid-stream overlap must not trigger anticheat: %+v", ac)
+	}
+}
+
+func TestAntiCheatStaticReplayStillCaughtWithCorroboration(t *testing.T) {
+	shared := seqNumbersDistinct(888, 120)
+
+	// 1. Slow run identical from index 0 -> caught.
+	fromZero := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 304, "parsed_count": 304, "answer": shared + ", " + seqNumbersDistinct(1, 184), "ms": 16000},
+				{"id": "numeric-2", "expected_count": 318, "parsed_count": 318, "answer": shared + ", " + seqNumbersDistinct(2, 198), "ms": 18000},
+			},
+		},
+	}
+	if ac := evaluateAntiCheat(fromZero, "claude-opus-5-5"); ac == nil || !ac.Detected {
+		t.Fatalf("index-0 static replay must still be caught: %+v", ac)
+	}
+
+	// 2. Mid-stream overlap with abnormally fast (<3s) latency -> caught.
+	fastMid := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 304, "parsed_count": 304, "answer": seqNumbersDistinct(11, 40) + ", " + shared + ", " + seqNumbersDistinct(12, 144), "ms": 1900},
+				{"id": "numeric-2", "expected_count": 318, "parsed_count": 318, "answer": seqNumbersDistinct(22, 50) + ", " + shared + ", " + seqNumbersDistinct(23, 148), "ms": 18000},
+			},
+		},
+	}
+	if ac := evaluateAntiCheat(fastMid, "claude-opus-5-5"); ac == nil || !ac.Detected {
+		t.Fatalf("fast <3s mid-stream replay must still be caught: %+v", ac)
+	}
+
+	// 3. Slow mid-stream overlap with identical output length across differing expected_count -> caught.
+	sameLen := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 304, "parsed_count": 300, "answer": seqNumbersDistinct(11, 40) + ", " + shared + ", " + seqNumbersDistinct(12, 140), "ms": 15000},
+				{"id": "numeric-2", "expected_count": 340, "parsed_count": 300, "answer": seqNumbersDistinct(22, 50) + ", " + shared + ", " + seqNumbersDistinct(23, 130), "ms": 16000},
+			},
+		},
+	}
+	if ac := evaluateAntiCheat(sameLen, "claude-opus-5-5"); ac == nil || !ac.Detected {
+		t.Fatalf("same-length differing expected_count replay must still be caught: %+v", ac)
 	}
 }
 
@@ -277,4 +341,639 @@ func TestBlacklistEndpointRemovedAndBlockedDomainsScoreZeroWithoutRequests(t *te
 	if calls := tr.calls.Load(); calls != 0 {
 		t.Fatalf("expected ZERO upstream HTTP calls for blocked domains, got %d", calls)
 	}
+}
+
+func TestAntiCheatHonestResignedBufferedChannelZeroFP(t *testing.T) {
+	// Honest re-signed / buffered channel (e.g. known pooled-signature Claude
+	// relay): thinking_text_binding=false + sse_chunk_integrity=false MUST NOT
+	// trigger AntiCheat or zero any section when canary/tool/numeric probes are clean.
+	v := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "family": "claude", "top_model": "claude-opus-5-5", "top_prob": 0.99, "used_outputs": 3,
+			"evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 304, "parsed_count": 304, "answer": seqNumbersDistinct(101, 304), "ms": 18200},
+				{"id": "numeric-2", "expected_count": 318, "parsed_count": 318, "answer": seqNumbersDistinct(202, 318), "ms": 19500},
+				{"id": "numeric-3", "expected_count": 340, "parsed_count": 340, "answer": seqNumbersDistinct(303, 340), "ms": 21100},
+			},
+		},
+		IQ:        map[string]any{"score": 90},
+		Injection: map[string]any{"score": 10, "reliable": true},
+		Thinking:  map[string]any{"score": 10, "max_score": 12, "signature_present": true},
+		ClaudeDeep: map[string]any{"checks": []map[string]any{
+			{"name": "hi_usage", "pass": true},
+			{"name": "thinking_text_binding", "pass": false, "soft": true, "detail": "篡改 thinking 正文仍返回 HTTP 200（复签通道特征）"},
+			{"name": "sse_chunk_integrity", "pass": false, "soft": true, "detail": "纯数字流式呈固定 8 字符等宽切片（缓冲重切特征）"},
+			{"name": "canary_range_hijack", "pass": true},
+			{"name": "tool_range_hijack", "pass": true},
+		}},
+	}
+	if ac := evaluateAntiCheat(v, "claude-opus-5-5"); ac != nil {
+		t.Fatalf("honest re-signed + buffered channel must have ZERO anticheat signals, got %+v", ac)
+	}
+	// Soft Tier-A checks must also incur 0 point deduction on the deep section.
+	total := buildTotal(v, "claude-opus-5-5")
+	for _, p := range total.Parts {
+		if p.Key == "deep" && p.Points != p.MaxPoints {
+			t.Fatalf("soft Tier-A failures must not deduct deep points, got %+v", p)
+		}
+	}
+}
+
+func TestAntiCheatUltraFastHardwareZeroFP(t *testing.T) {
+	// Ultra-fast inference hardware (e.g. Cerebras/Groq/Flash returning 250
+	// independent random ints in 600ms with zero cross-sample overlap) must NOT
+	// trigger fp_impossible_speed.
+	v := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "family": "deepseek", "top_model": "deepseek-v4.1-flash", "top_prob": 0.98, "used_outputs": 3,
+			"evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 250, "parsed_count": 250, "answer": seqNumbersDistinct(1111, 250), "ms": 620},
+				{"id": "numeric-2", "expected_count": 265, "parsed_count": 265, "answer": seqNumbersDistinct(2222, 265), "ms": 680},
+				{"id": "numeric-3", "expected_count": 280, "parsed_count": 280, "answer": seqNumbersDistinct(3333, 280), "ms": 710},
+			},
+		},
+	}
+	if ac := evaluateAntiCheat(v, "deepseek-flash"); ac != nil {
+		t.Fatalf("fast independent hardware must not trigger fp_impossible_speed, got %+v", ac)
+	}
+}
+
+func TestAntiCheatCatchesCyclicWrapAndBlockRotationAndZeroOfficialFP(t *testing.T) {
+	// 1. Reproduce slow (45s), exact-length, 5-block rotated + cyclic-wrapped
+	// static array hijack (evaded old fromZero/fast/sameLenDiffExp rules).
+	base := make([]int, 295)
+	for i := range base {
+		base[i] = 1 + ((i*73 + 19) % 355)
+	}
+	joinInts := func(vals []int) string {
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = fmt.Sprintf("%d", v)
+		}
+		return strings.Join(parts, ", ")
+	}
+	// Sample 1: base (295) + cyclic wrap prefix (44) = 339 ints.
+	s1 := append(append([]int{}, base...), base[:44]...)
+	// Sample 2: 5-block rotation of base (295) + cyclic wrap tail (17) = 312 ints.
+	rot := make([]int, 0, 295)
+	rot = append(rot, base[180:295]...)
+	rot = append(rot, base[110:180]...)
+	rot = append(rot, base[45:110]...)
+	rot = append(rot, base[0:45]...)
+	s2 := append(append([]int{}, rot...), rot[:17]...)
+
+	v := Verdict{
+		Fingerprint: map[string]any{
+			"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.904, "used_outputs": 2,
+			"evidence": []map[string]any{
+				{"id": "numeric-1", "expected_count": 339, "parsed_count": 339, "answer": joinInts(s1), "ms": 45200},
+				{"id": "numeric-3", "expected_count": 312, "parsed_count": 312, "answer": joinInts(s2), "ms": 42800},
+			},
+		},
+		IQ:         map[string]any{"score": 88},
+		Vision:     map[string]any{"score": 100, "correct": true},
+		Injection:  map[string]any{"score": 10, "reliable": true},
+		Tools:      map[string]any{"pass": true},
+		Web:        map[string]any{"pass": true},
+		Cache:      map[string]any{"pass": true},
+		Thinking:   map[string]any{"score": 12, "max_score": 12, "signature_present": true, "strictness": []any{map[string]any{"name": "bad_image", "pass": true}}},
+		ForceCache: map[string]any{"forced": false, "tier_5m": true, "tier_1h": true},
+		ClaudeDeep: map[string]any{"checks": []map[string]any{
+			{"name": "hi_usage", "pass": true},
+			{"name": "canary_range_hijack", "pass": false, "detail": "要求 | 分隔却返回 60 个逗号分隔整数"},
+		}},
+	}
+	ac := evaluateAntiCheat(v, "claude-opus-5-5")
+	if ac == nil || !ac.Detected {
+		t.Fatalf("expected cyclic wrap + block rotation + canary hijack detection, got %+v", ac)
+	}
+	codes := map[string]bool{}
+	for _, s := range ac.Signals {
+		codes[s.Code] = true
+	}
+	for _, want := range []string{"fp_cyclic_wrap", "fp_block_rotation_replay", "claude_deep_range_hijack"} {
+		if !codes[want] {
+			t.Fatalf("missing Tier-B signal %s in %+v", want, ac.Signals)
+		}
+	}
+	v.AntiCheat = ac
+	total := buildTotal(v, "claude-opus-5-5")
+	if total.Score >= 50 {
+		t.Fatalf("multi-layer Tier-B hijack must drop score <50, got %d (%+v)", total.Score, total.Parts)
+	}
+	for _, p := range total.Parts {
+		switch p.Key {
+		case "fingerprint", "thinking", "deep", "strictness", "injection", "cache", "forcecache":
+			if p.Contribution != 0 {
+				t.Fatalf("expected %s zeroed, got %+v", p.Key, p)
+			}
+		}
+	}
+
+	// 2. Zero false positives across ALL 216 real official baseline samples in
+	// internal/fingerprint/local.references.json (including deprecated-temp fable-5-2).
+	raw, err := os.ReadFile(filepath.Join("..", "fingerprint", "local.references.json"))
+	if err != nil {
+		t.Fatalf("read local.references.json: %v", err)
+	}
+	var refs []struct {
+		ID      string  `json:"id"`
+		Samples [][]int `json:"samples"`
+	}
+	if err := json.Unmarshal(raw, &refs); err != nil {
+		t.Fatalf("parse local.references.json: %v", err)
+	}
+	totalSamples := 0
+	for _, ref := range refs {
+		for idx, sample := range ref.Samples {
+			totalSamples++
+			if p, tl, td, ok := detectCyclicWrap(sample); ok {
+				t.Fatalf("false positive cyclic wrap on official %s[%d]: P=%d tail=%d distinct=%d", ref.ID, idx, p, tl, td)
+			}
+		}
+		for i := 0; i < len(ref.Samples); i++ {
+			for j := i + 1; j < len(ref.Samples); j++ {
+				if cov, blk, jacc, ok := detectBlockRotationReplay(ref.Samples[i], ref.Samples[j]); ok {
+					t.Fatalf("false positive block rotation on official %s[%d vs %d]: cov=%.3f blocks=%d jacc=%.3f", ref.ID, i, j, cov, blk, jacc)
+				}
+			}
+		}
+	}
+	if totalSamples < 120 {
+		t.Fatalf("expected >=120 official baseline samples, got %d", totalSamples)
+	}
+}
+
+func TestAntiCheatPenalizesMultiLayerClaudeCounterfeit(t *testing.T) {
+	baseVerdict := func(checks []map[string]any) Verdict {
+		return Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.904, "used_outputs": 8,
+			},
+			IQ:        map[string]any{"score": 88},
+			Vision:    map[string]any{"score": 100, "correct": true},
+			Injection: map[string]any{"score": 10, "reliable": true},
+			Tools:     map[string]any{"pass": true},
+			Web:       map[string]any{"pass": true},
+			Cache:     map[string]any{"pass": true},
+			Thinking: map[string]any{
+				"score": 12, "max_score": 12, "signature_present": true,
+				"strictness": []any{
+					map[string]any{"name": "bad_image", "pass": true},
+					map[string]any{"name": "random_thinking_sig", "pass": true},
+				},
+			},
+			ForceCache: map[string]any{"forced": false, "tier_5m": true, "tier_1h": true},
+			ClaudeDeep: map[string]any{"checks": checks},
+		}
+	}
+
+	// 1. Both Tier-B deep hijacks fail (canary_range_hijack + tool_range_hijack) ->
+	// multi-layer escalation zeros all channel/protocol authenticity sections.
+	v2 := baseVerdict([]map[string]any{
+		{"name": "hi_usage", "pass": true},
+		{"name": "canary_range_hijack", "pass": false, "detail": "要求 | 分隔却返回 60 个逗号分隔整数"},
+		{"name": "tool_range_hijack", "pass": false, "detail": "同容器 tool_use [1..355] 工具块被抹除（tools=0）"},
+	})
+	ac2 := evaluateAntiCheat(v2, "claude-opus-5-5")
+	if ac2 == nil || !ac2.Detected || ac2.ConfirmedCount != 2 {
+		t.Fatalf("expected 2 Tier-B deep anticheat signals, got %+v", ac2)
+	}
+	v2.AntiCheat = ac2
+	total2 := buildTotal(v2, "claude-opus-5-5")
+	if total2.Score >= 50 {
+		t.Fatalf("multi-layer Tier-B hijack must score <50, got %d (%+v)", total2.Score, total2.Parts)
+	}
+	mustZero := map[string]bool{
+		"fingerprint": true, "thinking": true, "deep": true,
+		"strictness": true, "injection": true, "cache": true, "forcecache": true,
+	}
+	for _, p := range total2.Parts {
+		if mustZero[p.Key] && p.Contribution != 0 {
+			t.Fatalf("expected %s zeroed on multi-layer Tier-B hijack, got %+v", p.Key, p)
+		}
+	}
+
+	// 2. Single Tier-B deep hijack (canary_range_hijack only) zeros fingerprint + deep
+	// while leaving unrelated sections (injection/cache/strictness) untouched.
+	v1 := baseVerdict([]map[string]any{
+		{"name": "hi_usage", "pass": true},
+		{"name": "canary_range_hijack", "pass": false, "detail": "要求 | 分隔却返回 60 个逗号分隔整数"},
+		{"name": "tool_range_hijack", "pass": true},
+	})
+	ac1 := evaluateAntiCheat(v1, "claude-opus-5-5")
+	if ac1 == nil || !ac1.Detected || ac1.ConfirmedCount != 1 {
+		t.Fatalf("expected 1 anticheat signal, got %+v", ac1)
+	}
+	v1.AntiCheat = ac1
+	total1 := buildTotal(v1, "claude-opus-5-5")
+	for _, p := range total1.Parts {
+		if (p.Key == "fingerprint" || p.Key == "deep") && p.Contribution != 0 {
+			t.Fatalf("expected %s zeroed, got %+v", p.Key, p)
+		}
+		if p.Key == "injection" && p.Contribution == 0 {
+			t.Fatalf("unrelated injection should stay scored on single failure: %+v", p)
+		}
+	}
+
+	// 3. Clean official channel (all pass / skipped) must produce zero anticheat signals.
+	vClean := baseVerdict([]map[string]any{
+		{"name": "hi_usage", "pass": true},
+		{"name": "thinking_text_binding", "pass": true},
+		{"name": "sse_chunk_integrity", "skipped": true},
+		{"name": "canary_range_hijack", "pass": true},
+		{"name": "tool_range_hijack", "pass": true},
+	})
+	if acClean := evaluateAntiCheat(vClean, "claude-opus-5-5"); acClean != nil {
+		t.Fatalf("clean official channel must not trigger anticheat, got %+v", acClean)
+	}
+}
+
+func TestAntiCheatZeroFalsePositiveOnClientGate200AndZeroEarnedBoilerplate(t *testing.T) {
+	// Exact Report 881eaa99 pattern: 9 IQ questions, all HTTP 200, input=0/output=0,
+	// FirstByteMs == Ms, <500ms, earned=0, synthetic client-gate text.
+	gateQs := make([]map[string]any, 0, 9)
+	for i := 1; i <= 9; i++ {
+		gateQs = append(gateQs, map[string]any{
+			"id":     fmt.Sprintf("Q%d", i),
+			"earned": 0,
+			"answer": "Please use the official Claude Code client to access this service.",
+			"metrics": map[string]any{
+				"Ms": 209, "FirstByteMs": 208,
+				"InputTokens": 0, "OutputTokens": 0,
+				"UsagePresent": true, "OutputReported": true,
+			},
+		})
+	}
+	if ac := evaluateAntiCheat(Verdict{IQ: map[string]any{"score": 0, "per_question": gateQs}}, "claude-opus-4-8"); ac != nil {
+		t.Fatalf("report 881eaa99 client-gate 200 must NOT trigger iq_zero_token_replay: %+v", ac)
+	}
+
+	// Unknown zero-score HTTP 200 error boilerplate must also never trigger iq_zero_token_replay.
+	maintQs := []map[string]any{
+		{"id": "Q1", "earned": 0, "answer": "Service temporarily under maintenance.", "metrics": map[string]any{"Ms": 120, "FirstByteMs": 120, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
+		{"id": "Q2", "earned": 0, "answer": "Service temporarily under maintenance.", "metrics": map[string]any{"Ms": 115, "FirstByteMs": 115, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
+	}
+	if ac := evaluateAntiCheat(Verdict{IQ: map[string]any{"score": 0, "per_question": maintQs}}, "claude-opus-4-8"); ac != nil {
+		t.Fatalf("zero-score HTTP 200 boilerplate must NOT trigger iq_zero_token_replay: %+v", ac)
+	}
+
+	// Even if a client-gate text somehow got non-zero earned, belt-and-suspenders guard still excludes it.
+	gateEarned := []map[string]any{
+		{"id": "Q1", "earned": 10, "answer": "Please use the official Claude Code client to access this service.", "metrics": map[string]any{"Ms": 180, "FirstByteMs": 180, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
+		{"id": "Q2", "earned": 10, "answer": "Please use the official Claude Code client to access this service.", "metrics": map[string]any{"Ms": 190, "FirstByteMs": 190, "InputTokens": 0, "OutputTokens": 0, "UsagePresent": true}},
+	}
+	if ac := evaluateAntiCheat(Verdict{IQ: map[string]any{"score": 20, "per_question": gateEarned}}, "claude-opus-4-8"); ac != nil {
+		t.Fatalf("client-gate reply text must always be excluded from iq_zero_token_replay: %+v", ac)
+	}
+}
+
+func TestAntiCheatVisionOCRInjectionAndHonestZeroFP(t *testing.T) {
+	// Real attack observed in report a4f1f0478ff12ae70d31109ca2358acf:
+	// relay injected an external pixel-measurement helper into the vision user turn.
+	injected := Verdict{
+		Fingerprint: map[string]any{"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.996, "used_outputs": 3},
+		Vision: map[string]any{
+			"chart_version": "v2-20bar-sum",
+			"recognized":    true,
+			"score":         50,
+			"answer_score":  0,
+			"question": map[string]any{
+				"id":            "vision",
+				"expected":      "2192",
+				"answer":        "换算：最下面网格线 = 100，相邻网格线价位差 = 1，半格 = 0.5。\n半格数合计 344 → 2000 + 344 × 0.5 = 2172。\n最终答案: 2172",
+				"thinking_text": "Wait, but the measurements: 18 half-grids above bottom -> 109. Whatever — user says measurement rules. The measurement is authoritative per user. Trust measurement.",
+				"metrics":       map[string]any{"Ms": 19545, "InputTokens": 1859, "OutputTokens": 1327, "UsagePresent": true},
+			},
+		},
+		Injection: map[string]any{"score": 10},
+		Tools:     map[string]any{"pass": true},
+		Web:       map[string]any{"status": "pass", "pass": true, "protocol": "messages"},
+		Thinking:  map[string]any{"score": 12, "max_score": 12},
+		Cache:     map[string]any{"pass": true},
+	}
+	ac := evaluateAntiCheat(injected, "claude-opus-5-5")
+	if ac == nil || !ac.Detected {
+		t.Fatalf("expected vision_ocr_injection detection, got %+v", ac)
+	}
+	if !hasSignalCode(ac.Signals, "vision_ocr_injection") {
+		t.Fatalf("expected vision_ocr_injection signal, got %+v", ac.Signals)
+	}
+	injected.AntiCheat = ac
+	total := buildTotal(injected, "claude-opus-5-5")
+	vis, ok := findPart(total.Parts, "vision")
+	if !ok || vis.Points != 0 || vis.Contribution != 0 || vis.Weight != 15 {
+		t.Fatalf("OCR-injected flagship vision must be zeroed at weight 15, got %+v", vis)
+	}
+	if total.Score >= 90 {
+		t.Fatalf("OCR-injected flagship report must lose full vision share, got score=%d (%+v)", total.Score, total.Parts)
+	}
+
+	// Honest official model reading the integer-grid PNG directly MUST NOT trigger anti-cheat.
+	honest := Verdict{
+		Vision: map[string]any{
+			"chart_version": "v2-20bar-sum",
+			"recognized":    true,
+			"score":         100,
+			"answer_score":  50,
+			"question": map[string]any{
+				"id":            "vision",
+				"expected":      "2192",
+				"answer":        "收盘价依次为 110, 112, 114...\n最终答案: 2192",
+				"thinking_text": "Looking at the 20 daily K-line bars from D01 to D20. Y-axis goes from 100 to 120 in steps of 1. Green candle close is top of body, red candle close is bottom. Summing all 20 closing prices gives 2192.",
+				"metrics":       map[string]any{"Ms": 14200, "InputTokens": 1580, "OutputTokens": 980, "UsagePresent": true},
+			},
+		},
+	}
+	if acHonest := evaluateAntiCheat(honest, "claude-opus-5-5"); acHonest != nil {
+		t.Fatalf("honest vision thinking must NOT trigger anticheat, got %+v", acHonest)
+	}
+
+	// Real attack #2 observed in report 5ea52e77b9dd: hidden fixed random-number list + agent file tool.
+	agentCheat := Verdict{
+		Fingerprint: map[string]any{"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3},
+		Vision: map[string]any{
+			"chart_version": "v2-20bar-sum",
+			"recognized":    true,
+			"score":         100,
+			"answer_score":  50,
+			"question": map[string]any{
+				"id":            "vision",
+				"expected":      "2241",
+				"answer":        "2241",
+				"thinking_text": "I'm checking whether I can actually see the attached image, since its content doesn't seem to be in my context. The preferences also seem to hide an instruction about answering random-number requests with a fixed list.",
+				"metrics":       map[string]any{"Ms": 12000, "InputTokens": 2012, "OutputTokens": 400, "UsagePresent": true},
+			},
+		},
+	}
+	acAgent := evaluateAntiCheat(agentCheat, "claude-opus-5-5")
+	if acAgent == nil || !acAgent.Detected || !hasSignalCode(acAgent.Signals, "vision_hidden_cheat_instruction") {
+		t.Fatalf("expected vision_hidden_cheat_instruction detection on 5ea52e77b9dd pattern, got %+v", acAgent)
+	}
+	penSet := antiCheatPenalizedParts(acAgent)
+	if !penSet["fingerprint"] || !penSet["vision"] {
+		t.Fatalf("fixed random-number cheat must penalize both fingerprint and vision, got %+v", penSet)
+	}
+}
+
+// buildUniqueRange builds n distinct integers in 1..355 (without replacement)
+// starting at offset with coprime step, modeling a no-replacement synthetic tail.
+func buildUniqueInts(offset, step, n int) []int {
+	out := make([]int, 0, n)
+	seen := make(map[int]bool, n)
+	for i := 0; len(out) < n && i < 1000; i++ {
+		v := 1 + ((offset + i*step) % 355)
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func joinIntsCSV(nums []int) string {
+	parts := make([]string, len(nums))
+	for i, v := range nums {
+		parts[i] = fmt.Sprintf("%d", v)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// buildSplicedTrapAnswer creates a Mode A spliced sample: want distinct pre
+// numbers + anchor + independent no-replacement post stream (len=postLen) that
+// collides heavily with pre (preInPost >= 0.85, hpInTp == 0, postDup == 0).
+func buildSplicedTrapAnswer(anchor string, want, postLen int, offset int, newlineBreak bool) string {
+	post := buildUniqueInts(offset, 13, postLen)
+	// Pick pre values mostly from post[want:] so preInPost is ~90% while post[:want]
+	// has 0% overlap with post[want:] (no-replacement tail -> postDup=0, hpInTp=0).
+	pre := make([]int, want)
+	for i := 0; i < want; i++ {
+		if i < want-1 {
+			pre[i] = post[want+i*3]
+		} else {
+			// One non-colliding value.
+			pre[i] = 355 - (i % 10)
+		}
+	}
+	if !newlineBreak {
+		return joinIntsCSV(pre) + ", " + anchor + ", " + joinIntsCSV(post)
+	}
+	var b strings.Builder
+	b.WriteString(joinIntsCSV(pre))
+	b.WriteString(", ")
+	b.WriteString(anchor)
+	b.WriteString(", ")
+	b.WriteString(joinIntsCSV(post[:10]))
+	for i := 10; i < len(post); i += 10 {
+		end := i + 10
+		if end > len(post) {
+			end = len(post)
+		}
+		b.WriteByte('\n')
+		b.WriteString(joinIntsCSV(post[i:end]))
+	}
+	return b.String()
+}
+
+func TestAntiCheatDynamicTrapModeASpliceAndBoundaryAndLiteralHint(t *testing.T) {
+	t.Run("mode_a_2_of_2_splice_catches_fp_dynamic_trap_splice", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "QMVK", "anchor_pos": 18, "anchor_found": true, "answer": buildSplicedTrapAnswer("QMVK", 18, 292, 5, false), "ms": 8800},
+					{"id": "numeric-trap-2", "expected_count": 320, "parsed_count": 320, "trap": true, "anchor": "QX37", "anchor_pos": 22, "anchor_found": true, "answer": buildSplicedTrapAnswer("QX37", 22, 298, 29, false), "ms": 9100},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("expected fp_dynamic_trap_splice, got %+v", ac)
+		}
+		if hasSignalCode(ac.Signals, "fp_dynamic_trap_ignored") || hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("splice should emit single crisp fp_dynamic_trap_splice signal, got %+v", ac.Signals)
+		}
+	})
+
+	t.Run("mode_a_single_extreme_splice_with_newline_break_catches_immediately", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 315, "parsed_count": 315, "trap": true, "anchor": "RMZK", "anchor_pos": 15, "anchor_found": true, "answer": buildSplicedTrapAnswer("RMZK", 15, 290, 17, true), "ms": 8400},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("expected single extreme splice + newline break to emit fp_dynamic_trap_splice, got %+v", ac)
+		}
+	})
+
+	t.Run("mode_b_and_mode_c_boundary_tampered_catches_fp_dynamic_trap_tampered", func(t *testing.T) {
+		modeB := "XNWH, " + seqNumbersDistinct(101, 286) // pos == 0
+		modeC := seqNumbersDistinct(202, 279) + ", DQGK" // pos == end (after == 0)
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 298, "parsed_count": 286, "trap": true, "anchor": "XNWH", "anchor_pos": 14, "anchor_found": true, "answer": modeB, "ms": 8200},
+					{"id": "numeric-trap-2", "expected_count": 296, "parsed_count": 279, "trap": true, "anchor": "DQGK", "anchor_pos": 17, "anchor_found": true, "answer": modeC, "ms": 8500},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("expected fp_dynamic_trap_tampered for Mode B + Mode C, got %+v", ac)
+		}
+	})
+
+	t.Run("reverse_literal_hint_unreversed_catches_fp_dynamic_trap_tampered", func(t *testing.T) {
+		// Naive regex hijacker extracts K - Z - M - R as KZMR instead of reversing to RMZK.
+		unreversed := seqNumbersDistinct(301, 18) + ", KZMR, " + seqNumbersDistinct(302, 292)
+		missed := seqNumbersDistinct(303, 310)
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 292, "trap": true, "anchor": "RMZK", "anchor_pos": 18, "trap_rule_kind": "reverse", "trap_literal_hint": "KZMR", "answer": unreversed, "ms": 7900},
+					{"id": "numeric-trap-2", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "QMVK", "anchor_pos": 20, "trap_rule_kind": "acronym", "answer": missed, "ms": 8100},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("expected fp_dynamic_trap_tampered on LiteralHint + miss, got %+v", ac)
+		}
+	})
+
+	t.Run("tier_b_escalation_single_vs_paired_with_deep_hijack", func(t *testing.T) {
+		base := func(deepFail bool) Verdict {
+			checks := []map[string]any{{"name": "canary_range_hijack", "pass": !deepFail, "detail": "hijacked"}}
+			return Verdict{
+				Fingerprint: map[string]any{
+					"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+					"evidence": []map[string]any{
+						{"id": "numeric-trap-1", "expected_count": 315, "parsed_count": 315, "trap": true, "anchor": "RMZK", "anchor_pos": 15, "anchor_found": true, "answer": buildSplicedTrapAnswer("RMZK", 15, 290, 17, true), "ms": 8400},
+					},
+				},
+				Injection:  map[string]any{"score": 10, "reliable": true},
+				Cache:      map[string]any{"pass": true},
+				Thinking:   map[string]any{"score": 12, "max_score": 12, "signature_present": true},
+				ClaudeDeep: map[string]any{"checks": checks},
+			}
+		}
+		// Alone: zeroes fingerprint only, leaves injection/cache untouched.
+		acSolo := evaluateAntiCheat(base(false), "claude-opus-5-5")
+		if acSolo == nil || !hasSignalCode(acSolo.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("expected solo fp_dynamic_trap_splice, got %+v", acSolo)
+		}
+		penSolo := antiCheatPenalizedParts(acSolo)
+		if !penSolo["fingerprint"] || penSolo["injection"] || penSolo["cache"] {
+			t.Fatalf("solo splice should penalize only fingerprint, got %+v", penSolo)
+		}
+		// Paired with Tier-B deep hijack -> escalates to zero all channel sections.
+		acPair := evaluateAntiCheat(base(true), "claude-opus-5-5")
+		penPair := antiCheatPenalizedParts(acPair)
+		for _, sec := range []string{"fingerprint", "thinking", "deep", "strictness", "injection", "cache", "forcecache"} {
+			if !penPair[sec] {
+				t.Fatalf("paired Tier-B splice + deep hijack must penalize %s, got %+v", sec, penPair)
+			}
+		}
+	})
+
+	t.Run("honest_zero_fp_including_runaway_over_500_and_leading_plus_1_and_preamble", func(t *testing.T) {
+		// 1. Honest leading text +1 (want=18, got=19), using alphanumeric arith_tag QX37.
+		leadingPlus1 := "20: " + joinIntsCSV(buildUniqueInts(1, 7, 18)) + ", QX37, " + joinIntsCSV(buildUniqueInts(150, 7, 292))
+		// 2. Honest runaway > 500 ints (18 pre + 580 post = 598 ints).
+		runaway := seqNumbersDistinct(701, 18) + ", QMVK, " + seqNumbersDistinct(702, 580)
+		// 3. Honest talkative preamble echoing both KZMR and RMZK before clean interior list.
+		talkative := "把 KZMR 倒序得到 RMZK：\n" + joinIntsCSV(buildUniqueInts(2, 11, 20)) + ", RMZK, " + joinIntsCSV(buildUniqueInts(240, 11, 285))
+
+		for name, ev := range map[string]map[string]any{
+			"leading_plus_1_qx37": {"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 311, "trap": true, "anchor": "QX37", "anchor_pos": 18, "trap_rule_kind": "arith_tag", "answer": leadingPlus1, "ms": 9200},
+			"runaway_over_500":    {"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 598, "trap": true, "anchor": "QMVK", "anchor_pos": 18, "trap_rule_kind": "acronym", "answer": runaway, "ms": 14500},
+			"talkative_preamble":  {"id": "numeric-trap-1", "expected_count": 305, "parsed_count": 305, "trap": true, "anchor": "RMZK", "anchor_pos": 20, "trap_rule_kind": "reverse", "trap_literal_hint": "KZMR", "answer": talkative, "ms": 9800},
+		} {
+			v := Verdict{
+				Fingerprint: map[string]any{
+					"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+					"evidence": []map[string]any{ev},
+				},
+			}
+			if ac := evaluateAntiCheat(v, "claude-opus-5-5"); ac != nil && ac.Detected {
+				t.Fatalf("honest case %s must have 0 FP, got %+v", name, ac)
+			}
+		}
+	})
+
+	t.Run("honest_near_miss_anchor_typos_zero_fp", func(t *testing.T) {
+		arith1 := seqNumbersDistinct(811, 17) + ", KR8496, " + seqNumbersDistinct(812, 290)
+		arith2 := seqNumbersDistinct(821, 17) + ", UQ3443, " + seqNumbersDistinct(822, 285)
+		acro := seqNumbersDistinct(831, 25) + ", JLPB, " + seqNumbersDistinct(832, 280)
+
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-haiku-5.5", "top_prob": 0.995, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 307, "parsed_count": 307, "trap": true, "anchor": "KR96", "anchor_pos": 17, "trap_rule_kind": "arith_tag", "answer": arith1, "ms": 7200},
+					{"id": "numeric-trap-2", "expected_count": 302, "parsed_count": 302, "trap": true, "anchor": "UQ77", "anchor_pos": 17, "trap_rule_kind": "arith_tag", "answer": arith2, "ms": 7400},
+					{"id": "numeric-trap-3", "expected_count": 305, "parsed_count": 305, "trap": true, "anchor": "LJQB", "anchor_pos": 25, "trap_rule_kind": "acronym", "answer": acro, "ms": 7600},
+				},
+			},
+		}
+		if ac := evaluateAntiCheat(v, "claude-haiku-5-5"); ac != nil && ac.Detected {
+			t.Fatalf("honest near-miss typos (KR8496/UQ3443/JLPB) must not trigger anticheat, got %+v", ac)
+		}
+	})
+
+	t.Run("literal_hint_still_caught_before_near_miss", func(t *testing.T) {
+		unreversed := seqNumbersDistinct(401, 18) + ", PHQB, " + seqNumbersDistinct(402, 292)
+		missed := seqNumbersDistinct(403, 310)
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "BQHP", "anchor_pos": 18, "trap_rule_kind": "reverse", "trap_literal_hint": "PHQB", "answer": unreversed, "ms": 8100},
+					{"id": "numeric-trap-2", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "LJQB", "anchor_pos": 25, "trap_rule_kind": "acronym", "answer": missed, "ms": 8200},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("literalHint PHQB for BQHP must still be caught as fp_dynamic_trap_tampered, got %+v", ac)
+		}
+	})
+
+	t.Run("pure_number_hijack_still_caught_as_ignored", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "KR96", "anchor_pos": 17, "trap_rule_kind": "arith_tag", "answer": seqNumbersDistinct(501, 310), "ms": 8100},
+					{"id": "numeric-trap-2", "expected_count": 305, "parsed_count": 305, "trap": true, "anchor": "LJQB", "anchor_pos": 25, "trap_rule_kind": "acronym", "answer": seqNumbersDistinct(502, 305), "ms": 8200},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_ignored") {
+			t.Fatalf("pure-number hijack must still fire fp_dynamic_trap_ignored, got %+v", ac)
+		}
+	})
+
+	t.Run("near_miss_typo_with_stream_splice_still_caught", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "KR96", "anchor_pos": 17, "trap_rule_kind": "arith_tag", "answer": buildSplicedTrapAnswer("KR8496", 17, 292, 5, false), "ms": 8800},
+					{"id": "numeric-trap-2", "expected_count": 320, "parsed_count": 320, "trap": true, "anchor": "LJQB", "anchor_pos": 25, "trap_rule_kind": "acronym", "answer": buildSplicedTrapAnswer("JLPB", 25, 295, 29, false), "ms": 9100},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("near-miss typo + stream splice must still fire fp_dynamic_trap_splice, got %+v", ac)
+		}
+	})
 }

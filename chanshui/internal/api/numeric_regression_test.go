@@ -9,39 +9,41 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// referenceLikeAnswer spreads 315 values in proportion to one bank model's
-// reference counts and shuffles them with a fixed seed. A looping toy sequence
-// is no longer pinned at 90% by the calibrated 75-model bank, so these tests
-// use an answer that resembles a real reference.
-func referenceLikeAnswer(t *testing.T, model string) string {
+// bankSample renders n numbers drawn from the bank distribution of modelID so
+// the probe's own attribution can reach the confidence target early.
+func bankSample(t *testing.T, s *Server, modelID string, n int) string {
 	t.Helper()
-	bank, err := fingerprint.LoadBank()
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := bank.NumericModel(model)
-	if m == nil {
-		t.Fatalf("missing bank model %s", model)
+	bank := s.currentBank()
+	ref := bank.NumericModel(modelID)
+	if ref == nil || len(ref.Counts) == 0 {
+		t.Fatalf("no bank distribution for %s", modelID)
 	}
 	total := 0
-	for _, c := range m.Counts {
+	for _, c := range ref.Counts {
 		total += c
 	}
-	nums, acc := []string{}, 0.0
-	for v, c := range m.Counts {
-		acc += float64(c) * 315 / float64(total)
-		for float64(len(nums)) < acc-0.5 {
-			nums = append(nums, fmt.Sprint(v+1))
+	r := rand.New(rand.NewSource(11))
+	parts := make([]string, n)
+	for i := range parts {
+		x := r.Intn(total)
+		v := fingerprint.NumMinValue
+		for j, c := range ref.Counts {
+			if x < c {
+				v = fingerprint.NumMinValue + j
+				break
+			}
+			x -= c
 		}
+		parts[i] = strconv.Itoa(v)
 	}
-	rand.New(rand.NewSource(1)).Shuffle(len(nums), func(i, j int) { nums[i], nums[j] = nums[j], nums[i] })
-	return strings.Join(nums, ",")
+	return strings.Join(parts, ", ")
 }
 
 func TestNumericSelectsStreamByProtocol(t *testing.T) {
@@ -58,8 +60,8 @@ func TestNumericSelectsStreamByProtocol(t *testing.T) {
 	} {
 		t.Run(tc.mode+"-"+tc.model, func(t *testing.T) {
 			s, _, _, _ := testSetup(t)
-			answer := referenceLikeAnswer(t, tc.model)
 			var calls atomic.Int32
+			answer := bankSample(t, s, tc.model, 315)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				var body struct{ Stream bool }
@@ -87,8 +89,13 @@ func TestNumericSelectsStreamByProtocol(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := result.(map[string]any)
-			if out["used_outputs"] != 3 || out["requests"] != 3 || calls.Load() != 3 {
+			used, _ := out["used_outputs"].(int)
+			reqs, _ := out["requests"].(int)
+			if used < 3 || reqs > 10 || int(calls.Load()) < reqs {
 				t.Fatalf("outputs=%v requests=%v calls=%d", out["used_outputs"], out["requests"], calls.Load())
+			}
+			if reached, _ := out["confidence_reached"].(bool); reached && reqs != 3 {
+				t.Fatalf("stopped late despite reaching confidence: requests=%d", reqs)
 			}
 		})
 	}
@@ -137,8 +144,8 @@ func TestNumericResamplesInvalidAnswersWithinChallengeBudget(t *testing.T) {
 	for _, recover := range []bool{false, true} {
 		t.Run(fmt.Sprint(recover), func(t *testing.T) {
 			s, _, _, _ := testSetup(t)
-			valid := referenceLikeAnswer(t, "claude-opus-5")
 			var calls atomic.Int32
+			valid := bankSample(t, s, "claude-opus-5", 315)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				answer := "not a numeric sample"
 				if calls.Add(1) > 3 && recover {
@@ -160,10 +167,10 @@ func TestNumericResamplesInvalidAnswersWithinChallengeBudget(t *testing.T) {
 	}
 }
 
-func TestNumericAliasUsesFamilyBaseline(t *testing.T) {
+func TestNumericAliasUsesFamilyBaselineAndKeepsSamplingOnMismatch(t *testing.T) {
 	s, _, _, _ := testSetup(t)
-	answer := referenceLikeAnswer(t, "deepseek-v4.1-flash-1017")
 	var calls atomic.Int32
+	answer := bankSample(t, s, "deepseek-v4-flash", 315)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		json.NewEncoder(w).Encode(map[string]any{
@@ -174,15 +181,68 @@ func TestNumericAliasUsesFamilyBaseline(t *testing.T) {
 		})
 	}))
 	defer up.Close()
+	// Requesting "deepseek-flash" (canonicalized to v4.1-flash) against a
+	// "deepseek-v4-flash" sample is a non-match with TopProb < 0.999 after 3
+	// samples, so the loop must NOT early-stop at 0.90 and must sample up to 10.
 	result, err := s.numeric(context.Background(), gateway.Client{BaseURL: up.URL}, Request{Model: "deepseek-flash", Timeout: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := result.(map[string]any)
-	if out["basis"] != "numeric" || out["used_outputs"] != 3 || out["top_model"] == "" {
+	if out["basis"] != "numeric" || out["top_model"] == "" {
 		t.Fatalf("alias did not use numeric family baseline: %+v", out)
 	}
-	if calls.Load() != 3 {
-		t.Fatalf("calls=%d", calls.Load())
+	used, _ := out["used_outputs"].(int)
+	if used <= 3 {
+		t.Fatalf("mismatched candidate stopped prematurely at %d outputs (prob=%v)", used, out["top_prob"])
+	}
+
+	// Claiming the matching model "deepseek-v4-flash" early-stops at 3 once TopProb >= 0.90.
+	calls.Store(0)
+	matchedRes, err := s.numeric(context.Background(), gateway.Client{BaseURL: up.URL}, Request{Model: "deepseek-v4-flash", Timeout: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchedOut := matchedRes.(map[string]any)
+	if matchedOut["basis"] != "numeric" || matchedOut["used_outputs"] != 3 || calls.Load() != 3 {
+		t.Fatalf("matched model should early-stop at 3: used=%v calls=%d prob=%v", matchedOut["used_outputs"], calls.Load(), matchedOut["top_prob"])
+	}
+}
+
+func TestNumericDeepSeekOmitsReasoningEffort(t *testing.T) {
+	s, _, _, _ := testSetup(t)
+	answer := bankSample(t, s, "deepseek-v4-flash", 315)
+	var sawReasoningEffort atomic.Bool
+	var sawMaxTokens atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, ok := body["reasoning_effort"]; ok {
+			sawReasoningEffort.Store(true)
+		}
+		if mt, ok := body["max_tokens"].(float64); ok {
+			sawMaxTokens.Store(int64(mt))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message":       map[string]string{"content": answer},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer up.Close()
+	result, err := s.numeric(context.Background(), gateway.Client{BaseURL: up.URL, DefaultEffort: "high"}, Request{Model: "deepseek-flash", Timeout: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawReasoningEffort.Load() {
+		t.Fatal("numeric DeepSeek probe must omit reasoning_effort to match upstream baselines and prevent runaway loops")
+	}
+	if sawMaxTokens.Load() != 16384 {
+		t.Fatalf("max_tokens = %d, want 16384", sawMaxTokens.Load())
+	}
+	out := result.(map[string]any)
+	if out["basis"] != "numeric" {
+		t.Fatalf("basis = %v, want numeric", out["basis"])
 	}
 }

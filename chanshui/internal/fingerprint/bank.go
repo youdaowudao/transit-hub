@@ -8,7 +8,7 @@ import (
 //go:embed bank.generated.json
 var bankGenerated []byte
 
-// Bank is the dual fingerprint bank: numeric (Dubias) + behavioral (v3e).
+// Bank is the dual fingerprint bank: numeric (ModelTrace) + behavioral (v3e).
 type Bank struct {
 	Source     map[string]string `json:"source"`
 	Numeric    NumericBank       `json:"numeric"`
@@ -25,7 +25,6 @@ type NumericBank struct {
 
 type ModelDef struct {
 	Aliases          []string `json:"aliases,omitempty"`
-	ResponseCount    int      `json:"response_count,omitempty"`
 	ReferenceSource  string   `json:"reference_source,omitempty"`
 	ReferenceSamples int      `json:"reference_samples,omitempty"`
 	Custom           bool     `json:"custom,omitempty"`

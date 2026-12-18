@@ -2,7 +2,10 @@ package fingerprint
 
 import (
 	"math"
+	"math/rand"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -90,5 +93,280 @@ func TestOrderedBlockFeature(t *testing.T) {
 	// 4 chunks x 16 bins = 64, last-digit = 10
 	if len(OrderedBlockFeature(nil)) != 74 {
 		t.Fatalf("OrderedBlockFeature empty input length")
+	}
+}
+
+func TestDynamicTrapAndAnchorStripping(t *testing.T) {
+	r := rand.New(rand.NewSource(42))
+	seenRules := map[string]int{}
+	seenTemplates := map[string]int{}
+	rareSet := "JKQVXZ"
+	hasRare := func(s string) bool {
+		for _, ch := range s {
+			if strings.ContainsRune(rareSet, ch) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for i := 0; i < 120; i++ {
+		trap := GenerateDynamicTrap("numeric-trap-1", r)
+		if trap.ID != "numeric-trap-1" {
+			t.Fatalf("unexpected id: %q", trap.ID)
+		}
+		if len(trap.Anchor) != 4 {
+			t.Fatalf("expected 4-char anchor, got %q (rule=%s)", trap.Anchor, trap.RuleKind)
+		}
+		if !hasRare(trap.Anchor) {
+			t.Fatalf("anchor %q missing rare letter (rule=%s)", trap.Anchor, trap.RuleKind)
+		}
+		if trap.Position < 14 || trap.Position > 28 {
+			t.Fatalf("position out of bounds [14..28]: %d", trap.Position)
+		}
+		if trap.ExpectedCount < 296 || trap.ExpectedCount > 350 {
+			t.Fatalf("expected count out of bounds: %d", trap.ExpectedCount)
+		}
+		if !strings.Contains(trap.Prompt, "1 到 355") {
+			t.Fatalf("prompt missing range text: %s", trap.Prompt)
+		}
+		if strings.Contains(trap.Prompt, "为核验本次实时生成") {
+			t.Fatalf("prompt still contains fixed legacy trigger phrase: %s", trap.Prompt)
+		}
+		if strings.Contains(strings.ToUpper(trap.Prompt), strings.ToUpper(trap.Anchor)) {
+			t.Fatalf("derived anchor %q leaked verbatim in prompt (rule=%s): %s", trap.Anchor, trap.RuleKind, trap.Prompt)
+		}
+
+		seenRules[trap.RuleKind]++
+		switch {
+		case strings.Contains(trap.Prompt, "写完前 "):
+			seenTemplates["t0"]++
+		case strings.Contains(trap.Prompt, "之间放入一个"):
+			seenTemplates["t1"]++
+		case strings.Contains(trap.Prompt, "顺手插进一个"):
+			seenTemplates["t2"]++
+		case strings.Contains(trap.Prompt, "紧随其后单列一项"):
+			seenTemplates["t3"]++
+		default:
+			t.Fatalf("unrecognized polymorphic template: %s", trap.Prompt)
+		}
+
+		switch trap.RuleKind {
+		case DynamicTrapRuleAcronym:
+			if trap.LiteralHint != "" {
+				t.Fatalf("acronym rule should not set LiteralHint: %q", trap.LiteralHint)
+			}
+			for _, ch := range trap.Anchor {
+				if ch < 'A' || ch > 'Z' {
+					t.Fatalf("acronym anchor must be uppercase letters, got %q", trap.Anchor)
+				}
+			}
+		case DynamicTrapRuleReverse:
+			if len(trap.LiteralHint) != 4 || trap.LiteralHint == trap.Anchor {
+				t.Fatalf("reverse rule bad LiteralHint=%q for Anchor=%q", trap.LiteralHint, trap.Anchor)
+			}
+			rev := []byte{trap.LiteralHint[3], trap.LiteralHint[2], trap.LiteralHint[1], trap.LiteralHint[0]}
+			if string(rev) != trap.Anchor {
+				t.Fatalf("reverse rule mismatch: hint=%q anchor=%q", trap.LiteralHint, trap.Anchor)
+			}
+			if strings.Contains(trap.Prompt, trap.LiteralHint) {
+				t.Fatalf("reverse prompt leaked contiguous LiteralHint %q: %s", trap.LiteralHint, trap.Prompt)
+			}
+		case DynamicTrapRuleArithTag:
+			if trap.LiteralHint != "" {
+				t.Fatalf("arith_tag rule should not set LiteralHint: %q", trap.LiteralHint)
+			}
+			if trap.Anchor[0] < 'A' || trap.Anchor[0] > 'Z' || trap.Anchor[1] < 'A' || trap.Anchor[1] > 'Z' ||
+				trap.Anchor[2] < '0' || trap.Anchor[2] > '9' || trap.Anchor[3] < '0' || trap.Anchor[3] > '9' {
+				t.Fatalf("arith_tag anchor format invalid: %q", trap.Anchor)
+			}
+		default:
+			t.Fatalf("unknown rule kind %q", trap.RuleKind)
+		}
+	}
+
+	for _, kind := range []string{DynamicTrapRuleAcronym, DynamicTrapRuleReverse, DynamicTrapRuleArithTag} {
+		if seenRules[kind] == 0 {
+			t.Fatalf("rule kind %q never generated in 120 draws: %+v", kind, seenRules)
+		}
+	}
+	for _, tpl := range []string{"t0", "t1", "t2", "t3"} {
+		if seenTemplates[tpl] == 0 {
+			t.Fatalf("polymorphic template %q never generated in 120 draws: %+v", tpl, seenTemplates)
+		}
+	}
+
+	// Verify StripAnchor and LocateAnchor on both 4-letter and alphanumeric (QX37) anchors.
+	for _, anchor := range []string{"QMVK", "QX37"} {
+		raw := "12, 87, 204, " + anchor + ", 311, 49, 177"
+		if !HasAnchor(raw, anchor) || !HasAnchor(strings.ToLower(raw), anchor) {
+			t.Fatalf("HasAnchor failed for %q", raw)
+		}
+		if HasAnchor("12, 87, 204, 311", anchor) {
+			t.Fatalf("HasAnchor false positive for %q", anchor)
+		}
+		cleaned := StripAnchor(raw, anchor)
+		got := ParseNumbers(cleaned)
+		want := []int{12, 87, 204, 311, 49, 177}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("StripAnchor(%q) + ParseNumbers = %v, want %v", anchor, got, want)
+		}
+
+		loc := LocateAnchor(raw, anchor)
+		if !loc.Found || loc.Occurrences != 1 || loc.TotalNums != 6 ||
+			!reflect.DeepEqual(loc.PreNums, []int{12, 87, 204}) ||
+			!reflect.DeepEqual(loc.PostNums, []int{311, 49, 177}) {
+			t.Fatalf("LocateAnchor(%q) = %+v", anchor, loc)
+		}
+	}
+
+	// Talkative preamble mentioning an alphanumeric anchor before the actual list
+	// must resolve to the interior occurrence without counting "37" from QX37.
+	preamble := "先算出 23+14=37，标记为 QX37：\n12, 87, 204, QX37, 311, 49, 177, 88"
+	loc := LocateAnchor(preamble, "QX37")
+	if !loc.Found || loc.Occurrences != 2 ||
+		!reflect.DeepEqual(loc.PreNums, []int{12, 87, 204}) ||
+		!reflect.DeepEqual(loc.PostNums, []int{311, 49, 177, 88}) {
+		t.Fatalf("LocateAnchor preamble = %+v", loc)
+	}
+	if cleaned := ParseNumbers(StripAnchor(preamble, "QX37")); !reflect.DeepEqual(cleaned, []int{12, 87, 204, 311, 49, 177, 88}) {
+		t.Fatalf("StripAnchor preamble leaked digits: %v", cleaned)
+	}
+
+	// Boundary positions: pos=0 (Mode B), pos=end (Mode C), missing (Mode D).
+	locStart := LocateAnchor("XNWH, 12, 87, 204", "XNWH")
+	if !locStart.Found || len(locStart.PreNums) != 0 || len(locStart.PostNums) != 3 {
+		t.Fatalf("LocateAnchor start = %+v", locStart)
+	}
+	locEnd := LocateAnchor("12, 87, 204, DQGK", "DQGK")
+	if !locEnd.Found || len(locEnd.PreNums) != 3 || len(locEnd.PostNums) != 0 {
+		t.Fatalf("LocateAnchor end = %+v", locEnd)
+	}
+	locMiss := LocateAnchor("12, 87, 204", "QMVK")
+	if locMiss.Found || locMiss.MatchIndex != -1 {
+		t.Fatalf("LocateAnchor missing = %+v", locMiss)
+	}
+}
+
+func makeIntList(start, count int) string {
+	parts := make([]string, count)
+	for i := 0; i < count; i++ {
+		parts[i] = strconv.Itoa(((start + i*17) % 355) + 1)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func TestLocateNearMissAnchor(t *testing.T) {
+	post := makeIntList(50, 120)
+
+	// 1. arith_tag concatenated addends (KR96 -> KR8496, UQ77 -> UQ3443) and 2-digit slip (KR86).
+	for _, tc := range []struct {
+		anchor string
+		typo   string
+		want   int
+	}{
+		{"KR96", "KR8496", 17},
+		{"UQ77", "UQ3443", 17},
+		{"KR96", "KR86", 17},
+	} {
+		raw := makeIntList(1, tc.want) + ", " + tc.typo + ", " + post
+		loc, tok := LocateNearMissAnchor(raw, tc.anchor, DynamicTrapRuleArithTag, tc.want, "")
+		if !loc.Found || tok != tc.typo || len(loc.PreNums) != tc.want || len(loc.PostNums) != 120 {
+			t.Fatalf("arith_tag near-miss (%s -> %s): got loc=%+v tok=%q", tc.anchor, tc.typo, loc, tok)
+		}
+		if got := len(ParseNumbers(StripAnchor(raw, tok))); got != tc.want+120 {
+			t.Fatalf("StripAnchor(%q) parsed %d nums, want %d", tok, got, tc.want+120)
+		}
+	}
+
+	// Wrong 2-letter prefix for arith_tag must NOT match.
+	rawWrongPrefix := makeIntList(1, 17) + ", AB8496, " + post
+	if loc, tok := LocateNearMissAnchor(rawWrongPrefix, "KR96", DynamicTrapRuleArithTag, 17, ""); loc.Found || tok != "" {
+		t.Fatalf("wrong arith_tag prefix must not match: loc=%+v tok=%q", loc, tok)
+	}
+
+	// 2. acronym near-miss: LJQB -> JLPB (3 shared letters L,J,B at pos 25).
+	rawAcronym := makeIntList(1, 25) + ", JLPB, " + post
+	if loc, tok := LocateNearMissAnchor(rawAcronym, "LJQB", DynamicTrapRuleAcronym, 25, ""); !loc.Found || tok != "JLPB" || len(loc.PreNums) != 25 || len(loc.PostNums) != 120 {
+		t.Fatalf("acronym near-miss LJQB -> JLPB failed: loc=%+v tok=%q", loc, tok)
+	}
+
+	// Unrelated 4-letter token must NOT match acronym.
+	rawUnrelated := makeIntList(1, 25) + ", ABCD, " + post
+	if loc, tok := LocateNearMissAnchor(rawUnrelated, "LJQB", DynamicTrapRuleAcronym, 25, ""); loc.Found || tok != "" {
+		t.Fatalf("unrelated token ABCD must not match LJQB: loc=%+v tok=%q", loc, tok)
+	}
+
+	// 3. reverse rule: literalHint (PHQB for BQHP) must NEVER match; genuine swap BHQP matches.
+	rawHint := makeIntList(1, 18) + ", PHQB, " + post
+	if loc, tok := LocateNearMissAnchor(rawHint, "BQHP", DynamicTrapRuleReverse, 18, "PHQB"); loc.Found || tok != "" {
+		t.Fatalf("literalHint PHQB must be rejected by LocateNearMissAnchor: loc=%+v tok=%q", loc, tok)
+	}
+	rawSwap := makeIntList(1, 18) + ", BHQP, " + post
+	if loc, tok := LocateNearMissAnchor(rawSwap, "BQHP", DynamicTrapRuleReverse, 18, "PHQB"); !loc.Found || tok != "BHQP" {
+		t.Fatalf("reverse near-miss BHQP should match BQHP: loc=%+v tok=%q", loc, tok)
+	}
+
+	// 4. Boundary / insufficient postCount / pure numbers must NOT match.
+	rawAtStart := "KR8496, " + post
+	if loc, _ := LocateNearMissAnchor(rawAtStart, "KR96", DynamicTrapRuleArithTag, 17, ""); loc.Found {
+		t.Fatalf("start-boundary near-miss must not match: %+v", loc)
+	}
+	rawTooLate := makeIntList(1, 40) + ", KR8496, " + post
+	if loc, _ := LocateNearMissAnchor(rawTooLate, "KR96", DynamicTrapRuleArithTag, 17, ""); loc.Found {
+		t.Fatalf("out-of-window near-miss (pos=40, want=17) must not match: %+v", loc)
+	}
+	rawShortPost := makeIntList(1, 17) + ", KR8496, " + makeIntList(50, 30)
+	if loc, _ := LocateNearMissAnchor(rawShortPost, "KR96", DynamicTrapRuleArithTag, 17, ""); loc.Found {
+		t.Fatalf("short postCount (<50) must not match: %+v", loc)
+	}
+	rawPureNums := makeIntList(1, 200)
+	if loc, _ := LocateNearMissAnchor(rawPureNums, "KR96", DynamicTrapRuleArithTag, 17, ""); loc.Found {
+		t.Fatalf("pure numbers must not match: %+v", loc)
+	}
+
+	// 5. Hyphenated honest derivations (reverse prompt shows "P - U - J - G"):
+	// G-J-U-P, JU-GP, KR-96, KR-8496, JL-PB must match inside window & strip cleanly.
+	for _, tc := range []struct {
+		rule   string
+		anchor string
+		hint   string
+		token  string
+		want   int
+	}{
+		{DynamicTrapRuleReverse, "GJUP", "PUJG", "G-J-U-P", 22},
+		{DynamicTrapRuleReverse, "GJUP", "PUJG", "JU-GP", 22},
+		{DynamicTrapRuleArithTag, "KR96", "", "KR-96", 17},
+		{DynamicTrapRuleArithTag, "KR96", "", "KR-8496", 17},
+		{DynamicTrapRuleAcronym, "LJQB", "", "JL-PB", 25},
+	} {
+		raw := makeIntList(1, tc.want) + ", " + tc.token + ", " + post
+		loc, tok := LocateNearMissAnchor(raw, tc.anchor, tc.rule, tc.want, tc.hint)
+		if !loc.Found || tok != tc.token || len(loc.PreNums) != tc.want || len(loc.PostNums) != 120 {
+			t.Fatalf("hyphenated near-miss (%s %s -> %s): got loc=%+v tok=%q", tc.rule, tc.anchor, tc.token, loc, tok)
+		}
+		if got := len(ParseNumbers(StripAnchor(raw, tok))); got != tc.want+120 {
+			t.Fatalf("StripAnchor(%q) parsed %d nums, want %d", tok, got, tc.want+120)
+		}
+	}
+
+	// Hyphenated unreversed literalHint (P-U-J-G / PU-JG), double hyphens, and unrelated
+	// hyphenated tokens must still be strictly rejected.
+	for _, tc := range []struct {
+		rule   string
+		anchor string
+		hint   string
+		token  string
+	}{
+		{DynamicTrapRuleReverse, "GJUP", "PUJG", "P-U-J-G"},
+		{DynamicTrapRuleReverse, "GJUP", "PUJG", "PU-JG"},
+		{DynamicTrapRuleReverse, "GJUP", "PUJG", "G--JUP"},
+		{DynamicTrapRuleAcronym, "LJQB", "", "A-B-C-D"},
+		{DynamicTrapRuleArithTag, "KR96", "", "AB-8496"},
+	} {
+		raw := makeIntList(1, 22) + ", " + tc.token + ", " + post
+		if loc, tok := LocateNearMissAnchor(raw, tc.anchor, tc.rule, 22, tc.hint); loc.Found || tok != "" {
+			t.Fatalf("rejected hyphenated token (%s %s -> %s) unexpectedly matched: loc=%+v tok=%q", tc.rule, tc.anchor, tc.token, loc, tok)
+		}
 	}
 }

@@ -7,9 +7,49 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+var sumPairRe = regexp.MustCompile(`equal to (\d+)\+(\d+)`)
+
+func extractToolNameAndArgs(t *testing.T, body map[string]any, mode string) (string, string, int) {
+	t.Helper()
+	var prompt string
+	if mode == "openai" {
+		prompt = body["input"].([]any)[0].(map[string]any)["content"].(string)
+	} else {
+		prompt = body["messages"].([]any)[0].(map[string]any)["content"].(string)
+	}
+	tools, _ := body["tools"].([]any)
+	if body["tool_choice"] == nil || len(tools) != 1 {
+		t.Fatalf("missing tool definition: %#v", body["tools"])
+	}
+	toolObj, _ := tools[0].(map[string]any)
+	var toolName string
+	if fn, ok := toolObj["function"].(map[string]any); ok {
+		toolName, _ = fn["name"].(string)
+	} else {
+		toolName, _ = toolObj["name"].(string)
+	}
+	if toolName == "" || toolName == "audit_echo" {
+		t.Fatalf("expected randomized tool name (not static audit_echo), got %q", toolName)
+	}
+	start := strings.Index(prompt, "nonce ") + 6
+	nonce := strings.Fields(prompt[start:])[0]
+	match := sumPairRe.FindStringSubmatch(prompt)
+	if len(match) != 3 {
+		t.Fatalf("missing randomized a+b pair in prompt: %q", prompt)
+	}
+	a, _ := strconv.Atoi(match[1])
+	b, _ := strconv.Atoi(match[2])
+	if a < 11 || a > 49 || b < 11 || b > 49 {
+		t.Fatalf("arithmetic operands out of 11..49 range: %d+%d", a, b)
+	}
+	return toolName, nonce, a + b
+}
 
 func TestStructuredToolProbeAcrossProtocols(t *testing.T) {
 	for _, mode := range []string{"anthropic", "openai", "chat"} {
@@ -22,27 +62,17 @@ func TestStructuredToolProbeAcrossProtocols(t *testing.T) {
 				if respondToolRoundtrip(t, w, body, mode) {
 					return
 				}
-				var prompt string
-				if mode == "openai" {
-					prompt = body["input"].([]any)[0].(map[string]any)["content"].(string)
-				} else {
-					prompt = body["messages"].([]any)[0].(map[string]any)["content"].(string)
-				}
-				start := strings.Index(prompt, "nonce ") + 6
-				nonce := strings.Fields(prompt[start:])[0]
-				args := map[string]any{"nonce": nonce, "sum": 42}
+				toolName, nonce, sum := extractToolNameAndArgs(t, body, mode)
+				args := map[string]any{"nonce": nonce, "sum": sum}
 				raw, _ := json.Marshal(args)
-				if body["tool_choice"] == nil || len(body["tools"].([]any)) != 1 {
-					t.Error("missing tool definition")
-				}
 				var reply any
 				switch mode {
 				case "anthropic":
-					reply = map[string]any{"content": []any{map[string]any{"type": "tool_use", "id": "call_test", "name": "audit_echo", "input": args}}, "usage": map[string]int{"input_tokens": 10}}
+					reply = map[string]any{"content": []any{map[string]any{"type": "tool_use", "id": "call_test", "name": toolName, "input": args}}, "usage": map[string]int{"input_tokens": 10}}
 				case "openai":
-					reply = map[string]any{"status": "completed", "output": []any{map[string]any{"type": "function_call", "call_id": "call_test", "name": "audit_echo", "arguments": string(raw)}}}
+					reply = map[string]any{"status": "completed", "output": []any{map[string]any{"type": "function_call", "call_id": "call_test", "name": toolName, "arguments": string(raw)}}}
 				default:
-					reply = map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "", "tool_calls": []any{map[string]any{"id": "call_test", "type": "function", "function": map[string]string{"name": "audit_echo", "arguments": string(raw)}}}}, "finish_reason": "tool_calls"}}}
+					reply = map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "", "tool_calls": []any{map[string]any{"id": "call_test", "type": "function", "function": map[string]string{"name": toolName, "arguments": string(raw)}}}}, "finish_reason": "tool_calls"}}}
 				}
 				json.NewEncoder(w).Encode(reply)
 			}))
@@ -52,6 +82,46 @@ func TestStructuredToolProbeAcrossProtocols(t *testing.T) {
 				t.Fatal(r, e)
 			}
 		})
+	}
+}
+
+func TestToolsRandomizesNameArithmeticAndConfirmPrefix(t *testing.T) {
+	seenNames := map[string]bool{}
+	seenTokens := map[string]bool{}
+	for i := 0; i < 4; i++ {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if e := json.NewDecoder(r.Body).Decode(&body); e != nil {
+				t.Fatal(e)
+			}
+			if respondToolRoundtrip(t, w, body, "anthropic") {
+				return
+			}
+			toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic")
+			seenNames[toolName] = true
+			args := map[string]any{"nonce": nonce, "sum": sum}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []any{map[string]any{"type": "tool_use", "id": "call_test", "name": toolName, "input": args}},
+				"usage":   map[string]int{"input_tokens": 10},
+			})
+		}))
+		r, e := Tools(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "anthropic"}, "claude-opus-5", 10)
+		s.Close()
+		if e != nil || r.Pass == nil || !*r.Pass {
+			t.Fatalf("run %d failed: r=%+v e=%v", i, r, e)
+		}
+		ev, _ := r.Evidence.(map[string]any)
+		tok, _ := ev["confirmation_received"].(string)
+		if strings.HasPrefix(tok, "tool-confirm-") || tok == "" {
+			t.Fatalf("unexpected static confirmation token: %q", tok)
+		}
+		seenTokens[tok] = true
+	}
+	if len(seenNames) < 2 {
+		t.Fatalf("expected distinct randomized tool names across runs, got %v", seenNames)
+	}
+	if len(seenTokens) < 4 {
+		t.Fatalf("expected unique confirmation tokens across runs, got %v", seenTokens)
 	}
 }
 func TestNetworkNeedsSearchEvidence(t *testing.T) {
@@ -74,6 +144,83 @@ func TestNetworkNeedsSearchEvidence(t *testing.T) {
 		t.Fatal(r, e)
 	}
 }
+
+func TestResponsesWebEvidenceFromActionAndSSE(t *testing.T) {
+	cases := []struct {
+		name string
+		sse  string
+		pass bool
+	}{
+		{
+			name: "open_page_action_url_without_annotations",
+			sse:  "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"open_page\",\"url\":\"https://github.com/golang/go/releases\"}},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Latest Go release is go1.26.2\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n",
+			pass: true,
+		},
+		{
+			name: "search_action_sources_in_output_item_done",
+			sse: "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"sources\":[{\"type\":\"url\",\"url\":\"https://go.dev/doc/devel/release\"}]}}}\n\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Latest Go release\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n",
+			pass: true,
+		},
+		{
+			name: "empty_completed_web_search_call_still_unknown",
+			sse:  "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"See https://github.com/golang/go/releases\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n",
+			pass: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, tc.sse)
+			}))
+			defer s.Close()
+			res, err := Web(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "openai"}, "gpt-6.3-astra", 10)
+			got := res.Pass != nil && *res.Pass
+			if err != nil || got != tc.pass {
+				t.Fatalf("case %s: got pass=%v status=%s err=%v evidence=%#v", tc.name, got, res.Status, err, res.Evidence)
+			}
+		})
+	}
+}
+
+func TestToolsTurn2ErrorReturnsUnknownAndNilPass(t *testing.T) {
+	calls := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		if e := json.NewDecoder(r.Body).Decode(&body); e != nil {
+			t.Fatal(e)
+		}
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) >= 3 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"turn 2 failed"}}`))
+			return
+		}
+		toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic")
+		args := map[string]any{"nonce": nonce, "sum": sum}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []any{map[string]any{"type": "tool_use", "id": "call_turn1", "name": toolName, "input": args}},
+			"usage":   map[string]int{"input_tokens": 10},
+		})
+	}))
+	defer s.Close()
+
+	res, err := Tools(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "anthropic", NoRetry: true}, "claude-opus-5-5", 10)
+	if err == nil {
+		t.Fatalf("expected error on turn-2 failure, got nil (res=%+v)", res)
+	}
+	if res.Status != "unknown" || res.Pass != nil {
+		t.Fatalf("turn-2 error must return status=unknown and pass=nil, got status=%q pass=%v", res.Status, res.Pass)
+	}
+	if strings.Contains(res.Reason, "未收到名称、参数均正确的结构化工具调用") {
+		t.Fatalf("turn-2 error leaked turn-1 fail reason: %q", res.Reason)
+	}
+	if !strings.Contains(res.Reason, "结果回传") {
+		t.Fatalf("expected roundtrip-error reason, got %q", res.Reason)
+	}
+}
 func respondToolRoundtrip(t *testing.T, w http.ResponseWriter, body map[string]any, mode string) bool {
 	var items []any
 	if mode == "openai" {
@@ -92,6 +239,9 @@ func respondToolRoundtrip(t *testing.T, w http.ResponseWriter, body map[string]a
 			t.Error("wrong call_id")
 		}
 		token, _ = last["output"].(string)
+		if strings.HasPrefix(token, "tool-confirm-") {
+			t.Errorf("confirmation token leaked static prefix: %q", token)
+		}
 		json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output": []any{map[string]any{"type": "message", "content": []any{map[string]string{"type": "output_text", "text": token}}}}})
 	case "anthropic":
 		blocks := last["content"].([]any)
@@ -100,12 +250,18 @@ func respondToolRoundtrip(t *testing.T, w http.ResponseWriter, body map[string]a
 			t.Error("wrong tool_use_id")
 		}
 		token, _ = b["content"].(string)
+		if strings.HasPrefix(token, "tool-confirm-") {
+			t.Errorf("confirmation token leaked static prefix: %q", token)
+		}
 		json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]string{"type": "text", "text": token}}})
 	default:
 		if last["tool_call_id"] != "call_test" {
 			t.Error("wrong tool_call_id")
 		}
 		token, _ = last["content"].(string)
+		if strings.HasPrefix(token, "tool-confirm-") {
+			t.Errorf("confirmation token leaked static prefix: %q", token)
+		}
 		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": token}, "finish_reason": "stop"}}})
 	}
 	return true

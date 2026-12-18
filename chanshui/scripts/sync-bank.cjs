@@ -1,64 +1,7 @@
-// Run manually with node scripts/sync-bank.cjs [local Dubias checkout].
-// Review the SDK and update all three pins together before taking another release.
-// The service never fetches a detector. Only the verified binary is embedded.
-const fs = require('node:fs');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-const root = path.resolve(__dirname, '..');
-const repo = 'Ikaleio/dubias';
-const commit = 'dbd87fdc57e20a7f4409e54f24009154968ee680';
-const bankSHA = 'b0b76b0c7b192b7e8a3fea3becb1245fd321e0f2c7c5e90215a7861d90690845';
-const detectorSHA = '0dd5c242c23eeda1b936e200faaf665e54fca95e2787065127c005e6dd346236';
-const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
-
-async function read(file, expected) {
-  let bytes;
-  if (process.argv[2]) {
-    bytes = fs.readFileSync(path.join(process.argv[2], 'data', file));
-  } else {
-    const url = 'https://raw.githubusercontent.com/' + repo + '/' + commit + '/data/' + file;
-    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
-    if (!res.ok) throw Error(file + ' HTTP ' + res.status);
-    bytes = Buffer.from(await res.arrayBuffer());
-  }
-  if (sha256(bytes) !== expected) throw Error(file + ' SHA-256 mismatch for ' + commit);
-  return bytes;
-}
-
-function save(file, bytes) {
-  const target = path.join(root, file);
-  if (fs.existsSync(target)) {
-    if (fs.readFileSync(target).equals(Buffer.from(bytes))) return;
-    const backup = path.join(root, '.artifacts', 'bank-sync', Date.now().toString(), file);
-    fs.mkdirSync(path.dirname(backup), {recursive: true});
-    fs.copyFileSync(target, backup);
-  }
-  fs.writeFileSync(target + '.tmp', bytes);
-  fs.renameSync(target + '.tmp', target);
-}
-
-async function sync() {
-  const bank = JSON.parse(await read('unified_bank.json', bankSHA));
-  const detector = await read('shared_detector.bin', detectorSHA);
-  for (const model of bank.models) delete model.frequency_references;
-  const trimmed = JSON.stringify(bank);
-  const provenance = 'data_ref/provenance.json';
-  const previous = path.join(root, provenance);
-  const last = fs.existsSync(previous) ? JSON.parse(fs.readFileSync(previous)) : {};
-  const source = {
-    repository: repo, commit, path: 'data/unified_bank.json', upstream_sha256: bankSHA,
-    trimmed: 'models[].frequency_references removed; all other fields verbatim',
-    trimmed_sha256: sha256(trimmed),
-    detector_path: 'data/shared_detector.bin', detector_sha256: detectorSHA,
-    reference_sha256: bank.reference_sha256,
-    synced_at: last.commit === commit && last.synced_at || new Date().toISOString(),
-    built_at: bank.built_at,
-  };
-  save('data_ref/unified_bank.json', trimmed);
-  save('internal/fingerprint/shared_detector.bin', detector);
-  save(provenance, JSON.stringify(source, null, 2) + '\n');
-  console.log('Verified ' + bank.models.length + ' candidates at ' + commit +
-    '. Run python3 scripts/convert_bank.py and verify the rankings before rebuilding.');
-}
-sync().catch(err => { console.error(err.message); process.exitCode = 1; });
+// Refresh the reviewed data source, not a stale plugin copy. Run from repository root.
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const root=path.resolve(__dirname,'..');
+async function readJSON(url){const r=await fetch(url,{headers:{Accept:'application/vnd.github+json'},signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error('source HTTP '+r.status);return r.json()}
+function verify(b){const n=b.models?.length;if(!n||n>500||b.robust?.model_order?.length!==n)throw Error('invalid model order');for(let i=0;i<n;i++){if(b.models[i].id!==b.robust.model_order[i]||b.models[i].counts.length!==355)throw Error('invalid model dimensions')};for(const [k,d]of [['hellinger',355],['ordered_blocks',74]]){const x=b.robust[k];if(x.feature_mean.length!==d||x.feature_scale.length!==d||x.centroids.length!==n||x.centroids.some(row=>row.length!==d||row.some(v=>!Number.isFinite(v))))throw Error('invalid '+k)};if(b.robust.ordered_blocks.environment_centroids.some(e=>e.length!==n||e.some(row=>row.length!==74)))throw Error('invalid environments')}
+function save(file,text){const target=path.join(root,file),backup=path.join(root,'.artifacts','bank-sync',Date.now().toString(),file);if(fs.existsSync(target)){fs.mkdirSync(path.dirname(backup),{recursive:true});fs.copyFileSync(target,backup)}fs.writeFileSync(target+'.tmp',text);fs.renameSync(target+'.tmp',target)}
+(async()=>{const info=await readJSON('https://api.github.com/repos/xqy2006/ModelTrace/commits/main');if(!/^[a-f0-9]{40}$/.test(info.sha))throw Error('invalid commit');const bank=await readJSON('https://raw.githubusercontent.com/xqy2006/ModelTrace/'+info.sha+'/data/unified_bank.json');verify(bank);const source={repository:'xqy2006/ModelTrace',commit:info.sha,path:'data/unified_bank.json',synced_at:new Date().toISOString(),built_at:bank.built_at};const current=JSON.parse(fs.readFileSync(path.join(root,'internal/fingerprint/bank.generated.json'),'utf8'));const next={numeric:{models:bank.models,robust:bank.robust,calibration:bank.calibration,method:bank.method,minimum_valid_numbers:bank.minimum_valid_numbers},behavioral:current.behavioral,source};save('data_ref/unified_bank.json',JSON.stringify(bank));save('data_ref/provenance.json',JSON.stringify(source,null,2));save('internal/fingerprint/bank.generated.json',JSON.stringify(next));console.log(JSON.stringify({models:bank.models.length,commit:info.sha,sha256:crypto.createHash('sha256').update(JSON.stringify(bank)).digest('hex'),next:'Regenerate reference oracle, run tests, then rebuild the service.'},null,2))})().catch(e=>{console.error(e.message);process.exitCode=1});

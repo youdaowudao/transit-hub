@@ -3,8 +3,10 @@ package cacheforce
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/polygen"
 )
 
 // Caller posts one Messages body and returns the usage fields.
@@ -14,7 +16,6 @@ type Caller interface {
 
 // Result mirrors the gateway response subset.
 type Result struct {
-	UsageComplete   bool
 	Status          int
 	Err             string
 	Answer          string
@@ -51,17 +52,15 @@ type Verdict struct {
 
 const bodyTokens = 8000
 const cacheBeta5m = ""
-const cacheBeta1h = "extended-cache-ttl-2025-04-11"
+
+// 1h cache TTL is GA and no longer needs extended-cache-ttl-2025-04-11.
+const cacheBeta1h = ""
 
 // Run measures forced cache writes. Each stage sends the same unique body
 // twice: the first request shows whether the upstream writes cache on its own,
 // the replay shows whether it reads back. Three stages: no cache_control, 5m
 // ephemeral, and 1h ephemeral.
 func Run(ctx context.Context, c Caller, model string, timeoutSeconds int) Verdict {
-	return RunWithProbeRules(ctx, c, model, timeoutSeconds, false)
-}
-
-func RunWithProbeRules(ctx context.Context, c Caller, model string, timeoutSeconds int, useV12Rules bool) Verdict {
 	v := Verdict{Note: "每步换唯一 nonce，正文约 8000 token，max_tokens=16。无 cache_control 时 input 很小却出现大额 cache write/read = 强制写缓存；正常透传应是大额 input、write=0、read=0。"}
 	stages := []struct {
 		key   string
@@ -86,7 +85,7 @@ func RunWithProbeRules(ctx context.Context, c Caller, model string, timeoutSecon
 			}
 			res, err := c.PostMessagesRaw(ctx, body, stage.beta, timeoutSeconds)
 			if err != nil {
-				v.Error = err.Error()
+				v.Error = gateway.FriendlyError(0, err.Error(), 1)
 				return v
 			}
 			v.Steps = append(v.Steps, Step{
@@ -97,26 +96,15 @@ func RunWithProbeRules(ctx context.Context, c Caller, model string, timeoutSecon
 				v.Conclusion = fmt.Sprintf("%s 返回 HTTP %d，样本不定", stage.label, res.Status)
 				return v
 			}
-			if !res.UsageComplete {
-				v.Conclusion = "上游没有完整回传本轮输入、输出和缓存读写字段，强制缓存及TTL处理尚未确认；请核对回包后补测。"
-				return v
-			}
-
 		}
 	}
 	plain := v.Steps[0]
-	// The adapter has already validated these counts and the usage total.
-	cached := int64(plain.Write5m) + int64(plain.Write1h) + int64(plain.Read)
-	forcedCache := cached >= bodyTokens/4 && plain.Input <= 16
-	if useV12Rules {
-		// cached > 4*input without overflowing the multiplication.
-		forcedCache = cached >= bodyTokens/4 && int64(plain.Input) <= (cached-1)/4
-	}
-	if forcedCache {
+	plainCached := plain.Write5m + plain.Write1h + plain.Read
+	if plainCached >= bodyTokens/4 && plainCached > plain.Input*4 {
 		forced := true
 		v.Forced = &forced
 		v.Conclusion = "强制写缓存：没带 cache_control 也被记成 cache write/read"
-	} else if cached == 0 && plain.Input >= bodyTokens/2 {
+	} else if plainCached == 0 && plain.Input >= bodyTokens/2 {
 		forced := false
 		v.Forced = &forced
 		v.Conclusion = "透传：第 1 步不写不读"
@@ -144,16 +132,7 @@ func RunWithProbeRules(ctx context.Context, c Caller, model string, timeoutSecon
 }
 
 func corpus(nonce string) string {
-	target := bodyTokens * 4
-	var b strings.Builder
-	b.Grow(target + 256)
-	b.WriteString("nonce=" + nonce + "\n")
-	n := 0
-	for b.Len() < target {
-		n++
-		fmt.Fprintf(&b, "Record %d [%s]: the quick brown fox jumps over the lazy dog near warehouse %d, shipment status pending, priority level %d.\n", n, nonce, n%97, n%5)
-	}
-	return b.String()
+	return "Document-Ref: " + nonce + "\n\n" + polygen.TechDoc(bodyTokens)
 }
 
 func nowNano() int64 {

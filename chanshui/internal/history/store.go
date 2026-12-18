@@ -3,6 +3,7 @@
 package history
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -33,6 +34,7 @@ type Store struct {
 // Record mirrors the detections columns; Verdict holds the raw verdict JSON.
 type Record struct {
 	Questions    json.RawMessage `json:"-"`
+	Source       string          `json:"-"`
 	Status       string          `json:"status"`
 	ExpiresAt    int64           `json:"expires_at"`
 	Progress     json.RawMessage `json:"probes"`
@@ -57,23 +59,25 @@ type Record struct {
 
 // Summary is the sidebar list entry.
 type Summary struct {
-	Status                     string  `json:"status"`
-	ExpiresAt                  int64   `json:"expires_at"`
-	ReportID                   string  `json:"report_id"`
-	ID                         int64   `json:"id"`
-	CreatedAt                  string  `json:"created_at"`
-	BaseURL                    string  `json:"-"`
-	Model                      string  `json:"model"`
-	IQScore                    *int    `json:"iq_score,omitempty"`
-	TotalScore                 *int    `json:"total_score,omitempty"`
-	Family                     string  `json:"family,omitempty"`
-	ThinkingPass               *bool   `json:"thinking_pass,omitempty"`
-	TopModel                   string  `json:"-"`
-	FingerprintNumericEvidence bool    `json:"-"`
-	FingerprintBasis           string  `json:"-"`
-	FingerprintTopProb         float64 `json:"-"`
-	FingerprintContribution    int     `json:"-"`
-	FingerprintCoefficient     int     `json:"-"`
+	Status                  string  `json:"status"`
+	ExpiresAt               int64   `json:"expires_at"`
+	ReportID                string  `json:"report_id"`
+	ID                      int64   `json:"id"`
+	CreatedAt               string  `json:"created_at"`
+	BaseURL                 string  `json:"-"`
+	Model                   string  `json:"model"`
+	IQScore                 *int    `json:"iq_score,omitempty"`
+	TotalScore              *int    `json:"total_score,omitempty"`
+	Family                  string  `json:"family,omitempty"`
+	ThinkingPass            *bool   `json:"thinking_pass,omitempty"`
+	TopModel                string  `json:"-"`
+	FingerprintBasis        string  `json:"-"`
+	FingerprintTopProb      float64 `json:"-"`
+	FingerprintContribution int     `json:"-"`
+	FingerprintCoefficient  int     `json:"-"`
+	AntiCheatDetected       bool    `json:"anticheat_detected,omitempty"`
+	AntiCheatFingerprint    bool    `json:"-"`
+	TotalTokens             *int    `json:"total_tokens,omitempty"`
 }
 
 // Open opens (or creates) the database at path and ensures the schema.
@@ -93,6 +97,7 @@ func Open(path string) (*Store, error) {
 	// modernc sqlite serializes writes; a single connection avoids
 	// SQLITE_BUSY on concurrent saves.
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("history: schema: %w", err)
@@ -113,9 +118,13 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if path != ":memory:" {
-		db.SetMaxOpenConns(8)
-		db.SetMaxIdleConns(8)
+	if err := migrateAuditCounts(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := migratePelicanArtworks(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("history: pelican migration: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -150,7 +159,13 @@ func (s *Store) Save(rec Record) (int64, error) {
 	if rec.IQMax == 0 {
 		rec.IQMax = 100
 	}
-	res, err := s.db.Exec(`INSERT INTO detections(
+	now := time.Now()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("history: save tx: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT INTO detections(
 		report_id, created_at, base_url, model,
 		injection, slope,
 		family, family_prob, top_model, top_prob,
@@ -161,7 +176,7 @@ func (s *Store) Save(rec Record) (int64, error) {
 		nullableInt(rec.Injection), nullableFloat(rec.Slope),
 		rec.Family, nullableFloat(rec.FamilyProb), rec.TopModel, nullableFloat(rec.TopProb),
 		nullableBool(rec.ThinkingPass), rec.ThinkingNote,
-		nullableInt(rec.IQScore), rec.IQMax, verdict, time.Now().Add(JobTTL).Unix(),
+		nullableInt(rec.IQScore), rec.IQMax, verdict, now.Add(JobTTL).Unix(),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("history: save: %w", err)
@@ -169,6 +184,12 @@ func (s *Store) Save(rec Record) (int64, error) {
 	id, err := res.LastInsertId()
 	if err != nil {
 		return 0, fmt.Errorf("history: last id: %w", err)
+	}
+	if err := bumpDailyWebTx(context.Background(), tx, rec.CreatedAt, now); err != nil {
+		return 0, fmt.Errorf("history: save daily count: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("history: save commit: %w", err)
 	}
 	return id, nil
 }
@@ -189,18 +210,22 @@ func (s *Store) ListBefore(limit int, before int64) ([]Summary, error) {
 		json_extract(verdict_json, '$.fingerprint.top_model'),
 		json_extract(verdict_json, '$.fingerprint.basis'),
 		CAST(json_extract(verdict_json, '$.fingerprint.top_prob') AS REAL),
-        COALESCE(json_extract(verdict_json, '$.fingerprint.basis')='numeric'
-            AND json_type(verdict_json, '$.fingerprint.used_outputs')='integer'
-            AND json_extract(verdict_json, '$.fingerprint.used_outputs')>0
-            AND COALESCE(json_extract(verdict_json, '$.fingerprint.error'),'')='',0),
 		CAST((SELECT json_extract(j.value, '$.contribution')
 			FROM json_each(json_extract(verdict_json, '$.total.parts')) AS j
 			WHERE json_extract(j.value, '$.key') = 'fingerprint' LIMIT 1) AS INTEGER),
 		CAST((SELECT json_extract(j.value, '$.coefficient')
 			FROM json_each(json_extract(verdict_json, '$.total.parts')) AS j
-			WHERE json_extract(j.value, '$.key') = 'fingerprint' LIMIT 1) AS INTEGER)
+			WHERE json_extract(j.value, '$.key') = 'fingerprint' LIMIT 1) AS INTEGER),
+		COALESCE(CAST(json_extract(verdict_json, '$.anticheat.detected') AS INTEGER), 0),
+		CASE WHEN EXISTS(
+			SELECT 1 FROM json_each(json_extract(verdict_json, '$.anticheat.penalized_parts'))
+			WHERE value = 'fingerprint'
+		) THEN 1 ELSE 0 END,
+		CAST(json_extract(verdict_json, '$.usage.total_tokens') AS INTEGER)
 		FROM detections WHERE expires_at > ?
-		AND COALESCE(total_score, iq_score, -1) != 0`
+		AND source != 'api'
+		AND COALESCE(total_score, iq_score, -1) != 0
+		AND NOT (status IN ('partial', 'failed', 'cancelled', 'interrupted') AND total_score IS NULL AND iq_score IS NULL)`
 	args := []any{time.Now().Unix()}
 	if before > 0 {
 		query += " AND id < ?"
@@ -220,11 +245,14 @@ func (s *Store) ListBefore(limit int, before int64) ([]Summary, error) {
 		var family, top, basis sql.NullString
 		var prob sql.NullFloat64
 		var pass sql.NullBool
-		var score, total, contrib, coeff sql.NullInt64
+		var score, total, contrib, coeff, totalTokens sql.NullInt64
+		var acDetected, acFP int
 		if err := rows.Scan(&sum.ID, &sum.ReportID, &sum.Status, &sum.ExpiresAt, &sum.CreatedAt, &sum.BaseURL, &sum.Model,
-			&family, &pass, &score, &total, &top, &basis, &prob, &sum.FingerprintNumericEvidence, &contrib, &coeff); err != nil {
+			&family, &pass, &score, &total, &top, &basis, &prob, &contrib, &coeff, &acDetected, &acFP, &totalTokens); err != nil {
 			return nil, fmt.Errorf("history: scan: %w", err)
 		}
+		sum.AntiCheatDetected = acDetected != 0
+		sum.AntiCheatFingerprint = acFP != 0
 		sum.Family = family.String
 		if pass.Valid {
 			v := pass.Bool
@@ -237,6 +265,10 @@ func (s *Store) ListBefore(limit int, before int64) ([]Summary, error) {
 		if total.Valid {
 			v := int(total.Int64)
 			sum.TotalScore = &v
+		}
+		if totalTokens.Valid && totalTokens.Int64 > 0 {
+			v := int(totalTokens.Int64)
+			sum.TotalTokens = &v
 		}
 		sum.TopModel = top.String
 		sum.FingerprintBasis = basis.String
@@ -259,7 +291,7 @@ func (s *Store) Get(id int64) (*Record, error) {
 	}
 	rec := Record{ID: id}
 	var progress, questions string
-	row := s.db.QueryRow(`SELECT report_id, status, expires_at, progress_json, questions_json, created_at, base_url, model,
+	row := s.db.QueryRow(`SELECT report_id, source, status, expires_at, progress_json, questions_json, created_at, base_url, model,
 		injection, slope,
 		family, family_prob, top_model, top_prob,
 		thinking_pass, thinking_note,
@@ -277,7 +309,7 @@ func (s *Store) Get(id int64) (*Record, error) {
 		iqScore    sql.NullInt64
 		verdict    sql.NullString
 	)
-	if err := row.Scan(&rec.ReportID, &rec.Status, &rec.ExpiresAt, &progress, &questions, &rec.CreatedAt, &rec.BaseURL, &rec.Model,
+	if err := row.Scan(&rec.ReportID, &rec.Source, &rec.Status, &rec.ExpiresAt, &progress, &questions, &rec.CreatedAt, &rec.BaseURL, &rec.Model,
 		&injection, &slope,
 		&family, &familyProb, &topModel, &topProb,
 		&pass, &note,

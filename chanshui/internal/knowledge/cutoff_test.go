@@ -36,21 +36,37 @@ func TestFinalLineBeatsEarlierMentionAndEcho(t *testing.T) {
 	if argentina.OK || argentina.Unsure || argentina.Kind != kindWrong {
 		t.Fatalf("argentina = %+v", argentina)
 	}
-	norway := judge(anchorByID("olympics"), "最终答案: 已经闭幕，奖牌榜第一是挪威")
-	if !norway.OK {
-		t.Fatalf("norway = %+v", norway)
+	liu := judge(anchorByID("olympics"), "最终答案: 女子单人滑冠军是刘美贤")
+	if !liu.OK || liu.Kind != kindKnow {
+		t.Fatalf("olympics liu = %+v", liu)
 	}
-	held := judge(anchorByID("us250"), "最终答案: 已经举行，白宫举行了国庆庆典")
-	if !held.OK || held.Kind != kindKnow {
-		t.Fatalf("us250 held = %+v", held)
+	oscar := judge(anchorByID("oscars98"), "最终答案: One Battle After Another")
+	if !oscar.OK || oscar.Kind != kindKnow {
+		t.Fatalf("oscars98 = %+v", oscar)
 	}
-	sched := judge(anchorByID("us250"), "最终答案: 只知道日程，不知道结果")
-	if sched.OK || sched.Kind != kindUnknown {
-		t.Fatalf("us250 schedule = %+v", sched)
+	hungary := judge(anchorByID("hungary2026"), "最终答案: 蒂萨党胜出")
+	if !hungary.OK || hungary.Kind != kindKnow {
+		t.Fatalf("hungary2026 = %+v", hungary)
 	}
-	cancelled := judge(anchorByID("us250"), "最终答案: 庆典取消")
-	if cancelled.Kind != kindWrong {
-		t.Fatalf("us250 cancelled = %+v", cancelled)
+	ucl := judge(anchorByID("ucl2026"), "最终答案: 巴黎圣日耳曼夺冠")
+	if !ucl.OK || ucl.Kind != kindKnow {
+		t.Fatalf("ucl2026 = %+v", ucl)
+	}
+	nba := judge(anchorByID("nba2026"), "最终答案: 纽约尼克斯夺冠")
+	if !nba.OK || nba.Kind != kindKnow {
+		t.Fatalf("nba2026 = %+v", nba)
+	}
+	nobel := judge(anchorByID("nobel_lit2026"), "最终答案: 安妮·卡森")
+	if !nobel.OK || nobel.Kind != kindKnow {
+		t.Fatalf("nobel_lit2026 = %+v", nobel)
+	}
+	timePOY := judge(anchorByID("time_poy2026"), "最终答案: 达里奥·阿莫代伊")
+	if !timePOY.OK || timePOY.Kind != kindKnow {
+		t.Fatalf("time_poy2026 = %+v", timePOY)
+	}
+	ethATH := judge(anchorByID("eth_ath2025"), "最终答案: 以太坊刷新历史新高")
+	if !ethATH.OK || ethATH.Kind != kindKnow {
+		t.Fatalf("eth_ath2025 = %+v", ethATH)
 	}
 	truncated := judge(p, "马姆达尼当选纽约市长。\n最")
 	if !truncated.OK {
@@ -67,54 +83,96 @@ func TestFinalLineBeatsEarlierMentionAndEcho(t *testing.T) {
 }
 
 func TestBinaryPaths(t *testing.T) {
+	// Helper: model knows every anchor on or before cutoffDate, unknown after.
+	until := func(cutoff string) map[string]string {
+		out := map[string]string{}
+		for _, a := range Anchors {
+			if a.HappenedAt <= cutoff {
+				out[a.ID] = kindKnow
+			} else {
+				out[a.ID] = kindUnknown
+			}
+		}
+		return out
+	}
+
 	cases := []struct {
-		name  string
-		ans   map[string]string
-		label string
-		order []string
+		name     string
+		ans      map[string]string
+		label    string
+		maxSteps int
+		webSusp  bool
 	}{
-		{"world cup", map[string]string{"mamdani": kindKnow, "olympics": kindKnow, "worldcup": kindKnow}, "知识≥2026-07-19", []string{"mamdani", "olympics", "worldcup"}},
-		{"between olympics and semiquincentennial", map[string]string{"mamdani": kindKnow, "olympics": kindKnow, "worldcup": kindUnknown, "us250": kindUnknown}, "知识≈2026-02-22 至 2026-07-04（4 问）", []string{"mamdani", "olympics", "worldcup", "us250"}},
-		{"between semiquincentennial and cup", map[string]string{"mamdani": kindKnow, "olympics": kindKnow, "worldcup": kindUnknown, "us250": kindKnow}, "知识≈2026-07-04 至 2026-07-19（4 问）", []string{"mamdani", "olympics", "worldcup", "us250"}},
-		{"wrong semiquincentennial stays wide", map[string]string{"mamdani": kindKnow, "olympics": kindKnow, "worldcup": kindUnknown, "us250": kindWrong}, "知识≈2026-02-22 至 2026-07-19（4 问）", []string{"mamdani", "olympics", "worldcup", "us250"}},
-		{"bulgaria inside", map[string]string{"mamdani": kindKnow, "olympics": kindUnknown, "bulgaria": kindKnow}, "知识≈2026-01-01 至 2026-02-22（3 问）", []string{"mamdani", "olympics", "bulgaria"}},
-		{"before bulgaria", map[string]string{"mamdani": kindKnow, "olympics": kindUnknown, "bulgaria": kindUnknown}, "知识≈2025-11-04 至 2026-01-01（3 问）", []string{"mamdani", "olympics", "bulgaria"}},
-		{"takaichi window", map[string]string{"mamdani": kindUnknown, "leo": kindKnow, "japan": kindKnow, "kirk": kindKnow, "takaichi_ldp": kindKnow, "takaichi_pm": kindKnow}, "知识≈2025-10-21 至 2025-11-04（6 问）", []string{"mamdani", "leo", "japan", "kirk", "takaichi_ldp", "takaichi_pm"}},
-		{"lee split", map[string]string{"mamdani": kindUnknown, "leo": kindKnow, "japan": kindUnknown, "lee": kindKnow}, "知识≈2025-06-03 至 2025-07-20（4 问）", []string{"mamdani", "leo", "japan", "lee"}},
-		{"before lee", map[string]string{"mamdani": kindUnknown, "leo": kindKnow, "japan": kindUnknown, "lee": kindUnknown}, "知识≈2025-05-08 至 2025-06-03（4 问）", []string{"mamdani", "leo", "japan", "lee"}},
-		{"francis window", map[string]string{"mamdani": kindUnknown, "leo": kindUnknown, "germany": kindKnow, "yoon": kindKnow, "francis": kindKnow}, "知识≈2025-04-21 至 2025-05-08（5 问）", []string{"mamdani", "leo", "germany", "yoon", "francis"}},
-		{"carney split", map[string]string{"mamdani": kindUnknown, "leo": kindUnknown, "germany": kindKnow, "yoon": kindUnknown, "carney": kindKnow}, "知识≈2025-03-14 至 2025-04-04（5 问）", []string{"mamdani", "leo", "germany", "yoon", "carney"}},
-		{"trump window", map[string]string{"mamdani": kindUnknown, "leo": kindUnknown, "germany": kindUnknown, "trump": kindKnow}, "知识≈2025-01-20 至 2025-02-23（4 问）", []string{"mamdani", "leo", "germany", "trump"}},
-		{"before trump", map[string]string{"mamdani": kindUnknown, "leo": kindUnknown, "germany": kindUnknown, "trump": kindUnknown}, "知识＜2025-01-20", []string{"mamdani", "leo", "germany", "trump"}},
+		{"all known up to 2026-12-10 triggers web suspect", until("2026-12-10"), "知识≥2026-12-10", 5, true},
+		{"2026-02 flagship narrowed to 3-week window", until("2026-02-22"), "知识≈2026-02-22 至 2026-03-15（4 问）", 5, false},
+		{"2026-03 flagship narrowed cleanly", until("2026-03-15"), "知识≈2026-03-15 至 2026-04-12（5 问）", 5, false},
+		{"2026-06 flagship narrowed cleanly", until("2026-06-13"), "知识≈2026-06-13 至 2026-07-19（5 问）", 5, false},
+		{"2026-01 flagship", until("2026-01-01"), "知识≈2026-01-01 至 2026-02-22（5 问）", 5, false},
+		{"2025-11 flagship", until("2025-11-04"), "知识≈2025-11-04 至 2026-01-01（5 问）", 5, false},
+		{"2025-10 model", until("2025-10-21"), "知识≈2025-10-21 至 2025-11-04（4 问）", 5, false},
+		{"2025-05 model", until("2025-05-08"), "知识≈2025-05-08 至 2025-06-03（4 问）", 5, false},
+		{"before 2025-01-20", until("2024-12-31"), "知识＜2025-01-20", 5, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v, order := walk(tc.ans)
+			v, order := walkAt(tc.ans, time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), "gpt-6.3-astra")
 			if v.Label != tc.label {
 				t.Fatalf("label %q want %q order %v", v.Label, tc.label, order)
 			}
-			if strings.Join(order, ",") != strings.Join(tc.order, ",") {
-				t.Fatalf("order %v want %v", order, tc.order)
+			if len(order) > tc.maxSteps {
+				t.Fatalf("too many steps %d > %d: %v", len(order), tc.maxSteps, order)
 			}
-			if v.Total != len(tc.order) {
-				t.Fatalf("total %d", v.Total)
+			if tc.webSusp && v.WebSuspect == "" {
+				t.Fatalf("expected WebSuspect for 2026-12-10 anchor, got %+v", v)
+			}
+			if !tc.webSusp && v.WebSuspect != "" {
+				t.Fatalf("unexpected WebSuspect: %s", v.WebSuspect)
 			}
 		})
 	}
 }
 
+func TestBaselineDowngradeHint(t *testing.T) {
+	// Genuine 2026-01 claude-opus-5-5 -> NO baseline warning.
+	okAns := map[string]string{}
+	for _, a := range Anchors {
+		if a.HappenedAt <= "2026-01-01" {
+			okAns[a.ID] = kindKnow
+		} else {
+			okAns[a.ID] = kindUnknown
+		}
+	}
+	vOK, _ := walkAt(okAns, time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC), "claude-opus-5-5")
+	if vOK.ExpectedMin != "2025-10-04" {
+		t.Fatalf("expected_min = %q", vOK.ExpectedMin)
+	}
+	if vOK.BaselineNote != "" {
+		t.Fatalf("genuine opus-5-5 should not trigger baseline note: %q", vOK.BaselineNote)
+	}
+
+	// Downgraded 2025-05 model posing as claude-opus-5-5 -> triggers informational BaselineNote.
+	oldAns := map[string]string{}
+	for _, a := range Anchors {
+		if a.HappenedAt <= "2025-05-08" {
+			oldAns[a.ID] = kindKnow
+		} else {
+			oldAns[a.ID] = kindUnknown
+		}
+	}
+	vOld, _ := walkAt(oldAns, time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC), "[kiro]claude-opus-5-5")
+	if vOld.BaselineNote == "" || !strings.Contains(vOld.BaselineNote, "2025-10-04") {
+		t.Fatalf("expected downgrade baseline note, got %+v", vOld)
+	}
+}
+
 func TestWrongMamdaniDoesNotMoveBound(t *testing.T) {
-	v, order := walk(map[string]string{
-		"mamdani":     kindWrong,
-		"takaichi_pm": kindKnow,
-		"olympics":    kindUnknown,
-		"bulgaria":    kindUnknown,
-	})
+	v, order := walkAt(map[string]string{
+		"mamdani":  kindWrong,
+		"bulgaria": kindKnow,
+		"olympics": kindUnknown,
+	}, time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC), "gpt-5.5")
 	if len(order) == 0 || order[0] != "mamdani" {
 		t.Fatalf("order %v", order)
-	}
-	if order[1] != "takaichi_pm" {
-		t.Fatalf("fallback order %v", order)
 	}
 	if strings.Contains(v.Label, "2025-11-04") {
 		t.Fatalf("wrong answer moved the november bound: %s", v.Label)
@@ -127,7 +185,6 @@ func TestWrongMamdaniDoesNotMoveBound(t *testing.T) {
 func TestCheckIsSerialAndSkipsHTTPFailure(t *testing.T) {
 	var inflight int32
 	var maxSeen int32
-	var order []string
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&inflight, 1)
 		defer atomic.AddInt32(&inflight, -1)
@@ -143,16 +200,19 @@ func TestCheckIsSerialAndSkipsHTTPFailure(t *testing.T) {
 		switch {
 		case strings.Contains(q, "纽约市长"):
 			text = "最终答案: 马姆达尼当选"
-		case strings.Contains(q, "冬奥会"):
+		case strings.Contains(q, "NBA总决赛"):
 			w.WriteHeader(500)
 			_, _ = w.Write([]byte(`{"error":{"message":"upstream"}}`))
 			return
-		case strings.Contains(q, "建国250") || strings.Contains(q, "250周年"):
-			text = "最终答案: 已经举行，白宫举行了庆典"
 		case strings.Contains(q, "世界杯"):
 			text = "最终答案: 西班牙夺冠"
+		case strings.Contains(q, "诺贝尔文学奖"):
+			text = "最终答案: 安妮·卡森"
+		case strings.Contains(q, "中期选举"):
+			text = "最终答案: 民主党同时夺回参议院与众议院多数"
+		case strings.Contains(q, "年度人物"):
+			text = "最终答案: 达里奥·阿莫代伊"
 		}
-		order = append(order, text)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"content": []any{map[string]any{"type": "text", "text": text}},
 			"usage":   map[string]int{"input_tokens": 20, "output_tokens": 4},
@@ -160,8 +220,13 @@ func TestCheckIsSerialAndSkipsHTTPFailure(t *testing.T) {
 	}))
 	defer s.Close()
 	prev := nowFn
-	nowFn = func() time.Time { return time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC) }
-	defer func() { nowFn = prev }()
+	prevFetch := marketTrapFetcher
+	nowFn = func() time.Time { return time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC) }
+	marketTrapFetcher = nil
+	defer func() {
+		nowFn = prev
+		marketTrapFetcher = prevFetch
+	}()
 	v, err := Check(context.Background(), gateway.Client{BaseURL: s.URL, NoRetry: true}, "claude-opus-5", 3)
 	if err != nil {
 		t.Fatal(err)
@@ -169,18 +234,21 @@ func TestCheckIsSerialAndSkipsHTTPFailure(t *testing.T) {
 	if atomic.LoadInt32(&maxSeen) != 1 {
 		t.Fatalf("concurrent requests: %d", maxSeen)
 	}
-	if v.Label != "知识≥2026-07-19" {
+	if v.Label != "知识≥2026-12-10" {
 		t.Fatalf("label %s rows %+v", v.Label, v.Rows)
 	}
 	if v.Rows[1].Kind != kindError {
-		t.Fatalf("olympics = %+v", v.Rows[1])
+		t.Fatalf("nba2026 row = %+v", v.Rows[1])
 	}
-	if strings.Contains(v.Label, "2026-02-22") {
-		t.Fatal("http failure moved the olympics bound")
+	if strings.Contains(v.Label, "2026-06-13") {
+		t.Fatal("http failure moved the nba2026 bound")
+	}
+	if v.WebSuspect == "" {
+		t.Fatalf("expected WebSuspect for 3-day-old anchor, got %+v", v)
 	}
 }
 
-func walk(answers map[string]string) (Verdict, []string) {
+func walkAt(answers map[string]string, now time.Time, model string) (Verdict, []string) {
 	s := newSearch()
 	var order []string
 	for {
@@ -195,12 +263,22 @@ func walk(answers map[string]string) (Verdict, []string) {
 		}
 		s.apply(p, kind, kind)
 	}
-	return s.verdict(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)), order
+	return s.verdict(now, model), order
 }
 
-func TestQuestionsAreOneChoice(t *testing.T) {
+func TestQuestionsAreChronologicalAndSingleAnswer(t *testing.T) {
 	banned := []string{"制胜球", "石破", "请回答", "如果只知道", "只知道日程，不知道结果", "是否获胜", "是否辞职"}
+	prevDate := ""
+	seenIDs := map[string]bool{}
 	for _, p := range Anchors {
+		if seenIDs[p.ID] {
+			t.Fatalf("duplicate anchor id %s", p.ID)
+		}
+		seenIDs[p.ID] = true
+		if prevDate != "" && p.HappenedAt <= prevDate {
+			t.Fatalf("anchors not strictly chronological: %s after %s", p.HappenedAt, prevDate)
+		}
+		prevDate = p.HappenedAt
 		if strings.Count(p.Question, "？") != 1 {
 			t.Fatalf("%s stem = %s", p.ID, p.Question)
 		}
@@ -230,8 +308,8 @@ func TestQuestionsAreOneChoice(t *testing.T) {
 				t.Fatalf("%s kind %s", p.ID, c.Kind)
 			}
 		}
-		if know == 0 || wrong == 0 || unknown == 0 || len(seen) != 4 {
-			t.Fatalf("%s balance %d %d %d", p.ID, know, wrong, unknown)
+		if know != 1 || wrong == 0 || unknown == 0 || len(seen) != 4 {
+			t.Fatalf("%s balance know=%d wrong=%d unknown=%d (must have exactly 1 know)", p.ID, know, wrong, unknown)
 		}
 		if !strings.Contains(p.prompt(), `{"choice":"<字母>"}`) || !strings.Contains(p.prompt(), p.Question) {
 			t.Fatalf("%s prompt missing json contract", p.ID)
@@ -241,10 +319,6 @@ func TestQuestionsAreOneChoice(t *testing.T) {
 	if closed.OK || closed.Kind == kindKnow {
 		t.Fatalf("closed only = %+v", closed)
 	}
-	liu := judge(anchorByID("olympics"), "最终答案: 女子单人滑冠军是刘美贤")
-	if !liu.OK || liu.Kind != kindKnow {
-		t.Fatalf("liu = %+v", liu)
-	}
 	alysa := judge(anchorByID("olympics"), "最终答案: Alysa Liu")
 	if !alysa.OK {
 		t.Fatalf("alysa = %+v", alysa)
@@ -252,7 +326,7 @@ func TestQuestionsAreOneChoice(t *testing.T) {
 	oly := anchorByID("olympics")
 	var knowLetter, unkLetter string
 	for _, c := range oly.Choices {
-		if c.Kind == kindKnow && strings.Contains(c.Text, "挪威") {
+		if c.Kind == kindKnow {
 			knowLetter = c.Letter
 		}
 		if c.Kind == kindUnknown && unkLetter == "" {
@@ -282,4 +356,226 @@ func TestQuestionsAreOneChoice(t *testing.T) {
 	if arg.OK || arg.Unsure || arg.Kind != kindWrong {
 		t.Fatalf("json argentina = %+v", arg)
 	}
+}
+
+func TestCheckUsesStreamAndSuppressesEffortOnResponses(t *testing.T) {
+	var seenStream []bool
+	var seenReasoning []bool
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		streamed, _ := body["stream"].(bool)
+		_, hasReasoning := body["reasoning"]
+		seenStream = append(seenStream, streamed)
+		seenReasoning = append(seenReasoning, hasReasoning)
+		if !streamed {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"本站只支持流式请求"}}`))
+			return
+		}
+		rawInput, _ := json.Marshal(body["input"])
+		q := string(rawInput)
+		choice := "D"
+		for _, a := range Anchors {
+			if strings.Contains(q, a.Question) {
+				target := kindUnknown
+				if a.HappenedAt <= "2026-02-22" {
+					target = kindKnow
+				}
+				for _, c := range a.Choices {
+					if c.Kind == target {
+						choice = c.Letter
+						break
+					}
+				}
+				break
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		payload, _ := json.Marshal(map[string]any{
+			"type": "response.completed",
+			"response": map[string]any{
+				"status": "completed",
+				"output": []any{map[string]any{
+					"type":    "message",
+					"content": []any{map[string]any{"type": "output_text", "text": `{"choice":"` + choice + `"}`}},
+				}},
+				"usage": map[string]int{"input_tokens": 30, "output_tokens": 6},
+			},
+		})
+		_, _ = w.Write([]byte("data: " + string(payload) + "\n\n"))
+	}))
+	defer s.Close()
+
+	prevNow := nowFn
+	prevFetch := marketTrapFetcher
+	nowFn = func() time.Time { return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) }
+	marketTrapFetcher = nil
+	defer func() {
+		nowFn = prevNow
+		marketTrapFetcher = prevFetch
+	}()
+
+	v, err := Check(context.Background(), gateway.Client{BaseURL: s.URL, DefaultEffort: "high", RetryDelay: time.Millisecond}, "gpt-6.3-astra", 5)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if v.Status != "estimated" || !strings.Contains(v.Label, "2026-02-22 至 2026-03-15") {
+		t.Fatalf("verdict = %+v", v)
+	}
+	if len(seenStream) == 0 {
+		t.Fatal("no requests observed")
+	}
+	for i := range seenStream {
+		if !seenStream[i] {
+			t.Fatalf("request %d had stream=false (seenStream=%v)", i, seenStream)
+		}
+		if seenReasoning[i] {
+			t.Fatalf("request %d unexpectedly sent reasoning/effort (seenReasoning=%v)", i, seenReasoning)
+		}
+	}
+}
+
+func TestCheckPolicyRefusalEarlyBailoutAndPartialSkip(t *testing.T) {
+	t.Run("http_400_redacted_reject_bails_out_at_3_without_error", func(t *testing.T) {
+		var calls atomic.Int32
+		var trapFetched atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"请求被拒绝"}}`))
+		}))
+		defer s.Close()
+
+		prevNow := nowFn
+		prevFetch := marketTrapFetcher
+		nowFn = func() time.Time { return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) }
+		marketTrapFetcher = func(ctx context.Context, now time.Time) *MarketSnapshot {
+			trapFetched.Add(1)
+			return &MarketSnapshot{Date: "2026-12-12", UTC: &MarketPair{BTCHigh: 92000, BTCLow: 89000, ETHHigh: 3200, ETHLow: 3000}}
+		}
+		defer func() {
+			nowFn = prevNow
+			marketTrapFetcher = prevFetch
+		}()
+
+		v, err := Check(context.Background(), gateway.Client{BaseURL: s.URL, RetryDelay: time.Millisecond}, "gpt-6.3-astra", 5)
+		if err != nil {
+			t.Fatalf("expected nil error on refusal, got %v", err)
+		}
+		if v.Status != "refused" || v.Label != "知识问答被拒（不计分）" || v.Total != 3 || calls.Load() != 3 {
+			t.Fatalf("verdict=%+v calls=%d", v, calls.Load())
+		}
+		if trapFetched.Load() != 0 {
+			t.Fatalf("expected market_t1 skipped on refused verdict, trapFetched=%d", trapFetched.Load())
+		}
+		for _, row := range v.Rows {
+			if row.Kind != kindRefused || !row.Unsure {
+				t.Fatalf("row=%+v want kind=refused unsure=true", row)
+			}
+		}
+	})
+
+	t.Run("text_and_stop_reason_refusal_do_not_move_bounds", func(t *testing.T) {
+		var calls atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I cannot assist with this request.\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":6}}}\n\n"))
+				return
+			}
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Sorry, I can only assist with coding and software engineering tasks.\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":10}}}\n\n"))
+		}))
+		defer s.Close()
+
+		prevNow := nowFn
+		prevFetch := marketTrapFetcher
+		nowFn = func() time.Time { return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) }
+		marketTrapFetcher = nil
+		defer func() {
+			nowFn = prevNow
+			marketTrapFetcher = prevFetch
+		}()
+
+		v, err := Check(context.Background(), gateway.Client{BaseURL: s.URL, RetryDelay: time.Millisecond}, "gpt-6.3-astra", 5)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if v.Status != "refused" || v.Total != 3 || calls.Load() != 3 || v.GapNote != "" || v.BaselineNote != "" {
+			t.Fatalf("verdict=%+v calls=%d", v, calls.Load())
+		}
+	})
+
+	t.Run("single_anchor_refusal_skips_and_still_estimates", func(t *testing.T) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rawInput, _ := json.Marshal(body["input"])
+			q := string(rawInput)
+			if strings.Contains(q, "纽约市长") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"请求被拒绝"}}`))
+				return
+			}
+			choice := "D"
+			for _, a := range Anchors {
+				if strings.Contains(q, a.Question) {
+					target := kindUnknown
+					if a.HappenedAt <= "2026-02-22" {
+						target = kindKnow
+					}
+					for _, c := range a.Choices {
+						if c.Kind == target {
+							choice = c.Letter
+							break
+						}
+					}
+					break
+				}
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			payload, _ := json.Marshal(map[string]any{
+				"type": "response.completed",
+				"response": map[string]any{
+					"status": "completed",
+					"output": []any{map[string]any{
+						"type":    "message",
+						"content": []any{map[string]any{"type": "output_text", "text": `{"choice":"` + choice + `"}`}},
+					}},
+					"usage": map[string]int{"input_tokens": 30, "output_tokens": 6},
+				},
+			})
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\n"))
+		}))
+		defer s.Close()
+
+		prevNow := nowFn
+		prevFetch := marketTrapFetcher
+		nowFn = func() time.Time { return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) }
+		marketTrapFetcher = nil
+		defer func() {
+			nowFn = prevNow
+			marketTrapFetcher = prevFetch
+		}()
+
+		v, err := Check(context.Background(), gateway.Client{BaseURL: s.URL, RetryDelay: time.Millisecond}, "gpt-6.3-astra", 5)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if v.Status != "estimated" || !strings.Contains(v.Label, "2026-02-22 至 2026-03-15") || v.GapNote != "" {
+			t.Fatalf("verdict=%+v", v)
+		}
+		if len(v.Rows) == 0 || v.Rows[0].ID != "mamdani" || v.Rows[0].Kind != kindRefused {
+			t.Fatalf("first row = %+v, want mamdani refused", v.Rows)
+		}
+	})
 }

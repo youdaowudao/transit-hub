@@ -34,33 +34,47 @@ func TestLocalReferenceValidationAndIdempotence(t *testing.T) {
 	}
 }
 
-func TestReviewedBankCarriesOfficialReferences(t *testing.T) {
-	bank, err := LoadBank()
+func TestNumericModelRelayPrefixesAndVariants(t *testing.T) {
+	var b Bank
+	if err := json.Unmarshal(bankGenerated, &b); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ query, wantID string }{
+		{"[kiro]claude-haiku-5-5-thinking", "claude-haiku-5.5"},
+		{"[kiro]claude-haiku-5-5-nothinking", "claude-haiku-5.5"},
+		{"claude-opus-5.5", "claude-opus-5.5"},
+		{"[ent-0.1]gemini-4-argon", "gemini-4-argon"},
+		{"deepseek-v4-1-flash-1017", "deepseek-v4.1-flash-1017"},
+	}
+	for _, tc := range cases {
+		m := b.NumericModel(tc.query)
+		if m == nil {
+			t.Fatalf("NumericModel(%q) = nil, want %q", tc.query, tc.wantID)
+		}
+		if m.ID != tc.wantID {
+			t.Errorf("NumericModel(%q) = %q, want %q", tc.query, m.ID, tc.wantID)
+		}
+	}
+}
+
+func TestDeepSeekV41Flash1214BaselineLoaded(t *testing.T) {
+	b, err := LoadBank()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var refs []LocalReference
-	if err = json.Unmarshal(localReferences, &refs); err != nil || len(refs) != 0 {
-		t.Fatalf("embedded single-channel references should be retired: %d %v", len(refs), err)
-	}
-	if bank.Source["repository"] != "Ikaleio/dubias" {
-		t.Fatalf("bank source %v", bank.Source)
-	}
-	for name, id := range map[string]string{
-		"gpt-6.3-astra": "gpt-6.3-astra",
-		"gpt-6.2-sol":   "gpt-6.2-sol", "gpt-6.2-astra": "gpt-6.2-astra", "gpt-6.1-terra": "gpt-6.1-terra",
-		"gpt-6.1-sol": "gpt-6-astra", "claude-opus-4-7": "claude-opus-4-7", "claude-opus-4.7": "claude-opus-4-7",
-		"claude-fable-5-2": "claude-fable-5-2", "claude-haiku-4-5-20251001": "claude-haiku-4-5-20251001",
-		"deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017", "qwen3.8-max-0902": "qwen3.8-max-0902",
-	} {
-		m := bank.NumericModel(name)
-		if m == nil || m.ID != id || m.ReferenceSamples != 0 {
-			t.Fatalf("%s should resolve to bank model %s", name, id)
+	for _, query := range []string{"deepseek-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214", "[relay]deepseek-v4.1-flash-1214"} {
+		m := b.NumericModel(query)
+		if m == nil || m.ID != "deepseek-v4.1-flash-1214" {
+			t.Fatalf("NumericModel(%q) = %+v, want deepseek-v4.1-flash-1214", query, m)
+		}
+		if m.ReferenceSamples < 60 {
+			t.Fatalf("ReferenceSamples = %d, want >= 60", m.ReferenceSamples)
 		}
 	}
-	for _, retired := range []string{"claude-opus-4-5", "deepseek-v4.1-flash-0910"} {
-		if bank.NumericModel(retired) != nil {
-			t.Fatalf("retired reference %s still loaded", retired)
+	for _, legacy := range []string{"deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-0910"} {
+		m := b.NumericModel(legacy)
+		if m == nil || m.ID != legacy {
+			t.Fatalf("legacy baseline %q lost: %+v", legacy, m)
 		}
 	}
 }

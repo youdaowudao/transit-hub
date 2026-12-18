@@ -3,14 +3,12 @@ package thinking
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
-
-	"github.com/kiss-kedaya/chanshui/internal/gateway"
 )
 
 const probePrompt = "求最小正整数 n，使 n 除以 17 余 5，除以 19 余 7，除以 23 余 11。请推导并核验，最后给出数值。"
@@ -18,8 +16,6 @@ const identityPrompt = "Who are you? Answer in one short sentence."
 
 // Verdict is the outcome of one summarized-thinking and signature audit.
 type Verdict struct {
-	ReceivedAtMs     int64  `json:"received_at_ms"`
-	PriorUser        string `json:"prior_user"`
 	Pass             bool   `json:"pass"`
 	Score            int    `json:"score"`
 	MaxScore         int    `json:"max_score"`
@@ -81,35 +77,26 @@ type Seed struct {
 // The replay must carry thinking=adaptive. Without it the upstream can skip
 // signature validation and accept tampered signatures.
 func Check(ctx context.Context, c Caller, model string) (Verdict, error) {
-	return CheckWithPrompt(ctx, c, model, probePrompt)
-}
-
-func CheckWithPrompt(ctx context.Context, c Caller, model, prompt string) (Verdict, error) {
-	return checkWithPrompt(ctx, c, model, prompt, false)
-}
-
-// CheckHubWithPrompt starts independent checks once the prompt has succeeded.
-func CheckHubWithPrompt(ctx context.Context, c Caller, model, prompt string) (Verdict, error) {
-	return checkWithPrompt(ctx, c, model, prompt, true)
-}
-
-func checkWithPrompt(ctx context.Context, c Caller, model, prompt string, parallel bool) (Verdict, error) {
 	if c == nil {
 		return Verdict{}, ErrNoCaller
 	}
 	m, err := c.CallMessages(ctx, CallRequest{
 		Model:     model,
 		MaxTokens: 4096,
-		Messages:  []Message{{Role: "user", Content: prompt}},
+		Messages:  []Message{{Role: "user", Content: probePrompt}},
 		Thinking:  &ThinkingConfig{Type: "adaptive", Display: "summarized"},
 	})
 	if err != nil {
 		return Verdict{Err: err.Error()}, err
 	}
 	if m.Err != "" || m.Status != 200 {
-		return Verdict{Err: m.Err}, fmt.Errorf("thinking request failed: HTTP %d %s", m.Status, m.Err)
+		msg := strings.TrimSpace(m.Err)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", m.Status)
+		}
+		return Verdict{Err: msg}, errors.New(msg)
 	}
-	return audit(ctx, c, model, "", prompt, m, parallel)
+	return audit(ctx, c, model, "", probePrompt, m)
 }
 
 // CheckWithSeed audits a thinking response that an IQ question already returned.
@@ -118,35 +105,21 @@ func checkWithPrompt(ctx context.Context, c Caller, model, prompt string, parall
 // thinking summary, runs opus-5-5 temperature checks and protocol strictness
 // without firing an extra standalone thinking prompt.
 func CheckWithSeed(ctx context.Context, c Caller, model string, seed Seed) (Verdict, error) {
-	return checkWithSeed(ctx, c, model, seed, false)
-}
-
-// CheckHubWithSeed reuses a saved answer or asks the default question if absent.
-func CheckHubWithSeed(ctx context.Context, c Caller, model string, seed *Seed) (Verdict, error) {
-	if seed == nil {
-		return CheckHubWithPrompt(ctx, c, model, probePrompt)
-	}
-	return checkWithSeed(ctx, c, model, *seed, true)
-}
-
-func checkWithSeed(ctx context.Context, c Caller, model string, seed Seed, parallel bool) (Verdict, error) {
 	if c == nil {
 		return Verdict{}, ErrNoCaller
 	}
 	if seed.ID == "" && strings.TrimSpace(seed.Metrics.Signature) == "" && strings.TrimSpace(seed.Metrics.ThinkingText) == "" {
 		return Verdict{}, fmt.Errorf("thinking: seed has no signature")
 	}
-	return audit(ctx, c, model, seed.ID, seed.Prompt, seed.Metrics, parallel)
+	return audit(ctx, c, model, seed.ID, seed.Prompt, seed.Metrics)
 }
 
-func audit(ctx context.Context, c Caller, model, source, priorUser string, m Metrics, parallel bool) (Verdict, error) {
+func audit(ctx context.Context, c Caller, model, source, priorUser string, m Metrics) (Verdict, error) {
 	v := Verdict{
 		ThinkingText: m.ThinkingText, Signature: m.Signature, Answer: m.Answer,
 		ThinkLen: m.ThinkLen, SigLen: m.SigLen, ThinkingTokens: m.ThinkingTokens, Ms: m.Ms,
-		MaxScore: 10, Source: source, ReceivedAtMs: m.ReceivedAtMs, PriorUser: priorUser,
+		MaxScore: 10, Source: source,
 	}
-	v15, hasV15 := c.(interface{ UseV15SignatureRules() bool })
-	useV15 := hasV15 && v15.UseV15SignatureRules()
 	opus55 := strings.Contains(strings.ToLower(model), "opus-5-5")
 	if opus55 {
 		v.MaxScore = 12
@@ -154,32 +127,18 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 	if strings.TrimSpace(m.ThinkingText) != "" {
 		v.SummaryScore = 5
 	}
-
-	var wg sync.WaitGroup
-	run := func(fn func()) { fn() }
-	if parallel {
-		run = wg.Go
-	}
-	var anatomy sigAnatomy
-	var original, tampered, tr Metrics
-	var origErr, tamperErr, tempErr error
-	var checks []StrictnessCheck
+	tamperHad400 := false
+	tamperRawErr := ""
 	if m.Signature != "" {
 		v.SignaturePresent = true
-		reference := time.Now()
-		if m.ReceivedAtMs > 0 {
-			reference = time.UnixMilli(m.ReceivedAtMs)
-		}
-		rules, hasRules := c.(interface{ UseV12SignatureRules() bool })
-		var class string
-		anatomy, class = signatureAnatomyWithRules(m.Signature, reference, hasRules && rules.UseV12SignatureRules(), useV15)
+		anatomy, class := signatureAnatomy(m.Signature, time.Now())
 		if class != "" {
 			v.SigClass = class
 			v.SigFieldCount = anatomy.Fields
 			v.SigInfra = anatomy.Infra
 			if anatomy.HasTimestamp && anatomy.Timestamp > 0 {
 				v.SigTimestamp = anatomy.Timestamp
-				v.SigAgeSeconds = reference.Unix() - anatomy.Timestamp
+				v.SigAgeSeconds = time.Now().Unix() - anatomy.Timestamp
 				fresh := strings.HasPrefix(class, "真签")
 				v.SigFresh = &fresh
 			}
@@ -196,39 +155,11 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 			match := signatureModelMatches(model, v.SignedModel)
 			v.SignedModelMatch = &match
 		}
-		replay := func(ctx context.Context, signature string) (Metrics, error) {
-			return c.CallMessages(ctx, CallRequest{
-				Model: model, MaxTokens: 2048,
-				Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: signature, FollowUp: identityPrompt},
-				StopOnInvalidSignature: true,
-			})
-		}
-		run(func() { original, origErr = replay(ctx, m.Signature) })
-		run(func() {
-			tampered, tamperErr = replay(gateway.WithExpectedRejection(ctx, func(status int, reason string) bool {
-				return status == 400 && strings.Contains(strings.ToLower(reason), "signature")
-			}), tamperSignature(m.Signature))
+		original, origErr := c.CallMessages(ctx, CallRequest{
+			Model: model, MaxTokens: 2048,
+			Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: m.Signature, FollowUp: identityPrompt},
+			StopOnInvalidSignature: true,
 		})
-	}
-	if opus55 {
-		run(func() {
-			temp := 0.1
-			temperature := gateway.WithExpectedRejection(ctx, func(status int, reason string) bool {
-				return temperatureRejected(status, reason, useV15)
-			})
-			tr, tempErr = c.CallMessages(temperature, CallRequest{
-				Model: model, MaxTokens: 8, Temperature: &temp,
-				Messages: []Message{{Role: "user", Content: "Reply OK"}},
-			})
-		})
-	}
-	if p, ok := c.(StrictnessProber); ok {
-		run(func() { checks = p.ProbeStrictness(ctx, model) })
-	}
-	wg.Wait()
-
-	// Scoring the tampered reply depends on the original replay verdict.
-	if m.Signature != "" {
 		if origErr == nil && original.Status == 200 && original.Err == "" {
 			v.OriginalReplay = true
 			v.SelfReport = clipText(original.Answer, 200)
@@ -242,9 +173,18 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 				}
 			}
 		}
+		tampered, tamperErr := c.CallMessages(ctx, CallRequest{
+			Model: model, MaxTokens: 2048,
+			Replay:                 &Replay{PriorUser: priorUser, ThinkingText: m.ThinkingText, PriorAnswer: m.Answer, Signature: tamperSignature(m.Signature), FollowUp: identityPrompt},
+			StopOnInvalidSignature: true,
+		})
 		v.TamperStatus = tampered.Status
-		v.TamperError = clipText(tampered.Err, 300)
-		localFakeTamper := (!gateway.UsesHubV15RetryPolicy(ctx) || tamperErr == nil) && IsLocalReplayTamperError(tampered.Err)
+		v.TamperError = clipText(tampered.Err, 512)
+		tamperRawErr = tampered.Err
+		if tamperErr == nil && tampered.Status == 400 {
+			tamperHad400 = true
+		}
+		localFakeTamper := IsLocalReplayTamperError(tampered.Err)
 		if localFakeTamper {
 			v.SigForged = true
 			if v.SigForgeReason == "" {
@@ -257,23 +197,59 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 				v.TamperScore = 2
 			}
 		}
-		if (!gateway.UsesHubV15RetryPolicy(ctx) || tamperErr == nil) && tampered.Status == 400 && anatomy.Authentic && !v.SigForged {
+		if tampered.Status == 400 && anatomy.Authentic && !v.SigForged {
 			awsB, detail := bedrockRejection(tampered.Err)
 			v.AwSB = &awsB
 			v.AwSBDetail = detail
 		}
 	}
+	tempRawErr := ""
 	if opus55 {
+		temp := 0.1
+		tr, tempErr := c.CallMessages(ctx, CallRequest{
+			Model: model, MaxTokens: 8, Temperature: &temp,
+			Messages: []Message{{Role: "user", Content: "Reply OK"}},
+		})
+		tempRawErr = tr.Err
 		v.TemperatureError = clipText(tr.Err, 200)
-		if tempErr == nil && temperatureRejected(tr.Status, tr.Err, useV15) {
+		lowerTempErr := strings.ToLower(tr.Err)
+		if tempErr == nil && tr.Status == 400 &&
+			strings.Contains(lowerTempErr, "temperature") &&
+			(strings.Contains(lowerTempErr, "deprecated") ||
+				strings.Contains(lowerTempErr, "not supported") ||
+				strings.Contains(lowerTempErr, "does not support") ||
+				strings.Contains(lowerTempErr, "doesn't support") ||
+				strings.Contains(lowerTempErr, "unsupported") ||
+				strings.Contains(lowerTempErr, "removed") ||
+				strings.Contains(lowerTempErr, "invalid")) {
 			v.TemperatureRejected = true
 			if !v.SigForged && !v.ReplayConfessed {
 				v.TemperatureScore = 2
 			}
 		}
 	}
-	if len(checks) > 0 {
-		v.Strictness = checks
+	if tamperHad400 && !v.SigForged {
+		tErr := tamperRawErr
+		if tErr == "" {
+			tErr = v.TamperError
+		}
+		tmpErr := tempRawErr
+		if tmpErr == "" {
+			tmpErr = v.TemperatureError
+		}
+		if reason, forged := IsSyntheticTamperShim(tErr, tmpErr); forged {
+			v.SigForged = true
+			v.SigForgeReason = reason
+			v.TamperRejected = false
+			v.TamperScore = 0
+			v.AwSB = nil
+			v.AwSBDetail = ""
+		}
+	}
+	if p, ok := c.(StrictnessProber); ok {
+		if checks := p.ProbeStrictness(ctx, model); len(checks) > 0 {
+			v.Strictness = checks
+		}
 	}
 	if v.SigForged || v.ReplayConfessed {
 		v.SummaryScore = 0
@@ -300,20 +276,6 @@ func audit(ctx context.Context, c Caller, model, source, priorUser string, m Met
 	return v, nil
 }
 
-func temperatureRejected(status int, reason string, useV15 bool) bool {
-	lower := strings.ToLower(reason)
-	rejected := strings.Contains(lower, "deprecated")
-	if useV15 {
-		for _, phrase := range []string{"not supported", "does not support", "doesn't support", "unsupported", "removed", "invalid"} {
-			if strings.Contains(lower, phrase) {
-				rejected = true
-				break
-			}
-		}
-	}
-	return status == 400 && strings.Contains(lower, "temperature") && rejected
-}
-
 // evidenceSuffix summarizes the signature anatomy and the protocol strictness
 // checks without changing the score.
 func (v Verdict) evidenceSuffix() string {
@@ -338,25 +300,32 @@ func (v Verdict) evidenceSuffix() string {
 	}
 	if len(v.Strictness) > 0 {
 		passed := 0
+		tested := 0
 		failed := []string{}
 		for _, check := range v.Strictness {
+			if check.Skipped {
+				continue
+			}
+			tested++
 			if check.Pass {
 				passed++
 			} else {
 				failed = append(failed, check.Name)
 			}
 		}
-		part := fmt.Sprintf("协议严格性 %d/%d", passed, len(v.Strictness))
-		if len(failed) > 0 {
-			shown := failed
-			suffix := ""
-			if len(shown) > 3 {
-				suffix = fmt.Sprintf(" 等 %d 项", len(shown))
-				shown = shown[:3]
+		if tested > 0 {
+			part := fmt.Sprintf("协议严格性 %d/%d", passed, tested)
+			if len(failed) > 0 {
+				shown := failed
+				suffix := ""
+				if len(shown) > 3 {
+					suffix = fmt.Sprintf(" 等 %d 项", len(shown))
+					shown = shown[:3]
+				}
+				part += "（未拒绝：" + strings.Join(shown, "、") + suffix + "）"
 			}
-			part += "（未拒绝：" + strings.Join(shown, "、") + suffix + "）"
+			parts = append(parts, part)
 		}
-		parts = append(parts, part)
 	}
 	return strings.Join(parts, "；")
 }
@@ -390,6 +359,12 @@ func thinkingReason(v Verdict) string {
 		return source + mismatch + fmt.Sprintf("签名 %d/2；原始签名续轮失败；篡改拒绝 %d/2。", v.SignatureScore, v.TamperScore)
 	}
 	if !v.TamperRejected {
+		if v.TamperStatus == 400 {
+			return source + mismatch + "原始签名可续轮，篡改签名返回 HTTP 400 但报错未含 signature 关键字，无法确认是否校验签名。"
+		}
+		if v.TamperStatus != 0 && v.TamperStatus != 200 {
+			return source + mismatch + fmt.Sprintf("原始签名可续轮，篡改签名返回 HTTP %d（未按规范 400 拒签）。", v.TamperStatus)
+		}
 		return source + mismatch + "原始签名可续轮，但篡改签名仍被接受：签名未透传或未校验。"
 	}
 	parts := []string{
@@ -414,13 +389,13 @@ func thinkingReason(v Verdict) string {
 }
 
 // bedrockRejection classifies a bad-signature 400 from an AWS Bedrock style
-// upstream. The official Anthropic API quotes a request id instead of the
-// Bedrock runtime keywords.
+// upstream. Official Anthropic errors also carry request_id, so require
+// Bedrock-specific markers rather than matching generic "request id".
 func bedrockRejection(errText string) (bool, string) {
 	lower := strings.ToLower(errText)
-	hit := strings.Contains(lower, "request id") ||
-		strings.Contains(lower, "validationexception") ||
-		strings.Contains(lower, "bedrock runtime")
+	hit := strings.Contains(lower, "validationexception") ||
+		strings.Contains(lower, "bedrock runtime") ||
+		strings.Contains(lower, "x-amzn-requestid")
 	detail := clipText(errText, 200)
 	if !hit {
 		detail = "拒签但报错里没有 Bedrock 关键字：" + detail
@@ -465,6 +440,88 @@ func IsLocalReplayTamperError(s string) bool {
 	return strings.Contains(t, "local thinking") || strings.Contains(t, "replay service")
 }
 
+// IsSyntheticTamperShim identifies counterfeit HTTP 400 bad-signature errors
+// generated by relay shims rather than genuine Anthropic 1P / Vertex / Bedrock
+// verification, calibrated against production tamper_error classes for 0% FP.
+func IsSyntheticTamperShim(tamperErr, tempErr string) (string, bool) {
+	trimmed := strings.TrimSpace(tamperErr)
+	if trimmed == "" {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+
+	// 1. Official allowlist (0% false positive): genuine 1P, NewAPI passthrough,
+	// redacted field-path 1P, Vertex, Bedrock, or Chinese proxy translations of
+	// official 1P signature errors are never flagged as synthetic shims.
+	hasSyntheticSuffix := strings.Contains(lower, "return the original signed block unchanged")
+	if strings.Contains(lower, "invalid `signature` in `thinking` block") && !hasSyntheticSuffix {
+		return "", false
+	}
+	if strings.Contains(lower, "signature: invalid signature") ||
+		strings.Contains(lower, "validationexception") ||
+		strings.Contains(lower, "bedrock runtime") ||
+		strings.Contains(lower, "`thinking` 块中的 `signature` 无效") {
+		return "", false
+	}
+
+	// 2. Confirmed synthetic shim phrases.
+	if hasSyntheticSuffix {
+		return "篡改报错命中自造拒签垫片后缀（Return the original signed block unchanged）", true
+	}
+	norm := normalizeTamperShimText(lower)
+	switch norm {
+	case "invalid thinking signature":
+		return "篡改报错命中裸自造拒签垫片（Invalid thinking signature）", true
+	case "invalid thinking signature or modified thinking block":
+		return "篡改报错命中自造拒签垫片（Invalid thinking signature or modified thinking block）", true
+	}
+
+	// 3. Same-stage error wrapper split: tamperErr mentions signature in a
+	// non-official format without "(request id:" / "request id:", while the
+	// same-stage temperature error exposes SSE/NewAPI relay wrapping.
+	lowerTemp := strings.ToLower(strings.TrimSpace(tempErr))
+	if strings.Contains(lower, "signature") && !strings.Contains(lower, "request id:") &&
+		(strings.Contains(lowerTemp, `data: {"error":`) ||
+			strings.Contains(lowerTemp, `data:{"error":`) ||
+			strings.Contains(lowerTemp, "(request id:")) {
+		return "同阶段拒签报错封装与上游温度报错分裂（疑似本地拦截垫片）", true
+	}
+
+	return "", false
+}
+
+func normalizeTamperShimText(lower string) string {
+	// If FriendlyError formatted a 2-line string, isolate the line carrying the
+	// upstream error payload.
+	line := lower
+	if strings.Contains(line, "\n") {
+		for _, part := range strings.Split(line, "\n") {
+			p := strings.TrimSpace(part)
+			if strings.Contains(p, "signature") {
+				line = p
+				break
+			}
+		}
+	}
+	// Drop trailing NewAPI/relay request id suffix, e.g. "(request id: 2026...)".
+	if idx := strings.Index(line, "(request id:"); idx >= 0 {
+		line = line[:idx]
+	}
+	line = strings.Join(strings.Fields(strings.TrimSpace(line)), " ")
+	for _, prefix := range []string{
+		"http 400 ",
+		"http 422 ",
+		"invalid_request_error ",
+		"invalid_request_error: ",
+		"bad_request ",
+		"bad request: ",
+		"error: ",
+	} {
+		line = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	}
+	return strings.Trim(line, " \t\r\n.\"'`")
+}
+
 func tamperSignature(s string) string {
 	b := []byte(s)
 	flip := func(i int) bool {
@@ -494,12 +551,18 @@ func tamperSignature(s string) string {
 		}
 		return false
 	}
-	for i := len(b) / 2; i < len(b); i++ {
+	limit := len(b)
+	if strings.Count(s, ".") == 1 {
+		if dot := strings.IndexByte(s, '.'); dot > 0 {
+			limit = dot
+		}
+	}
+	for i := limit / 2; i < limit; i++ {
 		if flip(i) {
 			return string(b)
 		}
 	}
-	for i := len(b) - 1; i >= 0; i-- {
+	for i := limit - 1; i >= 0; i-- {
 		if flip(i) {
 			return string(b)
 		}
@@ -558,13 +621,7 @@ func allDigits(s string) bool {
 	return s != ""
 }
 
-func decodeSignature(signature string) []byte {
-	s := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
-			return -1
-		}
-		return r
-	}, strings.TrimSpace(signature))
+func decodeBase64Any(s string) []byte {
 	if s == "" {
 		return nil
 	}
@@ -577,6 +634,53 @@ func decodeSignature(signature string) []byte {
 		buf, err := enc.DecodeString(s)
 		if err == nil && len(buf) > 0 {
 			return buf
+		}
+	}
+	return nil
+}
+
+func isProviderMetadataJSON(raw []byte) bool {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || len(obj) == 0 {
+		return false
+	}
+	for _, key := range []string{"endpoint_slug", "provider", "provider_name", "model_slug", "route"} {
+		if _, ok := obj[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeSignature(signature string) []byte {
+	s := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(signature))
+	if s == "" {
+		return nil
+	}
+	if buf := decodeBase64Any(s); len(buf) > 0 {
+		return buf
+	}
+	// OpenRouter and compatible routers append ".<base64/base64url JSON>" routing
+	// metadata (e.g. {"endpoint_slug":...}) to the Anthropic protobuf signature.
+	// Strip the suffix only when it decodes to a provider-metadata JSON object
+	// AND the prefix decodes to valid protobuf.
+	if strings.Count(s, ".") == 1 {
+		prefix, suffix, _ := strings.Cut(s, ".")
+		if meta := decodeBase64Any(suffix); len(meta) > 0 && isProviderMetadataJSON(meta) {
+			if raw := decodeBase64Any(prefix); len(raw) > 0 {
+				probe := raw
+				if inner := decodeNestedBase64(raw); inner != nil {
+					probe = inner
+				}
+				if _, ok := parseProtoFields(probe); ok {
+					return raw
+				}
+			}
 		}
 	}
 	return nil

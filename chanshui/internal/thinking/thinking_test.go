@@ -1,12 +1,9 @@
 package thinking
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
-	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -37,7 +34,6 @@ var testValidSig = validV4Signature("thinking")
 // fakeCaller returns one first-turn metric and lets the test decide how replay
 // and temperature requests behave.
 type fakeCaller struct {
-	mu       sync.Mutex
 	first    Metrics
 	firstErr error
 	replay   func(CallRequest) (Metrics, error)
@@ -45,9 +41,7 @@ type fakeCaller struct {
 }
 
 func (f *fakeCaller) CallMessages(ctx context.Context, req CallRequest) (Metrics, error) {
-	f.mu.Lock()
 	f.calls = append(f.calls, req)
-	f.mu.Unlock()
 	if (req.Replay != nil || req.Temperature != nil) && f.replay != nil {
 		return f.replay(req)
 	}
@@ -55,62 +49,6 @@ func (f *fakeCaller) CallMessages(ctx context.Context, req CallRequest) (Metrics
 		return Metrics{}, f.firstErr
 	}
 	return f.first, nil
-}
-
-func TestHubThinkingKeepsRequestConditionsAndScores(t *testing.T) {
-	const model = "claude-opus-5-5"
-	for _, tc := range []struct {
-		name, prompt             string
-		seed, unsigned, rejected bool
-		wantCalls                int
-	}{
-		{name: "default", wantCalls: 4},
-		{name: "template", prompt: "edited question", wantCalls: 4},
-		{name: "reuse", seed: true, wantCalls: 3},
-		{name: "no signature", seed: true, unsigned: true, wantCalls: 1},
-		{name: "first request failed", rejected: true, wantCalls: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			first := Metrics{Status: 200, ThinkingText: "summary", Answer: "21", Signature: testValidSig}
-			if tc.unsigned {
-				first.Signature = ""
-			}
-			if tc.rejected {
-				first = Metrics{Status: 403, Err: "fixture rejected first request"}
-			}
-			seed := Seed{ID: "Q6", Prompt: "earlier question", Metrics: first}
-			run := func(hub bool) Verdict {
-				c := proberCaller{fakeCaller: &fakeCaller{first: first, replay: validReplay}, checks: []StrictnessCheck{{Name: "fixture", Status: 400, Pass: true}}}
-				var v Verdict
-				var err error
-				switch {
-				case tc.seed && hub:
-					v, err = CheckHubWithSeed(t.Context(), c, model, &seed)
-				case tc.seed:
-					v, err = CheckWithSeed(t.Context(), c, model, seed)
-				case tc.prompt != "" && hub:
-					v, err = CheckHubWithPrompt(t.Context(), c, model, tc.prompt)
-				case tc.prompt != "":
-					v, err = CheckWithPrompt(t.Context(), c, model, tc.prompt)
-				case hub:
-					v, err = CheckHubWithSeed(t.Context(), c, model, nil)
-				default:
-					v, err = Check(t.Context(), c, model)
-				}
-				if (err != nil) != tc.rejected || len(c.calls) != tc.wantCalls || (len(v.Strictness) == 0) != tc.rejected {
-					t.Fatalf("Hub=%v calls=%d strictness=%v error=%v", hub, len(c.calls), v.Strictness, err)
-				}
-				if !tc.seed && c.calls[0].Messages[0].Content != cmp.Or(tc.prompt, probePrompt) {
-					t.Fatal("changed initial prompt")
-				}
-				return v
-			}
-			want, got := run(false), run(true)
-			if !reflect.DeepEqual(want, got) {
-				t.Fatalf("parallel verdict differs\nserial %+v\nHub %+v", want, got)
-			}
-		})
-	}
 }
 
 func validReplay(req CallRequest) (Metrics, error) {
@@ -604,5 +542,170 @@ func TestCheckWithSeedHandlesStrippedThinkingWithoutError(t *testing.T) {
 	}
 	if len(fc.calls) != 0 {
 		t.Fatalf("stripped seed should not fire extra thinking prompt, got %d calls", len(fc.calls))
+	}
+}
+
+func TestCheckDropsEnglishPrefixOnFriendlyError(t *testing.T) {
+	friendly := "上游服务异常，属上游侧故障，非本站问题（HTTP 502）；已尝试 4 次"
+	fc := &fakeCaller{first: Metrics{Status: 502, Err: friendly}}
+	v, err := Check(context.Background(), fc, "claude-sonnet-5-5")
+	if err == nil {
+		t.Fatal("expected error for HTTP 502")
+	}
+	if err.Error() != friendly || v.Err != friendly {
+		t.Fatalf("got err=%q v.Err=%q, want %q without English prefix", err.Error(), v.Err, friendly)
+	}
+	if strings.Contains(err.Error(), "thinking request failed") {
+		t.Fatalf("error still carries English prefix: %q", err.Error())
+	}
+
+	// Empty m.Err with non-200 status falls back cleanly to HTTP status without English prefix.
+	fcEmpty := &fakeCaller{first: Metrics{Status: 503}}
+	v2, err2 := Check(context.Background(), fcEmpty, "claude-sonnet-5-5")
+	if err2 == nil || err2.Error() != "HTTP 503" || v2.Err != "HTTP 503" {
+		t.Fatalf("empty m.Err fallback got err=%v v.Err=%q, want HTTP 503", err2, v2.Err)
+	}
+}
+
+func TestIsSyntheticTamperShimPositiveAndNegative(t *testing.T) {
+	positives := []struct {
+		name      string
+		tamperErr string
+		tempErr   string
+	}{
+		{
+			name:      "bare_invalid_thinking_signature",
+			tamperErr: "Invalid thinking signature",
+		},
+		{
+			name:      "friendly_wrapped_invalid_thinking_signature",
+			tamperErr: "上游拒绝请求参数，请核对模型及接口兼容性（HTTP 400）\nHTTP 400 invalid_request_error Invalid thinking signature",
+		},
+		{
+			name:      "modified_thinking_block_shim",
+			tamperErr: "HTTP 400 invalid_request_error Invalid thinking signature or modified thinking block.",
+		},
+		{
+			name:      "return_original_signed_block_unchanged",
+			tamperErr: "messages.1.content.0: Invalid `signature` in `thinking` block. Return the original signed block unchanged.",
+		},
+		{
+			name:      "wrapper_split_sse_data",
+			tamperErr: "HTTP 400 invalid_request_error Invalid signature",
+			tempErr:   `HTTP 400 data: {"error":{"type":"invalid_request_error","message":"temperature is deprecated"}} (request id: 202612160001)`,
+		},
+		{
+			name:      "wrapper_split_newapi_rid",
+			tamperErr: "HTTP 400 signature mismatch",
+			tempErr:   "HTTP 400 invalid_request_error `temperature` is deprecated for this model. (request id: 202612160002)",
+		},
+	}
+	for _, tc := range positives {
+		t.Run("pos_"+tc.name, func(t *testing.T) {
+			reason, ok := IsSyntheticTamperShim(tc.tamperErr, tc.tempErr)
+			if !ok || reason == "" {
+				t.Fatalf("IsSyntheticTamperShim(%q, %q) = (%q, %v), want forged=true", tc.tamperErr, tc.tempErr, reason, ok)
+			}
+		})
+	}
+
+	negatives := []struct {
+		name      string
+		tamperErr string
+		tempErr   string
+	}{
+		{
+			name:      "anthropic_1p",
+			tamperErr: "HTTP 400 invalid_request_error messages.1.content.0: Invalid `signature` in `thinking` block",
+			tempErr:   "HTTP 400 `temperature` is deprecated for this model. (request id: 20261216)",
+		},
+		{
+			name:      "newapi_passthrough_with_rid",
+			tamperErr: "HTTP 400 invalid_request_error messages.1.content.0: Invalid `signature` in `thinking` block (request id: 202612160009)",
+			tempErr:   "HTTP 400 `temperature` is deprecated for this model. (request id: 202612160010)",
+		},
+		{
+			name:      "redacted_field_path_1p",
+			tamperErr: "HTTP 400 ***.***.content.0: Invalid `signature` in `thinking` block",
+			tempErr:   `HTTP 400 data: {"error":{"message":"temperature deprecated"}}`,
+		},
+		{
+			name:      "vertex_signature_error",
+			tamperErr: "HTTP 400 thinking.signature: Invalid signature",
+			tempErr:   "HTTP 400 temperature deprecated (request id: 20261216)",
+		},
+		{
+			name:      "bedrock_validation_exception",
+			tamperErr: "HTTP 400 ValidationException: Invalid signature in thinking block",
+			tempErr:   "HTTP 400 temperature deprecated (request id: 20261216)",
+		},
+		{
+			name:      "bedrock_runtime_error",
+			tamperErr: "HTTP 400 Bedrock Runtime rejected invalid signature",
+			tempErr:   "HTTP 400 temperature deprecated (request id: 20261216)",
+		},
+		{
+			name:      "chinese_proxy_translation",
+			tamperErr: "HTTP 400 messages.1.content.0: `thinking` 块中的 `signature` 无效",
+			tempErr:   "HTTP 400 temperature 不支持 (request id: 20261216)",
+		},
+	}
+	for _, tc := range negatives {
+		t.Run("neg_"+tc.name, func(t *testing.T) {
+			reason, ok := IsSyntheticTamperShim(tc.tamperErr, tc.tempErr)
+			if ok || reason != "" {
+				t.Fatalf("IsSyntheticTamperShim(%q, %q) = (%q, %v), want false (0%% FP)", tc.tamperErr, tc.tempErr, reason, ok)
+			}
+		})
+	}
+}
+
+func TestCheckZeroesScoreOnSyntheticTamperShim(t *testing.T) {
+	cases := []struct {
+		name      string
+		model     string
+		tamperErr string
+		tempErr   string
+	}{
+		{
+			name:      "bare_shim_non_opus55",
+			model:     "claude-sonnet-5-5",
+			tamperErr: "HTTP 400 invalid_request_error Invalid thinking signature",
+		},
+		{
+			name:      "unchanged_suffix_opus55",
+			model:     "claude-opus-5-5",
+			tamperErr: "messages.1.content.0: Invalid `signature` in `thinking` block. Return the original signed block unchanged.",
+			tempErr:   "`temperature` is deprecated for this model.",
+		},
+		{
+			name:      "wrapper_split_opus55",
+			model:     "claude-opus-5-5",
+			tamperErr: "HTTP 400 Invalid signature",
+			tempErr:   `HTTP 400 data: {"error":{"type":"invalid_request_error","message":"temperature is deprecated"}} (request id: 20261216)`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeCaller{
+				first: Metrics{Status: 200, ThinkLen: 400, SigLen: len(testValidSig), ThinkingText: "step by step", Signature: testValidSig},
+				replay: func(req CallRequest) (Metrics, error) {
+					if req.Temperature != nil {
+						return Metrics{Status: 400, Err: tc.tempErr}, nil
+					}
+					if req.Replay != nil && req.Replay.Signature == testValidSig {
+						return Metrics{Status: 200, Answer: "I'm Claude, made by Anthropic."}, nil
+					}
+					return Metrics{Status: 400, Err: tc.tamperErr}, nil
+				},
+			}
+			v, err := Check(context.Background(), fc, tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !v.SigForged || v.SigForgeReason == "" || v.Score != 0 || v.Pass || v.TamperRejected || v.AwSB != nil {
+				t.Fatalf("synthetic tamper shim must set SigForged and zero score: %+v", v)
+			}
+		})
 	}
 }

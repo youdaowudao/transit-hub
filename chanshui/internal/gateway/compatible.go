@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics, error) {
@@ -29,7 +30,11 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 		messages = append(messages, map[string]any{"role": "system", "content": system.String()})
 	}
 	for _, message := range q.History {
-		messages = append(messages, map[string]any{"role": message.Role, "content": message.Content})
+		var content any = message.Content
+		if len(message.Images) > 0 {
+			content = wireContentWithImages(message.Content, message.Images, protocol)
+		}
+		messages = append(messages, map[string]any{"role": message.Role, "content": content})
 	}
 	messages = append(messages, map[string]any{"role": "user", "content": userWireContent(q, protocol)})
 	body := map[string]any{"model": q.Model, "stream": q.Stream}
@@ -41,11 +46,11 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 		path = "/responses"
 		body["input"] = messages
 		body["max_output_tokens"] = q.MaxTokens
-		if q.PromptCacheKey != "" {
-			body["prompt_cache_key"] = q.PromptCacheKey
-		}
 		if q.Effort != "" {
 			body["reasoning"] = map[string]string{"effort": q.Effort}
+		}
+		if q.PromptCacheKey != "" {
+			body["prompt_cache_key"] = q.PromptCacheKey
 		}
 	} else {
 		body["messages"] = messages
@@ -103,568 +108,558 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Key)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", c.ua())
+	c.applyCodexHeaders(req)
 	start := time.Now()
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return Metrics{}, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
+		return Metrics{}, fmt.Errorf("%s", Redact(err.Error()))
 	}
 	defer resp.Body.Close()
 	m := Metrics{Status: resp.StatusCode, Protocol: protocol, Via: "direct", FirstByteMs: time.Since(start).Milliseconds()}
-	m.logicalErrors = UsesLogicalRetryPolicy(ctx)
-	m.hubV14Completion = UsesHubV14RetryPolicy(ctx)
-	m.hubV15Retry = UsesHubV15RetryPolicy(ctx)
-	m.checkClientGate = c.UseV15ProbeRules
 	defer func() {
-		m.reportError(ctx)
-		c.recordMetrics(finishUsage(m))
+		c.recordCompatibleMetrics(m)
+		if c.Telemetry != nil {
+			estIn, hasImg, hasTools, hasPriorSig := estimateCallRequestShape(q)
+			cacheWrite := m.CacheCreation5m + m.CacheCreation1h
+			ms := m.Ms
+			if ms == 0 {
+				ms = time.Since(start).Milliseconds()
+			}
+			c.recordTelemetry(ProbeCallEvent{
+				Probe:        ProbeTag(ctx),
+				Protocol:     m.Protocol,
+				MsgIDPrefix:  ClassifyMsgIDPrefix(m.ResponseID),
+				RespModel:    m.ResponseModel,
+				ErrWrapper:   ClassifyErrWrapper(m.Err),
+				Status:       m.Status,
+				BilledIn:     m.InputTokens + m.CacheRead + cacheWrite,
+				InputTokens:  m.InputTokens,
+				CacheRead:    m.CacheRead,
+				CacheWrite:   cacheWrite,
+				OutputTokens: m.OutputTokens,
+				EstIn:        estIn,
+				Ms:           ms,
+				UsagePresent: m.UsagePresent,
+				HasImage:     hasImg,
+				HasTools:     hasTools,
+				HasPriorSig:  hasPriorSig,
+			})
+		}
 	}()
 	if resp.StatusCode != 200 {
-		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if m.hubV15Retry {
-			m.observeResponseError(errBody, protocol)
-			if readErr != nil {
-				m.Err = "读取上游错误响应中断：" + logicalErrorDetail(readErr.Error(), c.Key, 200)
-				return finishUsage(m), safeRequestError(readErr, m.Err)
-			}
-		}
-		if !c.UseV15ProbeRules && resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		m.Ms = time.Since(start).Milliseconds()
+		if resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
 			m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
-			return finishUsage(m), nil
+			return m, nil
 		}
-		structured := ""
-		if m.logicalErrors {
-			detail, present := projectRawAPIError(errBody, protocol)
-			if apiErrorForStatus(detail, present, m.Status) {
-				structured = detail.logicalDetail(1200, c.Key)
-			}
-		} else {
-			var legacy struct {
-				Type  string
-				Error *apiErrorInner
-			}
-			if json.Unmarshal(errBody, &legacy) == nil && legacy.Error != nil {
-				structured = legacy.Error.detail(1200, c.Key)
-			}
+		var apiErr struct {
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
 		}
-		if structured != "" {
-			m.Err = fmt.Sprintf("HTTP %d %s", resp.StatusCode, structured)
-		} else if c.PreserveErrorReason || m.hubV15Retry {
-			var detail struct {
-				Message string          `json:"message"`
-				Detail  string          `json:"detail"`
-				Error   json.RawMessage `json:"error"`
-			}
-			message := ""
-			if json.Unmarshal(errBody, &detail) == nil {
-				parts := []string{}
-				for _, v := range []string{detail.Message, detail.Detail} {
-					if strings.TrimSpace(v) != "" {
-						parts = append(parts, v)
-					}
-				}
-				var stringError string
-				if json.Unmarshal(detail.Error, &stringError) == nil && strings.TrimSpace(stringError) != "" {
-					parts = append(parts, stringError)
-				}
-				message = strings.Join(parts, "；")
-			} else if !strings.Contains(strings.ToLower(string(errBody)), "<html") && !strings.Contains(strings.ToLower(string(errBody)), "<!doctype") {
-				message = strings.TrimSpace(string(errBody))
-			}
-			if message == "" {
-				message = "上游没有提供可读取的具体错误原因，请检查上游请求日志后补测"
-			}
-			reason := trunc(Redact(RedactSecret(message, c.Key)), 1200)
-			if m.logicalErrors {
-				reason = logicalErrorDetail(message, c.Key, 1200)
-			}
-			m.Err = fmt.Sprintf("HTTP %d：%s", resp.StatusCode, reason)
+		if json.Unmarshal(errBody, &apiErr) == nil && apiErr.Error.Message != "" {
+			m.Err = fmt.Sprintf("HTTP %d %s %s", resp.StatusCode, apiErr.Error.Type, Redact(apiErr.Error.Message))
 		} else {
 			m.Err = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return finishUsage(m), nil
+		return m, nil
 	}
-	m.CacheUsage = &CacheUsage{}
-	m.StreamExpected = q.Stream && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
-	m.CacheRequired = q.CaptureCacheUsage
 	if q.Stream && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		err = parseCompatibleEvents(resp.Body, protocol, &m, c.DiscardSSEFrames, nil, c.Key)
+		err = parseCompatibleStream(resp.Body, protocol, &m)
 	} else {
-		raw, err = readResponseBody(ctx, resp.Body)
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		if err == nil {
-			err = parseCompatibleReply(raw, protocol, &m, c.Key, "")
-		} else if m.hubV15Retry {
-			m.observeResponseError(raw, protocol)
-			err = fmt.Errorf("读取上游响应中断，未完整结束：%w", err)
+			err = parseCompatibleJSON(raw, protocol, &m)
 		}
 	}
 	if err != nil {
-		m.Err = Redact(redactKey(err.Error(), c.Key))
-		if c.UseV15ProbeRules && isGatePayload(raw) {
-			m.Err = UpstreamResponseDetail(raw, c.Key)
-		}
-		if UsesLogicalRetryPolicy(ctx) && isFinalRequestError(err) {
-			return finishUsage(m), safeRequestError(err, m.Err)
-		}
+		m.Err = Redact(err.Error())
 	}
 	m.Ms = time.Since(start).Milliseconds()
-	return finishUsage(m), nil
+	return m, nil
 }
 func compatibleUsage(u map[string]json.RawMessage, m *Metrics) {
 	if len(u) == 0 {
 		return
 	}
+	present := func(v json.RawMessage) bool {
+		return len(v) > 0 && string(v) != "null"
+	}
+	readInt := func(k string) int {
+		var n int
+		json.Unmarshal(u[k], &n)
+		return n
+	}
+	nonNegRaw := func(v json.RawMessage) (int, bool) {
+		if len(v) == 0 {
+			return 0, false
+		}
+		if string(v) == "null" {
+			return 0, true
+		}
+		var n int
+		if json.Unmarshal(v, &n) != nil {
+			return 0, false
+		}
+		if n < 0 {
+			n = 0
+		}
+		return n, true
+	}
+	_, hasInput := u["input_tokens"]
+	_, hasPrompt := u["prompt_tokens"]
+	m.UsagePresent = (hasInput && present(u["input_tokens"])) || (hasPrompt && present(u["prompt_tokens"]))
+	m.InputTokens = readInt("input_tokens")
+	if present(u["prompt_tokens"]) {
+		m.InputTokens = readInt("prompt_tokens")
+	}
+	m.RawInputTokens = m.InputTokens
+	m.OutputTokens = readInt("output_tokens")
+	m.OutputReported = present(u["output_tokens"])
+	if present(u["completion_tokens"]) {
+		m.OutputTokens = readInt("completion_tokens")
+		m.OutputReported = true
+	}
 	var inputDetails, promptDetails map[string]json.RawMessage
 	json.Unmarshal(u["input_tokens_details"], &inputDetails)
 	json.Unmarshal(u["prompt_tokens_details"], &promptDetails)
-	next := compatibleCacheUsage(u, inputDetails, promptDetails)
-	var split json.RawMessage
-	if compatibleNestedWrite(inputDetails, promptDetails).State == CacheCountMissing {
-		split = u["cache_creation"]
+	// Nested keys win even when they are zero or null. Positive top-level
+	// aliases are only a fallback. This is the sub2api responses/chat order.
+	switch {
+	case len(inputDetails["cached_tokens"]) > 0:
+		m.CacheRead, m.CacheReadReported = nonNegRaw(inputDetails["cached_tokens"])
+	case len(promptDetails["cached_tokens"]) > 0:
+		m.CacheRead, m.CacheReadReported = nonNegRaw(promptDetails["cached_tokens"])
+	case present(u["cache_read_input_tokens"]):
+		m.CacheRead, m.CacheReadReported = nonNegRaw(u["cache_read_input_tokens"])
+	case present(u["cache_read_tokens"]):
+		m.CacheRead, m.CacheReadReported = nonNegRaw(u["cache_read_tokens"])
+	case present(u["cached_tokens"]):
+		m.CacheRead, m.CacheReadReported = nonNegRaw(u["cached_tokens"])
+	case present(u["prompt_cache_hit_tokens"]):
+		m.CacheRead, m.CacheReadReported = nonNegRaw(u["prompt_cache_hit_tokens"])
 	}
-	// A relay may report both an aggregate and its TTL breakdown. Use the
-	// larger observation once, so the billed input remains inclusive.
-	for _, details := range []map[string]json.RawMessage{inputDetails, promptDetails} {
-		if tiers := details["cache_write_tokens_details"]; tiers != nil {
-			split = tiers
-			next.Write = cacheCreationCount(next.Write, tiers)
+	nestedWrite := false
+	m.promptCacheMissTokens = 0
+	m.PromptCacheMissReported = false
+	switch {
+	case len(inputDetails["cache_write_tokens"]) > 0:
+		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(inputDetails["cache_write_tokens"])
+		nestedWrite = m.CacheWriteReported
+	case len(promptDetails["cache_write_tokens"]) > 0:
+		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(promptDetails["cache_write_tokens"])
+		nestedWrite = m.CacheWriteReported
+	case len(inputDetails["cache_creation_tokens"]) > 0:
+		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(inputDetails["cache_creation_tokens"])
+		nestedWrite = m.CacheWriteReported
+	case len(promptDetails["cache_creation_tokens"]) > 0:
+		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(promptDetails["cache_creation_tokens"])
+		nestedWrite = m.CacheWriteReported
+	case len(inputDetails["cached_creation_tokens"]) > 0:
+		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(inputDetails["cached_creation_tokens"])
+		nestedWrite = m.CacheWriteReported
+	case len(promptDetails["cached_creation_tokens"]) > 0:
+		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(promptDetails["cached_creation_tokens"])
+		nestedWrite = m.CacheWriteReported
+	}
+	if nestedWrite {
+		m.CacheCreation1h = 0
+	} else {
+		switch {
+		case present(u["cache_write_tokens"]) && readInt("cache_write_tokens") > 0:
+			m.CacheCreation5m = readInt("cache_write_tokens")
+			m.CacheWriteReported = true
+		case present(u["cache_creation_input_tokens"]) && readInt("cache_creation_input_tokens") > 0:
+			m.CacheCreation5m = readInt("cache_creation_input_tokens")
+			m.CacheWriteReported = true
+		case present(u["cache_write_input_tokens"]) && readInt("cache_write_input_tokens") > 0:
+			m.CacheCreation5m = readInt("cache_write_input_tokens")
+			m.CacheWriteReported = true
+		case present(u["cache_creation_tokens"]) && readInt("cache_creation_tokens") > 0:
+			m.CacheCreation5m = readInt("cache_creation_tokens")
+			m.CacheWriteReported = true
+		}
+		var creation struct {
+			Five *int `json:"ephemeral_5m_input_tokens"`
+			Hour *int `json:"ephemeral_1h_input_tokens"`
+		}
+		if json.Unmarshal(u["cache_creation"], &creation) == nil && (creation.Five != nil || creation.Hour != nil) {
+			aggregate := m.CacheCreation5m
+			m.CacheCreation5m, m.CacheCreation1h = 0, 0
+			if creation.Five != nil {
+				m.CacheCreation5m = *creation.Five
+			}
+			if creation.Hour != nil {
+				m.CacheCreation1h = *creation.Hour
+			}
+			if aggregate > m.CacheCreation5m+m.CacheCreation1h {
+				m.CacheCreation5m = aggregate - m.CacheCreation1h
+			}
+			m.CacheWriteReported = true
+		}
+		if !m.CacheWriteReported && present(u["prompt_cache_miss_tokens"]) {
+			m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(u["prompt_cache_miss_tokens"])
+			if m.CacheWriteReported {
+				m.promptCacheMissTokens = m.CacheCreation5m
+				m.PromptCacheMissReported = true
+			}
+		}
+	}
+	for _, rawWriteDetails := range []json.RawMessage{inputDetails["cache_write_tokens_details"], promptDetails["cache_write_tokens_details"]} {
+		if len(rawWriteDetails) == 0 {
+			continue
+		}
+		var writeDetails struct {
+			TTL30m *int `json:"ttl_30m_tokens"`
+			TTL12h *int `json:"ttl_12h_tokens"`
+		}
+		if json.Unmarshal(rawWriteDetails, &writeDetails) == nil && (writeDetails.TTL30m != nil || writeDetails.TTL12h != nil) {
+			t30, t12 := 0, 0
+			if writeDetails.TTL30m != nil && *writeDetails.TTL30m > 0 {
+				t30 = *writeDetails.TTL30m
+			}
+			if writeDetails.TTL12h != nil && *writeDetails.TTL12h > 0 {
+				t12 = *writeDetails.TTL12h
+			}
+			if t30+t12 > m.CacheCreation5m+m.CacheCreation1h {
+				m.CacheCreation5m, m.CacheCreation1h = t30, t12
+				m.promptCacheMissTokens = 0
+				m.PromptCacheMissReported = false
+			}
+			m.CacheWriteReported = true
 			break
 		}
 	}
-	m.applyUsage(u, next, split, true, false, false)
-}
-
-type compatibleContent struct {
-	Content          string
-	Role             string
-	ReasoningContent string `json:"reasoning_content"`
-	Reasoning        json.RawMessage
-	ToolCalls        json.RawMessage `json:"tool_calls"`
-}
-
-func (c compatibleContent) hasReasoning() bool {
-	switch strings.TrimSpace(string(c.Reasoning)) {
-	case "", "null", `""`, "[]", "{}":
-		return c.ReasoningContent != ""
-	default:
-		return true
+	// Compatible APIs count cached tokens inside input/prompt_tokens.
+	m.InputTokens -= m.CacheRead + m.CacheCreation5m + m.CacheCreation1h
+	if m.InputTokens < 0 {
+		m.InputTokens = 0
 	}
-}
-
-// Some Gemini-compatible replies report thoughts separately from usage.
-func (m *Metrics) observeThoughts(metadata map[string]json.RawMessage) {
-	count := cacheCount(metadata["thoughtsTokenCount"])
-	if count.State == CacheCountMissing {
-		return
+	var outputDetailFields map[string]json.RawMessage
+	outputRaw := u["output_tokens_details"]
+	if outputRaw == nil {
+		outputRaw = u["completion_tokens_details"]
 	}
-	if count.State == CacheCountInvalid {
-		m.UsageInvalid = true
-		return
-	}
-	if m.CacheUsage == nil || m.CacheUsage.Thinking.State == CacheCountMissing || count.Value > m.ThinkingTokens {
-		compatibleUsage(map[string]json.RawMessage{"thoughtsTokenCount": metadata["thoughtsTokenCount"]}, m)
-	}
-}
-
-type compatibleChoice struct {
-	Usage        map[string]json.RawMessage
-	Message      compatibleContent
-	Delta        compatibleContent
-	FinishReason *string `json:"finish_reason"`
-	Logprobs     json.RawMessage
-}
-
-func (c compatibleChoice) hasSample() bool {
-	if c.FinishReason != nil && *c.FinishReason != "" {
-		return true
-	}
-	if len(c.Logprobs) > 0 {
-		var logprobs map[string]json.RawMessage
-		if json.Unmarshal(c.Logprobs, &logprobs) == nil && len(logprobs) > 0 {
-			return true
-		}
-	}
-	for _, content := range [...]compatibleContent{c.Message, c.Delta} {
-		if content.Content != "" || content.ReasoningContent != "" || content.Role == "assistant" {
-			return true
-		}
-		if len(content.ToolCalls) > 0 {
-			var calls []struct {
-				ID       string
-				Function struct{ Name, Arguments string }
-			}
-			if json.Unmarshal(content.ToolCalls, &calls) == nil {
-				for _, call := range calls {
-					if call.ID != "" || call.Function.Name != "" || call.Function.Arguments != "" {
-						return true
-					}
+	if json.Unmarshal(outputRaw, &outputDetailFields) == nil {
+		for _, key := range []string{"thinking_tokens", "reasoning_tokens", "thoughtsTokenCount", "thoughts_token_count"} {
+			if rawVal, ok := outputDetailFields[key]; ok && present(rawVal) {
+				m.ThinkingTokensReported = true
+				var v int
+				if json.Unmarshal(rawVal, &v) == nil && v > m.ThinkingTokens {
+					m.ThinkingTokens = v
 				}
 			}
 		}
 	}
-	return false
+	for _, key := range []string{"thoughtsTokenCount", "thoughts_token_count", "reasoning_tokens", "thinking_tokens"} {
+		if present(u[key]) {
+			m.ThinkingTokensReported = true
+			if v := readInt(key); v > m.ThinkingTokens {
+				m.ThinkingTokens = v
+			}
+		}
+	}
 }
 
-func compatibleErrorDetail(raw, nested json.RawMessage, topLevel bool, key string) string {
-	detail := apiErrorDetail(nested, 1200, key)
-	if detail == "" && topLevel {
-		detail = apiErrorDetail(raw, 1200, key)
+// recordCompatibleMetrics logs UsageTracker stats while keeping DeepSeek's
+// regular uncached prompt_cache_miss_tokens accounted under input_tokens rather
+// than billable cache_write_tokens, without altering Metrics.CacheCreation5m
+// needed by cachecheck and inject's uncached-write guards.
+func (c *Client) recordCompatibleMetrics(m Metrics) {
+	billableIn := m.InputTokens
+	billableWrite := m.CacheCreation5m + m.CacheCreation1h
+	if m.promptCacheMissTokens > 0 && billableWrite >= m.promptCacheMissTokens {
+		billableWrite -= m.promptCacheMissTokens
+		if m.RawInputTokens > 0 {
+			billableIn = m.RawInputTokens - m.CacheRead - billableWrite
+			if billableIn < 0 {
+				billableIn = 0
+			}
+		} else {
+			billableIn += m.promptCacheMissTokens
+		}
 	}
-	return detail
+	c.recordUsage(billableIn, m.OutputTokens, m.CacheRead, billableWrite)
+}
+
+func hasReasoningValue(reasoningContent string, reasoning json.RawMessage) bool {
+	if reasoningContent != "" {
+		return true
+	}
+	trimmed := strings.TrimSpace(string(reasoning))
+	if trimmed == "" || trimmed == "null" || trimmed == `""` || trimmed == "[]" || trimmed == "{}" {
+		return false
+	}
+	return true
+}
+
+func extractReasoningText(reasoningContent string, reasoning json.RawMessage) string {
+	if reasoningContent != "" {
+		return reasoningContent
+	}
+	if len(reasoning) == 0 || string(reasoning) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(reasoning, &s) == nil {
+		return s
+	}
+	return ""
 }
 
 func parseCompatibleJSON(raw []byte, protocol string, m *Metrics) error {
-	return parseCompatibleReply(raw, protocol, m, "", "")
-}
-
-type compatibleReply struct {
-	ID                string
-	Type              string
-	Code              json.RawMessage
-	Error             json.RawMessage
-	Status            string
-	Response          json.RawMessage
-	IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
-	Fingerprint       string                  `json:"system_fingerprint"`
-	Results           json.RawMessage
-	Usage             map[string]json.RawMessage
-	UsageMetadata     map[string]json.RawMessage
-	Output            []struct {
-		Type    string
-		Content []struct{ Type, Text string }
+	extractToolEvidence(raw, protocol, m)
+	var d struct {
+		ID                string `json:"id"`
+		Model             string `json:"model"`
+		Error             json.RawMessage
+		Status            string
+		IncompleteDetails *struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
+		Usage         map[string]json.RawMessage
+		UsageMetadata *struct {
+			ThoughtsTokenCount *int `json:"thoughtsTokenCount"`
+		} `json:"usageMetadata"`
+		Output []struct {
+			Type    string
+			Content []struct {
+				Type    string `json:"type"`
+				Text    string `json:"text"`
+				Refusal string `json:"refusal"`
+			}
+			Summary []struct{ Type, Text string }
+		}
+		Choices []struct {
+			Message struct {
+				Content          string          `json:"content"`
+				Refusal          string          `json:"refusal"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        json.RawMessage `json:"reasoning"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		}
 	}
-	Choices []compatibleChoice
-}
-
-func parseCompatibleReply(raw []byte, protocol string, m *Metrics, key, rawPath string) error {
-	m.Protocol = protocol
-	var d *compatibleReply
-	decodeErr := json.Unmarshal(raw, &d)
-	if d == nil {
+	if err := json.Unmarshal(raw, &d); err != nil {
 		return fmt.Errorf("invalid upstream JSON")
 	}
-	usage := d.Usage
-	if len(usage) == 0 && len(d.Choices) > 0 {
-		usage = d.Choices[0].Usage
-	}
-	compatibleUsage(usage, m)
-	m.observeThoughts(d.UsageMetadata)
-	failed := d.Type == "error" || len(d.Error) > 0 && string(d.Error) != "null"
-	reason := ""
-	if m.hubV15Retry && len(d.Response) != 0 {
-		if nested, present := projectRawAPIError(d.Response, "responses"); present {
-			m.observeError(nested)
-			m.Err = nested.logicalDetail(1200, key)
-			return fmt.Errorf("upstream error: %s", m.Err)
-		}
-	}
-	explicitError := m.hubV15Retry && errorCode(d.Type, d.Code)
-	if m.logicalErrors && (m.Status >= 400 || hasAPIError(d.Type, d.Code, d.Error) || explicitError) {
-		successProtocol := protocol
-		if decodeErr != nil {
-			successProtocol = ""
-		} else if rawPath == "/tools/search" {
-			successProtocol = "search"
-		}
-		projected, present := projectRawAPIError(raw, successProtocol)
-		failed = apiErrorForStatus(projected, present, m.Status) || explicitError
-		if failed {
-			m.observeError(projected)
-			reason = projected.logicalDetail(1200, key)
-		}
-	} else if failed {
-		reason = compatibleErrorDetail(raw, d.Error, d.Type == "error", key)
-	}
-	if failed {
-		if reason != "" {
-			m.Err = reason
-			return fmt.Errorf("upstream error: %s", reason)
-		}
+	if len(d.Error) > 0 && string(d.Error) != "null" {
 		return fmt.Errorf("upstream error")
 	}
-	if decodeErr != nil {
-		return fmt.Errorf("invalid upstream JSON")
+	m.ResponseID = firstNonEmpty(d.ID, m.ResponseID)
+	m.ResponseModel = firstNonEmpty(d.Model, m.ResponseModel)
+	compatibleUsage(d.Usage, m)
+	if d.UsageMetadata != nil && d.UsageMetadata.ThoughtsTokenCount != nil {
+		m.ThinkingTokensReported = true
+		if *d.UsageMetadata.ThoughtsTokenCount > m.ThinkingTokens {
+			m.ThinkingTokens = *d.UsageMetadata.ThoughtsTokenCount
+		}
 	}
-	extractToolEvidence(raw, protocol, m)
 	if protocol == "responses" {
-		if rawPath != "/responses" && d.Output == nil && !(m.hubV14Completion && d.Status == "incomplete") {
+		if d.Output == nil {
 			return fmt.Errorf("missing response output")
 		}
+		sawRefusal := false
+		var refusalText string
 		for _, o := range d.Output {
 			if o.Type == "reasoning" {
 				m.HasReasoningBlock = true
+				for _, s := range o.Summary {
+					m.ThinkingText += s.Text
+				}
 			}
 			for _, b := range o.Content {
-				if b.Type == "output_text" {
+				switch b.Type {
+				case "output_text":
 					m.Answer += b.Text
-				} else if b.Type == "reasoning_text" || b.Type == "summary_text" {
+				case "refusal":
+					sawRefusal = true
+					if b.Refusal != "" {
+						refusalText += b.Refusal
+					} else if b.Text != "" {
+						refusalText += b.Text
+					}
+				case "reasoning_text", "summary_text":
 					m.HasReasoningBlock = true
+					m.ThinkingText += b.Text
 				}
 			}
 		}
+		if m.Answer == "" && refusalText != "" {
+			m.Answer = refusalText
+		}
+		m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
+		if m.ThinkLen > 0 {
+			m.HasReasoningBlock = true
+		}
 		m.StopReason = "end_turn"
-		if d.Status == "incomplete" {
-			m.StopReason = "max_tokens"
-			if m.hubV14Completion {
-				m.StopReason = "incomplete"
-				m.incompleteReason = logicalErrorDetail(d.IncompleteDetails.Reason, key, 120)
-				switch strings.TrimSpace(d.IncompleteDetails.Reason) {
-				case "max_output_tokens", "max_tokens", "length":
-					m.StopReason = "max_tokens"
-				case "content_filter":
-					m.StopReason = "content_filter"
-				}
+		if sawRefusal {
+			m.StopReason = "refusal"
+		} else if d.Status == "incomplete" {
+			if d.IncompleteDetails != nil && d.IncompleteDetails.Reason == "content_filter" {
+				m.StopReason = "refusal"
+			} else {
+				m.StopReason = "max_tokens"
 			}
 		}
 	} else {
-		if rawPath != "" {
-			// An explicit empty list with an ID is evidence for parameter
-			// probes. Native search uses its results array instead.
-			// A completion fingerprint without its choice list is not a
-			// well-formed completion. Usage-only objects may omit the list.
-			if rawPath == "/chat/completions" && d.Fingerprint != "" && d.Choices == nil {
-				return fmt.Errorf("missing choices")
-			}
-			sampleSeen := m.hasReportedUsage(usage) || d.Fingerprint != "" ||
-				d.ID != "" && d.Choices != nil && len(d.Choices) == 0
-			if rawPath == "/tools/search" {
-				var results []json.RawMessage
-				sampleSeen = sampleSeen || json.Unmarshal(d.Results, &results) == nil && results != nil
-			}
-			for _, choice := range d.Choices {
-				sampleSeen = sampleSeen || choice.hasSample()
-			}
-			if !sampleSeen {
-				return fmt.Errorf("upstream response has no usable content or usage")
-			}
-		}
 		if len(d.Choices) == 0 {
-			if rawPath != "" {
-				return nil
-			}
 			return fmt.Errorf("missing choices")
 		}
 		m.Answer = d.Choices[0].Message.Content
-		m.HasReasoningBlock = m.HasReasoningBlock || d.Choices[0].Message.hasReasoning()
-		if reason := d.Choices[0].FinishReason; reason != nil {
-			m.StopReason = *reason
+		sawRefusal := false
+		if m.Answer == "" && d.Choices[0].Message.Refusal != "" {
+			m.Answer = d.Choices[0].Message.Refusal
+			sawRefusal = true
 		}
+		if hasReasoningValue(d.Choices[0].Message.ReasoningContent, d.Choices[0].Message.Reasoning) {
+			m.HasReasoningBlock = true
+		}
+		if rt := extractReasoningText(d.Choices[0].Message.ReasoningContent, d.Choices[0].Message.Reasoning); rt != "" {
+			m.ThinkingText = rt
+			m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
+		}
+		m.StopReason = d.Choices[0].FinishReason
 		if m.StopReason == "length" {
 			m.StopReason = "max_tokens"
+		} else if sawRefusal || m.StopReason == "content_filter" {
+			m.StopReason = "refusal"
 		}
 	}
 	return nil
 }
 func parseCompatibleStream(body io.Reader, protocol string, m *Metrics) error {
-	return parseCompatibleStreamWithOptions(body, protocol, m, false)
-}
-func parseCompatibleStreamWithOptions(body io.Reader, protocol string, m *Metrics, bounded bool) error {
-	return parseCompatibleEvents(body, protocol, m, bounded, nil, "")
-}
-func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded bool, onFrame func(string), key string) (streamErr error) {
-	m.Protocol = protocol
-	var observed Metrics
-	invalidObservation := false
-	// Keep at most one independently usable report for a failed attempt.
-	// Successful streams still use the normal streaming accounting path.
-	rememberUsage := func(usage map[string]json.RawMessage) bool {
-		if len(usage) == 0 {
-			return false
-		}
-		candidate := Metrics{Protocol: protocol, Status: http.StatusOK}
-		compatibleUsage(usage, &candidate)
-		candidate = finishUsage(candidate)
-		invalidObservation = invalidObservation || candidate.UsageInvalid
-		if !candidate.UsageKnown {
-			return false
-		}
-		observed = candidate
-		return true
-	}
-	if m.logicalErrors {
-		defer func() {
-			if streamErr == nil {
-				return
-			}
-			m.UsageInvalid = m.UsageInvalid || invalidObservation
-			m.reportedThinkingOrTotal = observed.reportedThinkingOrTotal
-			m.CacheUsage = observed.CacheUsage
-			if m.CacheUsage == nil {
-				m.CacheUsage = &CacheUsage{}
-			}
-			m.cacheWriteFive, m.cacheWriteHour = observed.cacheWriteFive, observed.cacheWriteHour
-			m.projectUsage(true)
-		}()
-	}
-	scanner := bufio.NewScanner(boundedResponseReader(body))
+	scanner := bufio.NewScanner(io.LimitReader(body, 8<<20))
 	scanner.Buffer(make([]byte, 65536), 4<<20)
 	var lines []string
-	var eventName string
-	rawResponses := protocol == "responses" && onFrame != nil
-	sampleSeen := false
-	var answerBuilder strings.Builder
-	appendText := func(text string) {
-		if bounded {
-			answerBuilder.WriteString(text)
-			m.Answer = answerBuilder.String()
-		} else {
-			m.Answer += text
-		}
-	}
+	var sawStreamRefusal bool
 	flush := func() error {
-		name := eventName
-		eventName = ""
 		if len(lines) == 0 {
 			return nil
 		}
 		raw := strings.Join(lines, "\n")
 		lines = nil
-		// A relay can put the event type only in the SSE event line.
-		// Keep the wire and accounting projections on the same event.
-		if (rawResponses || m.hubV15Retry && (name == "error" || isResponsesTerminalEvent(name))) && name != "" && raw != "[DONE]" {
-			var fields map[string]json.RawMessage
-			if json.Unmarshal([]byte(raw), &fields) == nil && fields != nil && fields["type"] == nil {
-				fields["type"], _ = json.Marshal(name)
-				typed, _ := json.Marshal(fields)
-				raw = string(typed)
-			}
-		}
-		if onFrame != nil {
-			onFrame(raw)
-		}
 		if raw == "[DONE]" {
-			if !sampleSeen {
-				return fmt.Errorf("upstream stream ended without a usable event or usage")
-			}
 			m.StreamComplete = true
 			return nil
 		}
 		var d struct {
+			ID            string `json:"id"`
+			Model         string `json:"model"`
 			Type          string
 			Delta         string
 			Response      json.RawMessage
+			Item          map[string]any
+			Annotation    map[string]any
 			Usage         map[string]json.RawMessage
-			UsageMetadata map[string]json.RawMessage
-			Item          struct{ Type string }
-			Code          json.RawMessage
-			Error         json.RawMessage
-			Fingerprint   string `json:"system_fingerprint"`
-			Choices       []compatibleChoice
+			UsageMetadata *struct {
+				ThoughtsTokenCount *int `json:"thoughtsTokenCount"`
+			} `json:"usageMetadata"`
+			Error   json.RawMessage
+			Choices []struct {
+				Delta struct {
+					Content          string          `json:"content"`
+					Refusal          string          `json:"refusal"`
+					ReasoningContent string          `json:"reasoning_content"`
+					Reasoning        json.RawMessage `json:"reasoning"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			}
 		}
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
-			if m.logicalErrors {
-				if upstream := UpstreamResponseError(http.StatusOK, []byte(raw), key, ""); upstream != nil {
-					m.observeResponseError([]byte(raw), "")
-					visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
-					return upstream
-				}
-			}
 			return fmt.Errorf("invalid SSE JSON")
 		}
-		if m.hubV15Retry && len(d.Response) > 0 && !isResponsesTerminalEvent(d.Type) {
-			if nested, present := projectRawAPIError(d.Response, "responses"); present {
-				m.observeError(nested)
-				visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
-				return compatibleStreamError(nested.logicalDetail(1200, key))
+		if d.ID != "" && m.ResponseID == "" {
+			m.ResponseID = d.ID
+		}
+		if d.Model != "" && m.ResponseModel == "" {
+			m.ResponseModel = d.Model
+		}
+		if d.Type == "error" || d.Type == "response.failed" || (len(d.Error) > 0 && string(d.Error) != "null") {
+			if detail := extractStreamErrorDetail(d.Error, d.Response); detail != "" {
+				return fmt.Errorf("upstream stream error: %s", detail)
+			}
+			return fmt.Errorf("upstream stream error")
+		}
+		if d.UsageMetadata != nil && d.UsageMetadata.ThoughtsTokenCount != nil {
+			m.ThinkingTokensReported = true
+			if *d.UsageMetadata.ThoughtsTokenCount > m.ThinkingTokens {
+				m.ThinkingTokens = *d.UsageMetadata.ThoughtsTokenCount
 			}
 		}
-		failedEvent := m.hubV15Retry && errorCode(d.Type, d.Code) || d.Type == "error" || d.Type == "response.failed" || len(d.Error) > 0 && string(d.Error) != "null"
-		if m.logicalErrors && (failedEvent || hasAPIError(d.Type, d.Code, d.Error) || protocol == "responses" && isResponsesTerminalEvent(d.Type)) {
-			projected, present := projectRawAPIError([]byte(raw), protocol)
-			if failedEvent || present {
-				m.observeError(projected)
-				if protocol == "responses" && (d.Type == "response.completed" || d.Type == "response.incomplete") {
-					m.Answer = ""
-				}
-				visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
-				return compatibleStreamError(projected.logicalDetail(1200, key))
-			}
-		}
-		usage := d.Usage
-		if len(usage) == 0 {
-			for _, choice := range d.Choices {
-				if len(choice.Usage) > 0 {
-					usage = choice.Usage
-					break
-				}
-			}
-		}
-		// Responses normally reports usage in the response envelope. A
-		// standalone usage sample or explicit error may report it directly.
-		if protocol != "responses" || d.Type == "" || failedEvent {
-			compatibleUsage(usage, m)
-			if m.logicalErrors {
-				rememberUsage(usage)
-			}
-			sampleSeen = sampleSeen || m.hasReportedUsage(usage) || d.Fingerprint != ""
-		}
-		if failedEvent {
-			detail := compatibleErrorDetail(json.RawMessage(raw), d.Error, d.Type == "error", key)
-			if protocol == "responses" && d.Type == "response.failed" {
-				var failed struct {
-					Error json.RawMessage
-					Usage map[string]json.RawMessage
-				}
-				if json.Unmarshal(d.Response, &failed) == nil {
-					compatibleUsage(failed.Usage, m)
-					if detail == "" {
-						detail = apiErrorDetail(failed.Error, 1200, key)
+		if protocol == "responses" {
+			switch d.Type {
+			case "response.created", "response.in_progress":
+				if len(d.Response) > 0 && string(d.Response) != "null" {
+					var hdr struct {
+						ID    string `json:"id"`
+						Model string `json:"model"`
+					}
+					if json.Unmarshal(d.Response, &hdr) == nil {
+						m.ResponseID = firstNonEmpty(hdr.ID, m.ResponseID)
+						m.ResponseModel = firstNonEmpty(hdr.Model, m.ResponseModel)
 					}
 				}
-			}
-			return compatibleStreamError(detail)
-		}
-		m.observeThoughts(d.UsageMetadata)
-		if protocol == "responses" {
-			if d.Item.Type == "reasoning" {
-				m.HasReasoningBlock = true
-			}
-			switch d.Type {
+			case "response.output_text.delta":
+				m.Answer += d.Delta
+			case "response.refusal.delta":
+				sawStreamRefusal = true
+				m.Answer += d.Delta
 			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 				m.HasReasoningBlock = true
-			case "response.output_text.delta":
-				sampleSeen = sampleSeen || d.Delta != ""
-				appendText(d.Delta)
+				m.ThinkingText += d.Delta
+				m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
+			case "response.output_item.done":
+				extractResponsesSearchItem(d.Item, m)
+			case "response.output_text.annotation.added":
+				if d.Annotation != nil && d.Annotation["type"] == "url_citation" {
+					addSearchURL(m, d.Annotation["url"])
+				}
 			case "response.completed", "response.incomplete":
-				streamed := m.Answer
+				prevThinking := m.ThinkingText
+				prevHasReasoning := m.HasReasoningBlock
 				m.Answer = ""
-				reply := d.Response
-				if m.hubV14Completion && d.Type == "response.incomplete" {
-					var fields map[string]json.RawMessage
-					if json.Unmarshal(reply, &fields) == nil && fields != nil {
-						fields["status"] = json.RawMessage(`"incomplete"`)
-						reply, _ = json.Marshal(fields)
-					}
-				}
-				rawPath := ""
-				if rawResponses {
-					rawPath = "/responses"
-				}
-				err := parseCompatibleReply(reply, protocol, m, key, rawPath)
-				// A terminal event can omit the refusal already streamed in
-				// deltas. Do not promote ordinary unfinished text to an answer.
-				if m.checkClientGate && m.Answer == "" && IsClientGateReply(streamed) {
-					m.Answer = streamed
-				}
-				if err != nil {
-					if m.logicalErrors {
-						visitCompatibleErrorUsage([]byte(raw), protocol, rememberUsage)
-					}
+				m.ThinkingText = ""
+				if err := parseCompatibleJSON(d.Response, protocol, m); err != nil {
 					return err
 				}
+				if sawStreamRefusal && m.StopReason != "refusal" {
+					m.StopReason = "refusal"
+				}
+				if m.ThinkingText == "" && prevThinking != "" {
+					m.ThinkingText = prevThinking
+					m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
+				}
+				m.HasReasoningBlock = m.HasReasoningBlock || prevHasReasoning
 				m.StreamComplete = true
 			}
 		} else {
 			for _, c := range d.Choices {
-				sampleSeen = sampleSeen || c.hasSample()
-				m.HasReasoningBlock = m.HasReasoningBlock || c.Delta.hasReasoning()
-				appendText(c.Delta.Content)
+				m.Answer += c.Delta.Content
+				if c.Delta.Refusal != "" {
+					sawStreamRefusal = true
+					m.Answer += c.Delta.Refusal
+				}
+				if hasReasoningValue(c.Delta.ReasoningContent, c.Delta.Reasoning) {
+					m.HasReasoningBlock = true
+				}
+				if rt := extractReasoningText(c.Delta.ReasoningContent, c.Delta.Reasoning); rt != "" {
+					m.ThinkingText += rt
+					m.ThinkLen = utf8.RuneCountInString(m.ThinkingText)
+				}
 				if c.FinishReason != nil {
 					m.StopReason = *c.FinishReason
 					if m.StopReason == "length" {
 						m.StopReason = "max_tokens"
+					} else if sawStreamRefusal || m.StopReason == "content_filter" {
+						m.StopReason = "refusal"
 					}
 				}
+			}
+			if len(d.Usage) > 0 {
+				compatibleUsage(d.Usage, m)
 			}
 		}
 		return nil
@@ -678,26 +673,11 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 			if m.StreamComplete {
 				return nil
 			}
-		} else if (rawResponses || m.hubV15Retry) && strings.HasPrefix(line, "event:") {
-			if err := flush(); err != nil || m.StreamComplete {
-				return err
-			}
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		} else if strings.HasPrefix(line, "data:") {
-			// Detect adjacent complete frames without breaking multi-line JSON.
-			if rawResponses && len(lines) == 1 && json.Valid([]byte(lines[0])) {
-				if err := flush(); err != nil || m.StreamComplete {
-					return err
-				}
-			}
 			lines = append(lines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		if m.hubV15Retry {
-			_ = flush()
-			return v15ReadError(err)
-		}
 		return err
 	}
 	if err := flush(); err != nil {
@@ -709,54 +689,14 @@ func parseCompatibleEvents(body io.Reader, protocol string, m *Metrics, bounded 
 	return nil
 }
 
-func compatibleStreamError(detail string) error {
-	if detail == "" {
-		return fmt.Errorf("upstream stream error")
-	}
-	return fmt.Errorf("upstream stream error: %s", detail)
-}
-
-// Offer standalone reports in priority order, stopping at the first usable one.
-func visitCompatibleErrorUsage(raw []byte, protocol string, accept func(map[string]json.RawMessage) bool) {
-	var frame struct {
-		Usage    json.RawMessage
-		Response json.RawMessage
-		Choices  json.RawMessage
-	}
-	if json.Unmarshal(raw, &frame) != nil {
-		return
-	}
-	tryUsage := func(rawUsage json.RawMessage) bool {
-		var usage map[string]json.RawMessage
-		return json.Unmarshal(rawUsage, &usage) == nil && accept(usage)
-	}
-	if protocol == "responses" {
-		var response struct{ Usage json.RawMessage }
-		if json.Unmarshal(frame.Response, &response) == nil && tryUsage(response.Usage) {
-			return
-		}
-	}
-	if tryUsage(frame.Usage) {
-		return
-	}
-	if protocol == "chat" {
-		var choices []json.RawMessage
-		if json.Unmarshal(frame.Choices, &choices) == nil {
-			for _, rawChoice := range choices {
-				var choice struct{ Usage json.RawMessage }
-				if json.Unmarshal(rawChoice, &choice) == nil && tryUsage(choice.Usage) {
-					return
-				}
-			}
-		}
-	}
-}
-
 // userWireContent renders the prompt plus any inline images in the shape the
 // selected OpenAI-compatible protocol expects.
 func userWireContent(q CallRequest, protocol string) any {
-	text := userPlain(q)
-	if len(q.Images) == 0 {
+	return wireContentWithImages(userPlain(q), q.Images, protocol)
+}
+
+func wireContentWithImages(text string, images []Image, protocol string) any {
+	if len(images) == 0 {
 		return text
 	}
 	parts := []any{}
@@ -764,7 +704,7 @@ func userWireContent(q CallRequest, protocol string) any {
 		if strings.TrimSpace(text) != "" {
 			parts = append(parts, map[string]any{"type": "input_text", "text": text})
 		}
-		for _, img := range q.Images {
+		for _, img := range images {
 			parts = append(parts, map[string]any{"type": "input_image", "image_url": dataURL(img)})
 		}
 		return parts
@@ -772,10 +712,56 @@ func userWireContent(q CallRequest, protocol string) any {
 	if strings.TrimSpace(text) != "" {
 		parts = append(parts, map[string]any{"type": "text", "text": text})
 	}
-	for _, img := range q.Images {
+	for _, img := range images {
 		parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": dataURL(img)}})
 	}
 	return parts
+}
+
+func extractStreamErrorDetail(errRaw, respRaw json.RawMessage) string {
+	parseErr := func(raw json.RawMessage) string {
+		if len(raw) == 0 || string(raw) == "null" {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+		var obj struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			parts := make([]string, 0, 2)
+			if obj.Code != "" {
+				parts = append(parts, obj.Code)
+			} else if obj.Type != "" {
+				parts = append(parts, obj.Type)
+			}
+			if obj.Message != "" {
+				parts = append(parts, obj.Message)
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, ": ")
+			}
+		}
+		return ""
+	}
+	if s := parseErr(errRaw); s != "" {
+		return s
+	}
+	if len(respRaw) > 0 && string(respRaw) != "null" {
+		var env struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(respRaw, &env) == nil {
+			if s := parseErr(env.Error); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func dataURL(img Image) string {

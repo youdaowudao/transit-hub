@@ -87,7 +87,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --prefix frontend --registry=https://registry.npmjs.org
       - name: Install dependencies for cross-directory React tests
-        run: npm ci --prefix chanshui/web --registry=https://registry.npmjs.org
+        run: npm_config_allow_remote=all npm ci --prefix chanshui/web --registry=https://registry.npmjs.org
       - name: Run frontend full suite and types
         run: make test-ci CI_SUITE=frontend
 
@@ -108,7 +108,7 @@ jobs:
           cache: npm
           cache-dependency-path: chanshui/web/package-lock.json
       - name: Install model detection frontend dependencies
-        run: npm ci --prefix chanshui/web --registry=https://registry.npmjs.org
+        run: npm_config_allow_remote=all npm ci --prefix chanshui/web --registry=https://registry.npmjs.org
       - name: Run model detection full suite and artifact build
         run: make test-ci CI_SUITE=chanshui
 

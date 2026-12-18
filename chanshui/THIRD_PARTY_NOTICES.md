@@ -2,21 +2,25 @@
 
 This project contains code, model references and captured model outputs from several sources. The MIT license in `LICENSE` applies to this project's code; it does not relicense third-party data, model names or dependencies.
 
-## Dubias numeric bank and detector
-
-The numeric references, shared detector weights and adapted Go scoring functions come directly from [Ikaleio/dubias](https://github.com/Ikaleio/dubias/tree/dbd87fdc57e20a7f4409e54f24009154968ee680) (formerly lm-detector), under the MIT license retained in `data_ref/LM_DETECTOR_LICENSE`. The pinned commit and input digests are in `data_ref/provenance.json`. `scripts/sync-bank.cjs` drops `models[].frequency_references`, and `scripts/convert_bank.py` maps IDs to the established Hub names. The runtime uses the embedded `internal/fingerprint/shared_detector.bin` and local scoring code. Each model's `sources` field records third-party channels. Calibration applies to the reference candidates only and does not establish the identity of a live provider.
-
 ## ModelTrace numeric baselines
 
-The previous ModelTrace bank (commit `6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2`) is kept only as test data in `internal/fingerprint/testdata/modeltrace-unified-bank.json`, so the Go port is still checked against ModelTrace `fingerprint.py` output. It is no longer embedded.
+Some numeric candidate baselines are derived from the ModelTrace data referenced in `data_ref/provenance.json` (commit `d4131b30243dfa05e70180b5eedde742103f1d73` at the time of writing). Check the upstream repository's license and terms before redistributing or using the data commercially.
+
+## dubias (formerly lm-detector) numeric & tokenizer baselines
+
+The current 83-model numeric bank in `internal/fingerprint/bank.generated.json` and 62-class differential tokenizer bank in `internal/tokenizer/tokenizer_bank.json` are derived from `Ikaleio/dubias` (formerly `Ikaleio/lm-detector`) commit `720dadf3589b2db2ca4f3646f688915349631bfb` (`data/unified_bank.json` and `data/tokenizer_bank.json`). That data derives in part from ModelTrace captures, so upstream repositories' licenses and terms apply to the derived matrices. `data_ref/unified_bank.json` keeps the earlier ModelTrace snapshot for reference.
+
+## LLMprobe-engine behavioral & prompt-proof identity signals
+
+The 34-model v3e behavioral baselines and prompt-proof API physical identity heuristics (parameter validation errors, output-cap bounds, thinking signature header decoding, and reasoning-token profiles) draw inspiration from `Bazaarlinkorg/LLMprobe-engine` (v0.12.0).
 
 ## DeepSeek samples
 
-The dated `DeepSeek-V4.1-Flash-0910` and `DeepSeek-V4.1-Flash-1017` captures were made through `https://api.deepseek.com` with the request name `deepseek-flash`. They remain under `data_ref/captures/` as capture records and are no longer embedded; the bank uses Dubias's DeepSeek references. The dated names are capture labels, not an official version claim by the API. See `docs/deepseek-fingerprint-2026-10-05.md`.
+The dated `DeepSeek-V4.1-Flash-0910` and `DeepSeek-V4.1-Flash-1017` baselines were captured through `https://api.deepseek.com` with the request name `deepseek-flash`. Each baseline records 36 training samples and 12 independent validation samples. The dated names are capture labels, not an official version claim by the API. See `docs/deepseek-fingerprint-2026-10-05.md` and the capture files under `data_ref/`.
 
 ## Grok samples
 
-The Grok 4.6/4.7 captures under `data_ref/captures/` were made through a third-party gateway, not an official xAI endpoint. They are capture records only and are not embedded. See `docs/grok-fingerprints-2026-10-05.md`.
+The Grok 4.6/4.7 numeric baselines were captured through a third-party gateway, not an official xAI endpoint. They are reference samples for the model names returned by that gateway and are not independent proof of model identity. See `docs/grok-fingerprints-2026-10-05.md` and `data_ref/captures/`.
 
 ## Dependencies
 
@@ -29,15 +33,3 @@ Claude, GPT, OpenAI, DeepSeek, Grok, xAI, Gemini, GLM, Unity, Unreal and other n
 ## No warranty
 
 Model fingerprints, cache measurements, tool/web checks and scores are evidence, not guarantees of a provider's identity, quality or legality. See `LICENSE` and `SECURITY.md`.
-
-## TransitHub distribution attribution
-
-The referenced ModelTrace revision `d4131b30243dfa05e70180b5eedde742103f1d73` declares MIT. Its original copyright and permission notice is retained in `data_ref/MODELTRACE_LICENSE`; the lm-detector notice is retained in `data_ref/LM_DETECTOR_LICENSE`. This does not change the other source notices above or claim ownership of model outputs.
-
-## Codex prompt references
-
-The public Codex templates in `internal/hub/prefixcheck/library` are from OpenAI Codex (Apache License 2.0). The 6.3 Astra template was taken from the local Codex 0.177.3 and 0.177.4 model catalogs and verified against the [public 0.177.3 release](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json). Leading and trailing whitespace were removed before token counting. Earlier templates came via Sub2API revision `be00b83e3`. Both 6.2 templates were also verified against the local catalogs. The manifest identifies the placeholder separately. See `data_ref/CODEX_LICENSE` and `data_ref/CODEX_NOTICE`.
-
-## Offline tokenizer
-
-`github.com/pkoukk/tiktoken-go` and `github.com/pkoukk/tiktoken-go-loader` are MIT-licensed. The latter embeds OpenAI tiktoken vocabulary files.

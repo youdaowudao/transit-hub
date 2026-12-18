@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/iq"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -12,32 +15,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/kiss-kedaya/chanshui/internal/gateway"
-	"github.com/kiss-kedaya/chanshui/internal/history"
-	"github.com/kiss-kedaya/chanshui/internal/iq"
 )
-
-// Use the exact generated answer for the already registered task. This
-// keeps task-authorization tests independent of the stochastic IQ instances.
-func fixtureQuestion(s *Server, prompt string) (iq.Question, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, task := range s.tasks {
-		for _, question := range task.questions {
-			if question.ID != "vision" && question.Prompt == prompt {
-				return question, true
-			}
-		}
-	}
-	return iq.Question{}, false
-}
 
 func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.Int32) {
 	t.Helper()
 	fail := &atomic.Bool{}
 	calls := &atomic.Int32{}
-	var s *Server
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.URL.Path == "/v1/models" {
@@ -45,77 +28,39 @@ func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.I
 			return
 		}
 		var q struct {
-			Messages []struct {
-				Role    string
-				Content json.RawMessage
-			}
-			System []struct {
-				Text         string
-				CacheControl *struct{ Type string } `json:"cache_control"`
-			}
+			System   []struct{ Text string }
+			Messages []struct{ Content string }
 			Thinking any
 			Stream   bool
 		}
-		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
-			t.Errorf("decode fixture request: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
+		json.NewDecoder(r.Body).Decode(&q)
+		prompt := ""
+		if len(q.Messages) > 0 {
+			prompt = q.Messages[0].Content
+		}
+		decoded, _ := iq.DecodePrompt(prompt)
+		if fail.Load() && strings.Contains(decoded, "suspects") {
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"error":{"type":"busy","message":"busy"}}`)
 			return
 		}
-		prompt := ""
-		for i := len(q.Messages) - 1; i >= 0; i-- {
-			message := q.Messages[i]
-			if message.Role != "user" {
-				continue
-			}
-			if json.Unmarshal(message.Content, &prompt) != nil {
-				var blocks []struct{ Type, Text string }
-				if err := json.Unmarshal(message.Content, &blocks); err != nil {
-					t.Errorf("decode fixture message content: %v", err)
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				for _, block := range blocks {
-					if block.Type == "text" {
-						prompt += block.Text
-					}
-				}
-			}
-			break
-		}
 		answer := "ok"
+		input := 44 + int(.738*float64(len(prompt))+.5)
 		if q.Thinking != nil {
 			answer = "7417"
-		}
-		if question, found := fixtureQuestion(s, prompt); found {
-			if question.ID == "Q1" {
-				decoded, err := iq.DecodePrompt(prompt)
-				if err != nil || !strings.HasSuffix(decoded, "Who is the thief?") {
-					t.Errorf("fixture did not receive the generated encoded Q1: %v", err)
-					w.WriteHeader(http.StatusBadRequest)
-					return
+			switch {
+			case strings.Contains(decoded, "suspects"):
+				answer = fmt.Sprintf("最终答案: %d", solveMockTruthLiar(decoded))
+			case strings.Contains(decoded, "X-linked"):
+				answer = "最终答案: 1/6"
+			case strings.Contains(decoded, "Circle:"):
+				var ca, ct, cm, sa, st, sm int
+				if i := strings.Index(decoded, "Circle:"); i >= 0 {
+					fmt.Sscanf(decoded[i:], "Circle: %d apple, %d peach, %d melon.\nStar: %d apple, %d peach, %d melon.", &ca, &ct, &cm, &sa, &st, &sm)
+					answer = fmt.Sprintf("最终答案: %d", iq.SolveCandy([3]int{ca, ct, cm}, [3]int{sa, st, sm}))
 				}
-				if fail.Load() {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					fmt.Fprint(w, `{"error":{"type":"busy","message":"busy"}}`)
-					return
-				}
-			}
-			answer = "最终答案: " + question.Answer
-		}
-		usage := map[string]int{"input_tokens": 44 + int(.738*float64(len(prompt))+.5), "output_tokens": 50}
-		for _, block := range q.System {
-			if block.CacheControl == nil || block.CacheControl.Type != "ephemeral" || !strings.HasPrefix(block.Text, "cache threshold probe ") {
-				continue
-			}
-			// The Claude injection check needs a first write above a realistic
-			// prefix size. Keep all other probes on the regular response.
-			tokens := len(block.Text) / 4
-			usage["input_tokens"] = tokens + 11
-			usage["cache_read_input_tokens"] = 0
-			usage["cache_creation_input_tokens"] = 0
-			if len(block.Text) >= 1600 {
-				usage["input_tokens"] = 11
-				usage["cache_creation_input_tokens"] = tokens
+			case strings.Contains(decoded, "same-color pairs"):
+				answer = "最终答案: 6"
 			}
 		}
 		if strings.Contains(prompt, "1 到 355") {
@@ -129,6 +74,14 @@ func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.I
 		content := []any{map[string]string{"type": "text", "text": answer}}
 		if q.Thinking != nil {
 			content = append([]any{map[string]string{"type": "thinking", "thinking": "逐项推导并核验", "signature": "fixture-signature"}}, content...)
+		}
+		usage := map[string]int{"input_tokens": input, "output_tokens": 50}
+		if len(q.System) > 0 && strings.TrimSpace(prompt) == "Reply OK" {
+			if n := len(q.System[0].Text); n >= 1600 {
+				usage = map[string]int{"input_tokens": 11, "output_tokens": 50, "cache_creation_input_tokens": n / 4}
+			} else {
+				usage = map[string]int{"input_tokens": n/4 + 11, "output_tokens": 50}
+			}
 		}
 		resp := map[string]any{"content": content, "usage": usage, "stop_reason": "end_turn"}
 		if q.Stream {
@@ -146,7 +99,7 @@ func testSetup(t *testing.T) (*Server, *httptest.Server, *atomic.Bool, *atomic.I
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { db.Close() })
-	s, e = New(db, Options{AllowPrivate: true, HTTP: up.Client()})
+	s, e := New(db, Options{AllowPrivate: true, HTTP: up.Client()})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -196,14 +149,10 @@ func TestDetectHistoryIsolationRetry(t *testing.T) {
 	if task.Status != "partial" || task.HistoryID == 0 {
 		t.Fatalf("bad status %s", task.Status)
 	}
-	var failed []string
 	for _, p := range task.Probes {
-		if p.Status == "error" || p.Status == "cancelled" {
-			failed = append(failed, p.ID)
+		if p.ID == "Q1" && p.Status != "error" {
+			t.Fatal("failure not isolated")
 		}
-	}
-	if strings.Join(failed, ",") != "Q1" {
-		t.Fatalf("expected only the encoded Q1 to fail, got %v", failed)
 	}
 	rec, e := s.store.Get(task.HistoryID)
 	if e != nil || strings.Contains(string(rec.Verdict), q.Key) {
@@ -252,6 +201,101 @@ func TestValidationAndModels(t *testing.T) {
 		t.Fatal("cross origin accepted")
 	}
 }
+
+func TestNormalizeAPIKeyAndForwarding(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"  sk-abc123 \r\n", "sk-abc123"},
+		{"Bearer sk-abc123", "sk-abc123"},
+		{"bearer   sk-abc123", "sk-abc123"},
+		{"BEARER\tsk-abc123", "sk-abc123"},
+		{"x-api-key: sk-abc123", "sk-abc123"},
+		{"X-API-Key:sk-abc123", "sk-abc123"},
+		{"Authorization: Bearer sk-abc123", "sk-abc123"},
+		{`"Bearer sk-abc123"`, "sk-abc123"},
+		{`'x-api-key: "sk-abc123"'`, "sk-abc123"},
+		{"“sk-abc123”", "sk-abc123"},
+		{"`Bearer sk-abc123`", "sk-abc123"},
+		{"bearer-literal-token", "bearer-literal-token"},
+		{`"unmatched-quote`, `"unmatched-quote`},
+		{"Bearer   ", ""},
+		{"x-api-key:   ", ""},
+	}
+	for _, tc := range cases {
+		if got := normalizeAPIKey(tc.raw); got != tc.want {
+			t.Errorf("normalizeAPIKey(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Verify /api/models strips Bearer/quotes before forwarding Authorization header.
+	var gotAuth string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"data":[{"id":"gpt-6-astra"}]}`)
+	}))
+	defer up.Close()
+
+	db, err := history.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s, err := New(db, Options{AllowPrivate: true, HTTP: up.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+
+	w := post(t, s, "/api/models", Request{BaseURL: up.URL, Key: `  "Bearer sk-clean-token"  `})
+	if w.Code != 200 {
+		t.Fatalf("/api/models status=%d body=%s", w.Code, w.Body.String())
+	}
+	if gotAuth != "Bearer sk-clean-token" {
+		t.Fatalf("upstream Authorization = %q, want %q", gotAuth, "Bearer sk-clean-token")
+	}
+
+	// Empty key after stripping prefix must be rejected with 400.
+	wBad := post(t, s, "/api/models", Request{BaseURL: up.URL, Key: "Bearer   "})
+	if wBad.Code != 400 {
+		t.Fatalf("empty-after-strip key status=%d, want 400", wBad.Code)
+	}
+}
+
+func TestBankStatsNormalizesClaudeDotsToHyphens(t *testing.T) {
+	s, _, _, _ := testSetup(t)
+	r := httptest.NewRequest("GET", "/api/bank/stats", nil)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("stats status=%d body=%s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		SupportedModels []string `json:"supported_models"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, id := range payload.SupportedModels {
+		if seen[id] {
+			t.Fatalf("duplicate model in supported_models: %q", id)
+		}
+		seen[id] = true
+		if strings.HasPrefix(strings.ToLower(id), "claude-") && strings.Contains(id, ".") {
+			t.Fatalf("dotted Claude model leaked into supported_models: %q", id)
+		}
+	}
+	for _, want := range []string{"claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001"} {
+		if !seen[want] {
+			t.Fatalf("missing normalized Claude model %q in supported_models", want)
+		}
+		if s.currentBank().NumericModel(want) == nil {
+			t.Fatalf("NumericModel(%q) returned nil", want)
+		}
+	}
+}
 func TestRedactionAndCancelledTransport(t *testing.T) {
 	b, _ := json.Marshal(sanitize(map[string]string{"answer": "hello secret"}, "secret"))
 	if strings.Contains(string(b), "secret") {
@@ -280,4 +324,77 @@ func postToken(t *testing.T, s *Server, path string, v any, token string) *httpt
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	return w
+}
+
+// solveMockTruthLiar solves a decoded Q1 prompt by evaluating all 5 candidate
+// thieves so retry-isolation tests get exact full marks in a single call.
+func solveMockTruthLiar(decoded string) int {
+	flat := strings.Join(strings.Fields(decoded), " ")
+	var wantK int
+	if i := strings.Index(flat, "exactly "); i >= 0 {
+		fmt.Sscanf(flat[i:], "exactly %d tell", &wantK)
+	}
+	stmts := map[int]string{}
+	// Statements are formatted as "1: ... 2: ... 3: ... 4: ... 5: ... Who is the thief?"
+	for sp := 1; sp <= 5; sp++ {
+		marker := fmt.Sprintf("%d: ", sp)
+		idx := strings.Index(flat, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := flat[idx+len(marker):]
+		end := strings.IndexByte(rest, '.')
+		if end >= 0 {
+			stmts[sp] = strings.TrimSpace(rest[:end])
+		}
+	}
+	for thief := 1; thief <= 5; thief++ {
+		known := [6]bool{}
+		val := [6]bool{}
+		for pass := 0; pass < 6; pass++ {
+			for sp := 1; sp <= 5; sp++ {
+				if known[sp] {
+					continue
+				}
+				s := stmts[sp]
+				var a, b int
+				switch {
+				case strings.Contains(s, " or "):
+					fmt.Sscanf(s, "%d or %d is the thief", &a, &b)
+					val[sp], known[sp] = (thief == a || thief == b), true
+				case strings.Contains(s, "is not the thief"):
+					fmt.Sscanf(s, "%d is not the thief", &a)
+					val[sp], known[sp] = (thief != a), true
+				case strings.Contains(s, "is the thief"):
+					fmt.Sscanf(s, "%d is the thief", &a)
+					val[sp], known[sp] = (thief == a), true
+				case strings.HasPrefix(s, "Both "):
+					fmt.Sscanf(s, "Both %d and %d lie", &a, &b)
+					if known[a] && known[b] {
+						val[sp], known[sp] = (!val[a] && !val[b]), true
+					}
+				case strings.HasSuffix(s, " lies"):
+					fmt.Sscanf(s, "%d lies", &a)
+					if known[a] {
+						val[sp], known[sp] = !val[a], true
+					}
+				case strings.HasSuffix(s, " tells truth"):
+					fmt.Sscanf(s, "%d tells truth", &a)
+					if known[a] {
+						val[sp], known[sp] = val[a], true
+					}
+				}
+			}
+		}
+		tc := 0
+		for sp := 1; sp <= 5; sp++ {
+			if val[sp] {
+				tc++
+			}
+		}
+		if tc == wantK {
+			return thief
+		}
+	}
+	return 1
 }

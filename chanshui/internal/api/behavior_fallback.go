@@ -8,10 +8,17 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
-// familyHasNumericBaseline reports whether the numeric bank has at least one
-// candidate in the claimed family. An alias whose exact id is absent can still
-// be attributed when the family has dated baselines.
+// familyHasNumericBaseline reports whether the numeric bank has either a direct
+// entry for model or at least one candidate in the claimed family. Checking
+// NumericModel(model) first ensures all enrolled models run numeric
+// fingerprinting even when their family label is non-standard.
 func familyHasNumericBaseline(bank *fingerprint.Bank, model string) bool {
+	if bank == nil {
+		return false
+	}
+	if bank.NumericModel(model) != nil {
+		return true
+	}
 	family := integrity.ModelFamily(model)
 	if family == "" {
 		return false
@@ -91,21 +98,18 @@ func behaviorFallback(model string, bank *fingerprint.Bank, b *fingerprint.Behav
 	return base
 }
 
-func behavioralLowConfidence(model string, matches []fingerprint.BehaviorMatch) bool {
+func behavioralLowConfidence(_ string, matches []fingerprint.BehaviorMatch) bool {
 	if len(matches) == 0 {
 		return true
 	}
 	top := matches[0]
-	claimed := integrity.ModelFamily(model)
-	actual := integrity.FingerprintFamily(top.Family)
-	// A cross-family match is already meaningful at a lower similarity.
-	if claimed != "" && actual != "" && actual != "unknown" && claimed != actual {
-		return top.Similarity < 0.85
-	}
-	if top.Similarity < 0.88 {
+	// Positive-orthant cosine in the 34-model v3e behavioral bank produces
+	// >=0.85 similarity for ~30% of unrelated cross-family pairs, so never relax
+	// the threshold or bypass the margin check for cross-family matches.
+	if top.Similarity < 0.90 {
 		return true
 	}
-	if len(matches) > 1 && top.Similarity-matches[1].Similarity < 0.03 {
+	if len(matches) > 1 && top.Similarity-matches[1].Similarity < 0.05 {
 		return true
 	}
 	return false

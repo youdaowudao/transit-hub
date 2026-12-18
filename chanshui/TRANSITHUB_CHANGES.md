@@ -1,32 +1,26 @@
-# TransitHub 适配边界
+# TransitHub 对作者 v0.1.142 的补丁
 
-上游固定版本和原文件摘要见 `UPSTREAM_VERSION`。这是普通源码目录，保留独立 Go module、React 页面、LICENSE 和 THIRD_PARTY_NOTICES；不是 Git submodule。
+基线是 `UPSTREAM_VERSION` 的发布标签和提交号；不要用作者 `VERSION` 文件推算版本。以后更新时，从新发布标签重新导出作者代码，逐条移植下表并重跑验收；表中行号为本版参考，不是新版本定位依据。旧 TransitHub 自建执行、重试、成绩和指纹库不要搬回。
 
-- `cmd/transit-hub` 与 `internal/hub/` 提供一次性执行和查询。Hub 不运行原 `main.go` HTTP 服务，不启动原匿名历史、24小时清理、worker 或模型库定时同步。
-- 数字库、排名权重和 Go 评分代码直接取自 Ikaleio/dubias，同版摘要见 `data_ref/provenance.json`。在本目录执行 `node scripts/sync-bank.cjs`（可传本地 Dubias 目录）校验并导入，再运行 `python3 scripts/convert_bank.py`。修改版本需同时核对摘要、SDK、候选顺序、校准数据及公开留出结果。V15 只用内置排名器。Hub 保留旧版排名、Claude 别名、GPT-6 Astra 与 6.1 Sol 合并提示和原行为参考。
-- v0.1.110 的 Hub 适配在 V15 区分 GPT-6.3 和 6.2 Astra。库内数字采样每次上限 16384 输出 Token，三条为一组，最多三组、十次逻辑请求。展示最弱有效组，跨组分歧保留未确认。概率仅用于库内比较。GPT 协议核对需主动选中。GPT 默认注入保留两个测量点，再核对缓存门槛。用量对比采用四轮加必要的一轮复核。新增渠道和能力分不取代原总分。
-- 保留本地 40 道知识题和 Q10。使用已有跨年实测与同工作区跨账号比较。6.3 Astra 的公开知识截止日期和 6.2 Astra 一致，不能由此推算训练时间。提示词库用本机公开 Codex 模板作长度参照，来源见 `internal/hub/prefixcheck/library/manifest.json`。运行期间无主站读取。
-- Q1～Q9 保留随机出题、三种编码与本地判分。Q6/Q8 优先解析合计，Q9 澄清错峰规则。所有新执行均不再把参考答案发回模型自评。新版识图对 20 根收盘价直接求和，旧图沿用原算法。自定义题继续按已保存定义执行。
-- Hub侧D-Bus管理器仅在所有run/query及启动任务均空、整个进程组无程序时回收空slice，避免systemd自动回收限流留下内核记账；创建与空组回收使用固定互斥，无常驻清理器。
-- `internal/gateway/` 和各探针中的可选配置保留原独立程序的默认行为；Hub 显式使用重试、输出大小、调用次数、协议及鉴权限制。题目、答案和参考库只在子进程里加载。
-- `web/` 的 Hub profile 使用父页受限消息接口，不保存账号 API Key，不调用原匿名/分享/付费问答接口。原界面布局与结果组件继续使用。
-- 首次工作区初始化导入全部预设。SQLite v8→v9 事务一次性替换 Q1～Q9 并启用缓存和五个新检测项（包括被编辑、禁用、删除的默认项）；容量超限整笔回滚。Q10、知识、自定义题和旧报告/逐题原值保留。之后以 SQLite 设置为准，明确禁用或删除继续生效，重启不会再次重种。
-- SQLite v9→v10 一次补充 GPT 协议核对，按原内置内容识别 Q9 和识图的升级对象。保留编辑内容、启用状态、顺序和旧快照。升级前备份检测数据库，回退旧版本需同步恢复该备份。
-- `internal/hub/engine.RunOne` 沿现有认证账号和题目快照执行新能力：连续推理对话及缓存复用、Claude 签名/17项协议/10项深检/强制缓存、DeepSeek、Kimi、Token 膨胀、预检与上游名单零请求。开场、闲聊及原始请求均经过原 Transport 的逐题尝试登记和 8MiB 响应上限；读取中断、缺失或非法用量保持未知。
-- 新建普通报告使用 `2026-12-13-v15-hub`，按实际适用项汇总。V12～V14 报告继续沿原评分版本运行。`2026-12-05-v11-hub` 继续按原规则执行、补测和人工判定。更旧评分版本仍只读。v0.1.99、v0.1.100、v0.1.106 与 v0.1.110 单问按原快照版本接受补测，仍不计总分。原报告保留创建版本、题目和既有结果，显式补测只更新所选项及汇总。反作弊先从未压缩结果提取有界证据，人工改判保留物理信号。
-- v0.1.100 适配四项 Claude 判定。已标代际的 5+ Haiku 使用 512 缓存首写门槛。effort 深检使用受 Hub 原预算约束的短答题，复用 Messages JSON/SSE 解析，双截断留作未确认。协议校验识别官方文档地址，并接受明确的零输出空回包及旧 400。Hub 沿既有报告、次数、流完整性和脱敏路径处理，无迁移或新配置。
-- v0.1.106 按报告版本接入 `gateway/strictness.go` 的 `input_transformations`、`claudecheck/capabilities.go` 的大小写兼容、`thinking/signature.go` 的旧式与 Bedrock 信封、`api/anticheat.go` 的四项数字判据、缓存与注入的 Claude 型号阈值、首轮强制缓存比例和 DeepSeek 系统指纹格式。四项数字判据只使用完整的非流式 Messages 回包，归因继续使用原样本。报告结构、查询和配置沿原路径。
-- v0.1.106 的四项 Claude 主动参考仍未纳入，保持十项深检。新建 V13 报告及其补测的逻辑请求最多补试一次，原兼容回退共用余量。工具回传失败保留首轮调用和最后原因，Claude 深检修正已报告缓存输入及严格结构化判定。保留 `api/bank_sync.go`、行为指纹、`kimicheck/`、Token 用量三轮估算、网关协议回退和快照。原始用量与差值可查看，报告统一以用量对比展示。`main.go`、独立站管理和页面及其测试变更未移植，Hub 继续使用自己的入口、历史、桥接和回归。原发布说明和其他源文件的摘要可在固定上游清单查询。
-- V14 和 V15 都支持两种推理问法。单次和批量新建时，「推理题怎么问」默认选右边「每题独立，并行问」。有空位就能同时问。左边「同一对话，逐题问」要等上题回答，保留开场和题间闲聊来检查对话能否接上。两边使用同样的适用题目。勾选全部检测项目不会改变问法。已有 API 省略 conversation 时仍按原约定执行连续对话。
-- 勾选缓存读写后只做一次验证，在一段对话里一问一答，统计后续缓存读取量。首次有连续推理对话时直接复用它。没有这段对话或补测缓存时，缓存自己连续问 6 次。补测只重跑待测项，沿用原报告最新成功结果，不重问已经成功的推理题。首次使用时，普通分类除 GPT 协议核对外默认选中。浏览器会记住本工作区的普通分类选择。视频专项每次新建都需另行勾选。
-- Hub 让已选定的独立知识题、Kimi 的两个固定参数、Claude 深检的两份签名样本分别并行。Claude 思维检查拿到所需回答后，适用的复核、温度和协议检查可以同时开始。保留原有请求限制和结果顺序。已知答案会影响下一次提问或决定是否继续时，仍按原顺序执行。独立版程序保持原有发送方式。
-- 用量按首次结果加本轮请求快照累计，区分完整已知与缺失，停止/恢复在原事务内补齐已登记尝试数。今日/累计统计只读聚合当前用户和工作区报告，Asia/Singapore，排除单问，不写新计数表。
-- 子页开放六语和六主题，中文默认，保留原 Hub 知识题、人工判定、注入解释、图片按需读取、批量和停止入口。新卡片与历史直接读取后端评分，不另算总分；主站 Vue 不扩为多语。
-- 新参数、结果、只读统计沿 `/api/chanshui` 现有认证链和父页桥接；反馈指向本仓库 GitHub，不启用上游匿名 API、独立后台或新服务。依赖升级 Next 15.5.29、PostCSS 8.5.23、x/image 与 Go1.25，保留 tiktoken。
-- 构建产物只进入已有忽略目录 `.artifacts/`、`web/out-build/`；运行数据位于 Hub 的 `data/chanshui/hub.sqlite`，不随源码更新覆盖。
+| 编号 | 文件与位置 | 保留的差异 |
+|---|---|---|
+| P1 | `internal/knowledge/ladder.go:4`、`cutoff.go:419`、`anchors_fixture_test.go:9` | 27 道现有 TransitHub 生效题，含可识别的正确/错误词；弗吉尼亚州长选举沿用固定首问 ID `mamdani`。原测试仍用作者题表；评分器不改。 |
+| P2 | `internal/api/handlers.go:85,402`、`transport.go:213,236`、`internal/gateway/claudecode.go:267`、`models.go:19` | 检测、失败项重试、模型列表支持 Anthropic Bearer；缺省仍发 `x-api-key`。 |
+| P3 | `internal/api/handlers.go:424,518,782`、`web/app/page.tsx:67,1144` | 提交、重试默认 32，最多 64；不改全局请求上限。 |
+| P4 | `main.go:31`、`internal/api/handlers.go:232` | 新增 `-detect-rate`（默认 10）；TransitHub 传 60，同时在跑的每来源上限仍为 3。 |
+| P5 | `internal/api/bank_sync.go:175` | 成功检查（含已是最新）记录在作者 SQLite `runtime_state` 表，7 天内不再检查。失败不记；数值库先写，分词器仍尽力更新。 |
+| P6 | `internal/knowledge/market_trap.go:112,122`、`internal/api/handlers.go:277` | 成功行情快照只保存一条，同一个 UTC 昨日跨重启复用；保留作者验证、合并和失败冷却。 |
+| P7 | `web/components/ReportShare.tsx:14`、`ScoreHero.tsx:51`、`ResultCards.tsx:605`、`web/app/history/page.tsx:1097` | 删除报告内复制外链、战报、证书、核验链接、二维码、徽章。保留复制 ID、导出 JSON、站点备注；证书和其他库不动。 |
+| P8 | `web/next.config.mjs:5`、`web/app/layout.tsx:12,48`、`web/public/manifest.webmanifest:5`、`web/components/ResultCards.tsx:40,744` | 构建为 `/chanshui` 路径；保留 Next 导航和运行时报告图片、manifest 图标。 |
+| P9 | `web/components/Sidebar.tsx:240`、`UPSTREAM_VERSION:2` | 页面显示构建时注入的作者标签。 |
+| P10 | `main.go:26`、`internal/api/seal.go:329`、`web/lib/seal.ts:81` | 仅程序显式传 `-allow-plain` 才允许不加密提交；作者加密格式仍可用。HTTP 页面缺少 `crypto.subtle` 时发明文。 |
+| P11 | `web/components/TopBar.tsx:11`、`SiteOverview.tsx:74`、`web/public/sitemap.xml`、TransitHub 后端 `/chanshui` 挂载 | 删除公开 API 文档入口和 `web/app/docs` 页面；调度站不转发作者 `/api/v1` 及其子路径，也不提供 `/docs*`、`/admin*`。作者的 API 处理函数不动。 |
 
-更新上游时先下载到项目内临时目录，用 `UPSTREAM_VERSION` 原摘要区分上游变化和适配变化，逐个迁移上述适配点，再验证预设全量清单、原行为、协议/判题与真实进程回收。不能直接覆盖整个目录或自动更新生产参考库。代码的 MIT 许可不替代第三方数据许可，继续保留上游来源说明。
+P11 的作者测试差异：用户要求直接删除公开接口说明页，且 TransitHub 的 `docs/` 忽略规则本就使源码不在干净检出中。随页删除 `web/tests/docs-page.test.cjs`，并只从 `ux-upgrades.test.cjs`、`seo-contract.test.cjs` 移除或反转该页的断言；不保留说明页夹具。首页 `SiteOverview` 的卡片、FAQ 及同条六语文案只保留密钥隐私与 30 天报告说明；`llms.txt` 不再链接作者站 OpenAPI。根布局的 JSON-LD 也不再列出公开接口。没有为这次文案收窄删减原有测试断言。
 
-新检测API的通用结果采用32KiB流式结束状态封装，父页适配后业务值不变；完整结果附清理警告，缺少完整结束状态时保留旧视图。不会为等待退出把整份报告加载进Hub内存。
+为通过 `git diff --check` 去掉 `report-view.test.cjs` 末尾空行。
 
-统一源码升级：frontend npm prebuild覆盖仍在执行旧inode升级脚本的首次过渡；新升级/回滚内嵌检测函数并持项目构建锁，顺序构建暂存与配对发布，失败恢复原程序/页面。检测函数唯一源deploy/chanshui-build.sh，维护脚本的生成块由测试校验，运行时不source可被回退删除的helper。稳定产物路径和data/chanshui不变，无单独本机构建/Release安装流程。正常Hub默认提供入口，APIOnly保护保留；缺失slice由原D-Bus建立并严格核验，manager按EUID一次选择或沿用明确配置，无提权/降级。
+## 维护
+
+- TransitHub 使用原目录内的 `history.db`，旧 `hub.sqlite` 保留但不读。用 `scripts/build-chanshui.sh` 成对构建/替换 Go 程序和静态页面；部署按 TransitHub 升级流程另行审批。
+- 要提前检查指纹库：确认没有排队或正在跑的检测，等程序空闲关闭；备份当前 `history.db` 后，经运行环境授权在该数据库执行 `DELETE FROM runtime_state WHERE name = 'fingerprint_bank_checked_at';`（只重置检查时间，不删除指纹库、报告或行情）。下次正常打开检测页会启动作者的后台检查；在服务日志确认 `model bank background sync checked`。若下载失败，已核实的旧库不变，之后会再检查。

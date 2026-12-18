@@ -2,17 +2,25 @@ package cachecheck
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/polygen"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
-const cacheSlack = 64
-const cacheTurns = 6
+const (
+	cacheSlack                = 64
+	promptCacheMissBlockSlack = 256 + cacheSlack
+	cacheTurns                = 6
+	longReadOnlyMinTurns      = 10
+	longReadOnlyMinHitRate    = 0.85
+)
 
 type Sample struct {
 	Index          int      `json:"index"`
@@ -60,7 +68,6 @@ type Result struct {
 	TotalOutput       int          `json:"total_output"`
 	PrefixHash        string       `json:"prefix_sha256"`
 	RetriesObserved   bool         `json:"retries_observed"`
-	omitTotalRead     bool
 }
 
 func chainRate(read, baseline int) *float64 {
@@ -137,12 +144,57 @@ func FromMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retries
 	if last.Error == "" && last.ReadReported && prev.ReadReported && prev.WriteReported {
 		r.ThirdReadRatio = chainRate(last.Read, prev.Read+prev.Write)
 	}
+	implicitZeroWrite := true
+	for _, s := range r.Samples {
+		if s.Write > 0 {
+			implicitZeroWrite = false
+			break
+		}
+	}
+	promptCacheMissChain := false
+	sawPromptCacheMiss := false
+	sawExplicitWrite := false
+	for _, m := range metrics {
+		if m.Err != "" {
+			continue
+		}
+		if m.PromptCacheMissReported {
+			sawPromptCacheMiss = true
+		} else if m.CacheWriteReported {
+			sawExplicitWrite = true
+		}
+	}
+	if sawPromptCacheMiss && !sawExplicitWrite {
+		promptCacheMissChain = true
+	}
 	var link *Transition
 	for i := 0; i+1 < len(r.Samples); i++ {
 		a, b := r.Samples[i], r.Samples[i+1]
 		tr := Transition{From: i + 1, To: i + 2, Expected: a.Read + a.Write, Actual: b.Read, Delta: b.Read - a.Read - a.Write}
 		if a.Error == "" && b.Error == "" && a.ReadReported && a.WriteReported && b.ReadReported && tr.Expected > 0 {
 			pass := absInt(tr.Delta) <= cacheSlack
+			// Implicit-caching providers (e.g. OpenAI Responses reporting
+			// cache_write_tokens: 0) step cached_tokens up in 128-token
+			// increments as turns accumulate, without reporting cache writes.
+			// Forward growth within the prior turn's total prompt is valid cache
+			// progression, while drops below -64 or fabricated reads above prior
+			// total still fail.
+			if !pass && implicitZeroWrite && tr.Delta > 0 && a.Total > 0 && b.Read <= a.Total+cacheSlack && (b.Total == 0 || b.Read <= b.Total+cacheSlack) {
+				pass = true
+			}
+			// DeepSeek-style implicit block-paged KV caches report uncached tail
+			// tokens via prompt_cache_miss_tokens (not explicit cache_write
+			// breakpoints) and advance prompt_cache_hit_tokens in 64/128/256-token
+			// KV pages. A monotonic hit chain whose uncached tail stays within one
+			// KV page (+64 slack) without over-reading or dropping is valid.
+			if !pass && promptCacheMissChain &&
+				b.Read > 0 &&
+				b.Read >= a.Read-cacheSlack &&
+				tr.Delta >= -promptCacheMissBlockSlack &&
+				tr.Delta <= cacheSlack &&
+				(b.Total == 0 || b.Read <= b.Total+cacheSlack) {
+				pass = true
+			}
 			tr.Pass = &pass
 		}
 		r.Transitions = append(r.Transitions, tr)
@@ -163,11 +215,16 @@ func FromMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retries
 		return r
 	}
 	// Some Responses gateways do not report the first cache read until the
-	// third turn. Find growth anywhere before the final validated link rather
-	// than requiring it specifically on turn two.
+	// third turn, and warm implicit-cache chains can cross the next 128-token
+	// bucket on the final turn. Find growth across the chain rather than
+	// requiring it specifically on turn two.
 	grew := false
 	initial := r.Samples[0].Read
-	for _, s := range r.Samples[1 : len(r.Samples)-1] {
+	grewEnd := len(r.Samples) - 1
+	if implicitZeroWrite || promptCacheMissChain {
+		grewEnd = len(r.Samples)
+	}
+	for _, s := range r.Samples[1:grewEnd] {
 		if s.Error == "" && s.ReadReported && s.WriteReported && s.Read+s.Write > initial+cacheSlack {
 			grew = true
 			break
@@ -198,12 +255,32 @@ func FromMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retries
 		r.Reason = "缓存链在中间轮次整段丢失：该轮读取为 0，缓存被当成新前缀重新写入。末轮命中不能掩盖中途换路或换号。"
 		return r
 	}
+	if promptCacheMissChain {
+		for i := 0; i < len(r.Transitions)-1; i++ {
+			if r.Transitions[i].Pass != nil && !*r.Transitions[i].Pass {
+				fail := false
+				r.Pass = &fail
+				r.Status = "mismatch"
+				r.Reason = "缓存链在中间轮次出现读取回退或未接续，疑似中途换路或换号。"
+				if r.RetriesObserved {
+					r.Reason += " 本组发生重试，首次成功样本可能不是冷缓存；重试用量未计入样本命中率。"
+				}
+				return r
+			}
+		}
+	}
 	r.Pass = link.Pass
 	r.Status = "mismatch"
 	r.Reason = "上一轮读加写与末轮读相差超过 64 token。末轮缓存率是末轮读取除以上一轮读加写。"
 	if *link.Pass {
 		r.Status = "pass"
-		r.Reason = "上一轮读加写与末轮读相差不超过 64 token。末轮缓存率是末轮读取除以上一轮读加写，相等为 100%。"
+		if implicitZeroWrite && link.Delta > cacheSlack {
+			r.Reason = "上游未报缓存写入（隐式缓存）；末轮缓存读取向前增长且未超前轮总输入，验证通过。"
+		} else if promptCacheMissChain && link.Delta < -cacheSlack {
+			r.Reason = "上游按块对齐隐式缓存（prompt_cache_miss_tokens）；末轮缓存读取单调衔接且未命中尾块在单块粒度内，验证通过。"
+		} else {
+			r.Reason = "上一轮读加写与末轮读相差不超过 64 token。末轮缓存率是末轮读取除以上一轮读加写，相等为 100%。"
+		}
 	}
 	if r.RetriesObserved {
 		r.Reason += " 本组发生重试，首次成功样本可能不是冷缓存；重试用量未计入样本命中率。"
@@ -285,15 +362,68 @@ func finishReadOnly(r Result) Result {
 		zero := 0.0
 		r.ThirdReadRatio = &zero
 	}
-	pass := last.Read > 0
-	r.Pass = &pass
-	if pass {
-		r.Status = "pass"
-		r.Reason = "上游没有回传缓存写入；按读取链验证，后续轮次稳定读到缓存。末轮缓存率 = 末轮读取 ÷ 末轮总输入，缺写字段不按 0。"
-	} else {
+	type readOnlyDrop struct {
+		index    int
+		prevWarm int
+	}
+	firstWarm := -1
+	prevWarm := 0
+	var drops []readOnlyDrop
+	var warmRead, warmTotal int
+	for i, s := range r.Samples {
+		if !s.ReadReported {
+			continue
+		}
+		if firstWarm < 0 {
+			if s.Read > 0 {
+				firstWarm = i
+				prevWarm = s.Read
+				warmRead += s.Read
+				warmTotal += s.Total
+			}
+			continue
+		}
+		warmRead += s.Read
+		warmTotal += s.Total
+		if s.Read == 0 || (prevWarm > 0 && s.Read*4 < prevWarm*3) {
+			drops = append(drops, readOnlyDrop{index: i, prevWarm: prevWarm})
+		} else {
+			prevWarm = s.Read
+		}
+	}
+	pass := false
+	switch {
+	case firstWarm < 0 || last.Read <= 0:
 		r.Status = "mismatch"
 		r.Reason = "上游没有回传缓存写入，末轮读取为 0，缓存率按 0% 记，未通过。"
+	case len(drops) == 0:
+		pass = true
+		r.Status = "pass"
+		r.Reason = "上游没有回传缓存写入；按读取链验证，后续轮次稳定读到缓存。末轮缓存率 = 末轮读取 ÷ 末轮总输入，缺写字段不按 0。"
+	case len(drops) == 1 && len(r.Samples) >= longReadOnlyMinTurns:
+		d := drops[0]
+		nextIdx := d.index + 1
+		nextRehit := nextIdx < len(r.Samples) &&
+			r.Samples[nextIdx].ReadReported &&
+			r.Samples[nextIdx].Read > 0 &&
+			r.Samples[nextIdx].Read*4 >= d.prevWarm*3
+		overallHitRate := 0.0
+		if warmTotal > 0 {
+			overallHitRate = float64(warmRead) / float64(warmTotal)
+		}
+		if nextRehit && overallHitRate >= longReadOnlyMinHitRate {
+			pass = true
+			r.Status = "pass"
+			r.Reason = fmt.Sprintf("上游没有回传缓存写入；长对话（%d 轮）整体缓存命中率 %.1f%%（≥85%%），第 %d 轮单次分片抖动后下一轮立即重新命中，按通过处理。", len(r.Samples), overallHitRate*100, d.index+1)
+		} else {
+			r.Status = "mismatch"
+			r.Reason = "上游没有回传缓存写入，缓存链中途掉片且未满足长对话单次抖动容忍条件，未通过。"
+		}
+	default:
+		r.Status = "mismatch"
+		r.Reason = fmt.Sprintf("上游没有回传缓存写入，缓存链中途出现 %d 次读取骤降或归零，未通过。", len(drops))
 	}
+	r.Pass = &pass
 	if r.RetriesObserved {
 		r.Reason += " 检测发生过重试，首次成功回包可能不再进缓存；缓存率未因重试被改写。"
 	}
@@ -306,21 +436,18 @@ type Collection struct {
 	Units   []int
 }
 
-func prefixSentences(model string, useV12Rules bool) int {
-	if useV12Rules && gateway.IsClaude(model) && gateway.ClaudeMinCacheTokens(model) >= 4096 {
+func prefixSentences(model string) int {
+	// Opus 4.6 / Opus 4.5 / Haiku 4.5 require 4,096 tokens to activate prompt
+	// caching; 360 sentences (~4,600+ tokens on older tokenizers) clears 4,096.
+	// Models with <=2,048 minimum clear their threshold with 170 sentences.
+	if gateway.IsClaude(model) && gateway.ClaudeMinCacheTokens(model) >= 4096 {
 		return 360
 	}
 	return 170
 }
 
 func cacheSystemText(n int) string {
-	var b strings.Builder
-	b.Grow(n * 64)
-	b.WriteString("Stable agent brief. Keep this document byte-for-byte identical across turns.\n")
-	for i := 1; i <= n; i++ {
-		fmt.Fprintf(&b, "Cache prefix sentence %03d remains byte for byte identical.\n", i)
-	}
-	return b.String()
+	return polygen.TechDoc(n * 14)
 }
 
 func cacheTurnPrompt(i int) string {
@@ -366,43 +493,34 @@ func MarkConversation(q *gateway.CallRequest) {
 	}
 }
 
+func newPromptCacheKey() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+			b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
 // Collect runs six serial chat turns. The system document stays byte-identical.
 // Each later turn replays the earlier user and assistant lines, the same way an
 // agent continues a thread. Anthropic breakpoints sit on the system block, the
 // previous user line, and the new user line. No one-hour TTL is sent.
-type HubTemplates struct{ Heading, Line, Turn string }
-
 func Collect(ctx context.Context, c gateway.Client, model string, timeout int) (Collection, error) {
-	return CollectWithTemplates(ctx, c, model, timeout, nil)
-}
-func CollectWithTemplates(ctx context.Context, c gateway.Client, model string, timeout int, templates *HubTemplates) (Collection, error) {
-	return collect(ctx, c, model, timeout, templates, false)
-}
-
-func collect(ctx context.Context, c gateway.Client, model string, timeout int, templates *HubTemplates, verified bool) (Collection, error) {
 	col := Collection{Metrics: make([]gateway.Metrics, 0, cacheTurns), Units: make([]int, 0, cacheTurns)}
-	var systemText string
-	if templates == nil {
-		systemText = cacheSystemText(prefixSentences(model, c.UseV12ProbeRules))
-	} else {
-		var b strings.Builder
-		b.WriteString(templates.Heading + "\n")
-		for i := 1; i <= 170; i++ {
-			b.WriteString(strings.ReplaceAll(templates.Line, "{{index}}", fmt.Sprintf("%03d", i)) + "\n")
-		}
-		systemText = b.String()
-	}
+	systemText := cacheSystemText(prefixSentences(model))
 	sum := sha256.Sum256([]byte(systemText))
 	prefixHash := hex.EncodeToString(sum[:])
 	protocol := c.ProtocolFor(model)
+	promptCacheKey := newPromptCacheKey()
 	var shapes []Sample
 	var history []gateway.ConversationMessage
 	finish := func() {
-		if verified {
-			col.Result = fromVerifiedMetrics(col.Metrics, prefixHash, protocol, hasRetry(col.Metrics))
-		} else {
-			col.Result = FromMetrics(col.Metrics, prefixHash, protocol, hasRetry(col.Metrics))
-		}
+		col.Result = FromMetrics(col.Metrics, prefixHash, protocol, hasRetry(col.Metrics))
 		for i, shape := range shapes {
 			if i >= len(col.Result.Samples) {
 				break
@@ -424,30 +542,21 @@ func collect(ctx context.Context, c gateway.Client, model string, timeout int, t
 	}
 	for i := 0; i < cacheTurns; i++ {
 		prompt := cacheTurnPrompt(i)
-		if templates != nil {
-			prompt = strings.ReplaceAll(templates.Turn, "{{turn}}", fmt.Sprint(i+1))
-		}
 		hist := append([]gateway.ConversationMessage(nil), history...)
 		q := gateway.CallRequest{
-			Model:             model,
-			Prompt:            prompt,
-			MaxTokens:         64,
-			TimeoutSeconds:    timeout,
-			Validate:          validateSample,
-			CaptureCacheUsage: verified,
-			System:            []gateway.SystemBlock{{Text: systemText}},
-			History:           hist,
-		}
-		if gateway.UsesHubV14RetryPolicy(ctx) {
-			q.Validate = func(m gateway.Metrics) error {
-				if err := gateway.RequiredAnswerError(m, q.MaxTokens); err != nil {
-					return err
-				}
-				return validateSample(m)
-			}
+			Model:          model,
+			Prompt:         prompt,
+			MaxTokens:      512,
+			Stream:         protocol == "responses",
+			TimeoutSeconds: timeout,
+			Validate:       validateSample,
+			System:         []gateway.SystemBlock{{Text: systemText}},
+			History:        hist,
 		}
 		if protocol == "messages" {
 			MarkConversation(&q)
+		} else if protocol == "responses" {
+			q.PromptCacheKey = promptCacheKey
 		}
 		m, e := c.CallMessages(ctx, q)
 		if e != nil {
@@ -473,11 +582,7 @@ func collect(ctx context.Context, c gateway.Client, model string, timeout int, t
 		col.Units = append(col.Units, len(visible))
 		if m.Err != "" {
 			finish()
-			if verified {
-				col.Result.Reason = fmt.Sprintf("第%d轮缓存请求未完成。此前已完成的样本仍可查看。请按此轮错误提示核对后补测。", i+1)
-			} else {
-				col.Result.Reason = "缓存请求未完成，保留已完成样本；不把缺失样本当成0。"
-			}
+			col.Result.Reason = "缓存请求未完成，保留已完成样本；不把缺失样本当成0。"
 			return col, fmt.Errorf("第%d次缓存请求：%s", i+1, m.Err)
 		}
 		if i == 0 {

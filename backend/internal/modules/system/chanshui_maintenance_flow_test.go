@@ -54,6 +54,7 @@ func newMaintenanceFixture(t *testing.T, initial string) *maintenanceFixture {
 	makeDetectionArtifact(t, filepath.Join(base, "postgres-data"), "postgres stays", false)
 	makeDetectionArtifact(t, filepath.Join(base, "redis-data"), "redis stays", false)
 	makeDetectionArtifact(t, filepath.Join(f.project, "data/chanshui/hub.sqlite"), "reports stay", false)
+	makeDetectionArtifact(t, filepath.Join(f.project, "data/chanshui/history.db"), "author reports stay", false)
 	common := `#!/usr/bin/env python3
 from pathlib import Path
 import json, os, shutil, sys
@@ -90,12 +91,20 @@ elif args[:1] == ['switch']:
     tag = tags[commit]
     write(base / 'head', commit)
     write(project / 'backend/internal/config/config.go', 'package config\nconst (\n defaultAppVersion = "' + {'old':'V3.1.12','new':'V3.1.14','bare':'V3.1.9'}[tag] + '"\n)\n')
-    main = project / 'chanshui/cmd/transit-hub/main.go'
+    old_main = project / 'chanshui/cmd/transit-hub/main.go'
+    new_main = project / 'chanshui/main.go'
+    version = project / 'chanshui/UPSTREAM_VERSION'
     helper = project / 'deploy/chanshui-build.sh'
-    if tag == 'bare':
-        if main.exists(): main.unlink()
-    else:
-        write(main, 'package main\nfunc main() {}\n')
+    for path in (new_main, old_main, version):
+        if path.exists(): path.unlink()
+    if tag == 'new':
+        write(new_main, 'package main\nfunc main() {}\n')
+        write(version, 'tag=v0.1.142\n')
+    elif tag == 'old':
+        # Shipped d8d7af8 contains the author root entry alongside the old CLI.
+        write(old_main, 'package main\nfunc main() {}\n')
+        write(new_main, 'package main\nfunc main() {}\n')
+        write(version, 'tag=v0.1.110\n')
     if tag == 'new':
         write(helper, (base / 'templates/chanshui-build.sh').read_text())
     elif helper.exists():
@@ -114,7 +123,9 @@ elif args[:1] != ['fetch']:
 if 'run' in args:
     print(json.dumps({'candidate': tag, 'preset_count': 35}))
     raise SystemExit(0)
-kind = 'cli' if './cmd/transit-hub' in args else 'api'
+kind = 'cli' if Path.cwd() == project / 'chanshui' else 'api'
+if kind == 'cli' and args[-1] != ('.' if tag == 'new' else './cmd/transit-hub'):
+    raise SystemExit('fixture wrong detector Go entry')
 if setting('fail-build') == kind + ':' + head:
     print('fixture ' + kind + ' compiler failure', file=sys.stderr)
     raise SystemExit(41 if kind == 'cli' else 42)
@@ -128,8 +139,11 @@ if 'ci' in args:
 if 'run' not in args or 'build' not in args:
     raise SystemExit('fixture unexpected npm command')
 if Path.cwd() == project / 'chanshui/web':
-    if os.environ.get('NEXT_PUBLIC_TRANSITHUB') != '1':
-        raise SystemExit('fixture missing Hub export profile')
+    if tag == 'new':
+        if os.environ.get('NEXT_PUBLIC_API_BASE') != '/chanshui' or os.environ.get('NEXT_PUBLIC_CHANSHUI_VERSION') != 'v0.1.142' or 'NEXT_PUBLIC_TRANSITHUB' in os.environ:
+            raise SystemExit('fixture missing author export profile')
+    elif os.environ.get('NEXT_PUBLIC_TRANSITHUB') != '1' or 'NEXT_PUBLIC_API_BASE' in os.environ:
+        raise SystemExit('fixture missing legacy export profile')
     if setting('skip-export') != head:
         write(Path('out/index.html'), tag + '-web')
         write(Path('out/_next/static/app.js'), tag + '-script')
@@ -222,6 +236,7 @@ func (f *maintenanceFixture) point(t *testing.T, commit string) {
 func (f *maintenanceFixture) assertData(t *testing.T) {
 	t.Helper()
 	assertFileContent(t, filepath.Join(f.project, "data/chanshui/hub.sqlite"), "reports stay")
+	assertFileContent(t, filepath.Join(f.project, "data/chanshui/history.db"), "author reports stay")
 	assertFileContent(t, filepath.Join(f.base, "postgres-data"), "postgres stays")
 	assertFileContent(t, filepath.Join(f.base, "redis-data"), "redis stays")
 }
@@ -231,6 +246,24 @@ func (f *maintenanceFixture) assertArtifacts(t *testing.T, mainTag, childTag str
 	assertFileContent(t, filepath.Join(f.project, "frontend/dist/index.html"), mainTag+"-vue")
 	assertFileContent(t, filepath.Join(f.project, "chanshui/.artifacts/bin/transithub-chanshui"), childTag+"-cli")
 	assertFileContent(t, filepath.Join(f.project, "chanshui/web/out-build/index.html"), childTag+"-web")
+	manifest := filepath.Join(f.project, "chanshui/web/out-build/bank-manifest.json")
+	if childTag == "new" {
+		if _, err := os.Stat(manifest); !os.IsNotExist(err) {
+			t.Fatalf("author export must not have the legacy manifest: %v", err)
+		}
+	}
+}
+
+func (f *maintenanceFixture) assertSwitchOrder(t *testing.T) {
+	t.Helper()
+	commands, err := os.ReadFile(filepath.Join(f.base, "commands.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const order = "systemctl stop transithub-api.service\nsystemctl stop transithub-chanshui.slice\nsystemctl start transithub-api.service\n"
+	if !strings.Contains(string(commands), order) {
+		t.Fatalf("detector slice was not stopped between main service stop and start:\n%s", commands)
+	}
 }
 
 func (f *maintenanceFixture) assertPoint(t *testing.T, name, commit, version string) {
@@ -271,6 +304,7 @@ func TestChanshuiRealUpgradeScriptBuildAndFailurePaths(t *testing.T) {
 					t.Fatalf("upgrade=%d %s", code, output)
 				}
 				f.assertArtifacts(t, "new", "new")
+				f.assertSwitchOrder(t)
 				f.assertPoint(t, "verified-commit.json", maintenanceNew, "V3.1.14")
 			} else {
 				cause := "fixture " + kind + " compiler failure"
@@ -358,6 +392,7 @@ func TestChanshuiRealMaintenanceRollbackToOldTargetThenUpgradeAgain(t *testing.T
 				t.Fatalf("initial upgrade=%d %s", code, output)
 			}
 			f.point(t, target)
+			makeDetectionArtifact(t, filepath.Join(f.base, "commands.log"), "", false)
 			installedRollback := filepath.Join(f.project, "rollback-source.sh")
 			output, code := f.run(t, installedRollback)
 			if code != 0 {
@@ -372,6 +407,13 @@ func TestChanshuiRealMaintenanceRollbackToOldTargetThenUpgradeAgain(t *testing.T
 				version = "V3.1.9"
 			}
 			f.assertArtifacts(t, tag, child)
+			f.assertSwitchOrder(t)
+			if target == maintenanceOld {
+				manifest := filepath.Join(f.project, "chanshui/web/out-build/bank-manifest.json")
+				if _, err := os.Stat(manifest); err != nil {
+					t.Fatalf("rollback must restore a legacy manifest: %v", err)
+				}
+			}
 			f.assertPoint(t, "verified-commit.json", target, version)
 			f.assertNoStaging(t)
 			if _, err := os.Stat(filepath.Join(f.project, "deploy/chanshui-build.sh")); !os.IsNotExist(err) {

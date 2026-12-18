@@ -1,63 +1,59 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // RawResult is the subset of a Messages response the deep Claude checks need.
 type RawResult struct {
-	CacheUsageValid      bool
-	InputCacheUsageValid bool
-	Status               int
-	Err                  string
-	Answer               string
-	StopReason           string
-	Transforms           []string
-	// HasInputTransformations reports whether the upstream sent the field at
-	// all; official Anthropic does not, so absence must not read as "dropped".
+	Status        int
+	Err           string
+	Answer        string
+	StopReason    string
+	ResponseID    string
+	ResponseModel string
+	Transforms    []string
+	// HasInputTransformations reports whether the upstream sent the
+	// input_transformations field (emitted under thinking-binding-controls beta,
+	// as [] when nothing was transformed).
 	HasInputTransformations bool
 	Fields                  []string
 	InputTokens             int
 	OutputTokens            int
 	ThinkingTokens          int
-	OutputReported          bool
-	ThinkingReported        bool
 	ThinkingLen             int
+	ThinkingText            string
 	Signature               string
+	ToolUseCount            int
+	ToolUseInput            string
 	CacheCreation5m         int
 	CacheCreation1h         int
 	CacheRead               int
 	HasCompaction           bool
 	AppliedEdits            int
 	ClearedInputTokens      int
-}
-
-type rawMessagesEvidence struct {
-	RawResult
-	requestedEdits map[string]bool
+	// TextChunkLens and TextChunkTimesMs record rune lengths and relative arrival
+	// timestamps (ms since request start) of non-empty SSE text_delta frames.
+	TextChunkLens    []int
+	TextChunkTimesMs []int64
+	RawBody          []byte
 }
 
 // PostMessagesRaw POSTs an arbitrary Messages body. The deep checks need
 // request shapes the typed client does not model: block_binding, context
 // management edits, assistant tool_use turns and extra beta headers.
-func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int, requireCache ...bool) (RawResult, error) {
-	return RetryRawRequest(ctx, false, func(attemptCtx context.Context) (RawResult, int, error) {
-		result, err := c.postMessagesRawOnce(attemptCtx, body, beta, timeoutSeconds, requireCache...)
-		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
-		return result, result.Status, err
-	}, func(result RawResult) string { return result.Err })
-}
-
-func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, beta string, timeoutSeconds int, requireCache ...bool) (RawResult, error) {
+func (c *Client) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (RawResult, error) {
 	var out RawResult
-	raw, err := json.Marshal(body)
+	wireBody := c.applyClaudeRawBody(body, "/messages")
+	raw, err := json.Marshal(wireBody)
 	if err != nil {
 		return out, err
 	}
@@ -71,202 +67,394 @@ func (c *Client) postMessagesRawOnce(ctx context.Context, body map[string]any, b
 	if err != nil {
 		return out, err
 	}
-	if c.Key != "" {
-		if c.AnthropicAuth == "bearer" {
-			req.Header.Set("Authorization", "Bearer "+c.Key)
-		} else {
-			req.Header.Set("x-api-key", c.Key)
-		}
-	}
-	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("User-Agent", c.ua())
-	if beta != "" {
-		req.Header.Set("anthropic-beta", beta)
-	}
+	c.applyClaudeHeaders(req, beta, "/messages")
+	reqStart := time.Now()
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return out, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
+		return out, fmt.Errorf("%s", Redact(err.Error()))
 	}
 	defer resp.Body.Close()
-	payload, readErr := readResponseBody(ctx, resp.Body)
+	defer func() {
+		cacheWrite := out.CacheCreation5m + out.CacheCreation1h
+		c.recordUsage(out.InputTokens, out.OutputTokens, out.CacheRead, cacheWrite)
+		if c.Telemetry != nil {
+			estIn, hasImg, hasTools, hasPDF, hasSchema, hasPriorSig := inspectRawMessagesBody(body)
+			c.recordTelemetry(ProbeCallEvent{
+				Probe:        ProbeTag(ctx),
+				Protocol:     "messages",
+				MsgIDPrefix:  ClassifyMsgIDPrefix(out.ResponseID),
+				RespModel:    out.ResponseModel,
+				ErrWrapper:   ClassifyErrWrapper(out.Err),
+				Status:       out.Status,
+				BilledIn:     out.InputTokens + out.CacheRead + cacheWrite,
+				InputTokens:  out.InputTokens,
+				CacheRead:    out.CacheRead,
+				CacheWrite:   cacheWrite,
+				OutputTokens: out.OutputTokens,
+				EstIn:        estIn,
+				Ms:           time.Since(reqStart).Milliseconds(),
+				UsagePresent: out.InputTokens > 0 || out.OutputTokens > 0 || out.CacheRead > 0 || cacheWrite > 0,
+				HasImage:     hasImg,
+				HasTools:     hasTools,
+				HasPDF:       hasPDF,
+				HasSchema:    hasSchema,
+				HasPriorSig:  hasPriorSig,
+			})
+		}
+	}()
 	out.Status = resp.StatusCode
-	stream := rawEventStream(resp.Header.Get("Content-Type"), payload, body, out.Status)
-	usage := Metrics{
-		Status: out.Status, Protocol: "messages", StreamExpected: stream,
-		CacheRequired: len(requireCache) > 0 && requireCache[0],
-		logicalErrors: UsesLogicalRetryPolicy(ctx),
-	}
-	usage.hubV15Retry = UsesHubV15RetryPolicy(ctx)
-	var evidence rawMessagesEvidence
-	if _, hasContext := body["context_management"]; hasContext {
-		var sent struct {
-			ContextManagement struct {
-				Edits []json.RawMessage
-			} `json:"context_management"`
-		}
-		if json.Unmarshal(raw, &sent) == nil {
-			evidence.requestedEdits = make(map[string]bool, len(sent.ContextManagement.Edits))
-			for _, entry := range sent.ContextManagement.Edits {
-				var edit struct{ Type string }
-				if json.Unmarshal(entry, &edit) == nil && edit.Type != "" {
-					evidence.requestedEdits[edit.Type] = true
-				}
-			}
-		}
-	}
-	if stream {
-		err = parseMessagesStream(bytes.NewReader(payload), &usage, false, &evidence, c.Key)
-	} else {
-		_, err = parseMessagesJSON(payload, &usage, &evidence, c.Key)
-		if err == nil && usage.Err != "" && out.Status == http.StatusOK {
-			err = fmt.Errorf("%s", usage.Err)
-		}
-	}
-	if usage.hubV15Retry {
-		if !stream && out.Status != http.StatusOK {
-			usage.observeResponseError(payload, usage.Protocol)
-		}
-		usage.reportError(ctx)
-	}
-	if readErr != nil {
-		readErr = c.rawBodyReadError(usage, err, readErr)
-	}
-	usage = c.finishRawUsage(usage, err, readErr)
-	if c.UseV15ProbeRules {
-		reason := usage.Err
-		if out.Status >= 400 || err != nil && isGatePayload(payload) {
-			reason = UpstreamResponseDetail(payload, c.Key)
-		}
-		if gate := c.rawClientGate(ctx, body, out.Status, evidence.Answer, reason); gate != nil {
-			out.Err = gate.Error()
-			return out, gate
-		}
-	}
-	if readErr != nil {
-		out.Err = readErr.Error()
-		return out, readErr
-	}
-	if err != nil && (stream || out.Status == http.StatusOK) {
-		out.Err = rawParseError(err, stream, c.Key)
-		if usage.hubV15Retry {
-			return out, safeRequestError(err, out.Err)
-		}
-		return out, fmt.Errorf("%s", out.Err)
-	}
-	if out.Status != http.StatusOK {
-		out.Err = usage.Err
-		if usage.hubV15Retry && (out.Err == "" || err != nil) {
-			out.Err = UpstreamResponseDetail(payload, c.Key)
-		} else if out.Err == "" || err != nil {
-			out.Err = trunc(Redact(RedactSecret(strings.TrimSpace(string(payload)), c.Key)), 300)
-			if usage.logicalErrors {
-				out.Err = logicalErrorDetail(string(payload), c.Key, 300)
-			}
-		}
+	if out.Status == 200 && wantsStream(body) {
+		parseSSEStream(io.LimitReader(resp.Body, 8<<20), reqStart, &out)
 		return out, nil
 	}
-	out = evidence.RawResult
-	out.Status = usage.Status
-	out.CacheUsageValid = usage.UsageKnown && usage.CacheUsage != nil && usage.CacheUsage.Read.State == CacheCountValid && usage.CacheUsage.Write.State == CacheCountValid
-	out.InputCacheUsageValid = usage.CacheUsage != nil && usage.CacheUsage.Input.State == CacheCountValid && usage.CacheUsage.Read.State == CacheCountValid && usage.CacheUsage.Write.State == CacheCountValid
-	out.InputTokens, out.OutputTokens, out.ThinkingTokens = usage.InputTokens, usage.OutputTokens, usage.ThinkingTokens
-	out.OutputReported = usage.OutputReported
-	out.ThinkingReported = usage.CacheUsage != nil && usage.CacheUsage.Thinking.State == CacheCountValid
-	out.CacheRead, out.CacheCreation5m, out.CacheCreation1h = usage.CacheRead, usage.CacheCreation5m, usage.CacheCreation1h
+	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	out.RawBody = payload
+	var parsed struct {
+		ID         string   `json:"id"`
+		Model      string   `json:"model"`
+		StopReason string   `json:"stop_reason"`
+		Usage      rawUsage `json:"usage"`
+		Error      struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Content []struct {
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			Thinking  string          `json:"thinking"`
+			Signature string          `json:"signature"`
+			Input     json.RawMessage `json:"input"`
+		} `json:"content"`
+		ContextManagement struct {
+			AppliedEdits []struct {
+				Type               string `json:"type"`
+				ClearedToolUses    int    `json:"cleared_tool_uses"`
+				ClearedInputTokens int    `json:"cleared_input_tokens"`
+			} `json:"applied_edits"`
+		} `json:"context_management"`
+		InputTransformations json.RawMessage `json:"input_transformations"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err == nil {
+		out.ResponseID = firstNonEmpty(parsed.ID, out.ResponseID)
+		out.ResponseModel = firstNonEmpty(parsed.Model, out.ResponseModel)
+		out.StopReason = parsed.StopReason
+		applyRawUsage(parsed.Usage, &out)
+		out.Err = strings.TrimSpace(parsed.Error.Message)
+		var thinkBlocks []thinkingBlock
+		for _, block := range parsed.Content {
+			switch block.Type {
+			case "text":
+				out.Answer += block.Text
+			case "thinking", "redacted_thinking":
+				if block.Thinking != "" {
+					out.ThinkingLen += len([]rune(block.Thinking))
+				}
+				thinkBlocks = append(thinkBlocks, thinkingBlock{thinking: block.Thinking, signature: block.Signature})
+			case "tool_use":
+				out.ToolUseCount++
+				if len(block.Input) > 0 {
+					out.ToolUseInput += string(block.Input)
+				}
+			case "compaction":
+				out.HasCompaction = true
+			}
+		}
+		if len(thinkBlocks) > 0 {
+			out.ThinkingText, out.Signature = selectThinkingBlock(thinkBlocks)
+		}
+		out.AppliedEdits = len(parsed.ContextManagement.AppliedEdits)
+		for _, ed := range parsed.ContextManagement.AppliedEdits {
+			out.ClearedInputTokens += ed.ClearedInputTokens
+		}
+		applyInputTransformations(parsed.InputTransformations, &out)
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(payload, &fields) == nil {
+			for key := range fields {
+				out.Fields = append(out.Fields, key)
+			}
+		}
+	}
+	if out.Err == "" && out.Status != 200 {
+		out.Err = strings.TrimSpace(string(payload))
+		if len(out.Err) > 300 {
+			out.Err = out.Err[:300]
+		}
+	}
 	return out, nil
 }
 
-// readMessagesFields projects the extra evidence from an already valid reply.
-func (out *rawMessagesEvidence) readMessagesFields(obj map[string]json.RawMessage, content []contentBlock) {
-	var answer strings.Builder
-	for _, block := range content {
-		switch block.Type {
-		case "text":
-			answer.WriteString(block.Text)
-		case "thinking", "redacted_thinking":
-			if block.Type == "thinking" {
-				out.ThinkingLen += utf8.RuneCountInString(block.Thinking)
+type rawCacheCreation struct {
+	Ephemeral5m int `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h int `json:"ephemeral_1h_input_tokens"`
+}
+
+type rawUsageIteration struct {
+	Type               string            `json:"type"`
+	InputTokens        int               `json:"input_tokens"`
+	OutputTokens       int               `json:"output_tokens"`
+	CacheReadInput     int               `json:"cache_read_input_tokens"`
+	CacheCreationInput int               `json:"cache_creation_input_tokens"`
+	CacheCreation      *rawCacheCreation `json:"cache_creation"`
+}
+
+type rawUsage struct {
+	InputTokens         int               `json:"input_tokens"`
+	OutputTokens        int               `json:"output_tokens"`
+	CacheReadInput      int               `json:"cache_read_input_tokens"`
+	CacheCreationInput  int               `json:"cache_creation_input_tokens"`
+	CacheCreation       *rawCacheCreation `json:"cache_creation"`
+	OutputTokensDetails struct {
+		ThinkingTokens int `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
+	Iterations []rawUsageIteration `json:"iterations"`
+}
+
+func applyRawUsage(usage rawUsage, out *RawResult) {
+	in := usage.InputTokens
+	outTok := usage.OutputTokens
+	read := usage.CacheReadInput
+	var c5, c1 int
+	hasBreakdown := false
+	if usage.CacheCreation != nil {
+		c5 = usage.CacheCreation.Ephemeral5m
+		c1 = usage.CacheCreation.Ephemeral1h
+		hasBreakdown = c5 > 0 || c1 > 0
+	}
+	createTotal := usage.CacheCreationInput
+	// Compaction responses can report top-level input_tokens=0 while billing
+	// per-iteration counts inside usage.iterations.
+	if len(usage.Iterations) > 0 && in == 0 {
+		var iterIn, iterOut, iterRead, iter5m, iter1h int
+		for _, it := range usage.Iterations {
+			iterIn += it.InputTokens
+			iterOut += it.OutputTokens
+			iterRead += it.CacheReadInput
+			var ic5, ic1 int
+			if it.CacheCreation != nil {
+				ic5 = it.CacheCreation.Ephemeral5m
+				ic1 = it.CacheCreation.Ephemeral1h
 			}
-			if block.Signature != "" {
-				out.Signature = block.Signature
+			if it.CacheCreationInput > ic5+ic1 {
+				ic5 = it.CacheCreationInput - ic1
 			}
-		case "compaction":
-			out.HasCompaction = true
+			iter5m += ic5
+			iter1h += ic1
+		}
+		if iterIn > 0 {
+			in = iterIn
+		}
+		if outTok == 0 && iterOut > 0 {
+			outTok = iterOut
+		}
+		if read == 0 && iterRead > 0 {
+			read = iterRead
+		}
+		if !hasBreakdown && createTotal == 0 && (iter5m > 0 || iter1h > 0) {
+			c5, c1 = iter5m, iter1h
+			hasBreakdown = true
 		}
 	}
-	out.Answer = answer.String()
-	out.readContextManagement(obj["context_management"])
-	if field := obj["input_transformations"]; len(field) > 0 && string(field) != "null" {
-		out.HasInputTransformations = true
-		var transforms []struct {
-			Type string `json:"type"`
+	if in > 0 {
+		out.InputTokens = in
+	}
+	if outTok > 0 {
+		out.OutputTokens = outTok
+	}
+	if usage.OutputTokensDetails.ThinkingTokens > 0 {
+		out.ThinkingTokens = usage.OutputTokensDetails.ThinkingTokens
+	}
+	if read > 0 {
+		out.CacheRead = read
+	}
+	if hasBreakdown {
+		out.CacheCreation5m = c5
+		out.CacheCreation1h = c1
+	}
+	if createTotal > out.CacheCreation5m+out.CacheCreation1h {
+		out.CacheCreation5m = createTotal - out.CacheCreation1h
+	}
+}
+
+func applyInputTransformations(raw json.RawMessage, out *RawResult) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return
+	}
+	out.HasInputTransformations = true
+	var transforms []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &transforms) == nil {
+		seen := make(map[string]bool, len(out.Transforms))
+		for _, existing := range out.Transforms {
+			seen[existing] = true
 		}
-		if json.Unmarshal(field, &transforms) == nil {
-			for _, t := range transforms {
+		for _, t := range transforms {
+			if t.Type != "" && !seen[t.Type] {
+				seen[t.Type] = true
 				out.Transforms = append(out.Transforms, t.Type)
 			}
 		}
 	}
-	for key := range obj {
-		out.Fields = append(out.Fields, key)
+}
+
+func wantsStream(body map[string]any) bool {
+	stream, _ := body["stream"].(bool)
+	return stream
+}
+
+// parseSSEStream incrementally scans SSE lines so chunk arrival timestamps can
+// be measured accurately alongside usage, text, and thinking signatures.
+func parseSSEStream(r io.Reader, reqStart time.Time, out *RawResult) {
+	thinkingByIdx := map[int]*thinkingBlock{}
+	var thinkingOrder []int
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for scanner.Scan() {
+		applySSELine(scanner.Text(), time.Since(reqStart).Milliseconds(), true, out, thinkingByIdx, &thinkingOrder)
+	}
+	finalizeSSEThinking(thinkingByIdx, thinkingOrder, out)
+}
+
+// parseSSEUsage walks buffered Stream events. Usage and cache counters arrive in
+// message_start / message_delta; text and signatures arrive as deltas.
+func parseSSEUsage(payload []byte, out *RawResult) {
+	thinkingByIdx := map[int]*thinkingBlock{}
+	var thinkingOrder []int
+	for _, line := range strings.Split(string(payload), "\n") {
+		applySSELine(line, 0, false, out, thinkingByIdx, &thinkingOrder)
+	}
+	finalizeSSEThinking(thinkingByIdx, thinkingOrder, out)
+}
+
+func finalizeSSEThinking(thinkingByIdx map[int]*thinkingBlock, thinkingOrder []int, out *RawResult) {
+	if len(thinkingOrder) > 0 {
+		ordered := make([]thinkingBlock, 0, len(thinkingOrder))
+		for _, idx := range thinkingOrder {
+			ordered = append(ordered, *thinkingByIdx[idx])
+		}
+		out.ThinkingText, out.Signature = selectThinkingBlock(ordered)
 	}
 }
 
-func (out *rawMessagesEvidence) readContextManagement(raw json.RawMessage) {
-	var contextManagement struct {
-		AppliedEdits []json.RawMessage `json:"applied_edits"`
+func applySSELine(line string, elapsedMs int64, recordTime bool, out *RawResult, thinkingByIdx map[int]*thinkingBlock, thinkingOrder *[]int) {
+	getThinking := func(idx int) *thinkingBlock {
+		tb, ok := thinkingByIdx[idx]
+		if !ok {
+			tb = &thinkingBlock{}
+			thinkingByIdx[idx] = tb
+			*thinkingOrder = append(*thinkingOrder, idx)
+		}
+		return tb
 	}
-	if json.Unmarshal(raw, &contextManagement) != nil || len(contextManagement.AppliedEdits) == 0 {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "data:") {
 		return
 	}
-	const clearTools = "clear_tool_uses_20250919"
-	const clearThinking = "clear_thinking_20251015"
-	toolEditRequested := len(out.requestedEdits) == 0 || out.requestedEdits[clearTools]
-	thinkingEditRequested := len(out.requestedEdits) == 0 || out.requestedEdits[clearThinking]
-	edits, tokens := 0, 0
-	tokensExact := true
-	for _, record := range contextManagement.AppliedEdits {
-		var edit struct {
-			Type                 json.RawMessage `json:"type"`
-			ClearedToolUses      json.RawMessage `json:"cleared_tool_uses"`
-			ClearedThinkingTurns json.RawMessage `json:"cleared_thinking_turns"`
-			ClearedInputTokens   json.RawMessage `json:"cleared_input_tokens"`
-		}
-		if json.Unmarshal(record, &edit) != nil {
-			continue
-		}
-		input := cacheCount(edit.ClearedInputTokens)
-		tools := cacheCount(edit.ClearedToolUses)
-		thinking := cacheCount(edit.ClearedThinkingTurns)
-		if input.State == CacheCountInvalid || tools.State == CacheCountInvalid || thinking.State == CacheCountInvalid {
-			continue
-		}
-		clearedTools, clearedThinking := tools.Value > 0, thinking.Value > 0
-		// A positive edit-specific count identifies the kind of clearing.
-		if !clearedTools && !clearedThinking {
-			clearedTools, clearedThinking = input.Value > 0, input.Value > 0
-		}
-		if edit.Type != nil {
-			var kind string
-			if json.Unmarshal(edit.Type, &kind) != nil {
-				continue
-			}
-			clearedTools = clearedTools && kind == clearTools
-			clearedThinking = clearedThinking && kind == clearThinking
-		}
-		if !(toolEditRequested && clearedTools || thinkingEditRequested && clearedThinking) {
-			continue
-		}
-		edits++
-		if tokensExact {
-			// Leave an unrepresentable aggregate unset while retaining the
-			// count of edits verified individually.
-			tokens, tokensExact = AddCacheCounts(tokens, input.Value)
-		}
+	data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if data == "" || data == "[DONE]" {
+		return
 	}
-	if edits > 0 {
-		out.AppliedEdits, out.ClearedInputTokens = edits, tokens
+	var event struct {
+		Index   int    `json:"index"`
+		Type    string `json:"type"`
+		Message struct {
+			ID                   string          `json:"id"`
+			Model                string          `json:"model"`
+			Usage                rawUsage        `json:"usage"`
+			InputTransformations json.RawMessage `json:"input_transformations"`
+		} `json:"message"`
+		ContentBlock struct {
+			Type      string `json:"type"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
+		} `json:"content_block"`
+		Delta struct {
+			Type                 string          `json:"type"`
+			Text                 string          `json:"text"`
+			Thinking             string          `json:"thinking"`
+			Signature            string          `json:"signature"`
+			PartialJSON          string          `json:"partial_json"`
+			StopReason           string          `json:"stop_reason"`
+			InputTransformations json.RawMessage `json:"input_transformations"`
+		} `json:"delta"`
+		ContextManagement struct {
+			AppliedEdits []struct {
+				Type               string `json:"type"`
+				ClearedInputTokens int    `json:"cleared_input_tokens"`
+			} `json:"applied_edits"`
+		} `json:"context_management"`
+		InputTransformations json.RawMessage `json:"input_transformations"`
+		Usage                rawUsage        `json:"usage"`
+		Error                struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(data), &event) != nil {
+		return
+	}
+	switch event.Type {
+	case "message_start":
+		out.ResponseID = firstNonEmpty(event.Message.ID, out.ResponseID)
+		out.ResponseModel = firstNonEmpty(event.Message.Model, out.ResponseModel)
+		applyRawUsage(event.Message.Usage, out)
+		applyInputTransformations(event.Message.InputTransformations, out)
+	case "content_block_start":
+		switch event.ContentBlock.Type {
+		case "compaction":
+			out.HasCompaction = true
+		case "tool_use":
+			out.ToolUseCount++
+		case "thinking", "redacted_thinking":
+			tb := getThinking(event.Index)
+			if event.ContentBlock.Thinking != "" {
+				tb.thinking += event.ContentBlock.Thinking
+				out.ThinkingLen += len([]rune(event.ContentBlock.Thinking))
+			}
+			if event.ContentBlock.Signature != "" {
+				tb.signature += event.ContentBlock.Signature
+			}
+		}
+	case "content_block_delta":
+		switch event.Delta.Type {
+		case "text_delta":
+			if event.Delta.Text != "" {
+				out.Answer += event.Delta.Text
+				out.TextChunkLens = append(out.TextChunkLens, len([]rune(event.Delta.Text)))
+				if recordTime {
+					out.TextChunkTimesMs = append(out.TextChunkTimesMs, elapsedMs)
+				}
+			}
+		case "thinking_delta":
+			if event.Delta.Thinking != "" {
+				getThinking(event.Index).thinking += event.Delta.Thinking
+				out.ThinkingLen += len([]rune(event.Delta.Thinking))
+			}
+		case "signature_delta":
+			if event.Delta.Signature != "" {
+				getThinking(event.Index).signature += event.Delta.Signature
+			}
+		case "input_json_delta":
+			if event.Delta.PartialJSON != "" {
+				out.ToolUseInput += event.Delta.PartialJSON
+			}
+		}
+	case "message_delta":
+		applyRawUsage(event.Usage, out)
+		applyInputTransformations(event.InputTransformations, out)
+		applyInputTransformations(event.Delta.InputTransformations, out)
+		if event.Delta.StopReason != "" {
+			out.StopReason = event.Delta.StopReason
+		}
+		if len(event.ContextManagement.AppliedEdits) > 0 {
+			out.AppliedEdits = len(event.ContextManagement.AppliedEdits)
+			cleared := 0
+			for _, ed := range event.ContextManagement.AppliedEdits {
+				cleared += ed.ClearedInputTokens
+			}
+			out.ClearedInputTokens = cleared
+		}
+	case "error":
+		out.Err = strings.TrimSpace(event.Error.Message)
 	}
 }
 
@@ -281,38 +469,10 @@ type ChatRawResult struct {
 	Err         string
 }
 
-// PostChatRaw sends a raw JSON body to an OpenAI-compatible path. Responses
-// probes share transport admission, retries and usage accounting with Chat.
+// PostChatRaw sends a raw JSON body to an OpenAI-compatible path (defaulting to
+// /chat/completions) while keeping raw wire bytes, SSE data lines, and usage
+// tracking intact.
 func (c *Client) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (ChatRawResult, error) {
-	result, err := RetryRawRequest(ctx, false, func(attemptCtx context.Context) (ChatRawResult, int, error) {
-		result, err := c.postChatRawOnce(attemptCtx, path, body, timeoutSeconds)
-		if path == "/responses" && result.Status == http.StatusOK && err != nil && !hardStop(err) {
-			// An explicit rejection in an HTTP 200 error envelope is not
-			// evidence that the malformed input was accepted. Repeating the
-			// same deliberately invalid input cannot improve its delivery.
-			reason := strings.ToLower(err.Error())
-			if strings.Contains(reason, "invalid_request_error") ||
-				RejectsRequestOption(reason, "temperature", "top_p", "reasoning.effort") {
-				err = rejectUpstream(err)
-			}
-		}
-		err = rawRejectionError(attemptCtx, result.Status, result.Err, err)
-		return result, result.Status, err
-	}, func(result ChatRawResult) string { return result.Err })
-	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(result.Status) {
-		err = fmt.Errorf("HTTP %d，上游请求未完成：%s", result.Status, UpstreamResponseDetail(result.Body, c.Key))
-	}
-	return result, err
-}
-
-func rawRejectionError(ctx context.Context, status int, reason string, err error) error {
-	if err == nil && UsesLogicalRetryPolicy(ctx) && retryableHTTPStatus(status) && ConfirmedUpstreamRejection(status, reason) {
-		return rejectUpstream(fmt.Errorf("%s", reason))
-	}
-	return err
-}
-
-func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (ChatRawResult, error) {
 	var out ChatRawResult
 	if path == "" {
 		path = "/chat/completions"
@@ -335,163 +495,85 @@ func (c *Client) postChatRawOnce(ctx context.Context, path string, body map[stri
 		req.Header.Set("Authorization", "Bearer "+c.Key)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", c.ua())
+	req.Header.Set("User-Agent", c.compatibleUA())
 	start := time.Now()
 	resp, err := c.http().Do(req)
 	if err != nil {
 		out.Ms = time.Since(start).Milliseconds()
-		return out, safeRequestError(err, Redact(redactKey(err.Error(), c.Key)))
+		return out, fmt.Errorf("%s", Redact(err.Error()))
 	}
 	defer resp.Body.Close()
-	payload, readErr := readResponseBody(ctx, resp.Body)
+	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	out.Ms = time.Since(start).Milliseconds()
 	out.Status = resp.StatusCode
 	out.ContentType = resp.Header.Get("Content-Type")
-	stream := rawEventStream(out.ContentType, payload, body, out.Status)
-	usage := Metrics{Status: out.Status, Protocol: "chat", StreamExpected: stream}
-	usage.logicalErrors = UsesLogicalRetryPolicy(ctx)
-	usage.hubV15Retry = UsesHubV15RetryPolicy(ctx)
-	if path == "/responses" {
-		usage.Protocol = "responses"
-		usage.hubV14Completion = true
-		usage.checkClientGate = c.UseV15ProbeRules
-		payload = bytes.TrimPrefix(payload, []byte{0xef, 0xbb, 0xbf})
-		// Some relays keep the stream content type for a JSON parameter
-		// rejection. A 400/422 is evidence, not a broken answer to retry.
-		if out.Status != http.StatusOK {
-			stream, usage.StreamExpected = false, false
-		}
-	}
-	var parseErr error
-	if stream {
-		parseErr = parseCompatibleEvents(bytes.NewReader(payload), usage.Protocol, &usage, true, func(frame string) {
-			out.SSEData = append(out.SSEData, frame)
-		}, c.Key)
-	} else {
-		parseErr = parseCompatibleReply(payload, usage.Protocol, &usage, c.Key, path)
-	}
-	if usage.hubV15Retry {
-		if !stream && out.Status != http.StatusOK {
-			usage.observeResponseError(payload, usage.Protocol)
-		}
-		usage.reportError(ctx)
-	}
-	if readErr != nil {
-		readErr = c.rawBodyReadError(usage, parseErr, readErr)
-	}
-	recorded := c.finishRawUsage(usage, parseErr, readErr)
-	if c.UseV15ProbeRules {
-		reason := recorded.Err
-		if out.Status >= 400 || parseErr != nil && isGatePayload(payload) {
-			reason = UpstreamResponseDetail(payload, c.Key)
-		}
-		if gate := c.rawClientGate(ctx, body, out.Status, usage.Answer, reason); gate != nil {
-			out.Err = gate.Error()
-			return out, gate
-		}
-	}
-	if readErr != nil {
-		out.SSEData = nil
-		out.Err = readErr.Error()
-		return out, readErr
-	}
-	if parseErr != nil && (stream || out.Status == http.StatusOK) {
-		out.SSEData = nil
-		out.Err = rawParseError(parseErr, stream, c.Key)
-		if usage.hubV15Retry {
-			return out, safeRequestError(parseErr, out.Err)
-		}
-		return out, fmt.Errorf("%s", out.Err)
-	}
-	// Only Kimi's positive schema probe requires an answer. Leave schema
-	// correctness and the deliberately invalid format to the probe.
-	if usage.hubV15Retry && path == "/chat/completions" && out.Status == http.StatusOK {
-		if format, _ := body["response_format"].(map[string]any); format["type"] == "json_schema" {
-			budget, ok := body["max_tokens"].(int)
-			if !ok {
-				budget, _ = body["max_completion_tokens"].(int)
-			}
-			if err := RequiredAnswerError(usage, budget); err != nil {
-				out.Err = Redact(redactKey(err.Error(), c.Key))
-				return out, safeRequestError(err, out.Err)
-			}
-		}
-	}
 	out.Body = payload
+
+	// Record token usage so total audit consumption stays accurate.
+	if out.Status == http.StatusOK && (wantsStream(body) || strings.Contains(strings.ToLower(out.ContentType), "text/event-stream")) {
+		var m Metrics
+		for _, line := range strings.Split(string(payload), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
+			out.SSEData = append(out.SSEData, data)
+			if data == "[DONE]" {
+				continue
+			}
+			var chunk struct {
+				Usage   map[string]json.RawMessage `json:"usage"`
+				Choices []struct {
+					Usage map[string]json.RawMessage `json:"usage"`
+				} `json:"choices"`
+			}
+			if json.Unmarshal([]byte(data), &chunk) == nil {
+				if len(chunk.Usage) > 0 {
+					compatibleUsage(chunk.Usage, &m)
+				} else {
+					for _, ch := range chunk.Choices {
+						if len(ch.Usage) > 0 {
+							compatibleUsage(ch.Usage, &m)
+							break
+						}
+					}
+				}
+			}
+		}
+		if m.UsagePresent || m.OutputTokens > 0 {
+			c.recordCompatibleMetrics(m)
+		} else {
+			c.recordUsage(0, 0, 0, 0)
+		}
+		return out, nil
+	}
+	if out.Status == http.StatusOK && path == "/chat/completions" {
+		var parsed struct {
+			Usage map[string]json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal(payload, &parsed) == nil && len(parsed.Usage) > 0 {
+			var m Metrics
+			compatibleUsage(parsed.Usage, &m)
+			c.recordCompatibleMetrics(m)
+			return out, nil
+		}
+	}
+	c.recordUsage(0, 0, 0, 0)
 	if out.Status != http.StatusOK {
-		out.Err = usage.Err
-		if usage.hubV15Retry || out.Err == "" && usage.logicalErrors {
-			out.Err = fmt.Sprintf("HTTP %d：%s", out.Status, UpstreamResponseDetail(payload, c.Key))
+		var apiErr struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
 		}
-		if out.Err == "" {
+		if json.Unmarshal(payload, &apiErr) == nil && strings.TrimSpace(apiErr.Error.Message) != "" {
+			out.Err = strings.TrimSpace(apiErr.Error.Message)
+		} else {
 			out.Err = fmt.Sprintf("HTTP %d", out.Status)
-		}
-		if c.Key != "" && bytes.Contains(payload, []byte(c.Key)) {
-			out.Body = []byte(redactKey(string(payload), c.Key))
 		}
 	}
 	return out, nil
-}
-
-func (c *Client) recordRawUsage(payload []byte, protocol string, stream bool, status int) Metrics {
-	m := Metrics{Status: status, CacheUsage: &CacheUsage{}, StreamExpected: stream, Protocol: protocol}
-	var err error
-	if protocol == "messages" {
-		if stream {
-			err = c.readStream(bytes.NewReader(payload), &m)
-		} else {
-			_, err = parseMessagesJSON(payload, &m, nil, c.Key)
-		}
-	} else {
-		if stream {
-			err = parseCompatibleEvents(bytes.NewReader(payload), protocol, &m, false, nil, c.Key)
-		} else {
-			err = parseCompatibleReply(payload, protocol, &m, c.Key, "")
-		}
-	}
-	return c.finishRawUsage(m, err, nil)
-}
-
-func (c *Client) finishRawUsage(m Metrics, parseErr, readErr error) Metrics {
-	if readErr != nil {
-		m.Err = readErr.Error()
-	} else if parseErr != nil {
-		m.Err = parseErr.Error()
-	}
-	m = finishUsage(m)
-	c.recordMetrics(m)
-	return m
-}
-
-func rawEventStream(contentType string, payload []byte, request map[string]any, status int) bool {
-	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-		return true
-	}
-	payload = bytes.TrimSpace(payload)
-	requested, _ := request["stream"].(bool)
-	return bytes.HasPrefix(payload, []byte("data:")) || bytes.HasPrefix(payload, []byte("event:")) ||
-		bytes.HasPrefix(payload, []byte(":")) || status == http.StatusOK && requested && !json.Valid(payload)
-}
-
-func rawParseError(err error, stream bool, key string) string {
-	reason := Redact(redactKey(err.Error(), key))
-	if stream {
-		return "上游流式响应未完整结束：" + reason + "；本项结果和完整用量尚未确认，请核查后补测"
-	}
-	return "上游原始响应无法解析：" + reason + "；本项结果和完整用量尚未确认，请核查后补测"
-}
-
-func (c *Client) rawBodyReadError(m Metrics, parseErr, readErr error) error {
-	reason := "读取上游原始响应中断：" + Redact(redactKey(readErr.Error(), c.Key)) +
-		"；本项结果和完整用量尚未确认，请核查后补测"
-	if m.logicalErrors && !isFinalRequestError(readErr) {
-		refusal := m.Err
-		if parseErr != nil {
-			refusal = parseErr.Error()
-		}
-		if ConfirmedUpstreamRejection(m.Status, refusal) {
-			return rejectUpstream(fmt.Errorf("上游明确拒绝请求：%s；%s", logicalErrorDetail(refusal, c.Key, 220), reason))
-		}
-	}
-	return safeRequestError(readErr, reason)
 }

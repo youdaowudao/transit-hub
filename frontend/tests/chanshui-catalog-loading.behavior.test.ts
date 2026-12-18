@@ -9,7 +9,12 @@ import { chanshuiCatalog, chanshuiCatalogSession, clearChanshuiCatalogForSession
 import type { AdminGroupHealth } from '../src/modules/admin/types/connectionHealth'
 
 const api = vi.hoisted(() => ({ request: vi.fn() }))
-vi.mock('@/modules/admin/api/chanshui', async original => ({ ...await original<typeof import('@/modules/admin/api/chanshui')>(), requestChanshui: api.request }))
+vi.mock('@/modules/admin/api/chanshui', async original => ({ ...await original<typeof import('@/modules/admin/api/chanshui')>(), openChanshuiSession: async () => {}, requestChanshui: (op: string, ...args: any[]) => {
+  if (op === 'reports') return Promise.resolve({ reports: [] })
+  if (op === 'context') return Promise.resolve({ canRun: true, expectedContext: {} })
+  if (op === 'models') return Promise.resolve({ models: [] })
+  return api.request(op, ...args)
+} }))
 const workspace = 'catalog-workspace'
 const storageKey = `transithub.chanshui.catalog.v1:${workspace}`
 const fixture = () => ({ workspaceId: workspace, groups: [{ id: '10', name: '已存分组', accounts: [{ targetId: `sub2api:${workspace}:7`, accountId: '7', accountName: '已存账号', protocol: 'chat', priority: 1 }] }] })
@@ -18,13 +23,14 @@ let wrapper: VueWrapper | undefined
 let confirmed = ref(true)
 const mountHost = () => { wrapper = mount(ChanshuiHost, { attachTo: document.body, props: { workspaceId: workspace, isWorkspaceConfirmed: () => confirmed.value } as any, global: { stubs: { Teleport: false } } }) }
 const launch = async (target = {}) => { window.dispatchEvent(new CustomEvent(chanshuiOpenEvent, { detail: target })); await flushPromises() }
-const boot = async () => {
-  const frame = portal().get('iframe').element as HTMLIFrameElement
-  const delivered: any[] = []
-  vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(packet => { delivered.push(structuredClone(packet)) })
-  window.dispatchEvent(new MessageEvent('message', { data: { kind: 'chanshui.READY', v: 1 }, origin: window.location.origin, source: frame.contentWindow }))
-  await flushPromises()
-  return { delivered, frame, packet: delivered.find(packet => packet.kind === 'chanshui.BOOT') }
+const expectCatalogInSelection = async (name: string, account?: string) => {
+  expect(portal().get('select[name="chanshui-group"]').text()).toContain(name)
+  if (account) {
+    const select = portal().get('select[name="chanshui-group"]')
+    const option = Array.from((select.element as HTMLSelectElement).options).find(item => item.text === name)!
+    await select.setValue(option.value)
+    expect(portal().get('select[name="chanshui-account"]').text()).toContain(account)
+  }
 }
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
 beforeEach(() => {
@@ -38,28 +44,28 @@ afterEach(() => { wrapper?.unmount(); wrapper = undefined; clearChanshuiCatalogF
 it('从未打开分组健康时直接读取名单并交给检测页，没有健康刷新或检测请求', async () => {
   mountHost(); await launch()
   expect(api.request.mock.calls.map(([op]) => op)).toEqual(['catalog'])
-  expect((await boot()).packet.catalog).toEqual(fixture())
+  await expectCatalogInSelection('已存分组', '已存账号')
   expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual(fixture())
 })
 
 it('整页刷新后的空内存可恢复上次检测名单，打开不再读取主站', async () => {
   localStorage.setItem(storageKey, JSON.stringify(fixture()))
   mountHost(); await launch()
-  expect((await boot()).packet.catalog).toEqual(fixture())
+  await expectCatalogInSelection('已存分组', '已存账号')
   expect(api.request).not.toHaveBeenCalled()
 })
 
 it('健康页已有内存继续直接用，不为补存储新增读取或保存', async () => {
   publishChanshuiCatalog(workspace, [{ id: '10', name: '内存分组', accounts: [{ id: '7', name: '内存账号', targetId: `sub2api:${workspace}:7` }] }] as AdminGroupHealth[], chanshuiCatalogSession())
   mountHost(); await launch()
-  expect((await boot()).packet.catalog.groups[0].name).toBe('内存分组')
+  await expectCatalogInSelection('内存分组', '内存账号')
   expect(api.request).not.toHaveBeenCalled()
   expect(localStorage.getItem(storageKey)).toBeNull()
 })
 
 it('手动更新失败保留旧名单并显示具体原因，重试成功空名单替换原账号', async () => {
   localStorage.setItem(storageKey, JSON.stringify(fixture()))
-  mountHost(); await launch(); await boot()
+  mountHost(); await launch()
   api.request.mockRejectedValueOnce(new Error('读取分组10的账号失败：主站要求先确认公告'))
   await portal().get('button[aria-label="更新分组和账号"]').trigger('click'); await flushPromises()
   expect(portal().text()).toContain('主站要求先确认公告')
@@ -80,17 +86,8 @@ it('未确认工作区只显示等待壳，同ID确认后继续打开并清掉�
   expect(portal().text()).not.toContain('不该显示的账号')
   expect(api.request).not.toHaveBeenCalled()
   confirmed.value = true; await flushPromises()
-  const { packet } = await boot()
-  expect(packet.catalog).toEqual(fixture())
-  expect(packet.target.targetId).toBeUndefined()
-})
-
-it('目录读取不会被iframe READY递增的消息代次废弃', async () => {
-  const pending = deferred<any>(); api.request.mockReturnValueOnce(pending.promise)
-  mountHost(); await launch(); const { delivered } = await boot()
-  expect(delivered[0].catalog).toBeNull()
-  pending.resolve({ catalog: fixture() }); await flushPromises()
-  expect(delivered.find(packet => packet.kind === 'chanshui.CATALOG')?.catalog).toEqual(fixture())
+  expect((portal().get('select[name="chanshui-account"]').element as HTMLSelectElement).value).toBe('')
+  await expectCatalogInSelection('已存分组', '已存账号')
 })
 
 it('关闭后迟到的读取不得发布或写存储', async () => {
@@ -107,7 +104,7 @@ it('同ID确认后自动消费分享报告，工作区不匹配的账号预填�
   confirmed.value = false; mountHost(); await flushPromises()
   expect(portal().find('iframe').exists()).toBe(false)
   confirmed.value = true; await flushPromises()
-  expect((await boot()).packet.target.reportId).toBe('a'.repeat(32))
+  expect(portal().get('iframe').attributes('src')).toBe(`/chanshui/history?id=${'a'.repeat(32)}`)
   await launch({ targetId: 'sub2api:another:7', accountName: '其他工作区名字', groupId: '10', groupName: '其他组' })
   expect(portal().text()).not.toContain('其他工作区名字')
   expect(portal().text()).not.toContain('其他组')
@@ -127,7 +124,7 @@ it.each(['workspace', 'token', 'confirmed'])('%s变化时直接读取结果不�
 
 it('健康页发布较新目录时迟到的轻读取不覆盖它，也不把健康目录补写进存储', async () => {
   const pending = deferred<any>(); api.request.mockReturnValueOnce(pending.promise)
-  mountHost(); await launch(); await boot()
+  mountHost(); await launch()
   publishChanshuiCatalog(workspace, [{ id: 'new', name: '健康页新目录', accounts: [] }] as unknown as AdminGroupHealth[], chanshuiCatalogSession())
   pending.resolve({ catalog: fixture() }); await flushPromises()
   expect(chanshuiCatalog.value?.groups[0]?.name).toBe('健康页新目录')
@@ -137,7 +134,7 @@ it('健康页发布较新目录时迟到的轻读取不覆盖它，也不把健�
 
 it('收起后确认丢失，恢复不能显示旧iframe或旧账号名称', async () => {
   localStorage.setItem(storageKey, JSON.stringify(fixture()))
-  mountHost(); await launch({ targetId: `sub2api:${workspace}:7`, accountName: '已确认账号', groupId: '10' }); await boot()
+  mountHost(); await launch({ targetId: `sub2api:${workspace}:7`, accountName: '已确认账号', groupId: '10' })
   await portal().get('button[aria-label="收起检测页"]').trigger('click')
   confirmed.value = false; await flushPromises()
   expect(portal().find('iframe').exists()).toBe(false)

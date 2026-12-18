@@ -1,9 +1,6 @@
 package api
 
 import (
-	"encoding/json"
-	"strings"
-
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
@@ -12,240 +9,162 @@ import (
 // strictness probes that ride along with the thinking audit, the opt-in deep
 // audit, and the opt-in forced-cache measurement.
 //
-// Selected applicable checks retain their denominator when evidence is missing
-// because of a temporary failure. A partial or wholly unavailable section is
-// unknown, and must not reweight the remaining successes into a perfect total.
-func checkedPart(key, label string, value any, listKey string, hard bool) integrity.Part {
-	part, _ := scoreChecks(key, label, value, listKey, hard, false)
-	return part
-}
-
-// HubCountTokens404Score retains the missing endpoint in the denominator
-// without treating it as verified. Other unknown checks keep their old rules.
-func HubCountTokens404Score(value map[string]any) (points, max int, reason string) {
-	part, reason := scoreChecks("strictness", "", value, "strictness", false, true)
-	if !part.Known || part.MaxPoints < 2 || reason == "" {
-		return 0, 0, ""
-	}
-	return part.Points, part.MaxPoints, reason
-}
-
-func scoreChecks(key, label string, value any, listKey string, hard, scoreCountTokens404 bool) (integrity.Part, string) {
-	p := integrity.Part{Key: key, Label: label, Applicable: true, MaxPoints: 1}
-	m, _ := value.(map[string]any)
-	if m == nil {
-		return p, ""
-	}
-	list, _ := m[listKey].([]any)
-	unknown := len(list) == 0
-	points, max := 0, 0
-	countTokens404 := ""
-	for _, raw := range list {
-		check, _ := raw.(map[string]any)
-		if check == nil {
-			unknown = true
-			continue
-		}
-		status, _ := asInt(check["status"])
-		skipped, _ := check["skipped"].(bool)
-		soft, _ := check["soft"].(bool)
-		if hard && soft {
-			continue
-		}
-		if skipped {
-			if notObservable, _ := check["not_observable"].(bool); key == "deep" && status == 200 && notObservable {
-				continue
-			}
-			detail, _ := check["detail"].(string)
-			explicit := status == 0 && (strings.Contains(detail, "没有可用签名") || strings.Contains(detail, "未提供") || strings.Contains(detail, "不适用") || strings.Contains(detail, "仅适用") || strings.Contains(detail, "仅在") || strings.Contains(detail, "K3") || strings.Contains(detail, "第三方") || strings.Contains(detail, "无需"))
-			if !explicit {
-				unknown = true
-			}
-			continue
-		}
-		if scoreCountTokens404 && status == 404 && check["name"] == gateway.CountTokensCheckName && check["pass"] == false {
-			if countTokens404 != "" {
-				unknown = true
-				continue
-			}
-			max++
-			countTokens404, _ = check["detail"].(string)
-			if countTokens404 == "" {
-				countTokens404 = "HTTP 404"
-			}
-			continue
-		}
-		if status == 0 || status == 404 || status == 408 || status == 429 || status >= 500 {
-			unknown = true
-			continue
-		}
-		max++
-		if pass, _ := check["pass"].(bool); pass {
-			points++
-		}
-	}
-	if max > 0 {
-		p.Points, p.MaxPoints = points, max
-	}
-	p.Known = max > 0 && !unknown
-	if softland, _ := m["softland_detected"].(bool); softland {
-		p.Points = 0
-	}
-	return p, countTokens404
-}
-
-// V14 counts actual applicable results, including failed validation, rather
-// than discarding a section's verified subchecks. The Known flag remains the
-// evidence-completeness flag; the engine composes the finished report's
-// actual points independently of it.
-func v14CheckedPart(key, label string, value any, listKey string) integrity.Part {
-	p := integrity.Part{Key: key, Label: label, Applicable: true, MaxPoints: 1}
-	m, _ := value.(map[string]any)
-	list, _ := m[listKey].([]any)
-	if len(list) == 0 {
-		return p
-	}
-	p.Known = true
-	p.Points, p.MaxPoints = 0, 0
-	for _, raw := range list {
-		check, _ := raw.(map[string]any)
-		if check == nil {
-			p.MaxPoints++
-			p.Known = false
-			continue
-		}
-		status, _ := asInt(check["status"])
-		if check["not_applicable"] == true || check["soft"] == true ||
-			(status == 200 && check["not_observable"] == true) {
-			continue
-		}
-		p.MaxPoints++
-		pass, _ := check["pass"].(bool)
-		// The DeepSeek fingerprint comparison is evaluated from already
-		// collected evidence, not from a separate HTTP request.
-		local := key == "deepseek_official" && check["name"] == "system_fingerprint"
-		// An explicit Responses 404/405 is a verified failure. The auto
-		// protocol path marks the same endpoint not_applicable above.
-		closedResponses := key == "gpt_official" && check["name"] == "responses_wire" && (status == 404 || status == 405)
-		networkFailure := !local && !closedResponses && (status == 401 || status == 403 || (!pass &&
-			(status == 0 || status == 404 || status == 408 || status == 409 ||
-				status == 425 || status == 429 || status >= 500)))
-		if check["skipped"] == true || networkFailure {
-			p.Known = false
-			continue
-		}
-		if pass {
-			p.Points++
-		}
-	}
-	if p.MaxPoints == 0 {
-		p.Applicable = false
-	}
-	if m["softland_detected"] == true {
-		p.Points = 0
-	}
-	return p
-}
-
-func checkedPartForVersion(version, key, label string, value any, listKey string, hard bool) integrity.Part {
-	if UsesHubV14Scoring(version) {
-		return v14CheckedPart(key, label, value, listKey)
-	}
-	return checkedPart(key, label, value, listKey, hard)
-}
-
-func claudeChannelParts(v Verdict, model string, thinkingSelected bool) []integrity.Part {
+// Each is a pass count over the checks that could actually answer. A check
+// skipped for an outage, a rate limit or a missing reference says nothing about
+// the channel, so a section with nothing left to count is left out and its
+// weight goes back to the others, the same way an unreliable injection fit is.
+func claudeChannelParts(v Verdict, model string, thinkingSelected bool, penalized map[string]bool) []integrity.Part {
 	if !gateway.IsClaude(model) {
 		return nil
 	}
 	var parts []integrity.Part
-	if thinkingSelected {
-		parts = append(parts, checkedPartForVersion(v.ScoringVersion, "strictness", "协议校验", v.Thinking, "strictness", false))
-	}
-	if v.ClaudeDeep != nil {
-		parts = append(parts, checkedPartForVersion(v.ScoringVersion, "deep", "深度体检", v.ClaudeDeep, "checks", false))
-	}
-	if v.ForceCache != nil {
-		points, max, ok := forceCachePoints(v.ForceCache)
-		if UsesHubV14Scoring(v.ScoringVersion) {
-			points, max, ok = forceCachePointsV14(v.ForceCache)
+	add := func(key, label string, points, max int) {
+		if penalized[key] {
+			points = 0
 		}
-		parts = append(parts, integrity.Part{Key: "forcecache", Label: "强制缓存", Applicable: true, Known: ok, Points: points, MaxPoints: max})
+		parts = append(parts, integrity.Part{Key: key, Label: label, Applicable: true, Known: true, Points: points, MaxPoints: max})
+	}
+	if m, ok := v.Thinking.(map[string]any); ok && thinkingSelected {
+		if points, max := countChecks(m["strictness"]); max > 0 {
+			add("strictness", "协议校验", points, max)
+		}
+	}
+	if m, ok := v.ClaudeDeep.(map[string]any); ok {
+		if points, max := countHardChecks(m["checks"]); max > 0 {
+			add("deep", "深度体检", points, max)
+		}
+	}
+	if points, max, ok := forceCachePoints(v.ForceCache); ok {
+		add("forcecache", "强制缓存", points, max)
 	}
 	return parts
 }
+
+// deepseekChannelParts scores the DeepSeek official-channel audit over answered
+// non-soft protocol checks. Soft-landing HTTP 200 on invalid parameters zeroes
+// the section outright.
 func deepseekChannelParts(v Verdict, model string, selected map[string]bool) []integrity.Part {
-	if !gateway.IsDeepSeek(model) || selected != nil && !selected["deepseek_official"] {
+	if !gateway.IsDeepSeek(model) {
 		return nil
 	}
-	return []integrity.Part{checkedPartForVersion(v.ScoringVersion, "deepseek_official", "DeepSeek 渠道校验", v.DeepSeekOfficial, "checks", true)}
-}
-func kimiChannelParts(v Verdict, model string, selected map[string]bool) []integrity.Part {
-	if !gateway.IsKimi(model) || selected != nil && !selected["kimi_kvv"] {
+	if selected != nil && !selected["deepseek_official"] {
 		return nil
 	}
-	return []integrity.Part{checkedPartForVersion(v.ScoringVersion, "kimi_kvv", "Kimi KVV 校验", v.KimiKVV, "checks", true)}
-}
-func HubSpecialUnknown(kind string, evidence any, model string) bool {
-	return HubSpecialUnknownForVersion(kind, evidence, model, "")
-}
-
-func HubSpecialUnknownForVersion(kind string, evidence any, model, version string) bool {
-	m, ok := evidence.(map[string]any)
+	m, ok := v.DeepSeekOfficial.(map[string]any)
 	if !ok {
-		raw, _ := json.Marshal(evidence)
-		_ = json.Unmarshal(raw, &m)
+		return nil
 	}
-	var p integrity.Part
-	switch kind {
-	case "cache_force":
-		_, _, known := forceCachePoints(m)
-		if UsesHubV14Scoring(version) {
-			_, _, known = forceCachePointsV14(m)
+	points, max := countHardChecks(m["checks"])
+	if softland, _ := m["softland_detected"].(bool); softland {
+		if max <= 0 {
+			max = 1
 		}
-		return !known
-	case "claude_deep":
-		p = checkedPartForVersion(version, "deep", "", m, "checks", false)
-	case "deepseek_official", "kimi_kvv", "gpt_official":
-		p = checkedPartForVersion(version, kind, "", m, "checks", true)
-	case "thinking":
-		p = checkedPartForVersion(version, "strictness", "", m, "strictness", false)
-	default:
-		return false
+		points = 0
 	}
-	return p.Applicable && !p.Known
+	if max <= 0 {
+		return nil
+	}
+	return []integrity.Part{{
+		Key:        "deepseek_official",
+		Label:      "DeepSeek 原厂鉴定",
+		Applicable: true,
+		Known:      true,
+		Points:     points,
+		MaxPoints:  max,
+	}}
 }
 
-// countHardChecks counts passes among non-skipped, non-soft checks.
+// kimiChannelParts scores the Kimi Vendor Verifier (KVV) audit over answered
+// non-soft contract checks. Soft-landing HTTP 200 on invalid parameter bounds
+// zeroes the section outright.
+func kimiChannelParts(v Verdict, model string, selected map[string]bool) []integrity.Part {
+	if !gateway.IsKimi(model) {
+		return nil
+	}
+	if selected != nil && !selected["kimi_kvv"] {
+		return nil
+	}
+	m, ok := v.KimiKVV.(map[string]any)
+	if !ok {
+		return nil
+	}
+	points, max := countHardChecks(m["checks"])
+	if softland, _ := m["softland_detected"].(bool); softland {
+		if max <= 0 {
+			max = 1
+		}
+		points = 0
+	}
+	if max <= 0 {
+		return nil
+	}
+	return []integrity.Part{{
+		Key:        "kimi_kvv",
+		Label:      "Kimi KVV 校验",
+		Applicable: true,
+		Known:      true,
+		Points:     points,
+		MaxPoints:  max,
+	}}
+}
+
+// gptChannelParts scores the GPT/Codex official protocol audit over answered
+// non-soft checks. Soft-landing HTTP 200 on invalid parameters or confirmed
+// silent reasoning.effort clamping/stripping zeroes the section outright.
+func gptChannelParts(v Verdict, model string, selected map[string]bool) []integrity.Part {
+	if !gateway.IsGPTCacheModel(model) {
+		return nil
+	}
+	if selected != nil && !selected["gpt_official"] {
+		return nil
+	}
+	m, ok := v.GPTOfficial.(map[string]any)
+	if !ok {
+		return nil
+	}
+	points, max := countHardChecks(m["checks"])
+	if softland, _ := m["softland_detected"].(bool); softland {
+		if max <= 0 {
+			max = 1
+		}
+		points = 0
+	}
+	if clamped, _ := m["effort_clamped"].(bool); clamped {
+		if max <= 0 {
+			max = 1
+		}
+		points = 0
+	}
+	if max <= 0 {
+		return nil
+	}
+	return []integrity.Part{{
+		Key:        "gpt_official",
+		Label:      "GPT 官方协议",
+		Applicable: true,
+		Known:      true,
+		Points:     points,
+		MaxPoints:  max,
+		Weight:     10,
+	}}
+}
+
+// countHardChecks counts passes among non-skipped, non-soft checks. When a
+// suite has at least 4 non-soft checks and more than half were skipped (e.g.
+// via 429/470/5xx throttling), the section is treated as unmeasured (0, 0) so
+// passing 2 trivial checks cannot score 100%.
 func countHardChecks(list any) (points, max int) {
 	items, _ := list.([]any)
+	totalNonSoft := 0
 	for _, item := range items {
 		check, ok := item.(map[string]any)
 		if !ok {
-			continue
-		}
-		if skipped, _ := check["skipped"].(bool); skipped {
 			continue
 		}
 		if soft, _ := check["soft"].(bool); soft {
 			continue
 		}
-		max++
-		if pass, _ := check["pass"].(bool); pass {
-			points++
-		}
-	}
-	return points, max
-}
-
-// countChecks counts passes among the checks that were not skipped.
-func countChecks(list any) (points, max int) {
-	items, _ := list.([]any)
-	for _, item := range items {
-		check, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
+		totalNonSoft++
 		if skipped, _ := check["skipped"].(bool); skipped {
 			continue
 		}
@@ -253,6 +172,34 @@ func countChecks(list any) (points, max int) {
 		if pass, _ := check["pass"].(bool); pass {
 			points++
 		}
+	}
+	if totalNonSoft >= 4 && max*2 < totalNonSoft {
+		return 0, 0
+	}
+	return points, max
+}
+
+// countChecks counts passes among the checks that were not skipped, applying
+// the same >50%-skipped exclusion guard when total >= 4.
+func countChecks(list any) (points, max int) {
+	items, _ := list.([]any)
+	total := 0
+	for _, item := range items {
+		check, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		total++
+		if skipped, _ := check["skipped"].(bool); skipped {
+			continue
+		}
+		max++
+		if pass, _ := check["pass"].(bool); pass {
+			points++
+		}
+	}
+	if total >= 4 && max*2 < total {
+		return 0, 0
 	}
 	return points, max
 }
@@ -275,34 +222,9 @@ func forceCachePoints(v any) (points, max int, ok bool) {
 	}
 	points = 1
 	for _, key := range []string{"tier_5m", "tier_1h"} {
-		hit, exists := m[key].(bool)
-		if !exists {
-			return 0, 3, false
-		}
-		if hit {
+		if hit, _ := m[key].(bool); hit {
 			points++
 		}
 	}
 	return points, 3, true
-}
-
-// The three independent pieces of forced-cache evidence retain any points
-// already obtained. A proved forced upstream still scores zero for the group.
-func forceCachePointsV14(v any) (points, max int, ok bool) {
-	m, _ := v.(map[string]any)
-	forced, known := m["forced"].(bool)
-	if forced {
-		return 0, 3, true
-	}
-	if known {
-		points = 1
-	}
-	for _, key := range []string{"tier_5m", "tier_1h"} {
-		hit, exists := m[key].(bool)
-		known = known && exists
-		if hit {
-			points++
-		}
-	}
-	return points, 3, known
 }

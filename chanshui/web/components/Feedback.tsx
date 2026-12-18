@@ -2,7 +2,7 @@
 import Icon from "@/components/Icon";
 import { useI18n } from "@/lib/i18n";
 
-export const ISSUES_URL = "https://github.com/youdaowudao/transit-hub/issues";
+export const ISSUES_URL = "https://github.com/kiss-kedaya/chanshui/issues";
 
 export default function Feedback() {
   const { t: tr } = useI18n();

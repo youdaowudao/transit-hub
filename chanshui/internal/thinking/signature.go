@@ -37,17 +37,7 @@ type SignatureInfo struct {
 
 // InspectSignature decodes one thinking signature at reference time now.
 func InspectSignature(signature string, now time.Time) SignatureInfo {
-	return InspectSignatureWithRules(signature, now, false)
-}
-
-func InspectSignatureWithRules(signature string, now time.Time, useV12Rules bool) SignatureInfo {
-	return InspectSignatureForProbe(signature, now, useV12Rules, false)
-}
-
-// InspectSignatureForProbe keeps the envelope rules from the original report
-// when an older model check is retried.
-func InspectSignatureForProbe(signature string, now time.Time, useV12Rules, useV15Rules bool) SignatureInfo {
-	a, class := signatureAnatomyWithRules(signature, now, useV12Rules, useV15Rules)
+	a, class := signatureAnatomy(signature, now)
 	info := SignatureInfo{
 		Class:        class,
 		Version:      a.Version,
@@ -119,10 +109,6 @@ func IsForgedPrefix(signature string) bool {
 // outer.field2 -> container.field1 -> channel, with channel.field21 holding a
 // Unix timestamp and channel.field2 the serving infrastructure.
 func signatureAnatomy(signature string, now time.Time) (sigAnatomy, string) {
-	return signatureAnatomyWithRules(signature, now, false, false)
-}
-
-func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, useV15Rules bool) (sigAnatomy, string) {
 	trimmed := strings.TrimSpace(signature)
 	if trimmed == "" {
 		return sigAnatomy{}, "无签"
@@ -137,7 +123,7 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	if inner := decodeNestedBase64(raw); inner != nil {
 		raw = inner
 	}
-	outer, ok := parseProtoFields(raw, useV15Rules)
+	outer, ok := parseProtoFields(raw)
 	if !ok {
 		return sigAnatomy{Fields: 0}, fmt.Sprintf("未识别格式（%d 字节）", len(raw))
 	}
@@ -155,11 +141,11 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	if container == nil {
 		return a, fmt.Sprintf("未识别格式（无 payload，%d 字节）", len(raw))
 	}
-	middle, ok := parseProtoFields(container, useV15Rules)
+	middle, ok := parseProtoFields(container)
 	if !ok {
-		if useV15Rules && a.Version == 4 && len(container) >= 16 {
+		if a.Version == 4 && len(container) >= 16 {
 			a.Forged = true
-			a.ForgeReason = fmt.Sprintf("v4 签名内容不符合预期格式（%d 字节）", len(container))
+			a.ForgeReason = fmt.Sprintf("v4 payload 非合法 protobuf（%d 字节）", len(container))
 			return a, "伪造信封（v4 结构异常）"
 		}
 		return a, fmt.Sprintf("未识别格式（payload 不可解析，%d 字节）", len(container))
@@ -178,6 +164,9 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 				break
 			}
 		}
+		if hdrFields, hdrOK := parseProtoFields(hdr); hdrOK && len(hdrFields) >= 2 && hasAnyIntField(hdrFields) && headerHasRole {
+			validV4Header = true
+		}
 	}
 	fields := middle
 	followedChannel := false
@@ -185,9 +174,8 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	// envelopes (header/nonce/nonce/MAC/cipher) keep those five fields at the
 	// payload level, so only follow field1 when it looks like a full channel.
 	if ch := lastBytes(middle, 1); ch != nil {
-		if cf, ok := parseProtoFields(ch, useV15Rules); ok {
-			validV4Header = len(cf) >= 2 && hasAnyIntField(cf) && headerHasRole
-			if len(cf) >= 6 || hasIntField(cf, 21) || hasIntField(cf, 2) || (useV12Rules && hasBytesLen(cf, 5, 64)) {
+		if cf, ok := parseProtoFields(ch); ok {
+			if len(cf) >= 6 || hasIntField(cf, 21) || hasIntField(cf, 2) || hasBytesLen(cf, 5, 64) {
 				fields = cf
 				followedChannel = true
 			}
@@ -231,13 +219,17 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	}
 	// Genuine Anthropic v0 (e.g. claude-opus-4-8, proto3 omits outer f1=0) and
 	// v2 (e.g. claude-opus-5 / AWS Bedrock, outer f1=2) envelopes combine a
-	// structured channel header (64B SHA-512 f5, role f8, UUID/account f11,
-	// Unix timestamp f21) with standard AEAD fields (12B + 12B nonces, 48B MAC,
-	// ciphertext). Hand-crafted synthetic envelopes miss these wire types/sizes.
+	// structured channel header (64B SHA-512 f5, role f8, UUID/account f11, and
+	// optional Unix timestamp f21 on Aug-2026+ key versions) with standard AEAD
+	// fields (12B + 12B nonces, 48B MAC, ciphertext). Hand-crafted synthetic
+	// envelopes miss these wire types/sizes.
 	validLegacyEnvelope := (a.Version == 0 || a.Version == 2) &&
 		followedChannel && middleHasValidAEAD && headerHasRole &&
-		hasBytesLen(fields, 5, 64) && hasBytesMinLen(fields, 11, 8) && (a.HasTimestamp || useV12Rules)
-	validBedrockEnvelope := useV12Rules && isBedrockEnvelope(middle)
+		hasBytesLen(fields, 5, 64) && hasBytesMinLen(fields, 11, 8)
+
+	// Genuine AWS Bedrock encrypted thinking envelopes carry mid.f1 == 3 with
+	// five 16-byte metadata/key fields and a ciphertext payload.
+	validBedrockEnvelope := isBedrockEnvelope(middle)
 
 	a.Complete = validLegacyEnvelope
 	if !a.Complete {
@@ -251,11 +243,11 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	}
 
 	// Forged protobuf envelope detection:
-	// 1. Authentic v4 envelopes never embed a legacy plaintext f21 timestamp.
+	// 1. Authentic v4 envelopes never embed a legacy plaintext f21 timestamp or plaintext model name.
 	// 2. Unknown outer versions (not 0/2/4) carrying outer.field3 are synthetic.
 	// 3. Mixed channel+AEAD envelopes that fail real Anthropic v0/v2 wire-type
 	//    and cryptographic field-size checks (e.g. varint f5/f8/f11) are forged.
-	if (a.Version == 4 && (a.HasTimestamp || useV15Rules && channelHasModelName)) ||
+	if (a.Version == 4 && (a.HasTimestamp || channelHasModelName)) ||
 		(!validBedrockEnvelope && a.Version != 4 && a.Version != 2 && a.Version != 0 && outerHasField3) ||
 		(!validLegacyEnvelope && followedChannel && middleHasEnvelope && (a.HasTimestamp || channelHasModelName)) ||
 		(!validLegacyEnvelope && a.Version == 0 && outerHasField3 && (a.HasTimestamp || channelHasModelName)) {
@@ -266,7 +258,7 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	}
 
 	if !a.HasTimestamp {
-		if useV12Rules && validLegacyEnvelope {
+		if validLegacyEnvelope {
 			a.Authentic = true
 			return a, fmt.Sprintf("标准信封（无时间戳，密文 %d 字节）", a.CipherLen)
 		}
@@ -277,17 +269,15 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 			}
 			return a, fmt.Sprintf("标准信封（Bedrock，密文 %d 字节）", a.CipherLen)
 		}
-		if useV15Rules && a.Version == 4 {
-			cipher := lastBytes(middle, 5)
-			if !middleHasValidAEAD || !validV4Header || !hasPlausibleCiphertext(cipher) {
-				a.Forged = true
-				a.ForgeReason = fmt.Sprintf("v4 签名结构异常（加密字段符合预期 %t，头部符合预期 %t，密文 %d 字节）", middleHasValidAEAD, validV4Header, len(cipher))
-				return a, "伪造信封（v4 结构异常）"
+		if a.Version == 4 {
+			v4Cipher := lastBytes(middle, 5)
+			if middleHasValidAEAD && validV4Header && hasPlausibleCiphertext(v4Cipher) {
+				a.Authentic = true
+				return a, fmt.Sprintf("标准信封（无时间戳，密文 %d 字节）", a.CipherLen)
 			}
-		}
-		if a.Version == 4 && (a.CipherLen >= 200 || (middleHasValidAEAD && headerHasRole)) {
-			a.Authentic = true
-			return a, fmt.Sprintf("标准信封（无时间戳，密文 %d 字节）", a.CipherLen)
+			a.Forged = true
+			a.ForgeReason = fmt.Sprintf("v4 信封结构异常（AEAD=%v, header=%v, 密文 %d 字节）", middleHasValidAEAD, validV4Header, len(v4Cipher))
+			return a, "伪造信封（v4 结构异常）"
 		}
 		if a.Version == 2 && headerHasRole {
 			a.Authentic = true
@@ -314,23 +304,6 @@ func signatureAnatomyWithRules(signature string, now time.Time, useV12Rules, use
 	return a, "真签(现生成)"
 }
 
-func isBedrockEnvelope(middle []protoField) bool {
-	hasMidF1Three := false
-	sixteenByteFields := 0
-	hasCipher := false
-	for _, f := range middle {
-		switch {
-		case f.Num == 1 && f.Wire == 0 && f.Int == 3:
-			hasMidF1Three = true
-		case f.Wire == 2 && len(f.Data) == 16:
-			sixteenByteFields++
-		case f.Wire == 2 && len(f.Data) >= 64:
-			hasCipher = true
-		}
-	}
-	return hasMidF1Three && sixteenByteFields >= 5 && hasCipher
-}
-
 func decodeNestedBase64(raw []byte) []byte {
 	if len(raw) <= 16 {
 		return nil
@@ -352,13 +325,13 @@ func decodeNestedBase64(raw []byte) []byte {
 	return inner
 }
 
-func parseProtoFields(buf []byte, strict bool) ([]protoField, bool) {
+func parseProtoFields(buf []byte) ([]protoField, bool) {
 	out := make([]protoField, 0, 16)
 	i := 0
 	for i < len(buf) {
 		key, n := signatureVarint(buf[i:])
 		if n <= 0 {
-			return out, !strict && len(out) > 0
+			return out, false
 		}
 		i += n
 		num, wire := int(key>>3), int(key&7)
@@ -387,7 +360,7 @@ func parseProtoFields(buf []byte, strict bool) ([]protoField, bool) {
 			out = append(out, protoField{Num: num, Wire: wire})
 		case 2:
 			l, m := signatureVarint(buf[i:])
-			if m <= 0 || l > uint64(len(buf)-(i+m)) {
+			if m <= 0 || uint64(i+m)+l > uint64(len(buf)) {
 				return out, false
 			}
 			i += m
@@ -407,43 +380,6 @@ func hasIntField(fields []protoField, num int) bool {
 		}
 	}
 	return false
-}
-
-func hasBytesField(fields []protoField, num int) bool {
-	for _, field := range fields {
-		if field.Num == num && field.Wire == 2 {
-			return true
-		}
-	}
-	return false
-}
-
-func hasBytesLen(fields []protoField, num, want int) bool {
-	for _, field := range fields {
-		if field.Num == num && field.Wire == 2 && len(field.Data) == want {
-			return true
-		}
-	}
-	return false
-}
-
-func hasBytesMinLen(fields []protoField, num, min int) bool {
-	for _, field := range fields {
-		if field.Num == num && field.Wire == 2 && len(field.Data) >= min {
-			return true
-		}
-	}
-	return false
-}
-
-func lastBytes(fields []protoField, num int) []byte {
-	var out []byte
-	for _, f := range fields {
-		if f.Num == num && f.Wire == 2 {
-			out = f.Data
-		}
-	}
-	return out
 }
 
 func hasAnyIntField(fields []protoField) bool {
@@ -486,4 +422,58 @@ func hasPlausibleCiphertext(data []byte) bool {
 		entropy -= p * math.Log2(p)
 	}
 	return entropy >= 3.5
+}
+
+func hasBytesField(fields []protoField, num int) bool {
+	for _, field := range fields {
+		if field.Num == num && field.Wire == 2 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBytesLen(fields []protoField, num, want int) bool {
+	for _, field := range fields {
+		if field.Num == num && field.Wire == 2 && len(field.Data) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBytesMinLen(fields []protoField, num, min int) bool {
+	for _, field := range fields {
+		if field.Num == num && field.Wire == 2 && len(field.Data) >= min {
+			return true
+		}
+	}
+	return false
+}
+
+func lastBytes(fields []protoField, num int) []byte {
+	var out []byte
+	for _, f := range fields {
+		if f.Num == num && f.Wire == 2 {
+			out = f.Data
+		}
+	}
+	return out
+}
+
+func isBedrockEnvelope(middle []protoField) bool {
+	hasMidF1Three := false
+	sixteenByteFields := 0
+	hasCipher := false
+	for _, f := range middle {
+		switch {
+		case f.Num == 1 && f.Wire == 0 && f.Int == 3:
+			hasMidF1Three = true
+		case f.Wire == 2 && len(f.Data) == 16:
+			sixteenByteFields++
+		case f.Wire == 2 && len(f.Data) >= 64:
+			hasCipher = true
+		}
+	}
+	return hasMidF1Three && sixteenByteFields >= 5 && hasCipher
 }

@@ -70,28 +70,12 @@ func indexRune(s string, r rune) int {
 // ---------------------------------------------------------------------------
 // 数值与分数等价
 
-var numRe = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
-var fracRe = regexp.MustCompile(`(\d+)\s*/\s*(\d+)`)
-var pctRe = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*%`)
-
-// parseNum extracts the leading answer number before explanatory breakdowns in
-// s and parses it to float64. Chinese numerals (零..九十九, incl. 两=2, 二十一)
-// are accepted when no arabic number is present.
-func parseNum(s string) (float64, error) {
-	s = regexp.MustCompile(`(?:不是|并非|不等于|不应为|而非)\s*-?\d+(?:\.\d+)?`).ReplaceAllString(s, "")
-	cleaned := strings.NewReplacer(",", "", "，", "", " ", "", "\t", "").Replace(stripMarkdown(s))
-	if m := numRe.FindAllString(cleaned, -1); len(m) > 0 {
-		return strconv.ParseFloat(m[0], 64)
-	}
-	if v, ok := parseCNNum(cleaned); ok {
-		return v, nil
-	}
-	return 0, errNoNumber
-}
-
 var (
-	negNumClauseRe = regexp.MustCompile(`(?:不是|并非|不等于|不应为|而非)\s*-?\d+(?:\.\d+)?`)
-
+	numRe             = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
+	fracRe            = regexp.MustCompile(`(\d+)\s*/\s*(\d+)`)
+	pctRe             = regexp.MustCompile(`(-?\d+(?:\.\d+)?)\s*%`)
+	negNumClauseRe    = regexp.MustCompile(`(?:不是|并非|不等于|不应为|而非)\s*-?\d+(?:\.\d+)?`)
+	negProbClauseRe   = regexp.MustCompile(`(?:不是|并非|不等于|不应为|而非)\s*(?:\d+\s*/\s*\d+|\d+(?:\.\d+)?%?)`)
 	parenClauseRe     = regexp.MustCompile(`（[^）]*）|\([^)]*\)`)
 	sumExprEqRe       = regexp.MustCompile(`(?i)[a-z]+_?\d*\s*\+\s*[a-z]+_?\d*\s*(?:=|≈)\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)`)
 	arithContinueRe   = regexp.MustCompile(`^[+\-*/×÷=≈]\s*[\da-zA-Z(（]`)
@@ -187,10 +171,10 @@ func parseNumBody(s string) (float64, error) {
 	return 0, errNoNumber
 }
 
-// parseSum extracts the leading answer number before explanatory breakdowns in
+// parseNum extracts the leading answer number before explanatory breakdowns in
 // s and parses it to float64. Chinese numerals (零..九十九, incl. 两=2, 二十一)
 // are accepted when no arabic number is present.
-func parseSum(s string) (float64, error) {
+func parseNum(s string) (float64, error) {
 	s = stripMarkdown(s)
 	// 1. Strip negative-assertion clauses ("不是 29", "并非 17", etc.).
 	s = negNumClauseRe.ReplaceAllString(s, ";")
@@ -225,24 +209,11 @@ func parseSum(s string) (float64, error) {
 	return parseNumBody(s)
 }
 
-// Normalize only the versioned sum questions. Historical reports retain
-// their original extraction, including the fallback when no slot was given.
-func sumAnswer(slot, tail string) (string, string) {
-	if slot != "" {
-		if n, err := parseSum(slot); err == nil {
-			slot = strconv.FormatFloat(n, 'f', -1, 64)
-		} else {
-			slot = ""
-		}
-	}
-	return slot, varSubscriptRe.ReplaceAllString(negNumClauseRe.ReplaceAllString(tail, ";"), ";")
-}
-
 // parseProb parses a probability expressed as a fraction (p/q), percentage
 // (x%), or decimal (0.xxx) into float64 in [0, 1]. When last is true, takes
 // the final probability in s (used for slotless chain-tail fallback).
 func parseProb(s string, last bool) (float64, error) {
-	s = regexp.MustCompile(`(?:不是|并非|不等于|不应为|而非)\s*(?:\d+\s*/\s*\d+|\d+(?:\.\d+)?%?)`).ReplaceAllString(s, "")
+	s = negProbClauseRe.ReplaceAllString(s, "")
 	cleaned := strings.NewReplacer(",", "", "，", "", "$", "", "\\frac{", "", "}{", "/", "}", "").Replace(stripMarkdown(s))
 	if ms := fracRe.FindAllStringSubmatch(cleaned, -1); len(ms) > 0 {
 		m := ms[0]
@@ -374,20 +345,7 @@ func probEq(a, b float64) bool {
 // per-question rule; half marks half-credit (counted as a flag, NOT into the
 // 0-100 numerator); tags carry diagnostic labels like 替代建模 or 忽略禁区.
 func Judge(q Question, fullText string) (earned int, half bool, tags []string) {
-	return judge(q, fullText, true)
-}
-
-// JudgeLegacy keeps numeric extraction unchanged for reports created before V15.
-func JudgeLegacy(q Question, fullText string) (int, bool, []string) {
-	return judge(q, fullText, false)
-}
-
-func judge(q Question, fullText string, current bool) (earned int, half bool, tags []string) {
 	slot, tail := ExtractAnswer(fullText)
-	if current && (q.ID == "Q6" || q.ID == "Q8" || q.ID == "vision" && hasTag(q.Tags, VisionChartV2Tag)) {
-		slot, tail = sumAnswer(slot, tail)
-		fullText = tail
-	}
 	switch q.ID {
 	case "Q1":
 		earned, half, tags = judgeTruthLiar(q, slot, tail)
@@ -404,7 +362,7 @@ func judge(q Question, fullText string, current bool) (earned int, half bool, ta
 	case "Q7":
 		earned, half, tags = judgeSocks(q, slot, tail)
 	case "Q9":
-		earned, half, tags = judgeBridge(q, slot, tail, current)
+		earned, half, tags = judgeBridge(q, slot, tail)
 	case "vision":
 		earned, half, tags = judgeChart(q, slot, tail)
 	default:
@@ -450,8 +408,10 @@ func fullForExpectedNumber(q Question, full, slot, tail string) (int, bool) {
 }
 
 func lastNum(s string) (float64, error) {
-	s = regexp.MustCompile(`(?:不是|并非|不等于|不应为|而非)\s*-?\d+(?:\.\d+)?`).ReplaceAllString(s, "")
-	cleaned := strings.NewReplacer(",", "", "，", "", " ", "", "\t", "").Replace(stripMarkdown(s))
+	s = stripMarkdown(s)
+	s = negNumClauseRe.ReplaceAllString(s, ";")
+	s = varSubscriptRe.ReplaceAllString(s, ";")
+	cleaned := strings.NewReplacer(",", "", "，", "", " ", "", "\t", "").Replace(s)
 	if m := numRe.FindAllString(cleaned, -1); len(m) > 0 {
 		return strconv.ParseFloat(m[len(m)-1], 64)
 	}
@@ -618,13 +578,14 @@ func judgeCandy(q Question, text, tail string) (int, bool, []string) {
 	return 0, false, nil
 }
 
-func judgeBridge(q Question, text, tail string, current bool) (int, bool, []string) {
+func judgeBridge(q Question, text, tail string) (int, bool, []string) {
 	want, err := strconv.Atoi(strings.TrimSpace(q.Answer))
 	if err != nil {
 		want = 10
 	}
 	times, _ := bridgeTimesOf(q)
 	trap := bridgeCarryBackAnswer(times)
+	pairTrap := times[1] + times[3]
 	v, ok := parseSlotOrTail(text, tail)
 	if !ok {
 		return 0, false, nil
@@ -635,7 +596,7 @@ func judgeBridge(q Question, text, tail string, current bool) (int, bool, []stri
 	if numEq(v, float64(trap)) {
 		return 0, false, []string{"忽略定向支架"}
 	}
-	if current && numEq(v, float64(times[1]+times[3])) {
+	if pairTrap != want && pairTrap != trap && numEq(v, float64(pairTrap)) {
 		return 0, false, []string{"分批结伴"}
 	}
 	return 0, false, nil
@@ -718,9 +679,4 @@ func judgeChart(q Question, text, tail string) (int, bool, []string) {
 		return q.MaxScore / 2, true, []string{"读数误差"}
 	}
 	return 0, false, nil
-}
-
-// JudgeWithAnswer keeps the Hub generic grading entry point.
-func JudgeWithAnswer(q Question, fullText, answerBody string) (int, bool, []string) {
-	return Judge(q, fullText)
 }

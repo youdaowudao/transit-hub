@@ -3,8 +3,6 @@ package deepseekcheck
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"strings"
 	"testing"
 )
 
@@ -159,7 +157,7 @@ func TestRunOfficialRelayWithoutSearchAndRotatedFingerprintStillOfficial(t *test
 			"id": "1", "system_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			"choices": []any{map[string]any{
 				"message":  map[string]any{"content": "Paris"},
-				"logprobs": map[string]any{"content": []any{map[string]any{"token": "Paris", "logprob": 0.0, "bytes": []int{80}, "top_logprobs": []any{map[string]any{"token": "Paris", "logprob": 0.0}}}}},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "Paris", "logprob": 0.0, "bytes": []int{80, 97, 114, 105, 115}, "top_logprobs": []any{map[string]any{"token": "Paris", "logprob": 0.0}}}}},
 			}},
 			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 1, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 20},
 		})}, nil
@@ -174,47 +172,364 @@ func TestRunOfficialRelayWithoutSearchAndRotatedFingerprintStillOfficial(t *test
 	}
 }
 
-func TestReviewInterruptedChatDoesNotSupplyFingerprintOrProtocolEvidence(t *testing.T) {
+func TestRunOfficialRelayWithRewritten400AndFPProdFormat(t *testing.T) {
+	const fp = "fp_ffc7281d48_prod1017_fp8_kvcache"
 	c := stubClient{fn: func(path string, body map[string]any) (RawResponse, error) {
-		if body["stream"] == true {
-			return RawResponse{
-				Status: 200, SSEData: []string{`{"system_fingerprint":"d400d062347a13495558bb956f2a0a0c","choices":[{"delta":{"content":"OK"}}]}`},
-			}, io.ErrUnexpectedEOF
+		if path == "/tools/search" {
+			return RawResponse{Status: 404, Body: []byte(`not found`)}, nil
 		}
-		return RawResponse{Status: 503}, nil
+		if temp, ok := body["temperature"].(int); ok && temp > 2 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"bad request"}}`)}, nil
+		}
+		if tp, ok := body["top_p"].(int); ok && tp > 1 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"bad request"}}`)}, nil
+		}
+		if n, ok := body["n"].(int); ok && n > 1 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"bad request"}}`)}, nil
+		}
+		if mt, ok := body["max_tokens"].(int); ok && mt == 0 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"bad request"}}`)}, nil
+		}
+		if stream, _ := body["stream"].(bool); stream {
+			return RawResponse{
+				Status: 200,
+				SSEData: []string{
+					`{"id":"1","object":"chat.completion.chunk","system_fingerprint":"` + fp + `","choices":[{"index":0,"delta":{"content":"323"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":20}}`,
+					`[DONE]`,
+				},
+			}, nil
+		}
+		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{
+			"id": "1", "system_fingerprint": fp,
+			"choices": []any{map[string]any{
+				"message":  map[string]any{"content": "Paris"},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "Paris", "logprob": 0.0, "bytes": []int{80, 97, 114, 105, 115}, "top_logprobs": []any{map[string]any{"token": "Paris", "logprob": 0.0}}}}},
+			}},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 1, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 20},
+		})}, nil
 	}}
-	v := Run(t.Context(), c, "deepseek-v4-pro", Options{}, 1)
-	if v.Status != "unknown" || v.SystemFingerprint != "" {
-		t.Fatalf("interrupted response produced a confirmed fingerprint: %+v", v)
+
+	v := Run(context.Background(), c, "deepseek-v4.1-flash", Options{ToolCallID: "call_00_AbCdEfGh12345678"}, 20)
+	if v.Status != "official" || v.Official == nil || !*v.Official {
+		t.Fatalf("official relay with rewritten 400 + fp_*_prod* should remain official: %+v", v)
 	}
-	for _, check := range v.Checks {
-		if (check.Name == "sse_wire" || check.Name == "system_fingerprint") && (check.Pass || !check.Skipped) {
-			t.Fatalf("incomplete evidence became a decision: %+v", check)
+	if v.HardPassed != 5 || v.HardTotal != 5 {
+		t.Fatalf("expected 5/5 hard checks passing, got %d/%d (%+v)", v.HardPassed, v.HardTotal, v.Checks)
+	}
+
+	// Without static snapshot, fp_*_prod* passes as soft; garbage still hard-fails.
+	noSnap := evalSystemFingerprint(fp, "", RawResponse{Status: 200}, nil, RawResponse{Status: 200}, nil)
+	if !noSnap.Pass || !noSnap.Soft {
+		t.Fatalf("fp_*_prod* without snapshot should pass soft: %+v", noSnap)
+	}
+	badFP := evalSystemFingerprint("custom-proxy-fp", "", RawResponse{Status: 200}, nil, RawResponse{Status: 200}, nil)
+	if badFP.Pass || badFP.Soft {
+		t.Fatalf("non-official fingerprint must hard-fail: %+v", badFP)
+	}
+}
+
+func TestRunSkipsDeadEndpointsAndAnthropicProtocolWithoutFalseUnofficial(t *testing.T) {
+	// 1. SkippedProtocolVerdict for Anthropic Messages endpoints: unknown status, all checks skipped.
+	sv := SkippedProtocolVerdict("messages")
+	if sv.Status != "unknown" || sv.Official != nil || sv.HardTotal != 0 || len(sv.Checks) == 0 {
+		t.Fatalf("unexpected SkippedProtocolVerdict: %+v", sv)
+	}
+	for _, c := range sv.Checks {
+		if !c.Skipped || c.Pass {
+			t.Fatalf("all checks in SkippedProtocolVerdict must be skipped: %+v", c)
+		}
+	}
+
+	// 2. Dead/billing HTTP 401/402/403/404 endpoints must skip all hard checks (unknown, never unofficial).
+	for _, status := range []int{401, 402, 403, 404} {
+		c := stubClient{fn: func(path string, body map[string]any) (RawResponse, error) {
+			return RawResponse{Status: status, Body: []byte(`{"error":{"message":"route, auth, or balance rejected"}}`)}, nil
+		}}
+		v := Run(context.Background(), c, "deepseek-flash", Options{}, 20)
+		if v.Status != "unknown" || v.Official != nil || v.HardTotal != 0 {
+			t.Fatalf("HTTP %d dead channel must yield unknown/0 hard checks, got %+v", status, v)
+		}
+		for _, ck := range v.Checks {
+			if !ck.Soft && (!ck.Skipped || ck.Pass) {
+				t.Fatalf("HTTP %d: hard check %s should be skipped, got %+v", status, ck.Name, ck)
+			}
+			if status == 402 && ck.Name == "native_search" && !ck.Skipped {
+				t.Fatalf("HTTP 402: native_search should be skipped, got %+v", ck)
+			}
+		}
+	}
+
+	// 2b. Partial billing/non-200 baseline (logprobs=400, sse=402, reused official tool_call_id):
+	// sse_wire, param_strictness, usage_cache_fields, and system_fingerprint must all skip rather than
+	// triple-penalizing into unofficial when zero HTTP 200 chat responses were received.
+	partial402Client := stubClient{fn: func(path string, body map[string]any) (RawResponse, error) {
+		if path == "/tools/search" {
+			return RawResponse{Status: 404, Body: []byte(`not found`)}, nil
+		}
+		if stream, _ := body["stream"].(bool); stream {
+			return RawResponse{Status: 402, Body: []byte(`{"error":{"message":"Insufficient Balance"}}`), Err: "HTTP 402"}, nil
+		}
+		return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"logprobs unsupported"}}`), Err: "HTTP 400"}, nil
+	}}
+	v402 := Run(context.Background(), partial402Client, "deepseek-v4.1-flash", Options{ToolCallID: "call_00_FKyMHw3e6C9RMkjoQXP42138"}, 20)
+	if v402.Status != "suspicious" || v402.Official != nil || v402.HardPassed != 1 || v402.HardTotal != 2 {
+		t.Fatalf("logprobs=400 + sse=402 + official tool_call_id must yield suspicious 1/2 (not unofficial 1/4), got %+v", v402)
+	}
+	for _, ck := range v402.Checks {
+		switch ck.Name {
+		case "sse_wire", "system_fingerprint", "param_strictness", "usage_cache_fields":
+			if !ck.Skipped {
+				t.Fatalf("expected %s skipped when zero HTTP 200 baselines exist, got %+v", ck.Name, ck)
+			}
+		case "logprobs":
+			if ck.Skipped || ck.Pass {
+				t.Fatalf("expected logprobs hard fail on HTTP 400, got %+v", ck)
+			}
+		case "tool_call_id":
+			if ck.Skipped || !ck.Pass {
+				t.Fatalf("expected reused official tool_call_id to pass, got %+v", ck)
+			}
+		}
+	}
+
+	// 2c. Positive guard: when SSE returns HTTP 200 without system_fingerprint (even if logprobs=400),
+	// system_fingerprint must STILL hard-fail so third-party proxies keep being caught.
+	thirdPartySSE200 := stubClient{fn: func(path string, body map[string]any) (RawResponse, error) {
+		if path == "/tools/search" {
+			return RawResponse{Status: 404, Body: []byte(`not found`)}, nil
+		}
+		if stream, _ := body["stream"].(bool); stream {
+			return RawResponse{
+				Status: 200,
+				SSEData: []string{
+					`{"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"323"},"finish_reason":"stop"}]}`,
+					`[DONE]`,
+				},
+			}, nil
+		}
+		return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"logprobs unsupported"}}`), Err: "HTTP 400"}, nil
+	}}
+	v3p := Run(context.Background(), thirdPartySSE200, "deepseek-v4.1-flash", Options{ToolCallID: "call_edcfc2b53d154d4ebab1abfc"}, 20)
+	if v3p.Status != "unofficial" || v3p.Official == nil || *v3p.Official {
+		t.Fatalf("3P proxy returning SSE 200 without system_fingerprint must still be unofficial, got %+v", v3p)
+	}
+	for _, ck := range v3p.Checks {
+		if ck.Name == "system_fingerprint" && (ck.Skipped || ck.Pass) {
+			t.Fatalf("expected system_fingerprint to hard-fail when SSE returned HTTP 200 without fp, got %+v", ck)
+		}
+	}
+
+	// 3. All-400 dead endpoints (invalid model name with request_id, or MissingSessionID)
+	// must skip logprobs/sse_wire/system_fingerprint AND param_strictness (never falsely pass 4/4!).
+	dead400Bodies := []string{
+		`{"error":{"message":"The supported API model names are deepseek-flash, deepseek-v4-pro (request_id: 6646716a-4328-46d5-9620-7d294cdb72f0)","type":"invalid_request_error"}}`,
+		`{"error":{"message":"MissingSessionID: session_id header required","type":"invalid_request_error"}}`,
+	}
+	for _, body := range dead400Bodies {
+		c := stubClient{fn: func(path string, req map[string]any) (RawResponse, error) {
+			return RawResponse{Status: 400, Body: []byte(body), Err: body}, nil
+		}}
+		v := Run(context.Background(), c, "deepseek-v4.1-flash-1214", Options{}, 20)
+		if v.Status != "unknown" || v.Official != nil || v.HardTotal != 0 {
+			t.Fatalf("all-400 dead channel (%s) must yield unknown/0 hard checks, got %+v", body, v)
+		}
+		for _, ck := range v.Checks {
+			if !ck.Soft && (!ck.Skipped || ck.Pass) {
+				t.Fatalf("all-400 dead channel: hard check %s should be skipped, got %+v", ck.Name, ck)
+			}
 		}
 	}
 }
 
-func TestV12DeepSeekSystemFingerprintKeepsAvailabilityAndSnapshotSemantics(t *testing.T) {
-	const prod = "fp_012345abcdef_prod_v41"
-	const hex = "0123456789abcdef0123456789abcdef"
-	for _, tc := range []struct {
-		name, observed, expected, detail    string
-		available, v12, pass, skipped, soft bool
+func TestAntiSpoofingHardening(t *testing.T) {
+	// 1. tool_call_id strictness: genuine call_00_ / call_00_ET_ mixed-case pass;
+	// call_0_<hex> (#31625) and all-lowercase call_00_<hex> fail.
+	validIDs := []string{
+		"call_00_BapzbV0rsAhcf0FTuhtR8210",
+		"call_00_ET_AbCdEfGhIjKlMnOp1234",
+		"call_00_FKyMHw3e6C9RMkjoQXP42138",
+	}
+	for _, id := range validIDs {
+		ck := evalToolCallID(id, false, RawResponse{}, nil)
+		if !ck.Pass {
+			t.Fatalf("genuine official tool_call_id %s must pass, got %+v", id, ck)
+		}
+	}
+	forgedIDs := []string{
+		"call_0_b4ed179a85c07c2469b3e883",  // single-zero hex (#31625)
+		"call_00_b4ed179a85c07c2469b3e883", // all-lowercase hex
+		"call_00_ABCDEFGH12345678901234",   // all-uppercase
+		"call_7b243a4b24a74456aebedf44",    // missing 00_
+	}
+	for _, id := range forgedIDs {
+		ck := evalToolCallID(id, false, RawResponse{}, nil)
+		if ck.Pass || ck.Skipped {
+			t.Fatalf("forged tool_call_id %s must hard-fail, got %+v", id, ck)
+		}
+	}
+
+	// 2. logprobs physics & math validation:
+	// 2a. Over-budget 34 tokens vs max_tokens=24 (#31625) must fail.
+	many := make([]map[string]any, 34)
+	for i := range many {
+		many[i] = map[string]any{"token": "a", "logprob": -0.1, "bytes": []int{97}, "top_logprobs": []any{map[string]any{"token": "a", "logprob": -0.1}}}
+	}
+	overBudget := evalLogprobs(RawResponse{Status: 200, Body: mustJSON(t, map[string]any{
+		"choices": []any{map[string]any{
+			"message":  map[string]any{"content": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			"logprobs": map[string]any{"content": many},
+		}},
+	})}, nil)
+	if overBudget.Pass {
+		t.Fatalf("34 logprob tokens for max_tokens=24 must fail: %+v", overBudget)
+	}
+
+	// 2b. Impossible positive logprob, unsorted top_logprobs, prob sum > 1, mismatched bytes, mismatched message content.
+	badCases := []struct {
+		name string
+		body map[string]any
 	}{
-		{"no response", "", "", "无有效响应", false, true, false, true, false},
-		{"missing field", "", "", "请核对上游回包后补测", true, true, false, false, false},
-		{"v11 prod shape", prod, "", "格式非官方 32 位 hex", true, false, false, false, false},
-		{"v12 prod no snapshot", prod, "", "fp_*_prod* 格式", true, true, true, false, true},
-		{"v12 hex no snapshot", hex, "", "32 位十六进制 格式", true, true, true, false, true},
-		{"v12 invalid", "fp_012345ab_prod", "", "格式无效", true, true, false, false, false},
-		{"v12 mismatch", prod, hex, "作佐证参考", true, true, false, false, true},
-		{"v12 matching snapshot", hex, hex, "命中官方现网指纹基线", true, true, true, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := evalSystemFingerprint(tc.observed, tc.expected, tc.available, tc.v12)
-			if got.Status != 0 || got.Pass != tc.pass || got.Skipped != tc.skipped || got.Soft != tc.soft || !strings.Contains(got.Detail, tc.detail) {
-				t.Fatalf("fingerprint check=%+v", got)
-			}
-		})
+		{"positive_logprob", map[string]any{
+			"choices": []any{map[string]any{
+				"message":  map[string]any{"content": "42"},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "42", "logprob": 0.5, "bytes": []int{52, 50}}}},
+			}},
+		}},
+		{"unsorted_top_logprobs", map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{"content": "42"},
+				"logprobs": map[string]any{"content": []any{map[string]any{
+					"token": "42", "logprob": -0.5, "bytes": []int{52, 50},
+					"top_logprobs": []any{
+						map[string]any{"token": "41", "logprob": -0.9},
+						map[string]any{"token": "42", "logprob": -0.5},
+					},
+				}}},
+			}},
+		}},
+		{"prob_sum_exceeds_one", map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{"content": "42"},
+				"logprobs": map[string]any{"content": []any{map[string]any{
+					"token": "42", "logprob": -0.1, "bytes": []int{52, 50},
+					"top_logprobs": []any{
+						map[string]any{"token": "42", "logprob": -0.1},
+						map[string]any{"token": "43", "logprob": -0.2},
+					},
+				}}},
+			}},
+		}},
+		{"bytes_mismatch", map[string]any{
+			"choices": []any{map[string]any{
+				"message":  map[string]any{"content": "42"},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "42", "logprob": -0.1, "bytes": []int{65, 66}}}},
+			}},
+		}},
+		{"content_text_mismatch", map[string]any{
+			"choices": []any{map[string]any{
+				"message":  map[string]any{"content": "67"},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "Paris", "logprob": -0.01, "bytes": []int{80, 97, 114, 105, 115}}}},
+			}},
+		}},
+	}
+	for _, tc := range badCases {
+		ck := evalLogprobs(RawResponse{Status: 200, Body: mustJSON(t, tc.body)}, nil)
+		if ck.Pass {
+			t.Fatalf("case %s must fail evalLogprobs, got %+v", tc.name, ck)
+		}
+	}
+
+	// 2c. Partial split UTF-8 BPE token (containing U+FFFD) must NOT false-fail.
+	splitUTF8 := evalLogprobs(RawResponse{Status: 200, Body: mustJSON(t, map[string]any{
+		"choices": []any{map[string]any{
+			"message": map[string]any{"content": "中"},
+			"logprobs": map[string]any{"content": []any{
+				map[string]any{"token": "\ufffd", "logprob": -0.05, "bytes": []int{228, 184}},
+				map[string]any{"token": "\ufffd", "logprob": -0.01, "bytes": []int{173}},
+			}},
+		}},
+	})}, nil)
+	if !splitUTF8.Pass {
+		t.Fatalf("valid split UTF-8 BPE token must not false-fail: %+v", splitUTF8)
+	}
+
+	// 3. Composite spoofing downgrade: NO request_id on 400 AND SSE stripped logprobs -> suspicious!
+	spoofAdapter := stubClient{fn: func(path string, body map[string]any) (RawResponse, error) {
+		if path == "/tools/search" {
+			return RawResponse{Status: 404, Body: []byte(`not found`)}, nil
+		}
+		if temp, ok := body["temperature"].(int); ok && temp > 2 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid temperature value, valid range [0, 2]"}}`)}, nil
+		}
+		if tp, ok := body["top_p"].(int); ok && tp > 1 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid top_p value, valid range (0, 1.0]"}}`)}, nil
+		}
+		if n, ok := body["n"].(int); ok && n > 1 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid n value (only n = 1)"}}`)}, nil
+		}
+		if mt, ok := body["max_tokens"].(int); ok && mt == 0 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid max_tokens value, range [1, 393216]"}}`)}, nil
+		}
+		if stream, _ := body["stream"].(bool); stream {
+			return RawResponse{
+				Status: 200,
+				SSEData: []string{
+					`{"id":"1","object":"chat.completion.chunk","system_fingerprint":"73542ed2c8053d571c85d712aa4ac397","choices":[{"index":0,"delta":{"content":"323"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":20}}`,
+					`[DONE]`,
+				},
+			}, nil
+		}
+		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{
+			"id": "1", "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+			"choices": []any{map[string]any{
+				"message":  map[string]any{"content": "42"},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "42", "logprob": -0.001, "bytes": []int{52, 50}, "top_logprobs": []any{map[string]any{"token": "42", "logprob": -0.001}}}}},
+			}},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 1, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 20},
+		})}, nil
+	}}
+	vSpoof := Run(context.Background(), spoofAdapter, "deepseek-v4.1-flash", Options{ToolCallID: "call_00_AbCdEfGh12345678"}, 20)
+	if vSpoof.Status != "suspicious" || vSpoof.Official != nil {
+		t.Fatalf("missing request_id + stripped SSE logprobs without /tools/search must downgrade to suspicious, got %+v", vSpoof)
+	}
+
+	// 4. Legitimate relay stripping ONLY SSE logprobs (while keeping official request_id) stays official.
+	legitSSEStripped := stubClient{fn: func(path string, body map[string]any) (RawResponse, error) {
+		if path == "/tools/search" {
+			return RawResponse{Status: 404, Body: []byte(`not found`)}, nil
+		}
+		if temp, ok := body["temperature"].(int); ok && temp > 2 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid temperature value [0, 2] (request_id: 11111111-1111-1111-1111-111111111111)"}}`)}, nil
+		}
+		if tp, ok := body["top_p"].(int); ok && tp > 1 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid top_p value (0, 1.0] (request_id: 22222222-2222-2222-2222-222222222222)"}}`)}, nil
+		}
+		if n, ok := body["n"].(int); ok && n > 1 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid n value (only n = 1) (request_id: 33333333-3333-3333-3333-333333333333)"}}`)}, nil
+		}
+		if mt, ok := body["max_tokens"].(int); ok && mt == 0 {
+			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid max_tokens value [1, 393216] (request_id: 44444444-4444-4444-4444-444444444444)"}}`)}, nil
+		}
+		if stream, _ := body["stream"].(bool); stream {
+			return RawResponse{
+				Status: 200,
+				SSEData: []string{
+					`{"id":"1","object":"chat.completion.chunk","system_fingerprint":"73542ed2c8053d571c85d712aa4ac397","choices":[{"index":0,"delta":{"content":"323"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":20}}`,
+					`[DONE]`,
+				},
+			}, nil
+		}
+		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{
+			"id": "1", "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+			"choices": []any{map[string]any{
+				"message":  map[string]any{"content": "42"},
+				"logprobs": map[string]any{"content": []any{map[string]any{"token": "42", "logprob": -0.001, "bytes": []int{52, 50}, "top_logprobs": []any{map[string]any{"token": "42", "logprob": -0.001}}}}},
+			}},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 1, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 20},
+		})}, nil
+	}}
+	vLegit := Run(context.Background(), legitSSEStripped, "deepseek-v4.1-flash", Options{ToolCallID: "call_00_AbCdEfGh12345678"}, 20)
+	if vLegit.Status != "official" || vLegit.Official == nil || !*vLegit.Official {
+		t.Fatalf("legitimate official relay with request_id + stripped SSE logprobs must remain official, got %+v", vLegit)
 	}
 }

@@ -3,14 +3,11 @@ module github.com/kiss-kedaya/chanshui
 go 1.25.0
 
 require (
-	github.com/pkoukk/tiktoken-go v0.1.8
-	github.com/pkoukk/tiktoken-go-loader v0.0.2
 	golang.org/x/image v0.41.0
 	modernc.org/sqlite v1.29.10
 )
 
 require (
-	github.com/dlclark/regexp2 v1.10.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect

@@ -96,8 +96,11 @@ func TestCallMessagesFullMetrics(t *testing.T) {
 	if got := hdr.Get("content-type"); got != "application/json" {
 		t.Errorf("content-type = %q", got)
 	}
-	if got := hdr.Get("user-agent"); got != DefaultUA {
-		t.Errorf("user-agent = %q, want %q", got, DefaultUA)
+	if got := hdr.Get("user-agent"); !strings.HasPrefix(got, "anthropic-sdk-") {
+		t.Errorf("user-agent = %q, want anthropic-sdk-*", got)
+	}
+	if got := hdr.Get("x-app"); got != "" {
+		t.Errorf("non-mimic x-app = %q, want empty", got)
 	}
 
 	if req.Model != "claude-x" {
@@ -118,6 +121,12 @@ func TestCallMessagesFullMetrics(t *testing.T) {
 
 	if m.Status != 200 {
 		t.Errorf("Status = %d", m.Status)
+	}
+	if m.ResponseID != "msg_01" {
+		t.Errorf("ResponseID = %q, want msg_01", m.ResponseID)
+	}
+	if m.ResponseModel != "claude-x" {
+		t.Errorf("ResponseModel = %q, want claude-x", m.ResponseModel)
 	}
 	if m.Ms < 0 {
 		t.Errorf("Ms = %d, want >= 0", m.Ms)
@@ -221,7 +230,7 @@ func TestCallMessagesThinkingAndSystemSerialization(t *testing.T) {
 }
 
 func TestCallMessagesErrorBodyTruncation(t *testing.T) {
-	longMsg := strings.Repeat("x", 300)
+	longMsg := strings.Repeat("x", 600)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -234,7 +243,7 @@ func TestCallMessagesErrorBodyTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CallMessages returned Go error, want nil: %v", err)
 	}
-	want := "HTTP 429 rate_limit_error " + strings.Repeat("x", 200)
+	want := "HTTP 429 rate_limit_error " + strings.Repeat("x", 512)
 	if m.Err != want {
 		t.Errorf("Err = %q (len %d), want %q (len %d)", m.Err, len(m.Err), want, len(want))
 	}
@@ -303,5 +312,52 @@ func TestCallMessagesCacheHeaderFallback(t *testing.T) {
 	}
 	if m.CacheHeader != "MISS" {
 		t.Errorf("CacheHeader = %q, want MISS from cf-cache-status", m.CacheHeader)
+	}
+}
+
+func TestCallMessagesFlatAndNonJSONErrorNotMaskedAsContentMissing(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantSubstr string
+	}{
+		{"flat_message_401", 401, `{"message":"Invalid API key provided"}`, "HTTP 401 Invalid API key provided"},
+		{"flat_detail_403", 403, `{"detail":"Account lacks model permission"}`, "HTTP 403 Account lacks model permission"},
+		{"flat_msg_403", 403, `{"msg":"Session blocked by relay"}`, "HTTP 403 Session blocked by relay"},
+		{"string_error_401", 401, `{"error":"invalid_token"}`, "HTTP 401 invalid_token"},
+		{"plain_text_403", 403, `Access denied by upstream proxy`, "HTTP 403 Access denied by upstream proxy"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			c := Client{BaseURL: srv.URL, Key: "sk-test-secret"}
+			m, err := c.callMessagesOnce(context.Background(), CallRequest{Model: "claude-opus-5-5", MaxTokens: 16, Prompt: "hi"})
+			if err != nil {
+				t.Fatalf("unexpected Go error: %v", err)
+			}
+			if m.Status != tc.status {
+				t.Fatalf("Status = %d, want %d", m.Status, tc.status)
+			}
+			if strings.Contains(m.Err, "content missing") {
+				t.Fatalf("error must not be masked as content missing, got %q", m.Err)
+			}
+			if !strings.Contains(m.Err, tc.wantSubstr) {
+				t.Fatalf("Err = %q, want substring %q", m.Err, tc.wantSubstr)
+			}
+		})
+	}
+
+	// HTTP 200 missing content still returns invalid Messages response error.
+	var m200 Metrics
+	m200.Status = 200
+	if err := parseMessagesBody([]byte(`{"id":"msg_1"}`), &m200); err == nil || !strings.Contains(err.Error(), "content missing") {
+		t.Fatalf("HTTP 200 missing content should still error, got err=%v m=%+v", err, m200)
 	}
 }

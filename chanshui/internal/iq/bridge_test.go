@@ -78,14 +78,6 @@ func TestJudgeBridge(t *testing.T) {
 			t.Fatalf("%q tags = %v, want %q", c.text, tags, c.tag)
 		}
 	}
-	// Verify carry-back trap adapts to randomized speed tuple.
-	q2 := GenBridge(newRand(7))
-	times, _ := bridgeTimesOf(q2)
-	trap := bridgeCarryBackAnswer(times)
-	earned, _, tags := Judge(q2, fmt.Sprintf("最终答案: %d", trap))
-	if earned != 0 || len(tags) == 0 || tags[0] != "忽略定向支架" {
-		t.Fatalf("random bridge trap %d -> (%d,%v)", trap, earned, tags)
-	}
 	// Verify both carry-back and paired-batch traps adapt to every bridgePool tuple.
 	for _, spec := range bridgePool {
 		tTuple := spec.times

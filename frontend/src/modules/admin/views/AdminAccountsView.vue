@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { useDark, useToggle } from '@vueuse/core'
 import { Globe, User, Clock, Check, Loader2, Plus, Moon, Sun, LogOut, Trash2, AlertTriangle } from 'lucide-vue-next'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
-import { clearAccessToken } from '@/modules/auth/api/auth'
+import { signOutWithChanshui } from '../api/chanshui'
 import { loginDashboardAdmin } from '../api/dashboardAdmin'
 import { markWorkspaceActive } from '@/lib/workspaceGuard'
 import AdminLoginModal from '../components/dashboard/AdminLoginModal.vue'
@@ -63,8 +63,8 @@ const formatTime = (value: string | null): string => {
   return new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Singapore' }).format(date)
 }
 
-const handleLogout = () => {
-  clearAccessToken()
+const handleLogout = async () => {
+  await signOutWithChanshui()
   router.push('/login')
 }
 

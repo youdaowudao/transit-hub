@@ -66,7 +66,7 @@ run_chanshui() {
   run_step "chanshui full Go module suite" \
     bash -c "cd '$ROOT_DIR/chanshui' && go test ./... -count=1"
 
-  run_step "chanshui original and Hub browser contracts" \
+  run_step "chanshui upstream web contracts" \
     bash -c "cd '$ROOT_DIR/chanshui/web' && npm test && npm run typecheck"
 
   local ci_go_cache ci_go_modules ci_go_path ci_npm_cache

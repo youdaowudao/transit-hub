@@ -150,20 +150,22 @@ const I18nContext = createContext<I18nValue>({
   locale: "zh-CN",
 });
 
-export function I18nProvider({ children, fixedLang }: { children: ReactNode; fixedLang?:Lang }) {
-  const [lang, setLangState] = useState<Lang>(fixedLang??"zh");
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [lang, setLangState] = useState<Lang>("zh");
   const [follow, setFollow] = useState(true);
   const mounted = useRef(false);
   useEffect(() => {
     let saved: string | null = null;
     try { saved = localStorage.getItem("chanshui-lang"); } catch {}
-    const next = fixedLang??(isLang(saved)?saved:"zh");
+    const next = isLang(saved)
+      ? saved
+      : detectLang(navigator.languages?.length ? navigator.languages : [navigator.language || "zh"]);
     mounted.current = true;
     setLangState(next);
-    setFollow(!fixedLang && !isLang(saved));
+    setFollow(!isLang(saved));
     document.documentElement.lang = htmlLang(next);
     document.documentElement.dataset.lang = next;
-  }, [fixedLang]);
+  }, []);
   useEffect(() => {
     if (!mounted.current) return;
     document.documentElement.lang = htmlLang(lang);
@@ -175,7 +177,6 @@ export function I18nProvider({ children, fixedLang }: { children: ReactNode; fix
     locale: intlLocale(lang),
     t: (source, vars) => translate(lang, source, vars),
     setLang: (next) => {
-      if(fixedLang)return;
       if (next === "auto") {
         try { localStorage.removeItem("chanshui-lang"); } catch {}
         const detected = detectLang(navigator.languages?.length ? navigator.languages : [navigator.language || "zh"]);
@@ -187,7 +188,7 @@ export function I18nProvider({ children, fixedLang }: { children: ReactNode; fix
       setFollow(false);
       setLangState(next);
     },
-  }), [lang, follow, fixedLang]);
+  }), [lang, follow]);
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

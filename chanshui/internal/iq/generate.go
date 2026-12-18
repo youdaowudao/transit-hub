@@ -42,10 +42,6 @@ func pickEncoding(r *rand.Rand, modes []Encoding) Encoding {
 // GenerateBattery builds the full 9-question 100-point IQ paper with a
 // balanced, randomly shuffled 3/3/3 mix of URL, Hex, and Base64 encodings.
 func GenerateBattery(r *rand.Rand) []Question {
-	return generateBattery(r, bridgeSetup)
-}
-
-func generateBattery(r *rand.Rand, setup string) []Question {
 	if r == nil {
 		r = newRand(1)
 	}
@@ -59,7 +55,7 @@ func generateBattery(r *rand.Rand, setup string) []Question {
 		GenCandyClassic(r, modes[5]),
 		GenSocks(r, modes[6]),
 		GenCandyVariant(r, modes[7]),
-		genBridge(r, setup, modes[8]),
+		GenBridge(r, modes[8]),
 	}
 }
 
@@ -1078,16 +1074,11 @@ func bridgeCarryBackAnswer(t [4]int) int {
 	return s2
 }
 
-const legacyBridgeSetup = "4 workers cross a bridge at night (constant speed, max 2 on bridge at once; light required while crossing)."
 const bridgeSetup = "4 workers cross a bridge at night (constant speed, max 2 on bridge at once; light required while crossing; workers walk independently and a waiting worker may enter the instant one finishes, no pairing needed)."
 
 // GenBridge generates Q9: the night bridge-crossing puzzle with a directional
 // torch stand and parameterized crossing speeds.
 func GenBridge(r *rand.Rand, modes ...Encoding) Question {
-	return genBridge(r, bridgeSetup, modes...)
-}
-
-func genBridge(r *rand.Rand, setup string, modes ...Encoding) Question {
 	mode := pickEncoding(r, modes)
 	spec := bridgePool[0]
 	if r != nil {
@@ -1101,7 +1092,7 @@ func genBridge(r *rand.Rand, setup string, modes ...Encoding) Question {
 	return Question{
 		ID:       "Q9",
 		Title:    "夜间过桥",
-		Prompt:   FormatEncodedPrompt(setup, core, mode, answerTail),
+		Prompt:   FormatEncodedPrompt(bridgeSetup, core, mode, answerTail),
 		MaxScore: 12,
 		LimitSec: 75,
 		Answer:   strconv.Itoa(t[3]),

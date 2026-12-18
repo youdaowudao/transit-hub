@@ -46,7 +46,6 @@ type Replay struct {
 // Metrics mirrors gateway.Metrics (subset of fields needed for the
 // thinking check plus the shared bookkeeping fields).
 type Metrics struct {
-	ReceivedAtMs    int64
 	Status          int
 	Ms              int64
 	Err             string
@@ -71,13 +70,12 @@ type Caller interface {
 // StrictnessCheck is one Anthropic Messages validation probe: a real upstream
 // rejects the malformed request with 400.
 type StrictnessCheck struct {
-	Name          string `json:"name"`
-	Title         string `json:"title,omitempty"`
-	Status        int    `json:"status"`
-	Pass          bool   `json:"pass"`
-	Skipped       bool   `json:"skipped,omitempty"`
-	NotApplicable bool   `json:"not_applicable,omitempty"`
-	Detail        string `json:"detail,omitempty"`
+	Name    string `json:"name"`
+	Title   string `json:"title,omitempty"`
+	Status  int    `json:"status"`
+	Pass    bool   `json:"pass"`
+	Skipped bool   `json:"skipped,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 }
 
 // StrictnessProber is optional; only the Claude adapter implements it.

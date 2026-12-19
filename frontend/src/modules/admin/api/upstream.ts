@@ -2,6 +2,7 @@ import { scopedReadFailureText } from '../utils/scopedErrorText'
 import type {
   CreateUpstreamSiteOptions,
   SiteSettings,
+  SiteRemovalResult,
   UpstreamSiteOption,
   UpstreamFailure,
   SyncStreamEvent,
@@ -25,13 +26,13 @@ const authHeaders = (): HeadersInit => {
   return { Authorization: `Bearer ${token}` }
 }
 
-type AdminErrorPayload = {
+type AdminErrorPayload = Partial<SiteRemovalResult> & {
   message?: string
   failure?: UpstreamFailure
 }
 
 export class UpstreamApiError extends Error {
-  constructor(readonly key: string, readonly failure?: UpstreamFailure) {
+  constructor(readonly key: string, readonly failure?: UpstreamFailure, readonly removal?: Partial<SiteRemovalResult>) {
     super(key)
     this.name = 'UpstreamApiError'
   }
@@ -81,7 +82,7 @@ const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<
     if (response.status === 409 && path.startsWith('/upstream-sites?siteId=') && payload.message === 'admin.adminAccounts.errors.noCurrentAccount') {
       throw new UpstreamApiError(payload.message, payload.failure)
     }
-    throw new UpstreamApiError(safeErrorKey(payload.message), payload.failure)
+    throw new UpstreamApiError(safeErrorKey(payload.message), payload.failure, options.method === 'DELETE' ? payload : undefined)
   }
 
   return payload
@@ -132,8 +133,10 @@ export const syncAllUpstreamSites = async (): Promise<UpstreamSiteResponse[]> =>
   requestJson<UpstreamSiteResponse[]>('/upstream-sites/sync-all', { method: 'POST' })
 )
 
-export const removeUpstreamSite = async (id: string): Promise<void> => {
-  await requestJson<{ success: boolean }>(`/upstream-sites/${id}`, { method: 'DELETE' })
+export const removeUpstreamSite = async (id: string): Promise<SiteRemovalResult> => {
+  const result = await requestJson<SiteRemovalResult>(`/upstream-sites/${id}`, { method: 'DELETE' })
+  if (result.success !== true) throw new UpstreamApiError('admin.upstream.errors.invalidResponse')
+  return result
 }
 
 export const updateSiteSettings = async (id: string, settings: SiteSettings): Promise<UpstreamSiteResponse> => (

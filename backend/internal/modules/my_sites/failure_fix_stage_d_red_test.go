@@ -1,80 +1,38 @@
 package my_sites
 
-import (
-	"context"
-	"errors"
-	"reflect"
-	"testing"
-)
+import "testing"
 
-type failureFixReferenceCounter interface {
-	CountSiteReferences(context.Context, string, string, string) (int, int, error)
-}
-type failureFixReferenceState struct {
-	testStateRepo
-	err                 error
-	userID, workspaceID string
-}
-
-func (r *failureFixReferenceState) Get(ctx context.Context, userID, workspaceID string) (*State, error) {
-	if r.err != nil {
-		return nil, r.err
+func TestSiteRemovalExcludesMutationsOnlyForSelectedSite(t *testing.T) {
+	service := NewService(nil, nil, nil)
+	release, err := service.tryBeginConnectionCreation("user", "workspace", "site", "1", "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if userID != r.userID || workspaceID != r.workspaceID {
-		return nil, nil
+	if _, err := service.BeginSiteRemoval("user", "workspace", "site"); err == nil {
+		t.Fatal("site removal overlapped an active import")
 	}
-	return r.testStateRepo.Get(ctx, userID, workspaceID)
-}
-
-type failureFixReferenceConnections struct {
-	missingConnectionRepository
-	err error
-}
-
-func (r *failureFixReferenceConnections) ListRealConnections(ctx context.Context, userID, workspaceID string) ([]RealConnection, error) {
-	if r.err != nil {
-		return nil, r.err
+	release()
+	remove, err := service.BeginSiteRemoval("user", "workspace", "site")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return r.missingConnectionRepository.ListRealConnections(ctx, userID, workspaceID)
-}
-
-func TestFailureFixStageDCountsAllLocalReferenceStatesAndMappingsOnce(t *testing.T) {
-	repository := &failureFixReferenceState{userID: "fixture-user", workspaceID: "fixture-workspace", testStateRepo: testStateRepo{state: &State{UserID: "fixture-user", AdminAccountID: "fixture-workspace", Mappings: []GroupMapping{
-		{OwnGroup: "duplicate_targets_and_primary", UpstreamTargets: []UpstreamGroupRef{{SiteID: "fixture-site"}, {SiteID: "fixture-site"}}, PrimaryUpstreamSiteID: "fixture-site"},
-		{OwnGroup: "primary_only", PrimaryUpstreamSiteID: "fixture-site"},
-		{OwnGroup: "target_only", UpstreamTargets: []UpstreamGroupRef{{SiteID: "other-site"}, {SiteID: "fixture-site"}}},
-		{OwnGroup: "other", PrimaryUpstreamSiteID: "other-site"},
-	}}}}
-	connections := &failureFixReferenceConnections{}
-	for _, status := range []string{"active", "missing", "inactive", "error", ""} {
-		connections.items = append(connections.items, RealConnection{UserID: "fixture-user", WorkspaceAdminAccountID: "fixture-workspace", UpstreamSiteID: "fixture-site", Status: status})
+	if _, err := service.tryBeginConnectionCreation("user", "workspace", "site", "2", ""); err == nil {
+		t.Fatal("same-site different group was not excluded")
 	}
-	connections.items = append(connections.items, RealConnection{UserID: "other-user", WorkspaceAdminAccountID: "fixture-workspace", UpstreamSiteID: "fixture-site"}, RealConnection{UserID: "fixture-user", WorkspaceAdminAccountID: "other-workspace", UpstreamSiteID: "fixture-site"}, RealConnection{UserID: "fixture-user", WorkspaceAdminAccountID: "fixture-workspace", UpstreamSiteID: "other-site"})
-	service := NewService(repository, nil, nil)
-	service.connRepository = connections
-	counter, ok := any(service).(failureFixReferenceCounter)
-	if !ok {
-		t.Fatal("local reference counter is not implemented")
+	if _, err := service.BeginSiteRemoval("user", "workspace", "site"); err == nil {
+		t.Fatal("second deletion overlapped")
 	}
-	before := cloneState(repository.state)
-	n, m, err := counter.CountSiteReferences(context.Background(), "fixture-user", "fixture-workspace", "fixture-site")
-	if err != nil || n != 5 || m != 3 {
-		t.Errorf("reference result=%d/%d error=%t, want 5/3", n, m, err != nil)
+	for _, target := range []connectionCreationTarget{{user: "other-user", workspace: "workspace", site: "site", group: "2"}, {user: "user", workspace: "other-workspace", site: "site", group: "2"}, {user: "user", workspace: "workspace", site: "other-site", group: "2"}} {
+		release, err := service.tryBeginConnectionCreation(target.user, target.workspace, target.site, target.group, "")
+		if err != nil {
+			t.Fatal("unrelated import was blocked")
+		}
+		release()
 	}
-	if !reflect.DeepEqual(before, repository.state) || len(repository.saves) != 0 {
-		t.Error("reference read mutated pricing state")
+	remove()
+	release, err = service.tryBeginConnectionCreation("user", "workspace", "site", "2", "")
+	if err != nil {
+		t.Fatal("site remained locked after removal returned")
 	}
-	n, m, err = counter.CountSiteReferences(context.Background(), "fixture-user", "other-workspace", "fixture-site")
-	if err != nil || n != 1 || m != 0 {
-		t.Error("explicit workspace reference isolation failed")
-	}
-	repository.err = errors.New("fixture state unavailable")
-	if _, _, err = counter.CountSiteReferences(context.Background(), "fixture-user", "fixture-workspace", "fixture-site"); err == nil {
-		t.Error("state read failure was accepted as empty")
-	}
-	repository.err = nil
-	connections.err = errors.New("fixture connections unavailable")
-	if _, _, err = counter.CountSiteReferences(context.Background(), "fixture-user", "fixture-workspace", "fixture-site"); err == nil {
-		t.Error("connection read failure was accepted as empty")
-	}
+	release()
 }

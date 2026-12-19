@@ -2698,10 +2698,13 @@ export default {
       delete: {
         action: '删除站点',
         title: '确认删除上游站点？',
-        description: '你将删除“{name}”，删除后需要重新添加和登录才能恢复。',
+        description: '确定删除「{name}」？系统将尝试删除对应的主站账号和专用上游 Key，并自动清理本站所有对接、分组和调价来源。远端无法删除时仍清理本地，并告知未完成事项。涉及主站安全保护或共享资源时保留相关远端对象。删除后需要重新添加和登录才能恢复。',
         cancel: '取消',
         confirm: '确认删除',
-        references: '引用数量：{connections} 条对接、{mappings} 条映射。'
+        deleting: '正在删除…',
+        success: '已删除「{name}」，相关本地对接、分组、调价来源已清理。',
+        partial: '已删除「{name}」及本地关联。以下远端资源未删除或结果尚未确认，若仍需删除请核对对应主站账号或上游 Key。主站仍存在的账号可能继续参与调度。',
+        retry: '本地删除未完成或结果尚未确认，请恢复 Hub 服务连接后在本窗口重试。'
       },
       action: {
         sync: '刷新',
@@ -2789,7 +2792,7 @@ export default {
         tlsFailed: '与上游建立 HTTPS 连接失败。',
         autoDetectFailed: '自动识别平台失败，请查看两次尝试的原因，或手动选择平台。',
         invalidFields: '请检查表单中填写不完整或无效的字段。',
-        siteInUse: '该站点仍被对接或调价映射引用，暂时不能删除。请先在“分组倍率”解除对接，并在“调价映射”移除映射。',
+        siteInUse: '本站关联资料未能清理，请确认 Hub 已更新后重试。',
         invalidUrl: '网站地址无效，请检查后重试。',
         network: '网络或 CORS 请求失败，请检查站点地址与跨域配置。',
         auth: '登录失败，请检查账号或密码。',
@@ -3315,7 +3318,7 @@ export default {
         request: '导入参数无效，请检查平台和分组后重试。',
         authRequired: '主站登录资料不可用，请重新连接主站后重试。',
         adminOnly: '主站管理员身份未通过检查，请核对主站登录及管理权限。',
-        unknown: 'Hub 未能确认具体原因，请查看相应步骤的后端记录。',
+        unknown: '具体原因尚未确认，请查看 Hub 后端相应步骤的记录。',
         network: 'Hub 网络请求未完成，请检查连接并按本次结果处理。',
         importCredentialMismatch: '对接未保存。请核对下面两项。',
         importInProgress: '所选分组、Key、主站账号或本次操作编号正在处理，请等待完成，刷新并核对已有对接后再操作。',

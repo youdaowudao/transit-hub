@@ -138,6 +138,22 @@ func (r *Repository) ListSitesForUser(ctx context.Context, userID string) ([]Sit
 	return scanSites(rows, r.box)
 }
 
+func (r *Repository) GetSiteForRemoval(ctx context.Context, userID, workspace, id string) (*Site, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT id, user_id, admin_account_id, name, base_url, platform, requested_platform, account, remark,
+			recharge_rate, status, error_key, metrics, session, settings, last_synced_at, enabled, pinned, website_url, api_url
+		FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2 AND id=$3
+	`, userID, workspace, id)
+	if err != nil {
+		return nil, err
+	}
+	sites, err := scanSites(rows, r.box)
+	if err != nil || len(sites) == 0 {
+		return nil, err
+	}
+	return &sites[0], nil
+}
+
 func (r *Repository) SaveSite(ctx context.Context, site Site) error {
 	metricsJSON, err := json.Marshal(site.Metrics)
 	if err != nil {
@@ -281,7 +297,9 @@ func (r *Repository) SaveSiteWithSnapshotVersion(ctx context.Context, site Site,
 	return version, nil
 }
 
-func (r *Repository) DeleteSite(ctx context.Context, userID string, id string) (resultErr error) {
+type SiteReferencesCleanup func(context.Context, pgx.Tx, string, string, string) error
+
+func (r *Repository) DeleteSite(ctx context.Context, userID string, id string, cleanup ...SiteReferencesCleanup) (resultErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	tx, err := r.db.Begin(ctx)
@@ -319,13 +337,24 @@ func (r *Repository) DeleteSite(ctx context.Context, userID string, id string) (
 	if locked != workspace {
 		return staleSiteRequestError()
 	}
+	for _, removeReferences := range cleanup {
+		if err = removeReferences(ctx, tx, userID, workspace, id); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.Exec(ctx, `DELETE FROM group_rate_snapshots WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3`, userID, workspace, id); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `DELETE FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2 AND id=$3`, userID, workspace, id); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		if errors.Is(err, pgx.ErrTxCommitRollback) {
+			return err
+		}
+		return &siteCommitError{err: err}
+	}
+	return nil
 }
 
 func scanSites(rows pgx.Rows, boxes ...*secretbox.Box) ([]Site, error) {

@@ -15,7 +15,7 @@ import GroupMarginPopover from '../components/upstream/GroupMarginPopover.vue'
 import { useGroupMarginToday } from '../composables/useGroupMarginToday'
 import { buildMarginPreview, type GroupCardState } from '../utils/groupMargin'
 import SiteSettingsModal from '../components/upstream/SiteSettingsModal.vue'
-import type { UpstreamFailure, UpstreamGroupInfo, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
+import type { SiteRemovalIssue, SiteRemovalResult, UpstreamFailure, UpstreamGroupInfo, UpstreamSite, UpstreamSiteForm, UpstreamStatus } from '../types/upstream'
 import type { AdminGroupHealth } from '../types/connectionHealth'
 import type { RealConnection } from '../types/mySites'
 import { safeScopedErrorText } from '../utils/scopedErrorText'
@@ -29,7 +29,15 @@ const isSub2APIMain = computed(() => currentAccount.value?.platform === 'sub2api
 const searchQuery = ref('')
 const isAddModalOpen = ref(false)
 const { sites: upstreamSites, isAdding, isForceSaving, isRefreshing, addErrorKey, addFailure, clearAddFailure, connectedCount, enabledSiteCount, enabledUpdatingIds, enabledErrorKeys, pinnedUpdatingIds, pinnedErrorKeys, siteSyncStates, retryReadErrors, syncingSiteIds, addSite, updateSite, deleteSite, setSiteEnabled, setSitePinned, streamRefreshSites, refreshSingleSite, workspaceId, readSiteSnapshot, pendingSiteOperations, saveSiteSettings } = useUpstreamSites()
-const deletingSiteId = ref<string | null>(null)
+const deletingSite = shallowRef<{ id: string; name: string } | null>(null)
+const deletePending = ref(false)
+const deleteRemoteResult = ref<Partial<SiteRemovalResult> | null>(null)
+const deleteNotice = ref<{ name: string; result: SiteRemovalResult } | null>(null)
+const removalResourceLabel = (resource: SiteRemovalIssue['resource']) => ({
+  main_account: '主站账号',
+  upstream_key: '上游 Key',
+  local: '旧对接资料',
+}[resource])
 const deleteErrorKey = ref<string | null>(null)
 const deleteFailure = ref<UpstreamFailure | null>(null)
 const editingSiteId = ref<string | null>(null)
@@ -287,25 +295,44 @@ const closeSiteModal = () => {
 }
 
 const requestDeleteSite = (id: string) => {
-  deletingSiteId.value = id
+  if (deletePending.value) return
+  const site = upstreamSites.value.find(item => item.id === id)
+  if (!site) return
+  deletingSite.value = { id, name: site.name }
   deleteErrorKey.value = null
   deleteFailure.value = null
+  deleteRemoteResult.value = null
+  deleteNotice.value = null
 }
 
 const cancelDeleteSite = () => {
-  deletingSiteId.value = null
+  if (deletePending.value) return
+  deletingSite.value = null
   deleteErrorKey.value = null
   deleteFailure.value = null
+  deleteRemoteResult.value = null
 }
 
 const confirmDeleteSite = async () => {
-  if (!deletingSiteId.value) return
+  const target = deletingSite.value
+  if (!target || deletePending.value) return
+  deletePending.value = true
+  deleteErrorKey.value = null
+  deleteFailure.value = null
+  deleteRemoteResult.value = null
   try {
-    await deleteSite(deletingSiteId.value)
+    const result = await deleteSite(target.id)
+    if (deletingSite.value !== target) return
+    deleteNotice.value = { name: target.name, result }
+    deletePending.value = false
     cancelDeleteSite()
   } catch (error) {
+    if (deletingSite.value !== target) return
     deleteErrorKey.value = error instanceof Error ? error.message : 'admin.upstream.errors.unknown'
     deleteFailure.value = error instanceof Error && 'failure' in error ? (error.failure as UpstreamFailure | undefined) ?? null : null
+    deleteRemoteResult.value = error instanceof Error && 'removal' in error ? (error.removal as Partial<SiteRemovalResult> | undefined) ?? null : null
+  } finally {
+    if (deletingSite.value === target) deletePending.value = false
   }
 }
 
@@ -372,7 +399,6 @@ const pinFailureText = (value: string): string => {
   return t('admin.upstream.pin.failed', { reason })
 }
 
-const deletingSite = computed(() => upstreamSites.value.find((site) => site.id === deletingSiteId.value) ?? null)
 
 // Groups Modal Logic
 const isGroupsModalOpen = ref(false)
@@ -835,6 +861,9 @@ watch(selectedSiteForGroups, (site) => {
   }
 })
 watch(workspaceId, () => {
+  deletePending.value = false
+  cancelDeleteSite()
+  deleteNotice.value = null
   closeSiteModal()
   closeGroupsModal()
   groupSnapshotError.value = ''; groupSiteDeletedMessage.value = ''
@@ -1382,6 +1411,21 @@ onBeforeUnmount(() => {
       <p class="text-sm text-muted-foreground mt-1">{{ t('admin.upstream.empty.description') }}</p>
     </div>
 
+    <div v-if="deleteNotice" role="status" class="fixed bottom-5 right-5 z-40 w-[calc(100%-2.5rem)] max-w-xl rounded-xl border border-border bg-card p-4 shadow-lg">
+      <div class="flex items-start justify-between gap-3">
+        <p class="text-sm leading-6 text-foreground">
+          {{ t(deleteNotice.result.remoteIssues?.length ? 'admin.upstream.delete.partial' : 'admin.upstream.delete.success', { name: deleteNotice.name }) }}
+        </p>
+        <Button variant="ghost" size="sm" type="button" aria-label="关闭删除结果" @click="deleteNotice = null"><X class="h-4 w-4" /></Button>
+      </div>
+      <ul v-if="deleteNotice.result.remoteIssues?.length" class="mt-2 max-h-64 space-y-2 overflow-auto text-sm text-warning">
+        <li v-for="(issue, index) in deleteNotice.result.remoteIssues" :key="index">
+          <p>{{ removalResourceLabel(issue.resource) }} {{ issue.resourceId }} · {{ issue.result }}：{{ issue.reason }}</p>
+          <p class="text-muted-foreground">{{ issue.next }}</p>
+        </li>
+      </ul>
+    </div>
+
     <!-- Delete Confirm Modal -->
     <div v-if="deletingSite" class="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div class="absolute inset-0 bg-background/80 backdrop-blur-sm" @click="cancelDeleteSite" />
@@ -1401,19 +1445,30 @@ onBeforeUnmount(() => {
         <div v-if="deleteErrorKey" class="mt-5 flex items-start gap-2 rounded-xl border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning">
           <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
           <div class="min-w-0 space-y-1 break-words">
-            <p>{{ t(deleteErrorKey) }}</p>
-            <p v-if="deleteFailure?.connections !== undefined && deleteFailure?.mappings !== undefined">
-              {{ t('admin.upstream.delete.references', { connections: deleteFailure.connections, mappings: deleteFailure.mappings }) }}
-            </p>
+            <template v-if="deleteFailure?.step">
+              <p>删除「{{ deletingSite.name }}」时，{{ deleteFailure.step }}失败：{{ deleteFailure.reason }}。{{ deleteFailure.result }}。</p>
+              <p>{{ deleteFailure.next }}</p>
+            </template>
+            <template v-else>
+              <p>{{ t(deleteErrorKey) }}</p>
+              <p v-if="deleteErrorKey !== 'admin.upstream.errors.siteNotFound'">{{ t('admin.upstream.delete.retry') }}</p>
+            </template>
+            <p v-if="deleteRemoteResult">本次远端已删除主站账号 {{ deleteRemoteResult.deletedAccounts ?? 0 }} 个、上游 Key {{ deleteRemoteResult.deletedKeys ?? 0 }} 个。</p>
+            <ul v-if="deleteRemoteResult?.remoteIssues?.length" class="max-h-48 space-y-2 overflow-auto">
+              <li v-for="(issue, index) in deleteRemoteResult.remoteIssues" :key="index">
+                <p>{{ removalResourceLabel(issue.resource) }} {{ issue.resourceId }} · {{ issue.result }}：{{ issue.reason }}</p>
+                <p>{{ issue.next }}</p>
+              </li>
+            </ul>
           </div>
         </div>
 
         <div class="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-          <Button type="button" variant="secondary" @click="cancelDeleteSite">
+          <Button type="button" variant="secondary" :disabled="deletePending" @click="cancelDeleteSite">
             {{ t('admin.upstream.delete.cancel') }}
           </Button>
-          <Button type="button" class="bg-red-500 text-white hover:bg-red-400" @click="confirmDeleteSite">
-            {{ t('admin.upstream.delete.confirm') }}
+          <Button type="button" class="bg-red-500 text-white hover:bg-red-400" :disabled="deletePending" @click="confirmDeleteSite">
+            {{ t(deletePending ? 'admin.upstream.delete.deleting' : 'admin.upstream.delete.confirm') }}
           </Button>
         </div>
       </div>

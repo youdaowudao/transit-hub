@@ -421,7 +421,7 @@ describe('弹窗补读、原因和生命周期', () => {
   it('删除当前站点时关闭弹窗并显示具体说明', async () => {
     const w = await view(); await open(w)
     // The same list object used by the modal is removed via the real composable.
-    api.remove.mockResolvedValue(undefined)
+    api.remove.mockResolvedValue({ success: true, remoteIssues: [], deletedAccounts: 0, deletedKeys: 0 })
     const card = w.get('div.group.bg-card'); await card.findAll('button').find(b => b.find('svg.lucide-trash-2').exists())!.trigger('click'); await flushPromises()
     const confirm = w.findAll('button').find(b => b.text() === '确认删除')!
     expect(confirm).toBeDefined(); await confirm.trigger('click'); await flushPromises()

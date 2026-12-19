@@ -562,13 +562,14 @@ export const useUpstreamSites = () => {
   const deleteSite = async (id: string) => {
     const token = beginOperation(id, false)
     try {
-      await removeUpstreamSite(id)
+      const result = await removeUpstreamSite(id)
       if (sameWorkspace(token)) {
         removedIds.add(id)
         sites.value = sites.value.filter(site => site.id !== id)
         retryReadErrors.value.delete(id)
         notifications?.siteManagementChanged(workspaceId.value, id, false, true)
       }
+      return result
     } finally { finishOperation(token) }
   }
 

@@ -262,7 +262,7 @@ func (r *singaporeCostCriticalRepository) ListSites(context.Context) ([]Site, er
 func (r *singaporeCostCriticalRepository) ListSitesForUser(context.Context, string) ([]Site, error) {
 	return []Site{r.durable}, nil
 }
-func (r *singaporeCostCriticalRepository) DeleteSite(context.Context, string, string) error {
+func (r *singaporeCostCriticalRepository) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
 	return nil
 }
 func (r *singaporeCostCriticalRepository) SaveSite(_ context.Context, site Site) error {

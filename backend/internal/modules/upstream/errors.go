@@ -98,7 +98,6 @@ const (
 	ErrorTLSFailed                = "admin.upstream.errors.tlsFailed"
 	ErrorAutoDetectFailed         = "admin.upstream.errors.autoDetectFailed"
 	ErrorInvalidFields            = "admin.upstream.errors.invalidFields"
-	ErrorSiteInUse                = "admin.upstream.errors.siteInUse"
 	ErrorIdentityCheckFailed      = "admin.upstream.errors.identityCheckFailed"
 	ErrorUserKeyDetectFailed      = "admin.upstream.errors.userKeyDetectFailed"
 )
@@ -116,10 +115,6 @@ type FieldValidationError struct {
 	Detail string // Safe local validation text; never contains submitted URLs or credentials.
 }
 
-type SiteInUseError struct{ Connections, Mappings int }
-
-func (e *SiteInUseError) Error() string { return ErrorSiteInUse }
-
 func (e *FieldValidationError) Error() string { return ErrorInvalidFields }
 
 func siteErrorKey(err error) string {
@@ -129,10 +124,6 @@ func siteErrorKey(err error) string {
 			return requestErr.Reason
 		}
 		return requestErr.MessageKey
-	}
-	var referencesErr *SiteInUseError
-	if errors.As(err, &referencesErr) {
-		return ErrorSiteInUse
 	}
 	var validationErr *FieldValidationError
 	if errors.As(err, &validationErr) {

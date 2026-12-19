@@ -173,6 +173,14 @@ func (s *Service) realConnectLegacy(ctx context.Context, userID string, req Real
 	if err != nil {
 		return RealConnectResponse{}, err
 	}
+	req.UpstreamSiteID = strings.TrimSpace(req.UpstreamSiteID)
+	req.UpstreamGroupID = strings.TrimSpace(req.UpstreamGroupID)
+	release, err := s.tryBeginConnectionCreation(userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, operationID)
+	if err != nil {
+		return RealConnectResponse{}, err
+	}
+	defer release()
+
 	connectionCtx, err := s.prepareConnectionContextWithState(ctx, userID, workspace, state, req.UpstreamSiteID, req.UpstreamGroupID, req.UpstreamGroupName, req.GroupType, true)
 	if err != nil {
 		return RealConnectResponse{}, err

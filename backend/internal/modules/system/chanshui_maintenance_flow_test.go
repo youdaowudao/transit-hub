@@ -29,17 +29,7 @@ func newMaintenanceFixture(t *testing.T, initial string) *maintenanceFixture {
 		}
 	}
 	for _, name := range []string{"update-source.sh", "rollback-source.sh"} {
-		text := readProjectFileForUpgradeTest(t, "deploy/"+name)
-		for old, replacement := range map[string]string{
-			"PROJECT_DIR='/opt/transithub'":                     "PROJECT_DIR=" + shellQuote(f.project),
-			"STATE_DIR='/var/lib/transithub'":                   "STATE_DIR=" + shellQuote(filepath.Join(base, "state")),
-			"LOCK_FILE='/run/lock/transithub-maintenance.lock'": "LOCK_FILE=" + shellQuote(filepath.Join(base, "maintenance.lock")),
-			"SYSTEMD_UNIT_DIR='/etc/systemd/system'":            "SYSTEMD_UNIT_DIR=" + shellQuote(filepath.Join(base, "units")),
-			"HEALTH_TIMEOUT_SECONDS=180":                        "HEALTH_TIMEOUT_SECONDS=1",
-			"local attempts=60":                                 "local attempts=1",
-		} {
-			text = strings.ReplaceAll(text, old, replacement)
-		}
+		text := f.isolate(readProjectFileForUpgradeTest(t, "deploy/"+name))
 		writeExecutable(t, filepath.Join(base, "installed", name), text)
 		writeExecutable(t, filepath.Join(f.project, "deploy", name), text)
 	}
@@ -97,14 +87,11 @@ elif args[:1] == ['switch']:
     helper = project / 'deploy/chanshui-build.sh'
     for path in (new_main, old_main, version):
         if path.exists(): path.unlink()
-    if tag == 'new':
-        write(new_main, 'package main\nfunc main() {}\n')
-        write(version, 'tag=v0.1.142\n')
-    elif tag == 'old':
-        # Shipped d8d7af8 contains the author root entry alongside the old CLI.
+    if tag in ('new', 'old'):
+        # Both shipped trees contain the author root entry and cmd/transit-hub.
         write(old_main, 'package main\nfunc main() {}\n')
         write(new_main, 'package main\nfunc main() {}\n')
-        write(version, 'tag=v0.1.110\n')
+        write(version, 'tag=' + ('v0.1.142' if tag == 'new' else 'v0.1.110') + '\n')
     if tag == 'new':
         write(helper, (base / 'templates/chanshui-build.sh').read_text())
     elif helper.exists():
@@ -124,7 +111,7 @@ if 'run' in args:
     print(json.dumps({'candidate': tag, 'preset_count': 35}))
     raise SystemExit(0)
 kind = 'cli' if Path.cwd() == project / 'chanshui' else 'api'
-if kind == 'cli' and args[-1] != ('.' if tag == 'new' else './cmd/transit-hub'):
+if kind == 'cli' and args[-1] != './cmd/transit-hub':
     raise SystemExit('fixture wrong detector Go entry')
 if setting('fail-build') == kind + ':' + head:
     print('fixture ' + kind + ' compiler failure', file=sys.stderr)
@@ -139,11 +126,8 @@ if 'ci' in args:
 if 'run' not in args or 'build' not in args:
     raise SystemExit('fixture unexpected npm command')
 if Path.cwd() == project / 'chanshui/web':
-    if tag == 'new':
-        if os.environ.get('NEXT_PUBLIC_API_BASE') != '/chanshui' or os.environ.get('NEXT_PUBLIC_CHANSHUI_VERSION') != 'v0.1.142' or 'NEXT_PUBLIC_TRANSITHUB' in os.environ:
-            raise SystemExit('fixture missing author export profile')
-    elif os.environ.get('NEXT_PUBLIC_TRANSITHUB') != '1' or 'NEXT_PUBLIC_API_BASE' in os.environ:
-        raise SystemExit('fixture missing legacy export profile')
+    if os.environ.get('NEXT_PUBLIC_TRANSITHUB') != '1':
+        raise SystemExit('fixture missing Hub export profile')
     if setting('skip-export') != head:
         write(Path('out/index.html'), tag + '-web')
         write(Path('out/_next/static/app.js'), tag + '-script')
@@ -200,6 +184,33 @@ for value in args:
 	makeDetectionArtifact(t, filepath.Join(f.project, "chanshui/web/out-build/index.html"), tag+"-web", false)
 	return f
 }
+func (f *maintenanceFixture) isolate(text string) string {
+	for old, replacement := range map[string]string{
+		"PROJECT_DIR='/opt/transithub'":                     "PROJECT_DIR=" + shellQuote(f.project),
+		"STATE_DIR='/var/lib/transithub'":                   "STATE_DIR=" + shellQuote(filepath.Join(f.base, "state")),
+		"LOCK_FILE='/run/lock/transithub-maintenance.lock'": "LOCK_FILE=" + shellQuote(filepath.Join(f.base, "maintenance.lock")),
+		"SYSTEMD_UNIT_DIR='/etc/systemd/system'":            "SYSTEMD_UNIT_DIR=" + shellQuote(filepath.Join(f.base, "units")),
+		"HEALTH_TIMEOUT_SECONDS=180":                        "HEALTH_TIMEOUT_SECONDS=1",
+		"local attempts=60":                                 "local attempts=1",
+	} {
+		text = strings.ReplaceAll(text, old, replacement)
+	}
+	return text
+}
+
+// installProductionScripts replaces the installed maintenance scripts with the
+// unmodified V3.2.51 copies that production runs when "更新" is clicked.
+func (f *maintenanceFixture) installProductionScripts(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"update-source.sh", "rollback-source.sh"} {
+		raw, err := os.ReadFile(filepath.Join("testdata", "installed-v3.2.51", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeExecutable(t, filepath.Join(f.base, "installed", name), f.isolate(string(raw)))
+	}
+}
+
 func (f *maintenanceFixture) env() []string {
 	return append(os.Environ(), "CS_MAINTENANCE_FIXTURE="+f.base, "PATH="+f.tools+string(os.PathListSeparator)+os.Getenv("PATH"), "PYTHONDONTWRITEBYTECODE=1")
 }
@@ -246,12 +257,6 @@ func (f *maintenanceFixture) assertArtifacts(t *testing.T, mainTag, childTag str
 	assertFileContent(t, filepath.Join(f.project, "frontend/dist/index.html"), mainTag+"-vue")
 	assertFileContent(t, filepath.Join(f.project, "chanshui/.artifacts/bin/transithub-chanshui"), childTag+"-cli")
 	assertFileContent(t, filepath.Join(f.project, "chanshui/web/out-build/index.html"), childTag+"-web")
-	manifest := filepath.Join(f.project, "chanshui/web/out-build/bank-manifest.json")
-	if childTag == "new" {
-		if _, err := os.Stat(manifest); !os.IsNotExist(err) {
-			t.Fatalf("author export must not have the legacy manifest: %v", err)
-		}
-	}
 }
 
 func (f *maintenanceFixture) assertSwitchOrder(t *testing.T) {
@@ -288,52 +293,69 @@ func (f *maintenanceFixture) assertNoStaging(t *testing.T) {
 }
 
 func TestChanshuiRealUpgradeScriptBuildAndFailurePaths(t *testing.T) {
-	for _, kind := range []string{"success", "cli", "static", "api"} {
-		t.Run(kind, func(t *testing.T) {
-			f := newMaintenanceFixture(t, maintenanceOld)
-			if kind == "static" {
-				makeDetectionArtifact(t, filepath.Join(f.base, "skip-export"), maintenanceNew, false)
-				makeDetectionArtifact(t, filepath.Join(f.project, "chanshui/web/out/index.html"), "stale-export", false)
-				makeDetectionArtifact(t, filepath.Join(f.project, "chanshui/web/out/_next/app.js"), "stale-script", false)
-			} else if kind != "success" {
-				makeDetectionArtifact(t, filepath.Join(f.base, "fail-build"), kind+":"+maintenanceNew, false)
-			}
-			output, code := f.run(t, f.update)
-			if kind == "success" {
-				if code != 0 {
-					t.Fatalf("upgrade=%d %s", code, output)
-				}
-				f.assertArtifacts(t, "new", "new")
-				f.assertSwitchOrder(t)
-				f.assertPoint(t, "verified-commit.json", maintenanceNew, "V3.1.14")
-			} else {
-				cause := "fixture " + kind + " compiler failure"
-				if kind == "static" {
-					cause = "检测页面导出不完整"
-				}
-				if code == 0 || !strings.Contains(output, cause) {
-					t.Fatalf("build failure not reported: %d %s", code, output)
-				}
-				assertFileContent(t, filepath.Join(f.project, "transithub-api"), "old-api")
-				assertFileContent(t, filepath.Join(f.project, "chanshui/.artifacts/bin/transithub-chanshui"), "old-cli")
-				assertFileContent(t, filepath.Join(f.project, "chanshui/web/out-build/index.html"), "old-web")
-				wantHead := maintenanceOld
-				wantVue := "old-vue"
-				if kind == "api" {
-					wantHead = maintenanceNew
-					wantVue = "new-vue"
-				}
-				assertFileContent(t, filepath.Join(f.base, "head"), wantHead)
-				assertFileContent(t, filepath.Join(f.project, "frontend/dist/index.html"), wantVue)
-				if _, err := os.Stat(filepath.Join(f.base, "state/verified-commit.json")); !os.IsNotExist(err) {
-					t.Fatalf("failed upgrade was marked verified: %v", err)
-				}
-			}
-			f.assertPoint(t, "rollback-point.json", maintenanceOld, "V3.1.12")
-			f.assertNoStaging(t)
-			f.assertData(t)
-		})
+	for _, installed := range []string{"current", "production-v3.2.51"} {
+		for _, kind := range []string{"success", "cli", "static", "api"} {
+			t.Run(installed+"/"+kind, func(t *testing.T) {
+				testUpgradeBuildPath(t, installed, kind)
+			})
+		}
 	}
+}
+
+func testUpgradeBuildPath(t *testing.T, installed, kind string) {
+	f := newMaintenanceFixture(t, maintenanceOld)
+	if installed != "current" {
+		f.installProductionScripts(t)
+	}
+	if kind == "static" {
+		makeDetectionArtifact(t, filepath.Join(f.base, "skip-export"), maintenanceNew, false)
+		makeDetectionArtifact(t, filepath.Join(f.project, "chanshui/web/out/index.html"), "stale-export", false)
+		makeDetectionArtifact(t, filepath.Join(f.project, "chanshui/web/out/_next/app.js"), "stale-script", false)
+	} else if kind != "success" {
+		makeDetectionArtifact(t, filepath.Join(f.base, "fail-build"), kind+":"+maintenanceNew, false)
+	}
+	output, code := f.run(t, f.update)
+	if kind == "success" {
+		if code != 0 {
+			t.Fatalf("upgrade=%d %s", code, output)
+		}
+		f.assertArtifacts(t, "new", "new")
+		if installed == "current" {
+			f.assertSwitchOrder(t)
+		} else {
+			// One click installs the new maintenance scripts after the verified upgrade.
+			synced, err := os.ReadFile(filepath.Join(f.project, "update-source.sh"))
+			if err != nil || !strings.Contains(string(synced), "systemctl stop transithub-chanshui.slice") {
+				t.Fatalf("new maintenance scripts were not installed by the one-click upgrade: %v", err)
+			}
+		}
+		f.assertPoint(t, "verified-commit.json", maintenanceNew, "V3.1.14")
+	} else {
+		cause := "fixture " + kind + " compiler failure"
+		if kind == "static" {
+			cause = "检测页面导出不完整"
+		}
+		if code == 0 || !strings.Contains(output, cause) {
+			t.Fatalf("build failure not reported: %d %s", code, output)
+		}
+		assertFileContent(t, filepath.Join(f.project, "transithub-api"), "old-api")
+		assertFileContent(t, filepath.Join(f.project, "chanshui/.artifacts/bin/transithub-chanshui"), "old-cli")
+		assertFileContent(t, filepath.Join(f.project, "chanshui/web/out-build/index.html"), "old-web")
+		wantHead := maintenanceOld
+		wantVue := "old-vue"
+		if kind == "api" {
+			wantHead = maintenanceNew
+			wantVue = "new-vue"
+		}
+		assertFileContent(t, filepath.Join(f.base, "head"), wantHead)
+		assertFileContent(t, filepath.Join(f.project, "frontend/dist/index.html"), wantVue)
+		if _, err := os.Stat(filepath.Join(f.base, "state/verified-commit.json")); !os.IsNotExist(err) {
+			t.Fatalf("failed upgrade was marked verified: %v", err)
+		}
+	}
+	f.assertPoint(t, "rollback-point.json", maintenanceOld, "V3.1.12")
+	f.assertNoStaging(t)
+	f.assertData(t)
 }
 func TestChanshuiRealRollbackHealthFailureRestoresWholePreviousCombination(t *testing.T) {
 	f := newMaintenanceFixture(t, maintenanceNew)
@@ -384,10 +406,38 @@ func TestChanshuiRealUpgradeHealthFailureRestoresDetectionPairOnce(t *testing.T)
 	f.assertData(t)
 }
 
+func TestChanshuiProductionUpgradeHealthFailureRollsBackWithInstalledOldScript(t *testing.T) {
+	f := newMaintenanceFixture(t, maintenanceOld)
+	f.installProductionScripts(t)
+	makeDetectionArtifact(t, filepath.Join(f.base, "fail-health"), maintenanceNew, false)
+	output, code := f.run(t, f.update)
+	if code == 0 || !strings.Contains(output, "健康接口") {
+		t.Fatalf("upgrade health failure not reported: %d %s", code, output)
+	}
+	f.assertArtifacts(t, "new", "old")
+	if _, err := os.Stat(filepath.Join(f.project, "update-source.sh")); !os.IsNotExist(err) {
+		t.Fatalf("failed upgrade must not install new maintenance scripts: %v", err)
+	}
+	if err := os.Remove(filepath.Join(f.base, "fail-health")); err != nil {
+		t.Fatal(err)
+	}
+	f.point(t, maintenanceOld)
+	output, code = f.run(t, f.rollback)
+	if code != 0 {
+		t.Fatalf("installed V3.2.51 rollback=%d %s", code, output)
+	}
+	f.assertArtifacts(t, "old", "old")
+	assertFileContent(t, filepath.Join(f.base, "head"), maintenanceOld)
+	f.assertPoint(t, "verified-commit.json", maintenanceOld, "V3.1.12")
+	f.assertNoStaging(t)
+	f.assertData(t)
+}
+
 func TestChanshuiRealMaintenanceRollbackToOldTargetThenUpgradeAgain(t *testing.T) {
 	for _, target := range []string{maintenanceOld, maintenanceBare} {
 		t.Run(target[:4], func(t *testing.T) {
 			f := newMaintenanceFixture(t, maintenanceOld)
+			f.installProductionScripts(t)
 			if output, code := f.run(t, f.update); code != 0 {
 				t.Fatalf("initial upgrade=%d %s", code, output)
 			}
@@ -408,12 +458,6 @@ func TestChanshuiRealMaintenanceRollbackToOldTargetThenUpgradeAgain(t *testing.T
 			}
 			f.assertArtifacts(t, tag, child)
 			f.assertSwitchOrder(t)
-			if target == maintenanceOld {
-				manifest := filepath.Join(f.project, "chanshui/web/out-build/bank-manifest.json")
-				if _, err := os.Stat(manifest); err != nil {
-					t.Fatalf("rollback must restore a legacy manifest: %v", err)
-				}
-			}
 			f.assertPoint(t, "verified-commit.json", target, version)
 			f.assertNoStaging(t)
 			if _, err := os.Stat(filepath.Join(f.project, "deploy/chanshui-build.sh")); !os.IsNotExist(err) {
@@ -425,6 +469,7 @@ func TestChanshuiRealMaintenanceRollbackToOldTargetThenUpgradeAgain(t *testing.T
 				t.Fatalf("upgrade after helper-less target=%d %s", code, output)
 			}
 			f.assertArtifacts(t, "new", "new")
+			f.assertSwitchOrder(t)
 			f.assertPoint(t, "verified-commit.json", maintenanceNew, "V3.1.14")
 			f.assertNoStaging(t)
 			f.assertData(t)

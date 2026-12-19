@@ -20,6 +20,15 @@ P11 的作者测试差异：用户要求直接删除公开接口说明页，且 
 
 为通过 `git diff --check` 去掉 `report-view.test.cjs` 末尾空行。
 
+## 一键升级兼容（V3.2.53）
+
+已安装的 V3.2.51 维护脚本只认得旧入口。为了让它原样点一次“更新”就能构建出本作者程序，补了下面几处，作者根文件不动：
+
+- `cmd/transit-hub/`：根包 `main.go`、`main_rescore.go`、`drain_signal_unix.go`、`drain_signal_windows.go` 的逐字副本，`copies_test.go` 校验与根文件一致。跟进上游时，重新复制这 4 个文件。
+- `cmd/hub-manifest/main.go`：只输出 `{"format":"author","version":"<UPSTREAM_VERSION 的 tag>"}`，供维护脚本校验，作者程序不读。
+- `web/next.config.mjs`：`NEXT_PUBLIC_API_BASE=/chanshui` 或 `NEXT_PUBLIC_TRANSITHUB=1` 时，按 `/chanshui` 导出，并注入接口前缀和版本（显式传入优先，否则读 `UPSTREAM_VERSION`）；`NEXT_PUBLIC_TRANSITHUB=1` 时沿用单 worker 构建。
+- `web/package-lock.json`：17 个 `registry.npmmirror.com` 地址换成 `registry.npmjs.org`，包、版本和 integrity 都不变。原因是新版 npm 会以 EALLOWREMOTE 拒绝锁文件中的镜像地址。
+
 ## 维护
 
 - TransitHub 使用原目录内的 `history.db`，旧 `hub.sqlite` 保留但不读。用 `scripts/build-chanshui.sh` 成对构建/替换 Go 程序和静态页面；部署按 TransitHub 升级流程另行审批。

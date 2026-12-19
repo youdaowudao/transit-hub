@@ -93,7 +93,7 @@ PY
 }
 
 chanshui_build_stage() {
-    local root="$1" stage="$2" format version=''
+    local root="$1" stage="$2"
     chanshui_pair_root="$root"
     chanshui_pair_stage="$stage"
     chanshui_pair_backup="$root/chanshui/.artifacts/build.previous"
@@ -104,20 +104,7 @@ chanshui_build_stage() {
     chanshui_web_backup_ready=0
     chanshui_bin_switched=0
     chanshui_web_switched=0
-    if [[ -f "$root/chanshui/cmd/transit-hub/main.go" ]]; then
-        format=legacy
-    elif [[ -f "$root/chanshui/main.go" ]]; then
-        format=author
-        if [[ -f "$root/chanshui/UPSTREAM_VERSION" ]]; then
-            while IFS='=' read -r name value; do
-                if [[ "$name" == tag ]]; then version="$value"; fi
-            done < "$root/chanshui/UPSTREAM_VERSION"
-        fi
-        if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            printf '检测构建失败：请检查 chanshui/UPSTREAM_VERSION 的 tag；尚未替换检测文件。\n' >&2
-            return 65
-        fi
-    else
+    if [[ ! -f "$root/chanshui/cmd/transit-hub/main.go" ]]; then
         printf '目标版本没有模型检测源码，保留已有检测文件和报告，不执行检测构建。\n'
         return 0
     fi
@@ -140,53 +127,38 @@ chanshui_build_stage() {
     export GOTMPDIR="${GOTMPDIR:-$root/chanshui/.artifacts/go-tmp}"
     export TMPDIR="${TMPDIR:-$root/chanshui/.artifacts/go-tmp}"
     export npm_config_cache="${npm_config_cache:-$root/.cache/npm}"
+    export NEXT_PUBLIC_TRANSITHUB=1
     export NEXT_TELEMETRY_DISABLED=1
     mkdir -p "$GOCACHE" "$GOMODCACHE" "$GOPATH" "$GOTMPDIR" "$TMPDIR"
     printf '正在构建模型检测程序（单包并发1），尚未替换检测文件。\n'
     (
         trap - ERR
         cd "$root/chanshui"
-        if [[ "$format" == author ]]; then
-            GOMAXPROCS=2 GOPROXY=https://proxy.golang.org,direct CGO_ENABLED=0 go build -p=1 -trimpath -o "$stage/transithub-chanshui" .
-        else
-            GOMAXPROCS=2 GOPROXY=https://proxy.golang.org,direct CGO_ENABLED=0 go build -p=1 -trimpath -o "$stage/transithub-chanshui" ./cmd/transit-hub
-            GOMAXPROCS=2 GOPROXY=https://proxy.golang.org,direct go run -p=1 ./cmd/hub-manifest >"$stage/bank-manifest.json"
-        fi
+        GOMAXPROCS=2 GOPROXY=https://proxy.golang.org,direct CGO_ENABLED=0 go build -p=1 -trimpath -o "$stage/transithub-chanshui" ./cmd/transit-hub
+        GOMAXPROCS=2 GOPROXY=https://proxy.golang.org,direct go run -p=1 ./cmd/hub-manifest >"$stage/bank-manifest.json"
     )
     printf '正在构建模型检测静态页面，完成后继续整站构建。\n'
     chanshui_remove_artifact "$root" "$root/chanshui/web/out"
     (
         trap - ERR
         cd "$root/chanshui/web"
-        unset NEXT_PUBLIC_TRANSITHUB NEXT_PUBLIC_API_BASE NEXT_PUBLIC_CHANSHUI_VERSION
-        if [[ "$format" == author ]]; then
-            export NEXT_PUBLIC_API_BASE=/chanshui NEXT_PUBLIC_CHANSHUI_VERSION="$version"
-        else
-            export NEXT_PUBLIC_TRANSITHUB=1
-        fi
         if [[ "${CHANSHUI_SKIP_NPM_CI:-0}" != "1" ]]; then
-            if [[ "$format" == author ]]; then
-                npm_config_allow_remote=all npm ci --registry=https://registry.npmjs.org
-            else
-                npm ci --registry=https://registry.npmjs.org
-            fi
+            npm ci --registry=https://registry.npmjs.org
         fi
         npm run build
     )
-    python3 - "$root" "$stage" "$format" <<'PY'
+    python3 - "$root" "$stage" <<'PY'
 from pathlib import Path
 import json, shutil, sys
-root, stage = map(Path, sys.argv[1:3])
-legacy = sys.argv[3] == 'legacy'
+root, stage = map(Path, sys.argv[1:])
 source = root / 'chanshui/web/out'
 if not (stage / 'transithub-chanshui').is_file() or not (stage / 'transithub-chanshui').stat().st_mode & 0o111:
     raise SystemExit('检测构建失败：暂存中没有可执行的检测程序，未替换现有文件')
 if not (source / 'index.html').is_file() or not (source / '_next').is_dir():
     raise SystemExit('检测页面导出不完整，缺少index.html或_next，未替换现有文件')
+json.loads((stage / 'bank-manifest.json').read_text())
 shutil.copytree(source, stage / 'web')
-if legacy:
-    json.loads((stage / 'bank-manifest.json').read_text())
-    shutil.copyfile(stage / 'bank-manifest.json', stage / 'web/bank-manifest.json')
+shutil.copyfile(stage / 'bank-manifest.json', stage / 'web/bank-manifest.json')
 PY
     chanshui_stage_ready=1
 }

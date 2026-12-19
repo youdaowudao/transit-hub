@@ -200,7 +200,7 @@ func (s *Service) ReadConnectionMainSiteGroups(ctx context.Context, user, id, re
 	byID := map[string]upstream.AdminGroupInfo{}
 	for _, g := range groups {
 		byID[g.ID] = g
-		if normalizedMainPlatform(g.Platform) == normalizedMainPlatform(detail.Platform) {
+		if importGroupPlatformCompatible(detail.Platform, g.Platform) {
 			result.Groups = append(result.Groups, MainSiteGroup{ID: g.ID, Name: g.Name, Status: g.Status})
 		}
 	}

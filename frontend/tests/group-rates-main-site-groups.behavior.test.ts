@@ -158,6 +158,19 @@ describe('main-site groups entry and read behavior', () => {
         expect(groupCheckbox(w, '同时移除旧分组').element).toHaveProperty('checked', true);
         expect(groupWrites()).toHaveLength(0);
     });
+    it('allows selecting a composite group while retaining a concrete account and ordinary group', async () => {
+        const initial = readState('10', '10');
+        initial.groups.push({id:'13',name:'画图组合分组',status:'active'});
+        h.groupRead = async () => json(initial);
+        h.groupWrite = async () => json(mutationResult('unchanged'));
+        const w = await open(); await click(w, '修改主站分组');
+        expect(groupCheckbox(w, '原分组').element).toHaveProperty('checked', true);
+        await groupCheckbox(w, '画图组合分组').setValue(true);
+        await click(w, '保存主站分组');
+        expect(groupWrites()).toHaveLength(1);
+        expect(groupWrites()[0].body.targetGroupIds).toEqual(['10','13']);
+        expect(editor(w).text()).toContain('主站账号平台（不能在这里修改）：openai');
+    });
     it.each(['server', 'network', 'invalid'])('V2 failed %s reads show their direct cause and recover through reread', async mode => {
         if (mode === 'server') h.groupRead = async () => json({ message: '读取主站资料失败', detail: '主站账号详情读取超时', next: '请检查主站账号详情能否打开' }, 502);
         if (mode === 'network') h.groupRead = async () => { throw new TypeError('offline'); };
@@ -176,7 +189,7 @@ describe('main-site groups entry and read behavior', () => {
         expect(groupCheckbox(w, '原分组').element).toHaveProperty('checked', true); expect(editor(w).text()).toContain('已停用');
         expect(editor(w).text()).not.toContain('同时移除旧分组的调价数据源');
         h.groupRead = async () => json({ ...readState('10', '10'), groups: [] }); await click(w, '重新读取');
-        expect(editor(w).text()).toContain('主站没有这个平台的分组可选；请先在主站创建分组，再点“重新读取”');
+        expect(editor(w).text()).toContain('主站没有同平台分组或组合分组可选；请先在主站创建分组，再点“重新读取”');
     });
     it('V12 distinguishes single-group and multiple-group cost and purchase impact and refuses empty or unchanged selection', async () => {
         const w = await open(); await click(w, '修改主站分组');

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"transithub/backend/internal/shared/authctx"
 )
 
@@ -20,10 +21,20 @@ type failureFixReferences struct {
 	userID, workspaceID, siteID  string
 }
 
-func (f *failureFixReferences) CountSiteReferences(_ context.Context, userID, workspaceID, siteID string) (int, int, error) {
+func (f *failureFixReferences) BeginSiteRemoval(userID, workspaceID, siteID string) (func(), error) {
 	f.calls++
 	f.userID, f.workspaceID, f.siteID = userID, workspaceID, siteID
-	return f.connections, f.mappings, f.err
+	return func() {}, nil
+}
+func (f *failureFixReferences) PrepareSiteRemovalRemote(_ context.Context, _ Site) SiteRemovalResult {
+	result := SiteRemovalResult{}
+	if f.err != nil {
+		result.RemoteIssues = []SiteRemovalIssue{{Resource: "local", Reason: "无法读取旧对接", Result: "未执行远端清理"}}
+	}
+	return result
+}
+func (f *failureFixReferences) RemoveSiteReferencesTx(context.Context, pgx.Tx, string, string, string) error {
+	return nil
 }
 func failureFixSetReferences(service *Service, checker *failureFixReferences) {
 	method := reflect.ValueOf(service).MethodByName("SetSiteReferenceChecker")
@@ -37,7 +48,7 @@ type failureFixDeleteRepository struct {
 	deletes int
 }
 
-func (r *failureFixDeleteRepository) DeleteSite(context.Context, string, string) error {
+func (r *failureFixDeleteRepository) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
 	r.deletes++
 	return nil
 }
@@ -70,15 +81,15 @@ func (c *failureFixDeleteCache) DeleteGroupCostSamples(context.Context, string) 
 }
 func (c *failureFixDeleteCache) ClearGroupCostSamples(context.Context) error { return nil }
 
-func TestFailureFixStageDRemoveChecksReferencesBeforeAnyCleanup(t *testing.T) {
+func TestSiteRemovalContinuesLocalCleanupWithReferences(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		checker *failureFixReferences
 		allowed bool
 	}{
-		{"connection_reference", &failureFixReferences{connections: 1}, false},
-		{"mapping_reference", &failureFixReferences{mappings: 2}, false},
-		{"check_error", &failureFixReferences{err: errors.New("fixture repository unavailable")}, false},
+		{"connection_reference", &failureFixReferences{connections: 1}, true},
+		{"mapping_reference", &failureFixReferences{mappings: 2}, true},
+		{"check_error", &failureFixReferences{err: errors.New("fixture repository unavailable")}, true},
 		{"checker_not_configured", nil, false},
 		{"no_references", &failureFixReferences{}, true},
 	} {
@@ -95,7 +106,7 @@ func TestFailureFixStageDRemoveChecksReferencesBeforeAnyCleanup(t *testing.T) {
 			if tc.checker != nil {
 				failureFixSetReferences(service, tc.checker)
 			}
-			err := service.Remove(context.Background(), "fixture-user", site.ID)
+			_, err := service.Remove(context.Background(), "fixture-user", site.ID)
 			after, _ := cache.Get(context.Background(), site.ID)
 			if tc.allowed {
 				if err != nil || after != nil || service.timers[site.ID] != nil || repository.deletes != 1 || cache.costDeletes != 1 {
@@ -108,9 +119,6 @@ func TestFailureFixStageDRemoveChecksReferencesBeforeAnyCleanup(t *testing.T) {
 				if !reflect.DeepEqual(site, after) || service.timers[site.ID] != timer || repository.deletes != 0 || cache.costDeletes != 0 || len(cache.costSamples) != 1 {
 					t.Error("rejected deletion changed site, timer, cost samples or database")
 				}
-				if tc.checker != nil && (tc.checker.connections > 0 || tc.checker.mappings > 0) && siteErrorKey(err) != "admin.upstream.errors.siteInUse" {
-					t.Error("referenced site failure reason missing")
-				}
 			}
 			if tc.checker != nil && (tc.checker.calls != 1 || tc.checker.userID != "fixture-user" || tc.checker.workspaceID != "fixture-workspace" || tc.checker.siteID != site.ID) {
 				t.Error("reference check missing or not scoped to original workspace")
@@ -119,7 +127,7 @@ func TestFailureFixStageDRemoveChecksReferencesBeforeAnyCleanup(t *testing.T) {
 	}
 }
 
-func TestFailureFixStageDHandlerReturnsReferenceCountsAndKeepsSite(t *testing.T) {
+func TestSiteRemovalHandlerDeletesReferencedSite(t *testing.T) {
 	service, cache, _ := failureFixService(t, nil)
 	site := newTestSite("fixture-site", "fixture-user", "fixture-workspace", 1, nil)
 	cache.add(site)
@@ -128,21 +136,15 @@ func TestFailureFixStageDHandlerReturnsReferenceCountsAndKeepsSite(t *testing.T)
 	request = request.WithContext(authctx.WithUserID(request.Context(), "fixture-user"))
 	response := httptest.NewRecorder()
 	(&Handler{service: service, accounts: service.accounts}).remove(response, request)
-	if response.Code != http.StatusConflict {
-		t.Errorf("referenced removal status=%d, want 409", response.Code)
+	if response.Code != http.StatusOK {
+		t.Errorf("referenced removal status=%d, want 200", response.Code)
 	}
-	var payload struct {
-		Message string `json:"message"`
-		Failure struct {
-			Connections int `json:"connections"`
-			Mappings    int `json:"mappings"`
-		} `json:"failure"`
-	}
-	if json.Unmarshal(response.Body.Bytes(), &payload) != nil || payload.Message != "admin.upstream.errors.siteInUse" || payload.Failure.Connections != 1 || payload.Failure.Mappings != 2 {
-		t.Error("reference counts missing in deletion failure")
+	var payload SiteRemovalResult
+	if json.Unmarshal(response.Body.Bytes(), &payload) != nil || !payload.Success {
+		t.Error("successful local deletion result missing")
 	}
 	after, _ := cache.Get(context.Background(), site.ID)
-	if after == nil {
-		t.Error("failed removal deleted the site")
+	if after != nil {
+		t.Error("local site retained after deletion")
 	}
 }

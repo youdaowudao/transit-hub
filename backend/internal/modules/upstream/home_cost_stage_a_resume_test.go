@@ -146,7 +146,9 @@ type homeCostRemovalRepo struct {
 	failure error
 }
 
-func (r *homeCostRemovalRepo) DeleteSite(context.Context, string, string) error { return r.failure }
+func (r *homeCostRemovalRepo) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
+	return r.failure
+}
 
 func TestHomeCostStageARemovalRollbackPreservesOriginalSnapshot(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
@@ -162,7 +164,7 @@ func TestHomeCostStageARemovalRollbackPreservesOriginalSnapshot(t *testing.T) {
 	svc := NewService(nil, &homeCostRemovalRepo{failure: errors.New("fixture delete rejected")}, nil, cache)
 	svc.SetAdminAccountResolver(&fakeAccountResolver{current: map[string]string{"user": "workspace"}})
 	svc.SetSiteReferenceChecker(&failureFixReferences{})
-	if err := svc.Remove(t.Context(), "user", site.ID); err == nil {
+	if _, err := svc.Remove(t.Context(), "user", site.ID); err == nil {
 		t.Fatal("delete failure became success")
 	}
 	restored, err := cache.Get(t.Context(), site.ID)
@@ -222,7 +224,7 @@ func TestHomeCostStageARemovalDuringCollectionNeverResurrectsSnapshot(t *testing
 			if workspace {
 				err = svc.CleanupDeletedWorkspaceSites(t.Context(), "user", []string{site.ID})
 			} else {
-				err = svc.Remove(t.Context(), "user", site.ID)
+				_, err = svc.Remove(t.Context(), "user", site.ID)
 			}
 			if err != nil {
 				close(release)

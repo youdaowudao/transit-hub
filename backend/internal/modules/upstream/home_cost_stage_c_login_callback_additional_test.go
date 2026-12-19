@@ -19,7 +19,9 @@ func (r *homeCostCredentialRepository) ListSites(context.Context) ([]Site, error
 func (r *homeCostCredentialRepository) ListSitesForUser(context.Context, string) ([]Site, error) {
 	return nil, nil
 }
-func (r *homeCostCredentialRepository) DeleteSite(context.Context, string, string) error { return nil }
+func (r *homeCostCredentialRepository) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
+	return nil
+}
 func (r *homeCostCredentialRepository) SaveSite(_ context.Context, site Site) error {
 	if r.saveErr != nil {
 		return r.saveErr

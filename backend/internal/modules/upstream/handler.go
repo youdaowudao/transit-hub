@@ -283,11 +283,21 @@ func (h *Handler) remove(w http.ResponseWriter, r *http.Request) {
 		httpjson.WriteError(w, http.StatusNotFound, "Not Found")
 		return
 	}
-	if err := h.service.Remove(r.Context(), userID, id); err != nil {
-		writeUpstreamError(w, err)
+	result, err := h.service.Remove(r.Context(), userID, id)
+	if err != nil {
+		var failure *SiteRemovalFailure
+		if errors.As(err, &failure) {
+			httpjson.Write(w, failure.status, struct {
+				SiteRemovalResult
+				Message string              `json:"message"`
+				Failure *SiteRemovalFailure `json:"failure"`
+			}{result, ErrorRequest, failure})
+		} else {
+			writeUpstreamError(w, err)
+		}
 		return
 	}
-	httpjson.Write(w, http.StatusOK, map[string]bool{"success": true})
+	httpjson.Write(w, http.StatusOK, result)
 }
 
 func pathID(path string, prefix string, suffix string) (string, bool) {
@@ -320,11 +330,6 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 	var saveErr *RequestError
 	if errors.As(err, &saveErr) && (saveErr.Stage == "save" || isSiteReadAuthFailure(err)) {
 		writeUpstreamFormError(w, err)
-		return
-	}
-	var referencesErr *SiteInUseError
-	if errors.As(err, &referencesErr) {
-		httpjson.Write(w, http.StatusConflict, map[string]any{"message": ErrorSiteInUse, "failure": map[string]int{"connections": referencesErr.Connections, "mappings": referencesErr.Mappings}})
 		return
 	}
 	if err != nil && strings.Contains(err.Error(), "adminAccounts") {

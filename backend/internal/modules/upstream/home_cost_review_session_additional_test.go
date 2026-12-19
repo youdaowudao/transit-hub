@@ -43,7 +43,9 @@ func (r *reviewSessionRepository) ListSites(context.Context) ([]Site, error) { r
 func (r *reviewSessionRepository) ListSitesForUser(context.Context, string) ([]Site, error) {
 	return nil, nil
 }
-func (r *reviewSessionRepository) DeleteSite(context.Context, string, string) error { return nil }
+func (r *reviewSessionRepository) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
+	return nil
+}
 func (r *reviewSessionRepository) SaveSite(ctx context.Context, site Site) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

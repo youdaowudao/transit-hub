@@ -36,7 +36,9 @@ func (r *singaporeFailureRepository) SaveSite(_ context.Context, candidate Site)
 	r.durable = cloneSite(&candidate)
 	return nil
 }
-func (r *singaporeFailureRepository) DeleteSite(context.Context, string, string) error { return nil }
+func (r *singaporeFailureRepository) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
+	return nil
+}
 func (r *singaporeFailureRepository) SaveExistingSiteIfUnchanged(_ context.Context, expected, candidate Site) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

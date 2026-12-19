@@ -1405,6 +1405,11 @@ func (s *Service) validatedStateObserved(ctx context.Context, state *State, onFa
 // 使 RealConnect 等依赖 my_site_states 的功能可以使用 admin 会话。
 // 保留已有的 mappings 和 own_groups，仅更新 session 和身份信息。
 func (s *Service) SyncAdminSession(ctx context.Context, userID string, adminAccountID string, session upstream.Session, identity string) error {
+	if repo, ok := s.repository.(interface {
+		SaveSession(context.Context, State) error
+	}); ok {
+		return repo.SaveSession(ctx, State{UserID: userID, AdminAccountID: adminAccountID, BaseURL: session.BaseURL, Email: identity, Session: session})
+	}
 	existing, err := s.repository.Get(ctx, userID, adminAccountID)
 	if err != nil {
 		return err
@@ -2042,6 +2047,10 @@ func (s *Service) processAutoPricing(ctx context.Context, userID string, adminAc
 	oldOwnMultiplier := adminGroup.Multiplier
 
 	// 调用远端 API 更新倍率
+	if s.removalPricingSourceDeleted(mapping, siteID) {
+		result.Status, result.Reason = "skipped", "missing_reference_multiplier"
+		return result
+	}
 	if err := s.platformService.UpdateAdminGroupMultiplier(state.Session, *adminGroup, target); err != nil {
 		log.Printf("[auto-pricing] 远端倍率更新失败 own_group=%s target=%.4f err=%v", mapping.OwnGroup, target, err)
 		result.Status = "failed"
@@ -2090,6 +2099,11 @@ func (s *Service) processManualAutoPricing(ctx context.Context, userID string, a
 		result.Status = "skipped"
 		result.Reason = "target_unchanged"
 		result.NewOwnMultiplier = adminGroup.Multiplier
+		updated, err := s.persistAutoPricingRunStatus(ctx, userID, adminAccountID, result, "manual", nil)
+		return result, updated, err
+	}
+	if s.removalPricingSourceDeleted(mapping, "") {
+		result.Status, result.Reason = "skipped", "missing_reference_multiplier"
 		updated, err := s.persistAutoPricingRunStatus(ctx, userID, adminAccountID, result, "manual", nil)
 		return result, updated, err
 	}
@@ -2300,42 +2314,3 @@ func formatAutoPricingNotify(mapping GroupMapping, siteName string, result autoP
 type requestError string
 
 func (e requestError) Error() string { return string(e) }
-
-// CountSiteReferences reads the complete local repositories. Runtime connection
-// lists intentionally filter missing states and cannot authorize deletion.
-func (s *Service) CountSiteReferences(ctx context.Context, userID, adminAccountID, siteID string) (connections, mappings int, err error) {
-	if s.repository == nil || s.connRepository == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(adminAccountID) == "" || strings.TrimSpace(siteID) == "" {
-		return 0, 0, fmt.Errorf("local site reference repositories unavailable")
-	}
-	items, err := s.connRepository.ListRealConnections(ctx, userID, adminAccountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	state, err := s.repository.Get(ctx, userID, adminAccountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	if state != nil && (state.UserID != userID || state.AdminAccountID != adminAccountID) {
-		return 0, 0, fmt.Errorf("local site reference workspace mismatch")
-	}
-	for _, connection := range items {
-		if connection.UserID == userID && connection.WorkspaceAdminAccountID == adminAccountID && connection.UpstreamSiteID == siteID {
-			connections++
-		}
-	}
-	if state != nil {
-		for _, mapping := range state.Mappings {
-			referenced := mapping.PrimaryUpstreamSiteID == siteID
-			for _, target := range mapping.UpstreamTargets {
-				if target.SiteID == siteID {
-					referenced = true
-					break
-				}
-			}
-			if referenced {
-				mappings++
-			}
-		}
-	}
-	return connections, mappings, nil
-}

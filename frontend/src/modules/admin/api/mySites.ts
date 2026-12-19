@@ -140,6 +140,10 @@ const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<
       throw new Error(authUnauthorizedErrorKey)
     }
 
+    if (path.startsWith('/my-sites/upstream-keys?') || path.startsWith('/my-sites/admin-resources?')) {
+      const failure = parseImportFailure(payload, response.status)
+      if (failure) throw failure
+    }
     const error = new Error(payload.message ?? payload.error ?? 'admin.mySites.errors.request')
     if (path.startsWith('/my-sites/mapping') || path === '/my-sites/auto-pricing/run') {
       Object.assign(error, { detail: safeScopedErrorText(payload.detail), next: safeScopedErrorText(payload.next) })
@@ -433,19 +437,19 @@ export const checkRealConnections = async (): Promise<RealConnectionCheckRespons
 export const listUpstreamKeys = async (siteId: string, groupId: string, groupName: string): Promise<UpstreamKeyItem[]> => {
   const params = new URLSearchParams({ siteId, groupId, groupName })
   const items = await requestJson<UpstreamKeyItem[]>(`/my-sites/upstream-keys?${params.toString()}`)
-  return Array.isArray(items)
-    ? items.map(item => ({
-        ...item,
-        // Older backends returned the full key. Keep it only as an internal
-        // compatibility fallback; the UI renders the non-secret preview.
-        keyPreview: item.keyPreview || (item.key ? `${item.key.slice(0, 6)}...${item.key.slice(-4)}` : ''),
-      }))
-    : []
+  if (!Array.isArray(items)) throw new Error('读取结果格式未确认，请重新打开窗口检查该步骤。')
+  return items.map(item => ({
+    ...item,
+    // Older backends returned the full key. Keep it only as an internal
+    // compatibility fallback; the UI renders the non-secret preview.
+    keyPreview: item.keyPreview || (item.key ? `${item.key.slice(0, 6)}...${item.key.slice(-4)}` : ''),
+  }))
 }
 
 export const listAdminResources = async (groupId: string): Promise<AdminResourceOption[]> => {
   const items = await requestJson<AdminResourceOption[]>(`/my-sites/admin-resources?groupId=${encodeURIComponent(groupId)}`)
-  return Array.isArray(items) ? items : []
+  if (!Array.isArray(items)) throw new Error('读取结果格式未确认，请重新打开窗口检查该步骤。')
+  return items
 }
 
 export const realBind = async (req: RealBindRequest): Promise<RealConnectResponse> => (

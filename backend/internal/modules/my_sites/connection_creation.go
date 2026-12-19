@@ -6,16 +6,19 @@ import (
 	"sync"
 )
 
-type connectionCreationTarget struct{ user, workspace, site, group string }
+type connectionCreationTarget struct {
+	user, workspace, site, group string
+	removingSite                 bool
+}
 type connectionCreationOperation struct{ user, workspace, operation string }
 
 // Protect overlapping mutations in the shared backend Service. Network calls
 // happen outside creationMutex, and protection ends after compensation.
 func (s *Service) tryBeginConnectionCreation(user, workspace, site, group, operation string) (func(), error) {
-	target := connectionCreationTarget{user, workspace, site, group}
+	target := connectionCreationTarget{user: user, workspace: workspace, site: site, group: group}
 	op := connectionCreationOperation{user, workspace, operation}
 	s.creationMutex.Lock()
-	if s.creationTargets[target] || operation != "" && s.creationOperations[op] {
+	if s.creationTargets[target] || s.creationTargets[connectionCreationTarget{user: user, workspace: workspace, site: site, removingSite: true}] || operation != "" && s.creationOperations[op] {
 		s.creationMutex.Unlock()
 		return nil, importFailure(ErrorImportInProgress, "validation", "local", "pending", http.StatusConflict, nil)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -172,6 +173,14 @@ func (s *Service) realConnectLegacy(ctx context.Context, userID string, req Real
 	if err != nil {
 		return RealConnectResponse{}, err
 	}
+	req.UpstreamSiteID = strings.TrimSpace(req.UpstreamSiteID)
+	req.UpstreamGroupID = strings.TrimSpace(req.UpstreamGroupID)
+	release, err := s.tryBeginConnectionCreation(userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, operationID)
+	if err != nil {
+		return RealConnectResponse{}, err
+	}
+	defer release()
+
 	connectionCtx, err := s.prepareConnectionContextWithState(ctx, userID, workspace, state, req.UpstreamSiteID, req.UpstreamGroupID, req.UpstreamGroupName, req.GroupType, true)
 	if err != nil {
 		return RealConnectResponse{}, err
@@ -390,6 +399,9 @@ func (s *Service) ListUpstreamCredentials(ctx context.Context, userID, siteID, g
 			return nil, importValidationFailure(err)
 		}
 		keys, err = s.platformService.ListImportUpstreamCredentialsContext(ctx, session, options)
+		if err != nil {
+			return nil, reusableSelectionFailure(err, "upstream", "读取上游 Key 列表时失败", "请核对上游登录及 Key 列表查询权限，然后刷新重新选择。", http.StatusInternalServerError)
+		}
 	} else {
 		_, keys, err = s.listOwnedUpstreamKeys(ctx, userID, adminAccountID, siteID)
 	}
@@ -440,10 +452,16 @@ func (s *Service) ListAdminResources(ctx context.Context, userID, adminGroupID s
 	}
 	group, err := s.findAdminGroup(ctx, state, adminGroupID)
 	if err != nil {
+		if state.Session.Platform == upstream.PlatformSub2API {
+			return nil, reusableSelectionFailure(err, "main", "读取主站已有账号及分组时失败", "请检查主站接口权限、登录资料或对应分组。", http.StatusInternalServerError)
+		}
 		return nil, err
 	}
 	resources, err := s.platformService.ListAdminGroupAccounts(state.Session, group)
 	if err != nil {
+		if state.Session.Platform == upstream.PlatformSub2API {
+			return nil, reusableSelectionFailure(err, "main", "读取主站已有账号及分组时失败", "请检查主站接口权限、登录资料或对应分组。", http.StatusInternalServerError)
+		}
 		return nil, err
 	}
 	result := make([]AdminResourceOption, 0, len(resources))

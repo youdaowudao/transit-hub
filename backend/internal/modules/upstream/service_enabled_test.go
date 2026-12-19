@@ -24,7 +24,7 @@ func (r *enabledTestRepository) SaveSite(ctx context.Context, site Site) error {
 	return nil
 }
 
-func (r *enabledTestRepository) DeleteSite(ctx context.Context, userID string, id string) error {
+func (r *enabledTestRepository) DeleteSite(ctx context.Context, userID string, id string, _ ...SiteReferencesCleanup) error {
 	return nil
 }
 

@@ -180,6 +180,54 @@ func (r *Repository) Save(ctx context.Context, state State) error {
 	return err
 }
 
+func (r *Repository) SaveSession(ctx context.Context, state State) error {
+	sessionJSON, _, _, err := marshalStateJSON(state, r.box)
+	if err != nil {
+		return err
+	}
+	_, err = r.db.Exec(ctx, `
+		INSERT INTO my_site_states (user_id,admin_account_id,base_url,email,session,mappings,own_groups,updated_at)
+		VALUES ($1,$2,$3,$4,$5::jsonb,'[]'::jsonb,'[]'::jsonb,now())
+		ON CONFLICT (user_id,admin_account_id) DO UPDATE SET base_url=EXCLUDED.base_url,email=EXCLUDED.email,session=EXCLUDED.session,updated_at=EXCLUDED.updated_at
+	`, state.UserID, state.AdminAccountID, state.BaseURL, state.Email, string(sessionJSON))
+	return err
+}
+
+func mappingSiteIDs(mappings []GroupMapping) map[string]bool {
+	ids := make(map[string]bool)
+	for _, mapping := range mappings {
+		if mapping.PrimaryUpstreamSiteID != "" {
+			ids[mapping.PrimaryUpstreamSiteID] = true
+		}
+		for _, target := range mapping.UpstreamTargets {
+			if target.SiteID != "" {
+				ids[target.SiteID] = true
+			}
+		}
+	}
+	return ids
+}
+
+func validateNewMappingSites(ctx context.Context, tx pgx.Tx, user, workspace string, original map[string]bool, mappings []GroupMapping) error {
+	var added []string
+	for id := range mappingSiteIDs(mappings) {
+		if !original[id] {
+			added = append(added, id)
+		}
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2 AND id=ANY($3::text[])`, user, workspace, added).Scan(&count); err != nil {
+		return err
+	}
+	if count != len(added) {
+		return mappingConflict("部分上游站点已删除或不属于当前工作区，本次没有保存调价配置，请重新加载")
+	}
+	return nil
+}
+
 // MutateState locks one workspace row and saves the caller's mutation in the same transaction.
 // Network calls must happen before this method so the lock is held only for the local JSON merge/write.
 func (r *Repository) MutateState(ctx context.Context, userID string, adminAccountID string, mutate StateMutation) (*State, error) {
@@ -201,7 +249,11 @@ func (r *Repository) MutateState(ctx context.Context, userID string, adminAccoun
 	if state == nil {
 		return nil, nil
 	}
+	originalSites := mappingSiteIDs(state.Mappings)
 	if err := mutate(state); err != nil {
+		return nil, err
+	}
+	if err := validateNewMappingSites(ctx, tx, userID, adminAccountID, originalSites, state.Mappings); err != nil {
 		return nil, err
 	}
 	sessionJSON, mappingsJSON, ownGroupsJSON, err := marshalStateJSON(*state, r.box)

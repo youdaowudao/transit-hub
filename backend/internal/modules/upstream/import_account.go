@@ -38,7 +38,14 @@ type ImportCredentialOptions struct {
 func importCredentialStepError(err error, step string) error {
 	var requestErr *RequestError
 	if !errors.As(err, &requestErr) {
-		return err
+		switch {
+		case errors.Is(err, context.Canceled):
+			return &RequestError{MessageKey: ErrorRequest, Cause: err, UpstreamMessage: step + "请求已取消。"}
+		case errors.Is(err, context.DeadlineExceeded):
+			return &RequestError{MessageKey: ErrorRequest, Cause: err, UpstreamMessage: step + "请求等待超时。"}
+		default:
+			return err
+		}
 	}
 	result := *requestErr
 	detail := result.UpstreamMessage
@@ -128,9 +135,7 @@ func (s *PlatformService) CreateImportUpstreamCredentialContext(ctx context.Cont
 	result := ImportCredential{Name: name, Outcome: ImportCredentialNotSent}
 	disableRedirects := session.Platform == PlatformNewAPI && len(importOptions) > 0 && importOptions[0].DisableRedirects
 	step := "创建上游 Key 时失败。"
-	if disableRedirects {
-		defer func() { resultErr = importCredentialStepError(resultErr, step) }()
-	}
+	defer func() { resultErr = importCredentialStepError(resultErr, step) }()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var options requestOptions

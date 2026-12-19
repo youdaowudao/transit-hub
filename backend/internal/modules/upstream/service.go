@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"transithub/backend/internal/modules/notifications"
 	"transithub/backend/internal/shared/businesstime"
 )
@@ -29,7 +30,7 @@ type SiteRepository interface {
 	ListSitesForUser(ctx context.Context, userID string) ([]Site, error)
 	SaveSite(ctx context.Context, site Site) error
 	SaveExistingSiteIfUnchanged(ctx context.Context, expected, candidate Site) (bool, error)
-	DeleteSite(ctx context.Context, userID string, id string) error
+	DeleteSite(ctx context.Context, userID string, id string, cleanup ...SiteReferencesCleanup) error
 }
 
 type AdminAccountResolver interface {
@@ -60,9 +61,11 @@ type syncFlight struct {
 	retryHandled bool
 }
 
-// SiteReferenceChecker reads complete local references without importing my_sites.
+// SiteReferenceChecker coordinates remote cleanup and the local deletion transaction.
 type SiteReferenceChecker interface {
-	CountSiteReferences(ctx context.Context, userID, adminAccountID, siteID string) (connections, mappings int, err error)
+	BeginSiteRemoval(userID, adminAccountID, siteID string) (func(), error)
+	PrepareSiteRemovalRemote(ctx context.Context, site Site) SiteRemovalResult
+	RemoveSiteReferencesTx(ctx context.Context, tx pgx.Tx, userID, adminAccountID, siteID string) error
 }
 
 // Service 管理上游站点的生命周期（创建、编辑、同步、删除）。
@@ -1696,87 +1699,6 @@ func snapshotGroups(groups []GroupInfo) []SnapshotGroup {
 	return snapshots
 }
 
-// Remove 删除指定站点。
-// 先从缓存和定时器中移除，再删除 PostgreSQL 记录。
-// 数据库删除失败时回滚缓存。
-func (s *Service) Remove(ctx context.Context, userID string, id string) error {
-	site, err := s.cache.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if site == nil || site.UserID != userID {
-		return newRequestError(ErrorNotFound, "")
-	}
-	// 工作区隔离：站点必须属于当前工作区，否则拒绝删除。
-	aid, err := s.requireCurrentAdminAccountID(ctx, userID)
-	if err != nil {
-		return err
-	}
-	if site.AdminAccountID != aid {
-		return newRequestError(ErrorNotFound, "")
-	}
-
-	// An absent or unreadable checker is not evidence that references are empty.
-	s.mu.Lock()
-	checker := s.references
-	s.mu.Unlock()
-	if checker == nil {
-		return newRequestError(ErrorRequest, "")
-	}
-	connections, mappings, checkErr := checker.CountSiteReferences(ctx, userID, aid, id)
-	if checkErr != nil || connections < 0 || mappings < 0 {
-		return newRequestError(ErrorRequest, "")
-	}
-	if connections > 0 || mappings > 0 {
-		return &SiteInUseError{Connections: connections, Mappings: mappings}
-	}
-
-	var originalSnapshot *KeyUsageSnapshot
-	if store := s.keyUsageStore(); store != nil {
-		originalSnapshot, err = store.GetKeyUsageSnapshot(ctx, id)
-		if err != nil {
-			return err
-		}
-	}
-	s.mu.Lock()
-	s.deletedSites[id] = struct{}{}
-	s.cancelSiteSyncRetryLocked(id)
-	s.clearTimerLocked(id)
-	s.cancelGroupCostWork(costWorkKey(site))
-	s.mu.Unlock()
-
-	removedSite := *site
-	if err := s.cache.Delete(ctx, id, userID); err != nil {
-		s.mu.Lock()
-		delete(s.deletedSites, id)
-		s.mu.Unlock()
-		return err
-	}
-	if store := s.keyUsageStore(); store != nil {
-		if err := store.DeleteKeyUsageSnapshot(ctx, id); err != nil {
-			return err
-		}
-	}
-	if store := s.groupCostStore(); store != nil {
-		if err := store.DeleteGroupCostSamples(ctx, id); err != nil {
-			return err
-		}
-	}
-
-	// 删除数据库记录。失败时把站点还原回缓存。
-	if err := s.deleteSite(ctx, userID, id); err != nil {
-		s.mu.Lock()
-		delete(s.deletedSites, id)
-		s.mu.Unlock()
-		s.restoreSite(ctx, id, &removedSite)
-		if originalSnapshot != nil {
-			_ = s.keyUsageStore().SaveKeyUsageSnapshot(ctx, id, *originalSnapshot)
-		}
-		return err
-	}
-	return nil
-}
-
 // CleanupDeletedWorkspaceSites 清理工作区删除后遗留的本地运行时状态。
 // 它只停止内存定时器并删除 Redis site cache，不调用任何上游远程删除接口。
 func (s *Service) CleanupDeletedWorkspaceSites(ctx context.Context, userID string, siteIDs []string) error {
@@ -2059,7 +1981,14 @@ func (s *Service) saveLocalSiteFields(ctx context.Context, userID, siteID string
 
 // GetSite 根据 ID 获取站点（供 alert 逻辑读取站点级配置）。
 func (s *Service) GetSite(ctx context.Context, siteID string) (*Site, error) {
-	return s.cache.Get(ctx, siteID)
+	if s.IsSiteDeleted(siteID) {
+		return nil, nil
+	}
+	site, err := s.cache.Get(ctx, siteID)
+	if s.IsSiteDeleted(siteID) {
+		return nil, nil
+	}
+	return site, err
 }
 
 func (s *Service) toResponse(ctx context.Context, site *Site) Response {
@@ -2134,20 +2063,13 @@ func (s *Service) setCachedSite(ctx context.Context, site *Site) error {
 	return s.cache.Set(ctx, site)
 }
 
+func (s *Service) IsSiteDeleted(id string) bool { return s.isSiteDeleted(id) }
+
 func (s *Service) isSiteDeleted(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, deleted := s.deletedSites[id]
 	return deleted
-}
-
-func (s *Service) deleteSite(ctx context.Context, userID string, id string) error {
-	if s.repository == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, persistenceTimeout)
-	defer cancel()
-	return s.repository.DeleteSite(ctx, userID, id)
 }
 
 // restoreSite 将站点回滚到之前的状态（缓存和定时器）。

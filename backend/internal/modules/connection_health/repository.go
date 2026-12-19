@@ -785,6 +785,11 @@ func upsertStateWithExecutor(ctx context.Context, q policyExecutor, s Connection
 	if s.HealthEvidenceStatus == "" {
 		s.HealthEvidenceStatus = HealthEvidenceInvalid
 	}
+	values := `VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,now())`
+	if s.UpstreamSiteID != "" {
+		values = `SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,now()
+			WHERE EXISTS (SELECT 1 FROM upstream_sites WHERE user_id=$3 AND admin_account_id=$4 AND id=$7 FOR KEY SHARE)`
+	}
 	_, err := q.Exec(ctx, `
 		INSERT INTO connection_health_states (
 			connection_id, model_name, user_id, admin_account_id, own_group_id, own_group_name,
@@ -792,7 +797,7 @@ func upsertStateWithExecutor(ctx context.Context, q policyExecutor, s Connection
 				consecutive_failures, consecutive_successes, last_probe_at, last_success_at, last_failure_at,
 				cooldown_until, observing_until, last_latency_ms, last_success_latency_ms, last_probe_decision_key,
 				last_error_key, last_error_detail, last_remote_action, last_probe_protocol, last_probe_timeout_seconds, last_applied_probe_at, last_applied_probe_result, last_applied_probe_protocol, counter_protocol, health_evidence_status, health_evidence_protocol, last_success_protocol, last_credential_failure_at, last_credential_failure_reason, rule_version, failing_since, recheck_pending, last_first_token_ms, last_first_event_ms, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,now())
+			) `+values+`
 		ON CONFLICT (connection_id, model_name) DO UPDATE SET
 			user_id = EXCLUDED.user_id,
 			admin_account_id = EXCLUDED.admin_account_id,

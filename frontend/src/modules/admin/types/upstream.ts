@@ -204,8 +204,25 @@ export interface UpstreamFailureAttempt {
 }
 
 export interface UpstreamFailure extends UpstreamFailureAttempt {
-  connections?: number
-  mappings?: number
+  step?: string
+  reason?: string
+  result?: string
+  next?: string
   attempts?: UpstreamFailureAttempt[]
   fields?: string[]
+}
+
+export interface SiteRemovalIssue {
+  resource: 'main_account' | 'upstream_key' | 'local'
+  resourceId: string
+  reason: string
+  result: string
+  next: string
+}
+
+export interface SiteRemovalResult {
+  success: boolean
+  remoteIssues: SiteRemovalIssue[]
+  deletedAccounts: number
+  deletedKeys: number
 }

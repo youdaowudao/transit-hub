@@ -384,7 +384,7 @@ func TestGroupCostRetryPreservesOtherBackoffsAndPartialSaveEvidence(t *testing.T
 
 type groupCostDeleteRollbackRepository struct{ enabledTestRepository }
 
-func (*groupCostDeleteRollbackRepository) DeleteSite(context.Context, string, string) error {
+func (*groupCostDeleteRollbackRepository) DeleteSite(context.Context, string, string, ...SiteReferencesCleanup) error {
 	return errors.New("fixture delete rejected")
 }
 
@@ -407,7 +407,7 @@ func TestGroupCostQueueDeleteRollbackDoesNotReviveCancelledAttempt(t *testing.T)
 	svc.SetSiteReferenceChecker(&failureFixReferences{})
 	groupCostEnqueue(svc, "0")
 	groupCostAwait(t, entered)
-	if err := svc.Remove(t.Context(), "user", "0"); err == nil {
+	if _, err := svc.Remove(t.Context(), "user", "0"); err == nil {
 		t.Fatal("delete rollback falsely reported success")
 	}
 	unblock()

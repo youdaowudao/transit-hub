@@ -82,6 +82,32 @@ func TestMainSiteGroupsReadAndSyncUseStoredSession(t *testing.T) {
 		t.Fatalf("sync used wrong path: %+v %v", result, err)
 	}
 }
+func TestMainSiteGroupsCompositeMembership(t *testing.T) {
+	f := newGroupAPIFixture(t)
+	f.groups = append(f.groups, map[string]any{"id": 13, "name": "组合分组", "platform": "composite", "status": "active"})
+	read, err := f.service.ReadConnectionMainSiteGroups(t.Context(), "u", "c", "w")
+	if err != nil || len(read.Groups) != 3 {
+		t.Fatalf("ordinary and composite choices must be available: %v", err)
+	}
+	req := f.request()
+	req.TargetGroupIDs = []string{"10", "13"}
+	f.changer.result.Groups = []MainSiteGroup{{ID: "10", Name: "Z旧分组"}, {ID: "13", Name: "组合分组"}}
+	result, err := f.service.ChangeConnectionMainSiteGroups(t.Context(), "u", "c", req)
+	if err != nil || result.Outcome != "completed" || f.changer.calls != 1 || f.repo.connection.GroupType != "openai" || !reflect.DeepEqual(f.repo.connection.OwnGroupIDs, []string{"10", "13"}) {
+		t.Fatalf("composite group reassignment did not preserve the account platform: %v", err)
+	}
+	f.account["group_ids"] = []int{10, 13}
+	f.account["groups"] = []map[string]any{{"id": 10, "name": "Z旧分组"}, {"id": 13, "name": "组合分组"}}
+	req = f.request()
+	req.ExpectedMainSiteGroupIDs = []string{"10", "13"}
+	req.TargetGroupIDs = []string{"11"}
+	f.changer.result.Groups = []MainSiteGroup{{ID: "11", Name: "A新分组"}}
+	result, err = f.service.ChangeConnectionMainSiteGroups(t.Context(), "u", "c", req)
+	if err != nil || result.Outcome != "completed" || f.changer.calls != 2 || f.repo.connection.GroupType != "openai" || !reflect.DeepEqual(f.repo.connection.OwnGroupIDs, []string{"11"}) {
+		t.Fatalf("leaving the composite group did not preserve the account platform: %v", err)
+	}
+}
+
 func TestMainSiteGroupsReadAndSyncPreflightReasons(t *testing.T) {
 	for _, tc := range []struct{ mode, want string }{{"404", "已不存在"}, {"empty", "没有任何分组"}, {"platform", "平台与 Hub 记录不一致"}, {"expected", "资料已变化"}, {"missing table group", "分组资料不一致"}, {"same", "没有需要保存"}, {"unsupported", "不能在这里"}, {"no session", "没有可用的主站登录资料"}, {"missing connection", "资料已变化"}, {"wrong workspace", "工作区已变化"}} {
 		t.Run(tc.mode, func(t *testing.T) {

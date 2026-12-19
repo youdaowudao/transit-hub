@@ -17,7 +17,7 @@ import type { GroupRate, GroupRateHistoryRow } from '../types/groupRates'
 import type { ConnectionMainSiteGroups, MainSiteGroupMutationResult, OwnGroupRate, AdminResourceOption, ConnectionCapabilities, ImportAccountSettings, ImportConfiguration, ImportDiagnostic, ImportFailure, MySiteMapping, MySiteMappingOwnGroupOption, RealConnectRequest, RealConnectResponse, RealConnection, ConnectionNeedingAttention, ExpectedRealConnection, ScopedCheckIssue, ScopedCheckRequest, ScopedCheckResult, ScopedGroupRef, UpstreamKeyItem } from '../types/mySites'
 import type { ImportApiError } from '../api/mySites'
 import { LEGACY_NEW_API_CHANNEL_SUGGESTIONS, NEW_API_CHANNEL_TYPES } from '../types/mySites'
-import { catalogImportPlatforms, isImportAccountPlatform } from '../utils/importPlatforms'
+import { catalogImportPlatforms, isImportAccountPlatform, isImportGroupCompatible } from '../utils/importPlatforms'
 import { groupCatalogCategorySummary, groupCatalogNoticeKeys, readGroupCatalogMetadata } from '../utils/groupCatalog'
 
 import { t, te, locale } from '@/locales'
@@ -318,7 +318,7 @@ const eligibleAdminResources = computed(() => {
   if (adminPlatform.value !== 'sub2api') return adminResources.value
   const group = ownGroups.value.find(item => item.id === selectedAdminGroupId.value)
   return adminResources.value.filter(item => (item.type || '').trim().toLowerCase() === 'apikey' &&
-    isImportAccountPlatform((item.platform || '').trim().toLowerCase()) && (item.platform || '').trim().toLowerCase() === group?.platform.trim().toLowerCase() && item.groupIds?.includes(selectedAdminGroupId.value))
+    isImportGroupCompatible(item.platform || '', group?.platform || '') && item.groupIds?.includes(selectedAdminGroupId.value))
 })
 watch([selectedKeyId, selectedAdminGroupId, selectedAdminResourceId, connectKeyMode, connectAccountMode], () => {
   replaceAdminCredential.value = false
@@ -723,13 +723,13 @@ const filteredOwnGroups = computed(() => {
   // new-api admin 不按渠道类型筛选，直接显示全部自有分组
   if (isAdminNewAPI.value) return ownGroups.value
   if (isC5Import.value) {
-    return ownGroups.value.filter(group => isImportAccountPlatform(connectAccountPlatform.value) && group.platform.trim().toLowerCase() === connectAccountPlatform.value)
+    return ownGroups.value.filter(group => isImportGroupCompatible(connectAccountPlatform.value, group.platform))
   }
   const upstreamType = (connectingRate.value?.type || selectedGroupType.value).toLowerCase()
   return upstreamType ? ownGroups.value.filter(group => group.platform.toLowerCase() === upstreamType) : ownGroups.value
 })
 const canSelectOwnGroup = (group: MySiteMappingOwnGroupOption): boolean => (
-  !isC5Import.value || !connectAccountPlatform.value || group.platform.trim().toLowerCase() === connectAccountPlatform.value
+  !isC5Import.value || !connectAccountPlatform.value || isImportGroupCompatible(connectAccountPlatform.value, group.platform)
 )
 
 const realConnectionsForRate = (rate: GroupRate): RealConnection[] =>
@@ -1350,9 +1350,9 @@ const typeLabel = (type: string | null): string => {
 const importPlatformLabel = (platform: string): string => {
   const labelKeys: Record<string, string> = {
     openai: 'groupTypeOpenai', anthropic: 'groupTypeAnthropic', gemini: 'groupTypeGemini', antigravity: 'groupTypeAntigravity', grok: 'groupTypeGrok', kimi: 'groupTypeKimi', zhipu: 'groupTypeZhipu',
-    deepseek: 'groupTypeDeepseek', minimax: 'groupTypeMinimax',
+    deepseek: 'groupTypeDeepseek', minimax: 'groupTypeMinimax', composite: 'groupTypeComposite',
   }
-  const key = labelKeys[platform]
+  const key = labelKeys[platform.trim().toLowerCase()]
   return key ? t(`admin.groupRates.connect.${key}`) : typeLabel(platform)
 }
 
@@ -3084,7 +3084,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               >
                 <option value="">{{ t('admin.groupRates.connect.bindAdminGroupPlaceholder') }}</option>
                 <option v-for="group in ownGroups" :key="group.id" :value="group.id">
-                  {{ group.groupName }} · {{ formatMultiplier(group.multiplier) }} · 利润率 {{ formatProfitMargin(connectGroupProfit(group.multiplier).margin) }}
+                  {{ group.groupName }}{{ adminPlatform === 'sub2api' && group.platform?.trim().toLowerCase() === 'composite' ? ' · ' + importPlatformLabel('composite') : '' }} · {{ formatMultiplier(group.multiplier) }} · 利润率 {{ formatProfitMargin(connectGroupProfit(group.multiplier).margin) }}
                 </option>
               </select>
               <ChevronDown class="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -3093,6 +3093,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           </div>
 
           <div v-if="usingExistingAccount && selectedAdminGroupId" class="space-y-2">
+            <p v-if="adminPlatform === 'sub2api' && ownGroups.some(group => group.id === selectedAdminGroupId && group.platform?.trim().toLowerCase() === 'composite')" class="text-xs leading-5 text-muted-foreground">{{ t('admin.groupRates.connect.compositeAccountHint') }}</p>
             <span class="flex items-center gap-2 text-sm font-medium text-foreground">
               <ServerCog class="h-4 w-4 text-primary" />
               {{ t('admin.groupRates.connect.bindSelectAdminResource') }}

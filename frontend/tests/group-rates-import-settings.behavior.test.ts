@@ -1002,7 +1002,7 @@ describe('model warning primary-agent RED business contract', () => {
 
 
 describe('Grok complete import result and existing binding interaction', () => {
-  const hint = '选择 Grok 后会创建 Grok 平台的主站账号；请在下面选择 Grok 分组，再点击“创建并对接”。这里不设置探活或答题。'
+  const hint = '选择 Grok 后会创建 Grok 平台的主站账号；请在下面选择 Grok 分组或组合分组，再点击“创建并对接”。这里不设置探活或答题。'
   it('sends manual Priority, both Grok groups and all explicit false switches', async () => {
     const wrapper = await openView('grok')
     await dialog(wrapper).findAll('button').find(button => button.text() === '人工')!.trigger('click')
@@ -1262,6 +1262,22 @@ describe('ordinary import chooses Key and main account independently', () => {
     expect(w.find('[role="dialog"]').exists()).toBe(false)
   })
 
+  it('uses an existing Key to create a Gemini account in the composite group', async () => {
+    harness.mappingResponse = async () => json({ ownGroups: [{ id: '30', groupName: '画图分组', platform: 'composite', multiplier: 1 }], mappings: [] })
+    harness.importResponse = async (req: RealConnectRequest) => {
+      const result = success(req)
+      return json({ ...result, connection: { ...result.connection, provisioningMode: 'managed_account', canDeleteRemote: false } })
+    }
+    const w = await openView('gemini')
+    await chooseGroup(w, '画图分组')
+    await chooseKey(w)
+    await submit(w)
+    expect(harness.requests).toHaveLength(1)
+    expect(harness.requests[0]).toMatchObject({ groupType: 'gemini', upstreamKeyId: '207', ownGroupIds: ['30'] })
+    expect(harness.bindings).toHaveLength(0)
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+  })
+
   it('creates a new Key to reuse an existing account only after explicit acknowledgment', async () => {
     const w = await openView()
     await chooseAccount(w)
@@ -1294,6 +1310,34 @@ describe('ordinary import chooses Key and main account independently', () => {
     await acknowledgment(w).setValue(true)
     await submit(w)
     expect(harness.bindings[1]).toMatchObject({replaceAdminCredential:true})
+  })
+
+  it.each([false, true])('selects a concrete account in a mixed composite group (existing key=%s)', async (reuseKey) => {
+    harness.mappingResponse = async () => json({ ownGroups: [...groups, { id: '30', groupName: '画图分组', platform: 'composite', multiplier: 1 }], mappings: [] })
+    harness.resourceResponse = async () => json([
+      {id:'101', name:'Gemini 原生图片账号', platform:'gemini', type:'apikey', status:'active',groupIds:['30']},
+      {id:'102', name:'OpenAI 图片账号', platform:'openai', type:'apikey', status:'active',groupIds:['30']},
+      {id:'103', name:'不在组内', platform:'gemini', type:'apikey',status:'active',groupIds:['12']},
+      {id:'104', name:'非 API Key 账号', platform:'gemini', type:'oauth',status:'active',groupIds:['30']},
+      {id:'105', name:'无效组合账号', platform:'composite', type:'apikey',status:'active',groupIds:['30']},
+    ])
+    const w = await openView('gemini')
+    if (reuseKey) await chooseKey(w)
+    await dialog(w).findAll('button').find(b => b.text().trim() === '使用已有账号')!.trigger('click')
+    await dialog(w).get('#existing-admin-group').setValue('30')
+    await flushPromises()
+    expect(dialog(w).text()).toContain('Gemini 原生图片账号')
+    expect(dialog(w).text()).toContain('OpenAI 图片账号')
+    expect(dialog(w).text()).not.toContain('不在组内')
+    expect(dialog(w).text()).not.toContain('非 API Key 账号')
+    expect(dialog(w).text()).not.toContain('无效组合账号')
+    await dialog(w).get('input[type="radio"][value="101"]').setValue(true)
+    if (!reuseKey) await acknowledgment(w).setValue(true)
+    await submit(w)
+    expect(harness.bindings).toHaveLength(1)
+    expect(harness.bindings[0]).toMatchObject({ adminGroupId:'30', adminResourceId:'101', groupType:'gemini', ownGroupIds:[] })
+    expect(harness.requests).toHaveLength(0)
+    expect(dialog(w).get('[data-import-success]').text()).toContain('主站已有分组')
   })
 
   it('filters non-API-Key or other-platform accounts and clears acknowledgment when the selected account changes', async () => {

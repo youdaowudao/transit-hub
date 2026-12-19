@@ -33,9 +33,44 @@ func TestImportSelectionAllSourceAndTargetPlatforms(t *testing.T) {
 			})
 		}
 	}
-	for _, target := range []string{"", "unknown", "opencode-go"} {
+	for _, target := range []string{"", "unknown", "opencode-go", "composite"} {
 		t.Run("untyped/"+target, func(t *testing.T) {
 			c51AssertRejectedBeforeResources(t, &c5RedTransport{platform: "", mainPlatform: target}, target)
+		})
+	}
+}
+
+func TestCompositeImportPreservesConcretePlatformAndOneConnection(t *testing.T) {
+	for _, platform := range []string{"openai", "anthropic", "gemini", "antigravity", "grok", "kimi", "zhipu", "deepseek", "minimax"} {
+		t.Run(platform, func(t *testing.T) {
+			remote := &c5RedTransport{platform: platform, secondGroupPlatform: "composite"}
+			service, repo := c5RedService(t, remote)
+			req := c5RedRequest(t, "")
+			req.GroupType = platform
+			result, err := service.RealConnect(t.Context(), "user-1", req)
+			if err != nil {
+				t.Fatalf("import to the ordinary and composite group: %v", err)
+			}
+			if remote.keyCreates != 1 || remote.accountCreates != 1 || remote.previews != 1 || repo.saveCalls != 1 || remote.keyDeletes != 0 {
+				t.Fatal("composite binding must reuse the single import pipeline")
+			}
+			if remote.created["platform"] != platform || remote.created["type"] != "apikey" || !reflect.DeepEqual(remote.created["group_ids"], []any{float64(7), float64(8)}) {
+				t.Fatal("account platform or target groups changed")
+			}
+			credentials := remote.created["credentials"].(map[string]any)
+			if !reflect.DeepEqual(credentials["model_mapping"], map[string]any{"live-a": "live-a", "live-z": "live-z"}) || (platform == "gemini" && credentials["tier_id"] != "aistudio_free") {
+				t.Fatal("the concrete platform's model mapping or Gemini setting changed")
+			}
+			if result.Configuration == nil || result.Configuration.Platform != platform || result.Configuration.ModelState != "synced" || repo.connection == nil || repo.connection.GroupType != platform || repo.connection.AdminAccountID != "22" || repo.connection.UpstreamKeyID != "11" || !reflect.DeepEqual(repo.connection.OwnGroupIDs, []string{"7", "8"}) {
+				t.Fatal("readback or stored one-to-one connection did not match the concrete account")
+			}
+		})
+		t.Run(platform+"/wrong-ordinary-group", func(t *testing.T) {
+			wrongPlatform := "openai"
+			if platform == wrongPlatform {
+				wrongPlatform = "gemini"
+			}
+			c51AssertRejectedBeforeResources(t, &c5RedTransport{platform: platform, secondGroupPlatform: wrongPlatform}, platform)
 		})
 	}
 }

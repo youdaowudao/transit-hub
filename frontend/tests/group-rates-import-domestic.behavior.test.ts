@@ -189,7 +189,7 @@ describe('explicit platform selection through the import API contract', () => {
   it('describes how to reload missing targets and discovers them after full page remount', async () => {
     harness.availableGroups = groups.filter(g=>g.platform!=='gemini')
     const first = await openView('gemini')
-    expect(dialog(first).text()).toContain('主站暂无这个平台的分组，请先在主站创建分组，再刷新本页面并重新打开导入。')
+    expect(dialog(first).text()).toContain('主站暂无同平台分组或组合分组，请先在主站创建分组，再刷新本页面并重新打开导入。')
     expect(submitButton(first).element).toHaveProperty('disabled',true)
     first.unmount(); wrappers.splice(wrappers.indexOf(first),1)
     harness.availableGroups=[...groups]
@@ -272,7 +272,7 @@ describe('NewAPI model catalog in the automatic import dialog', () => {
 
 // Primary-agent Grok expectations fixed before changing production code.
 describe('Grok critical RED import behavior', () => {
-  const grokHint = '选择 Grok 后会创建 Grok 平台的主站账号；请在下面选择 Grok 分组，再点击“创建并对接”。这里不设置探活或答题。'
+  const grokHint = '选择 Grok 后会创建 Grok 平台的主站账号；请在下面选择 Grok 分组或组合分组，再点击“创建并对接”。这里不设置探活或答题。'
   it.each(['grok', ' GrOk '])('defaults classified %s and submits both Grok targets with default settings', async source => {
     const wrapper = await openView(source)
     expect(typeSelect(wrapper).element).toHaveProperty('value','grok')
@@ -308,4 +308,19 @@ describe('Grok critical RED import behavior', () => {
     expect(passthrough(wrapper).attributes('aria-checked')).toBe('false')
     expect(dialog(wrapper).text()).not.toContain(grokHint)
   })
+})
+
+
+it('keeps a composite destination when changing the concrete account platform', async () => {
+  harness.availableGroups.push({ id: '22', groupName: '画图组合分组', platform: 'composite', multiplier: 1 })
+  const wrapper = await openView('gemini')
+  await chooseGroup(wrapper, 'Gemini 分组')
+  await chooseGroup(wrapper, '画图组合分组')
+  expect(dialog(wrapper).text()).not.toContain('表单分组甲')
+  await typeSelect(wrapper).setValue('openai')
+  expect(dialog(wrapper).text()).not.toContain('Gemini 分组')
+  expect(dialog(wrapper).findAll('label').find(l => l.text().includes('画图组合分组'))!.get('input[type="checkbox"]').element).toHaveProperty('checked', true)
+  await submit(wrapper)
+  expect(harness.requests).toHaveLength(1)
+  expect(harness.requests[0]).toMatchObject({ groupType: 'openai', ownGroupIds: ['22'] })
 })

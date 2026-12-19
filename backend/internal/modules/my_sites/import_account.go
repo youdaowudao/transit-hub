@@ -59,10 +59,24 @@ func (settings *ImportAccountSettingsRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func normalizeImportAccountSettings(req *ImportAccountSettingsRequest, platform string) (ImportAccountSettings, error) {
+func isImportAccountPlatform(platform string) bool {
 	switch platform {
 	case "openai", "anthropic", "gemini", "antigravity", "grok", "kimi", "zhipu", "deepseek", "minimax":
+		return true
 	default:
+		return false
+	}
+}
+
+// Composite is a group platform. Account creation and group changes keep the actual account platform.
+func importGroupPlatformCompatible(accountPlatform, groupPlatform string) bool {
+	accountPlatform = strings.ToLower(strings.TrimSpace(accountPlatform))
+	groupPlatform = strings.ToLower(strings.TrimSpace(groupPlatform))
+	return accountPlatform == groupPlatform || (groupPlatform == "composite" && isImportAccountPlatform(accountPlatform))
+}
+
+func normalizeImportAccountSettings(req *ImportAccountSettingsRequest, platform string) (ImportAccountSettings, error) {
+	if !isImportAccountPlatform(platform) {
 		return ImportAccountSettings{}, importInvalid(ErrorImportGroupTypeMismatch, "所选平台不支持导入，请重新选择已有支持平台")
 	}
 	settings := ImportAccountSettings{PriorityMode: "automatic", Priority: 100, Concurrency: 50, PoolMode: true, UpstreamBillingProbeEnabled: true}
@@ -528,7 +542,7 @@ func buildImportCredentialName(platform upstream.Platform, readableName, connID 
 
 func (s *Service) resolveImportAdminGroups(ctx context.Context, state *State, requestedIDs []string, platform string) ([]string, []string, error) {
 	if len(requestedIDs) == 0 {
-		return nil, nil, importInvalid(ErrorRequest, "尚未选择主站目标分组，请选择至少一个同平台分组")
+		return nil, nil, importInvalid(ErrorRequest, "尚未选择主站目标分组，请选择至少一个同平台分组或组合分组")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -552,8 +566,8 @@ func (s *Service) resolveImportAdminGroups(ctx context.Context, state *State, re
 		if !ok {
 			return nil, nil, importInvalid(ErrorRequest, "主站目标分组编号 "+requestedID+" 已不存在，请刷新主站分组并重新选择")
 		}
-		if strings.ToLower(strings.TrimSpace(group.Platform)) != platform {
-			return nil, nil, importInvalid(ErrorImportGroupTypeMismatch, "主站目标分组编号 "+requestedID+" 的平台与所选平台不符，请重新选择同平台分组")
+		if !importGroupPlatformCompatible(platform, group.Platform) {
+			return nil, nil, importInvalid(ErrorImportGroupTypeMismatch, "主站目标分组编号 "+requestedID+" 的平台与所选平台不符，请重新选择同平台分组或组合分组")
 		}
 		if !seen[requestedID] {
 			seen[requestedID] = true
@@ -817,8 +831,7 @@ func importPreflightFailure(err error) *ImportFailure {
 }
 
 func safeImportPlatform(platform string) string {
-	switch platform {
-	case "openai", "anthropic", "gemini", "antigravity", "grok", "kimi", "zhipu", "deepseek", "minimax":
+	if isImportAccountPlatform(platform) {
 		return platform
 	}
 	return "无效或不支持的平台"

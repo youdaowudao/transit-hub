@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -20,16 +21,18 @@ func (f reuseChangerFixture) ChangeManagedSub2APIAccountCredential(ctx context.C
 
 func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 	for _, tc := range []struct {
-		name                                           string
-		reuseKey, replace, matched, occupied, failSave bool
-		outcome                                        string
-		creates, deletes, writes                       int
-		wantMode                                       string
+		name                                                      string
+		reuseKey, replace, matched, occupied, failSave, composite bool
+		outcome                                                   string
+		creates, deletes, writes                                  int
+		wantMode                                                  string
 	}{
 		{name: "both match", reuseKey: true, matched: true, wantMode: ProvisioningModeExisting},
+		{name: "both match composite", reuseKey: true, matched: true, composite: true, wantMode: ProvisioningModeExisting},
 		{name: "both mismatch without confirmation", reuseKey: true},
 		{name: "both replace", reuseKey: true, replace: true, writes: 1, wantMode: ProvisioningModeExisting},
 		{name: "new key replace", replace: true, creates: 1, writes: 1, wantMode: ProvisioningModeManagedKey},
+		{name: "new key replace composite", replace: true, composite: true, creates: 1, writes: 1, wantMode: ProvisioningModeManagedKey},
 		{name: "new key not confirmed"},
 		{name: "occupied missing record", replace: true, occupied: true},
 		{name: "new key rejected and confirmed unchanged", replace: true, creates: 1, deletes: 1, writes: 1, outcome: "unchanged"},
@@ -39,6 +42,11 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remote := &c5RedTransport{platform: "openai"}
+			selectedGroup := "7"
+			if tc.composite {
+				remote.secondGroupPlatform = "composite"
+				selectedGroup = "8"
+			}
 			svc, repo := c5RedService(t, remote)
 			cleaner := &cleanupRuntimeRecorder{}
 			svc.SetConnectionRuntimeCleaner(cleaner)
@@ -55,6 +63,9 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/api/v1/admin/accounts":
+					if r.URL.Query().Get("group") != selectedGroup {
+						t.Fatal("account selection was not scoped to selected group")
+					}
 					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{{"id": 22, "name": "existing-account", "platform": "openai", "type": "apikey", "status": "active", "group_ids": []int{7, 8}}}, "total": 1, "page": 1, "page_size": 100}}), nil, true
 				case "/api/v1/admin/accounts/22":
 					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": detail()}), nil, true
@@ -92,7 +103,7 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 			if tc.failSave {
 				repo.saveErr = &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: errors.New("synthetic database failure")}
 			}
-			req := RealConnectRequest{UpstreamSiteID: "site-1", UpstreamGroupID: "70", UpstreamGroupName: "upstream-only", GroupType: "openai", AdminGroupID: "7", AdminResourceID: "22", ReplaceAdminCredential: tc.replace, OperationID: "reuse-account"}
+			req := RealConnectRequest{UpstreamSiteID: "site-1", UpstreamGroupID: "70", UpstreamGroupName: "upstream-only", GroupType: "openai", AdminGroupID: selectedGroup, AdminResourceID: "22", ReplaceAdminCredential: tc.replace, OperationID: "reuse-account"}
 			if tc.reuseKey {
 				req.UpstreamKeyID = "11"
 			}
@@ -228,6 +239,24 @@ func TestImportReuseChecksNewAPICopyPrefixAndExplainsMismatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCompositeImportReusesExistingKeyForOneNewGeminiAccount(t *testing.T) {
+	remote := &c5RedTransport{platform: "gemini", secondGroupPlatform: "composite"}
+	svc, repo := c5RedService(t, remote)
+	c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/keys/11" {
+			return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"id": 11, "group_id": 70, "key": "synthetic-c5-key"}}), nil, true
+		}
+		return nil, nil, false
+	})
+	req := c5RedRequest(t, "")
+	req.UpstreamKeyID = "11"
+	req.GroupType = "gemini"
+	result, err := svc.RealConnect(t.Context(), "user-1", req)
+	if err != nil || repo.saveCalls != 1 || remote.keyCreates != 0 || remote.keyDeletes != 0 || remote.accountCreates != 1 || remote.previews != 1 || result.Connection.ProvisioningMode != ProvisioningModeManagedAccount || result.Connection.GroupType != "gemini" || result.Connection.UpstreamKeyID != "11" || !reflect.DeepEqual(result.Connection.OwnGroupIDs, []string{"7", "8"}) {
+		t.Fatalf("existing Key composite import did not preserve a single concrete account: %v", err)
 	}
 }
 

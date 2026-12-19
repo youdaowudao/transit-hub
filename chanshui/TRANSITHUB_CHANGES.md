@@ -25,7 +25,7 @@ P11 的作者测试差异：用户要求直接删除公开接口说明页，且 
 已安装的 V3.2.51 维护脚本只认得旧入口。为了让它原样点一次“更新”就能构建出本作者程序，补了下面几处，作者根文件不动：
 
 - `cmd/transit-hub/`：根包 `main.go`、`main_rescore.go`、`drain_signal_unix.go`、`drain_signal_windows.go` 的逐字副本，`copies_test.go` 校验与根文件一致。跟进上游时，重新复制这 4 个文件。
-- `cmd/hub-manifest/main.go`：只输出 `{"format":"author","version":"<UPSTREAM_VERSION 的 tag>"}`，供维护脚本校验，作者程序不读。
+- `cmd/hub-manifest/main.go`：维护脚本在编译后调用此命令，移除暂存检测程序对其他用户开放的写权限，并输出 `{"format":"author","version":"<UPSTREAM_VERSION 的 tag>"}` 供脚本校验。作者程序不读取清单。
 - `web/next.config.mjs`：`NEXT_PUBLIC_API_BASE=/chanshui` 或 `NEXT_PUBLIC_TRANSITHUB=1` 时，按 `/chanshui` 导出，并注入接口前缀和版本（显式传入优先，否则读 `UPSTREAM_VERSION`）；`NEXT_PUBLIC_TRANSITHUB=1` 时沿用单 worker 构建。
 - `web/package-lock.json`：17 个 `registry.npmmirror.com` 地址换成 `registry.npmjs.org`，包、版本和 integrity 都不变。原因是新版 npm 会以 EALLOWREMOTE 拒绝锁文件中的镜像地址。
 

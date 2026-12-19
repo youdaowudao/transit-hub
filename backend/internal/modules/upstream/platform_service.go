@@ -2112,7 +2112,7 @@ func (s *PlatformService) listSub2APIKeysContext(ctx context.Context, session Se
 	for page := 1; page <= maxPages; page++ {
 		response, err := s.httpClient.requestJSONWithContext(ctx,
 			session.BaseURL+"/api/v1/keys?page="+strconv.Itoa(page)+"&page_size=100&sort_by=created_at&sort_order=desc",
-			requestOptions{AccessToken: session.AccessToken, TokenType: session.TokenType, NoRedirect: len(importOptions) > 0 && importOptions[0].DisableRedirects},
+			requestOptions{AccessToken: session.AccessToken, TokenType: session.TokenType, NoRedirect: len(importOptions) > 0 && importOptions[0].DisableRedirects, ImportDiagnostics: len(importOptions) > 0},
 		)
 		if err != nil {
 			return nil, err
@@ -3073,7 +3073,7 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 	const maxPages = 1000
 	authOptions := requestOptions{
 		Cookie: session.Cookie, UserID: session.UserID,
-		AccessToken: session.AccessToken, TokenType: session.TokenType, NoRedirect: len(importOptions) > 0 && importOptions[0].DisableRedirects,
+		AccessToken: session.AccessToken, TokenType: session.TokenType, NoRedirect: len(importOptions) > 0 && importOptions[0].DisableRedirects, ImportDiagnostics: len(importOptions) > 0,
 	}
 	var observation *newAPITokenGroupObservation
 	if remaining != nil {

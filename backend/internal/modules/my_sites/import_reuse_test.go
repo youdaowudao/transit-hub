@@ -19,6 +19,18 @@ func (f reuseChangerFixture) ChangeManagedSub2APIAccountCredential(ctx context.C
 	return f(ctx, u, w, sess, config, a, b, guard)
 }
 
+type reuseGuardReadRepository struct {
+	*testConnRepo
+	failRead bool
+}
+
+func (r *reuseGuardReadRepository) ListRealConnections(ctx context.Context, user, workspace string) ([]RealConnection, error) {
+	if r.failRead {
+		return nil, errors.New("synthetic guard repository read failure")
+	}
+	return r.testConnRepo.ListRealConnections(ctx, user, workspace)
+}
+
 func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                      string
@@ -37,6 +49,10 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 		{name: "occupied missing record", replace: true, occupied: true},
 		{name: "new key rejected and confirmed unchanged", replace: true, creates: 1, deletes: 1, writes: 1, outcome: "unchanged"},
 		{name: "new key write unknown", replace: true, creates: 1, writes: 1, outcome: "unknown"},
+		{name: "local guard blocks reused Key", reuseKey: true, replace: true, writes: 1, outcome: "guard"},
+		{name: "local guard blocks after confirmed change", replace: true, creates: 1, writes: 1, outcome: "after guard"},
+		{name: "repository guard read fails before replacement after new Key", replace: true, creates: 1, deletes: 1, writes: 1, outcome: "guard read failure"},
+		{name: "repository guard read fails after confirmed replacement", replace: true, creates: 1, writes: 1, outcome: "after guard read failure"},
 		{name: "both unknown", reuseKey: true, replace: true, writes: 1, outcome: "unknown"},
 		{name: "already changed save failed", replace: true, creates: 1, writes: 1, failSave: true},
 	} {
@@ -48,6 +64,10 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 				selectedGroup = "8"
 			}
 			svc, repo := c5RedService(t, remote)
+			guardRepo := &reuseGuardReadRepository{testConnRepo: repo}
+			if strings.Contains(tc.outcome, "guard read failure") {
+				svc.connRepository = guardRepo
+			}
 			cleaner := &cleanupRuntimeRecorder{}
 			svc.SetConnectionRuntimeCleaner(cleaner)
 			oldKey, oldURL := "synthetic-fixture-old", "https://old-source.invalid"
@@ -85,8 +105,23 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 				if u != "user-1" || w != "admin-1" || c.ID != "22" || c.Concurrency != 63 || c.Priority != 4 || old.Key != oldKey || new.Key != "synthetic-c5-key" || new.BaseURL != "https://c5-source.invalid" {
 					t.Fatal("wrong account/credential selection")
 				}
+				if tc.outcome == "guard" {
+					svc.upstreamLookup.(testUpstreamLookup).sites["site-1"].APIURL = "https://changed.fixture.invalid"
+				}
+				if tc.outcome == "guard read failure" {
+					guardRepo.failRead = true
+				}
 				if err := guard(ctx); err != nil {
+					if tc.outcome == "guard" || tc.outcome == "guard read failure" {
+						return ManagedAccountCredentialChangeResult{OriginalUnchanged: true}, err
+					}
 					t.Fatal(err)
+				}
+				if tc.outcome == "after guard" {
+					svc.upstreamLookup.(testUpstreamLookup).sites["site-1"].APIURL = "https://changed.fixture.invalid"
+				}
+				if tc.outcome == "after guard read failure" {
+					guardRepo.failRead = true
 				}
 				switch tc.outcome {
 				case "unknown":
@@ -139,6 +174,27 @@ func TestImportReuseAccountModesAndFailureSafety(t *testing.T) {
 				if tc.outcome == "unchanged" && (!failure.RetryAllowed || failure.Cleanup != "confirmed") {
 					t.Fatal("confirmed unchanged/reclaimed should allow retry")
 				}
+				if tc.outcome == "guard" {
+					if failure.Stage != "validation" || failure.Diagnostics[0].Target != "local" || failure.StatusCode != 502 || failure.Cleanup != "not_needed" || !failure.RetryAllowed || !strings.Contains(failure.Diagnostics[0].Detail, "没有修改原凭据") || strings.Contains(failure.Diagnostics[0].Detail, "已读回") {
+						t.Fatalf("guard rejection misreported: %+v", failure.Diagnostics)
+					}
+				}
+				if tc.outcome == "guard read failure" || tc.outcome == "after guard read failure" {
+					if len(failure.Diagnostics) != 1 || !strings.Contains(failure.Diagnostics[0].Detail, "未能确认主站账号的已有对接") || strings.Contains(failure.Diagnostics[0].Detail, "本次未创建或修改资源") || strings.Contains(failure.Diagnostics[0].Detail, "本次不会修改该账号") {
+						t.Fatalf("guard reused a false no-resource-write promise: %+v", failure.Diagnostics)
+					}
+					if tc.outcome == "guard read failure" && (failure.Stage != "validation" || failure.Cleanup != "confirmed" || !failure.RetryAllowed || failure.StatusCode != 502) {
+						t.Fatalf("pre-write guard changed cleanup result: %+v", failure)
+					}
+					if tc.outcome == "after guard read failure" && (failure.Stage != "persistence" || failure.Cleanup != "retained" || failure.RetryAllowed || failure.StatusCode != 409 || failure.AdminResourceID != "22" || failure.UpstreamKeyID != "11") {
+						t.Fatalf("post-write guard changed outcome: %+v", failure)
+					}
+				}
+				if tc.outcome == "after guard" {
+					if failure.Stage != "persistence" || failure.Diagnostics[0].Target != "local" || failure.StatusCode != 409 || failure.Cleanup != "retained" || failure.RetryAllowed || !strings.Contains(failure.Diagnostics[0].Detail, "关联未保存") {
+						t.Fatalf("post-change local failure misreported: %+v", failure.Diagnostics)
+					}
+				}
 			}
 		})
 	}
@@ -150,7 +206,7 @@ func TestImportReuseChecksNewAPICopyPrefixAndExplainsMismatch(t *testing.T) {
 	for _, tc := range []struct {
 		name, mainKey, mainURL, changedKey string
 		platform                           upstream.Platform
-		matches                            bool
+		matches, readbackError             bool
 		wants                              []string
 	}{
 		{name: "copy prefix", mainKey: "sk-" + sourceKey, mainURL: sourceURL, platform: upstream.PlatformNewAPI, matches: true},
@@ -159,6 +215,7 @@ func TestImportReuseChecksNewAPICopyPrefixAndExplainsMismatch(t *testing.T) {
 		{name: "short unrelated key", mainKey: "demo1234", mainURL: sourceURL, platform: upstream.PlatformNewAPI, wants: []string{"****", "Key 内容不同"}},
 		{name: "Sub2API still exact", mainKey: "sk-" + sourceKey, mainURL: sourceURL, platform: upstream.PlatformSub2API, wants: []string{"API 地址一致", "Key 内容不同"}},
 		{name: "literal readback changed", mainKey: "sk-" + sourceKey, mainURL: sourceURL, changedKey: sourceKey, platform: upstream.PlatformNewAPI},
+		{name: "readback export unavailable", mainKey: "sk-" + sourceKey, mainURL: sourceURL, readbackError: true, platform: upstream.PlatformNewAPI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remote := &c5RedTransport{platform: "openai"}
@@ -180,6 +237,9 @@ func TestImportReuseChecksNewAPICopyPrefixAndExplainsMismatch(t *testing.T) {
 					}
 				case "/api/v1/admin/accounts/data":
 					accountReads++
+					if accountReads == 2 && tc.readbackError {
+						return c5SafeResponse(r, 403, map[string]any{"code": "FORBIDDEN", "message": "synthetic-export-rejection"}), nil, true
+					}
 					key := tc.mainKey
 					if accountReads == 2 && tc.changedKey != "" {
 						key = tc.changedKey
@@ -217,6 +277,12 @@ func TestImportReuseChecksNewAPICopyPrefixAndExplainsMismatch(t *testing.T) {
 			var failure *ImportFailure
 			if !errors.As(err, &failure) || repo.saveCalls != 0 {
 				t.Fatalf("expected refusal without saving, got %v", err)
+			}
+			if tc.readbackError {
+				if accountReads != 2 || failure.Stage != "configuration_check" || failure.Diagnostics[0].Target != "main" || failure.RetryAllowed || !strings.Contains(failure.Diagnostics[0].Detail, "单项导出接口未取得可用响应") || strings.Contains(failure.Diagnostics[0].Detail, "已变化") || strings.Contains(failure.Diagnostics[0].Detail, "synthetic-export-rejection") {
+					t.Fatalf("readback failure falsely attributed to credential change: %+v", failure.Diagnostics)
+				}
+				return
 			}
 			if tc.changedKey != "" {
 				if accountReads != 2 || failure.Stage != "configuration_check" {
@@ -340,6 +406,183 @@ func TestImportReuseLegacyBlankPlatformUnlinkCleansSub2APIRuntime(t *testing.T) 
 			}
 			if repo.connection != nil || cleaner.calls != want {
 				t.Fatalf("legacy unlink runtime cleanup=%d want=%d", cleaner.calls, want)
+			}
+		})
+	}
+}
+
+func TestImportReusePermissionDiagnosticsIdentifyActualReadStep(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, step string
+		platform         upstream.Platform
+		cancel           bool
+		existingAccount  bool
+		selectionList    bool
+	}{
+		{"NewAPI directory denied", "/api/token/", "读取上游 Key 列表时失败", upstream.PlatformNewAPI, false, false, false},
+		{"NewAPI full Key denied", "/api/token/11/key", "读取上游 Key 完整内容时失败", upstream.PlatformNewAPI, false, true, false},
+		{"NewAPI directory timeout", "/api/token/", "读取上游 Key 列表时失败", upstream.PlatformNewAPI, true, false, false},
+		{"Sub2API detail denied", "/api/v1/keys/11", "读取上游 Key 完整内容时失败", upstream.PlatformSub2API, false, false, false},
+		{"selection list denied", "/api/token/", "读取上游 Key 列表时失败", upstream.PlatformNewAPI, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := &c5RedTransport{platform: "gemini"}
+			svc, repo := c5RedService(t, remote)
+			site := svc.upstreamLookup.(testUpstreamLookup).sites["site-1"]
+			session := platformTestSession(tc.platform, site.BaseURL)
+			site.Platform, site.Session = tc.platform, &session
+			account := map[string]any{"id": 22, "name": "existing-account", "platform": "gemini", "type": "apikey", "status": "active", "priority": 4, "concurrency": 63, "group_ids": []int{7, 8}, "credentials": map[string]any{"pool_mode": false}}
+			reads := 0
+			c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+				if r.URL.Path == tc.path {
+					reads++
+					if tc.cancel {
+						return nil, context.DeadlineExceeded, true
+					}
+					return c5SafeResponse(r, 403, map[string]any{"success": false, "message": "The access token lacks the required permission: synthetic-permission"}), nil, true
+				}
+				switch r.URL.Path {
+				case "/api/token/":
+					return c5SafeResponse(r, 200, map[string]any{"success": true, "data": map[string]any{"items": []map[string]any{{"id": 11, "name": "existing-key", "group": "70"}}, "total": 1}}), nil, true
+				case "/api/v1/admin/accounts":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{account}, "total": 1, "page": 1, "page_size": 100}}), nil, true
+				case "/api/v1/admin/accounts/22":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": account}), nil, true
+				case "/api/v1/admin/accounts/data":
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"accounts": []map[string]any{{"name": "existing-account", "platform": "gemini", "type": "apikey", "credentials": map[string]any{"base_url": site.BaseURL, "api_key": "synthetic-main-key"}}}}}), nil, true
+				}
+				return nil, nil, false
+			})
+			var err error
+			wantStatus := 400
+			if tc.selectionList {
+				wantStatus = 500
+				_, err = svc.ListUpstreamCredentials(t.Context(), "user-1", "site-1", "70", "upstream-only")
+			} else {
+				req := c5RedRequest(t, "")
+				req.GroupType, req.UpstreamKeyID = "gemini", "11"
+				if tc.existingAccount {
+					req.AccountSettings, req.OwnGroupIDs = nil, nil
+					req.AdminGroupID, req.AdminResourceID = "7", "22"
+				}
+				_, err = svc.RealConnect(t.Context(), "user-1", req)
+			}
+			var f *ImportFailure
+			if !errors.As(err, &f) || f.Message != ErrorImportUpstreamKeyFailed || f.Stage != "validation" || f.StatusCode != wantStatus || f.Cleanup != "not_needed" || !f.RetryAllowed || len(f.Diagnostics) != 1 {
+				t.Fatalf("expected actionable read-only failure, got %#v, err=%v", f, err)
+			}
+			d := f.Diagnostics[0]
+			if d.Target != "upstream" || !strings.Contains(d.Detail, tc.step) || (!tc.cancel && (d.Reason != upstream.ErrorForbidden || d.HTTPStatus != 403 || !strings.Contains(d.Detail, "lacks the required permission"))) {
+				t.Fatalf("wrong read/permission details: %+v", d)
+			}
+			if reads != 1 || remote.keyCreates != 0 || remote.accountCreates != 0 || remote.previews != 0 || remote.keyDeletes != 0 || repo.saveCalls != 0 {
+				t.Fatal("selection failure continued into mutations")
+			}
+		})
+	}
+}
+
+func TestImportReuseExistingAccountDetailTimeoutIsMainRead(t *testing.T) {
+	remote := &c5RedTransport{platform: "openai"}
+	svc, repo := c5RedService(t, remote)
+	c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+		switch r.URL.Path {
+		case "/api/v1/admin/accounts":
+			return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{{"id": 22, "name": "existing-account", "platform": "openai", "type": "apikey", "group_ids": []int{7, 8}}}, "total": 1, "page": 1, "page_size": 100}}), nil, true
+		case "/api/v1/admin/accounts/22":
+			return nil, context.DeadlineExceeded, true
+		}
+		return nil, nil, false
+	})
+	_, err := svc.RealConnect(t.Context(), "user-1", RealConnectRequest{UpstreamSiteID: "site-1", UpstreamGroupID: "70", GroupType: "openai", AdminGroupID: "7", AdminResourceID: "22", UpstreamKeyID: "11"})
+	var f *ImportFailure
+	if !errors.As(err, &f) || f.Message != ErrorImportConfigurationUnavailable || f.Stage != "validation" || f.StatusCode != 400 || len(f.Diagnostics) != 1 || f.Diagnostics[0].Target != "main" || !strings.Contains(f.Diagnostics[0].Detail, "读取主站已有账号配置时失败") || !f.RetryAllowed || remote.keyCreates != 0 || remote.accountCreates != 0 || repo.saveCalls != 0 {
+		t.Fatalf("wrong main detail failure: %#v, %v", f, err)
+	}
+}
+
+func TestImportReuseSourceRecheckAfterModelPreviewIsLocal(t *testing.T) {
+	remote := &c5RedTransport{platform: "openai"}
+	svc, repo := c5RedService(t, remote)
+	site := svc.upstreamLookup.(testUpstreamLookup).sites["site-1"]
+	c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+		if r.URL.Path == "/api/v1/keys/11" {
+			return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"id": 11, "group_id": 70, "key": "synthetic-c5-key"}}), nil, true
+		}
+		if strings.HasSuffix(r.URL.Path, "sync-upstream-preview") {
+			response, err := remote.RoundTrip(r)
+			site.APIURL = "https://changed-source.invalid"
+			return response, err, true
+		}
+		return nil, nil, false
+	})
+	req := c5RedRequest(t, "")
+	req.UpstreamKeyID = "11"
+	_, err := svc.RealConnect(t.Context(), "user-1", req)
+	var f *ImportFailure
+	if !errors.As(err, &f) || f.Stage != "validation" || f.StatusCode != 502 || f.Cleanup != "not_needed" || !f.RetryAllowed || len(f.Diagnostics) != 1 || f.Diagnostics[0].Target != "local" || !strings.Contains(f.Diagnostics[0].Detail, "本次未创建主站账号") {
+		t.Fatalf("source recheck misreported: %#v, %v", f, err)
+	}
+	if remote.previews != 1 || remote.keyCreates != 0 || remote.accountCreates != 0 || remote.keyDeletes != 0 || repo.saveCalls != 0 {
+		t.Fatal("source recheck changed actual import safety")
+	}
+}
+
+func TestImportReuseDirectContextCancellationKeepsActualTarget(t *testing.T) {
+	for _, target := range []string{"upstream", "main"} {
+		t.Run(target, func(t *testing.T) {
+			remote := &c5RedTransport{platform: "openai"}
+			svc, repo := c5RedService(t, remote)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			account := map[string]any{"id": 22, "name": "existing-account", "platform": "openai", "type": "apikey", "group_ids": []int{7, 8}}
+			c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+				if target == "upstream" && r.URL.Path == "/api/v1/keys/11" || target == "main" && r.URL.Path == "/api/v1/admin/accounts/22" {
+					cancel()
+					return nil, context.Canceled, true
+				}
+				if r.URL.Path == "/api/v1/admin/accounts" {
+					return c5SafeResponse(r, 200, map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{account}, "total": 1, "page": 1, "page_size": 100}}), nil, true
+				}
+				return nil, nil, false
+			})
+			req := c5RedRequest(t, "")
+			req.UpstreamKeyID = "11"
+			step := "读取上游 Key 完整内容时失败"
+			if target == "main" {
+				req.GroupType, req.AdminGroupID, req.AdminResourceID, req.OwnGroupIDs = "openai", "7", "22", nil
+				step = "读取主站已有账号配置时失败"
+			}
+			_, err := svc.RealConnect(ctx, "user-1", req)
+			var f *ImportFailure
+			if !errors.As(err, &f) || !errors.Is(err, context.Canceled) || f.StatusCode != 400 || f.Cleanup != "not_needed" || !f.RetryAllowed || len(f.Diagnostics) != 1 || f.Diagnostics[0].Target != target || f.Diagnostics[0].Reason != ErrorImportCancelled || !strings.Contains(f.Diagnostics[0].Detail, step) || !strings.Contains(f.Diagnostics[0].Detail, "请求已取消") {
+				t.Fatalf("raw cancellation lost cause or step: %#v, %v", f, err)
+			}
+			if remote.accountCreates != 0 || remote.keyCreates != 0 || remote.keyDeletes != 0 || repo.saveCalls != 0 {
+				t.Fatal("canceled read changed resources")
+			}
+		})
+	}
+}
+
+func TestImportAdminSelectionListPreservesReadFailureStatusAndCause(t *testing.T) {
+	for _, path := range []string{"/api/v1/admin/groups", "/api/v1/admin/accounts"} {
+		t.Run(path, func(t *testing.T) {
+			remote := &c5RedTransport{platform: "openai"}
+			svc, repo := c5RedService(t, remote)
+			c5UseOverride(svc, remote, func(r *http.Request) (*http.Response, error, bool) {
+				if r.URL.Path == path {
+					return c5SafeResponse(r, 403, map[string]any{"code": "FORBIDDEN", "message": "管理员权限不足"}), nil, true
+				}
+				return nil, nil, false
+			})
+			_, err := svc.ListAdminResources(t.Context(), "user-1", "7")
+			var f *ImportFailure
+			if !errors.As(err, &f) || f.StatusCode != 500 || f.Cleanup != "not_needed" || len(f.Diagnostics) != 1 || f.Diagnostics[0].Target != "main" || f.Diagnostics[0].HTTPStatus != 403 || !strings.Contains(f.Diagnostics[0].Detail, "管理员权限不足") {
+				t.Fatalf("admin selection lost actual cause: %#v, %v", f, err)
+			}
+			if repo.saveCalls != 0 || remote.keyCreates != 0 || remote.accountCreates != 0 {
+				t.Fatal("read failure wrote resources")
 			}
 		})
 	}

@@ -329,3 +329,41 @@ func TestImportInvalidJSONAndBodyReadFailureRetainReceivedStatusAndOriginalUncer
 		})
 	}
 }
+
+func TestImportCreationPermissionDiagnosticsDoNotRequireExplicitAPIAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, method, step, outcome string
+		platform                          Platform
+	}{
+		{"Sub2API create", "/api/v1/keys", "POST", "创建上游 Key 时失败", ImportCredentialUncertain, PlatformSub2API},
+		{"NewAPI create", "/api/token/", "POST", "创建上游 Key 时失败", ImportCredentialUncertain, PlatformNewAPI},
+		{"NewAPI lookup", "/api/token/", "GET", "查找新建 Key 编号时失败", ImportCredentialUnknownID, PlatformNewAPI},
+		{"NewAPI full key", "/api/token/12/key", "POST", "读取上游 Key 完整内容时失败", ImportCredentialKnownID, PlatformNewAPI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			s := c5ImportService(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path == tc.path && r.Method == tc.method {
+					return c5ImportResponse(r, 403, map[string]any{"success": false, "message": "The access token lacks the required permission"})
+				}
+				if r.Method == "POST" && r.URL.Path == "/api/token/" {
+					return c5ImportResponse(r, 200, map[string]any{"success": true})
+				}
+				if r.Method == "GET" && r.URL.Path == "/api/token/" {
+					return c5ImportResponse(r, 200, map[string]any{"success": true, "data": map[string]any{"page": 1, "page_size": 100, "total": 1, "items": []any{map[string]any{"id": 12, "name": "wanted"}}}})
+				}
+				return nil, errors.New("unexpected request")
+			})
+			group := "70"
+			if tc.platform == PlatformNewAPI {
+				group = "upstream"
+			}
+			credential, err := s.CreateImportUpstreamCredentialContext(context.Background(), c5ImportSession(tc.platform), "wanted", group)
+			var failure *RequestError
+			if !errors.As(err, &failure) || failure.StatusCode != 403 || !strings.Contains(failure.UpstreamMessage, tc.step) || !strings.Contains(failure.UpstreamMessage, "lacks the required permission") || credential.Outcome != tc.outcome || credential.Key != "" || calls < 1 {
+				t.Fatalf("lost creation step or resource evidence: outcome=%s, error=%v", credential.Outcome, err)
+			}
+		})
+	}
+}

@@ -66,7 +66,7 @@ func newImportDiagnostic(stage, target, message string, cause error, localDetail
 			case ErrorAuthRequired, "auth.errors.unauthorized":
 				d.Detail = "登录资料不可用，本次未创建账号或 Key；请登录或到我的站点重新连接主站，再重新打开导入窗口"
 			case ErrorImportInProgress:
-				d.Detail = "相同目标已有导入正在处理，请等待已有操作完成后查看连接列表"
+				d.Detail = "所选分组、Key、主站账号或本次操作编号正在处理，请等待完成，刷新并核对已有对接后再操作。"
 			case ErrorConnectionExists:
 				d.Detail = "当前目标已有连接，本次未创建账号或 Key；请查看已有连接"
 			default:
@@ -75,7 +75,10 @@ func newImportDiagnostic(stage, target, message string, cause error, localDetail
 		}
 	}
 	if d.Reason == ErrorImportCancelled {
-		d.Detail = "导入请求已取消或到期，已停止后续操作；请按下方账号和 Key 状态检查资源，不要直接重复导入"
+		if d.Detail != "" {
+			d.Detail = strings.TrimRight(d.Detail, "。； ") + "。"
+		}
+		d.Detail += "本次请求已取消或到期。请以资源结果和是否允许重试的说明为准。"
 	}
 	d.Detail = upstream.ImportDiagnosticHint(d.Detail)
 	d.Detail = strings.Map(func(r rune) rune {

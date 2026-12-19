@@ -157,6 +157,17 @@ func importValidationFailure(err error) error {
 	return importFailure(message, "validation", "local", "not_needed", http.StatusBadRequest, err)
 }
 
+// Only the managed import adds a diagnosis to a failed duplicate-target read.
+func importDuplicateTargetFailure(err error) error {
+	var local requestError
+	if errors.As(err, &local) {
+		return importValidationFailure(err)
+	}
+	failure := importFailure(ErrorRequest, "validation", "local", "not_needed", http.StatusBadRequest, err)
+	failure.Diagnostics[0] = newImportDiagnostic("validation", "local", failure.Message, err, "Hub 无法读取已有对接，请查看 Hub 后端读取记录并重试。")
+	return failure
+}
+
 // The request resolves its workspace exactly once. Successful replays precede
 // all mutable cached group and form validation.
 func (s *Service) realConnectManaged(ctx context.Context, userID string, req RealConnectRequest) (RealConnectResponse, error) {
@@ -230,11 +241,13 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 	defer release()
 	existing, err := s.idempotentConnection(ctx, userID, workspace, operationID)
 	if err != nil {
-		return RealConnectResponse{}, importFailure(ErrorImportPersistencePending, "persistence", "local", "pending", http.StatusConflict, err)
+		failure := importFailure(ErrorImportPersistencePending, "persistence", "local", "pending", http.StatusConflict, err)
+		failure.Diagnostics[0] = newImportDiagnostic("persistence", "local", failure.Message, err, "Hub 未能核对本次操作是否已完成，本次尚未发起新建或修改请求。请查看 Hub 后端读取记录，并核对已有对接。")
+		return RealConnectResponse{}, failure
 	}
 	if existing != nil {
 		if existing.UserID != userID || existing.WorkspaceAdminAccountID != workspace || existing.UpstreamSiteID != req.UpstreamSiteID || existing.UpstreamGroupID != req.UpstreamGroupID || (existing.ProvisioningMode != req.provisioningMode() && !(existing.ProvisioningMode == "" && req.provisioningMode() == ProvisioningModeManaged)) || existing.Status == ConnectionStatusMissing || (req.reusesKey() && existing.UpstreamKeyID != req.UpstreamKeyID) || (req.reusesAccount() && existing.AdminAccountID != req.AdminResourceID) {
-			failure := importFailure(ErrorRequest, "validation", "local", "retained", http.StatusConflict, nil)
+			failure := importFailure(ErrorRequest, "validation", "local", "retained", http.StatusConflict, importInvalid(ErrorRequest, "本次操作编号对应的已有对接与当前请求不符或已经失效，请先核对已有记录。"))
 			return RealConnectResponse{}, failure
 		}
 		return s.replayImportedConnection(ctx, state, *existing), nil
@@ -247,7 +260,7 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 	sourceImportURL := connectionCtx.upstreamSite.ImportBaseURL()
 	if req.reusesAccount() {
 		if err := s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
-			return RealConnectResponse{}, importValidationFailure(err)
+			return RealConnectResponse{}, importDuplicateTargetFailure(err)
 		}
 		connID, resourceName, err := s.importConnectionIdentity(connectionCtx)
 		if err != nil {
@@ -271,7 +284,7 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 		return RealConnectResponse{}, importValidationFailure(requestError(ErrorRequest))
 	}
 	if err = s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
-		return RealConnectResponse{}, importValidationFailure(err)
+		return RealConnectResponse{}, importDuplicateTargetFailure(err)
 	}
 	connID, resourceName, err := s.importConnectionIdentity(connectionCtx)
 	if err != nil {
@@ -285,7 +298,7 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 		var releaseKey func()
 		credential, releaseKey, err = s.lockReusableImportKey(ctx, userID, connectionCtx, req)
 		if err != nil {
-			return RealConnectResponse{}, reusableSelectionFailure(err, "upstream", "本次未创建或修改资源；请到上游 Key 管理核对所选编号、分组或登录权限，然后刷新重新选择")
+			return RealConnectResponse{}, importValidationFailure(err)
 		}
 		defer releaseKey()
 		if err = s.verifyReuseSource(ctx, userID, workspace, connectionCtx, req, sourceImportURL); err != nil {
@@ -346,7 +359,9 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 	}
 	if req.reusesKey() {
 		if err = s.verifyReuseSource(ctx, userID, workspace, connectionCtx, req, sourceImportURL); err != nil {
-			return RealConnectResponse{}, stopBeforeCreate(err)
+			failure := importFailure(ErrorRequest, "validation", "local", "not_needed", http.StatusBadGateway, err)
+			failure.Diagnostics[0] = newImportDiagnostic("validation", "local", failure.Message, err, reuseDiagnosticDetail(err, "本次未创建主站账号，已有 Key 保留。"))
+			return RealConnectResponse{}, failure
 		}
 	}
 	accountID, err := s.platformService.CreateSub2APIImportAccountContext(ctx, state.Session, payload)

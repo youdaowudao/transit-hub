@@ -64,15 +64,15 @@ func (s *Service) checkReusableAccountFree(ctx context.Context, user, workspace,
 	// An unresolved/missing record remains an association until it is
 	// actually removed. In particular don't infer ownership from names.
 	if s.connRepository == nil {
-		return importInvalid(ErrorRequest, "Hub 无法读取已有对接，本次未创建或修改资源；请查看后端记录后重试")
+		return importInvalid(ErrorRequest, "Hub 无法读取已有对接，请查看 Hub 后端记录。")
 	}
 	connections, err := s.connRepository.ListRealConnections(ctx, user, workspace)
 	if err != nil {
-		return importInvalid(ErrorRequest, "Hub 未能确认主站账号的已有对接，本次未创建或修改资源；请刷新对接列表后重试")
+		return importInvalid(ErrorRequest, "Hub 未能确认主站账号的已有对接，请刷新对接列表并查看 Hub 后端读取记录。")
 	}
 	for _, conn := range connections {
 		if conn.AdminAccountID == id {
-			return importInvalid(ErrorConnectionExists, "所选主站账号已被另一条对接登记（含旧待清理记录），本次不会修改该账号；请核对并仅解除不再使用的本地对接后重新选择")
+			return importInvalid(ErrorConnectionExists, "所选主站账号已被另一条对接登记（含旧待清理记录）。请核对已有登记，仅解除确认不再使用的本地对接。")
 		}
 	}
 	return nil
@@ -85,7 +85,7 @@ func (s *Service) readReusableImportKey(ctx context.Context, c connectionContext
 	if session.Platform == upstream.PlatformSub2API {
 		item, err := s.platformService.ReadImportSub2APIKeyContext(ctx, session, id, opts)
 		if err != nil {
-			return "", err
+			return "", reusableSelectionFailure(err, "upstream", "读取上游 Key 完整内容时失败", "本次未创建或修改资源。请核对所选 Key 编号、分组及读取完整 Key 的权限，然后刷新重新选择。", http.StatusBadRequest)
 		}
 		if item.GroupID != groupID {
 			return "", importInvalid(ErrorRequest, "所选上游 Key 当前不属于这个分组；请核对上游 Key 分组后刷新重新选择")
@@ -97,7 +97,7 @@ func (s *Service) readReusableImportKey(ctx context.Context, c connectionContext
 	}
 	keys, err := s.platformService.ListImportUpstreamCredentialsContext(ctx, session, opts)
 	if err != nil {
-		return "", err
+		return "", reusableSelectionFailure(err, "upstream", "读取上游 Key 列表时失败", "本次未创建或修改资源。请核对上游登录及列表查询权限，然后刷新重新选择。", http.StatusBadRequest)
 	}
 	matches := 0
 	for _, item := range keys {
@@ -111,17 +111,36 @@ func (s *Service) readReusableImportKey(ctx context.Context, c connectionContext
 	if matches != 1 {
 		return "", importInvalid(ErrorRequest, "导入 API 地址中无法确认所选 Key 编号唯一存在；请核对 API 地址并刷新重新选择")
 	}
-	return s.platformService.ReadImportUpstreamCredentialContext(ctx, session, id, opts)
+	value, err := s.platformService.ReadImportUpstreamCredentialContext(ctx, session, id, opts)
+	if err != nil {
+		return "", reusableSelectionFailure(err, "upstream", "读取上游 Key 完整内容时失败", "本次未创建或修改资源。请核对所选 Key 编号及读取完整 Key 的权限，然后刷新重新选择。", http.StatusBadRequest)
+	}
+	return value, nil
 }
 
-func reusableSelectionFailure(err error, target, detail string) error {
-	var remote *upstream.RequestError
-	if errors.As(err, &remote) {
-		failure := importFailure(ErrorRequest, "validation", target, "not_needed", http.StatusBadRequest, err)
-		failure.Diagnostics[0] = newImportDiagnostic("validation", target, ErrorRequest, err, reuseDiagnosticDetail(err, detail))
-		return failure
+func reusableSelectionFailure(err error, target, step, detail string, status int) error {
+	var existing *ImportFailure
+	if errors.As(err, &existing) {
+		return existing
 	}
-	return importValidationFailure(err)
+	var remote *upstream.RequestError
+	if !errors.As(err, &remote) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	message := ErrorImportConfigurationUnavailable
+	if target == "upstream" {
+		message = ErrorImportUpstreamKeyFailed
+	}
+	if remote == nil {
+		if errors.Is(err, context.Canceled) {
+			step += "。请求已取消"
+		} else {
+			step += "。请求等待超时"
+		}
+	}
+	failure := importFailure(message, "validation", target, "not_needed", status, err)
+	failure.Diagnostics[0] = newImportDiagnostic("validation", target, message, err, step+"。"+reuseDiagnosticDetail(err, detail))
+	return failure
 }
 
 func (s *Service) lockReusableImportKey(ctx context.Context, user string, c connectionContext, req RealConnectRequest) (upstream.ImportCredential, func(), error) {
@@ -149,15 +168,16 @@ func (s *Service) lockReusableImportKey(ctx context.Context, user string, c conn
 func (s *Service) readReusableAccount(ctx context.Context, c connectionContext, req RealConnectRequest) (upstream.Sub2APIImportConfiguration, upstream.ProbeCredential, error) {
 	_, _, _, err := s.resolveExistingAdminResource(ctx, c.state, req.AdminGroupID, req.AdminResourceID)
 	if err != nil {
-		var remote *upstream.RequestError
-		if errors.As(err, &remote) {
-			return upstream.Sub2APIImportConfiguration{}, upstream.ProbeCredential{}, reusableSelectionFailure(err, "main", "本次未创建资源；请检查主站管理员分组与账号列表权限后重新选择")
+		diagnosed := reusableSelectionFailure(err, "main", "读取主站已有账号及分组时失败", "本次未创建资源。请检查主站管理员分组与账号列表权限后重新选择。", http.StatusBadRequest)
+		var failure *ImportFailure
+		if errors.As(diagnosed, &failure) {
+			return upstream.Sub2APIImportConfiguration{}, upstream.ProbeCredential{}, failure
 		}
 		return upstream.Sub2APIImportConfiguration{}, upstream.ProbeCredential{}, importInvalid(ErrorRequest, "主站所选账号不在当前已读分组，或无法确认实际归属；请刷新主站账号列表并重新选择")
 	}
 	observed, err := s.platformService.ReadSub2APIImportConfigurationContext(ctx, c.state.Session, req.AdminResourceID)
 	if err != nil {
-		return observed, upstream.ProbeCredential{}, reusableSelectionFailure(err, "main", "读取主站账号实际配置未完成，本次未创建或修改资源；请检查主站选中账号详情后重新选择")
+		return observed, upstream.ProbeCredential{}, reusableSelectionFailure(err, "main", "读取主站已有账号配置时失败", "本次未创建或修改资源。请检查主站选中账号详情后重新选择。", http.StatusBadRequest)
 	}
 	if observed.ID != req.AdminResourceID || observed.Type != "apikey" || (c.groupType != "" && observed.Platform != c.groupType) {
 		return observed, upstream.ProbeCredential{}, importInvalid(ErrorRequest, "所选账号不是同平台 API Key 账号；本次未修改任何账号，请重新选择")
@@ -173,19 +193,26 @@ func (s *Service) readReusableAccount(ctx context.Context, c connectionContext, 
 	}
 	original, err := s.platformService.ReadSub2APIImportAccountCredentialContext(ctx, c.state.Session, observed)
 	if err != nil {
-		detail := "主站未能确认已有账号的完整上游地址和 Key；本次未创建或修改资源，请在主站检查该账号及管理员导出权限"
-		switch upstream.ProbeCredentialReason(err) {
-		case upstream.ReasonExportUnavailable:
-			detail = "主站账号单项导出接口读取失败；本次未创建或修改资源，请检查主站是否支持管理员账号导出及当前权限"
-		case upstream.ReasonCredentialsRedacted:
-			detail = "主站导出的 Key 缺失或仍为脱敏内容；本次未创建或修改资源，请检查主站管理员导出权限"
-		case upstream.ReasonBaseURLUnavailable:
-			detail = "所选主站账号导出缺少实际的上游地址；本次未创建或修改资源，请在主站核对该账号后重试"
-		}
-		return observed, original, importInvalid(ErrorRequest, detail)
+		failure := importFailure(ErrorImportConfigurationUnavailable, "validation", "main", "not_needed", http.StatusBadRequest, err)
+		failure.Diagnostics[0] = newImportDiagnostic("validation", "main", failure.Message, err, reusableAccountCredentialDetail(err)+"本次未创建或修改资源。")
+		return observed, original, failure
 	}
 	return observed, original, nil
 }
+
+func reusableAccountCredentialDetail(err error) string {
+	switch upstream.ProbeCredentialReason(err) {
+	case upstream.ReasonExportUnavailable:
+		return "主站账号单项导出接口未取得可用响应，具体原因未确认。请核对主站是否支持该接口、管理员导出权限及请求记录。"
+	case upstream.ReasonCredentialsRedacted:
+		return "主站导出的 Key 缺失或仍为脱敏内容。请检查主站管理员导出权限。"
+	case upstream.ReasonBaseURLUnavailable:
+		return "所选主站账号导出缺少实际的上游地址。请核对主站账号的上游地址。"
+	default:
+		return "主站未能确认已有账号的身份、完整上游地址和 Key。请检查主站账号详情及管理员导出权限。"
+	}
+}
+
 func sameImportCredential(a, b upstream.ProbeCredential) bool {
 	return a.BaseURL == b.BaseURL && a.Key == b.Key
 }
@@ -244,15 +271,24 @@ func importComparisonKeyPreview(key string) string {
 // Reuse doesn't accept a changed workspace/login or site after selection.
 func (s *Service) verifyReuseSource(ctx context.Context, user, workspace string, c connectionContext, req RealConnectRequest, sourceURL string) error {
 	current, err := s.currentAdminAccountID(ctx, user)
-	if err != nil || current != workspace {
-		return importInvalid(ErrorRequest, "当前工作区已变化；本次关联未继续，请重新打开导入窗口核对实际资源")
+	if err != nil {
+		return importInvalid(ErrorRequest, "Hub 无法读取当前工作区。本次关联未继续，请查看 Hub 后端读取记录并重新打开导入窗口。")
+	}
+	if current != workspace {
+		return importInvalid(ErrorRequest, "当前工作区已变化。本次关联未继续，请重新打开导入窗口核对实际资源。")
 	}
 	live, available, err := s.StoredSession(ctx, user, workspace)
-	if err != nil || !available || !reflect.DeepEqual(live, c.state.Session) {
-		return importInvalid(ErrorRequest, "主站登录资料已变化或无法读取；本次关联未继续，请重新打开导入窗口核对实际资源")
+	if err != nil || !available {
+		return importInvalid(ErrorRequest, "主站登录资料无法读取。本次关联未继续，请重新打开导入窗口核对实际资源。")
+	}
+	if !reflect.DeepEqual(live, c.state.Session) {
+		return importInvalid(ErrorRequest, "主站登录资料已变化。本次关联未继续，请重新打开导入窗口核对实际资源。")
 	}
 	site, err := s.upstreamLookup.GetSite(ctx, req.UpstreamSiteID)
-	if err != nil || site == nil || site.UserID != user || site.AdminAccountID != workspace || site.Session == nil || site.Platform != c.upstreamSite.Platform || site.ImportBaseURL() != sourceURL || !reflect.DeepEqual(*site.Session, c.upstreamSession) {
+	if err != nil || site == nil {
+		return importInvalid(ErrorRequest, "Hub 无法读取当前上游站点资料。本次关联未继续，请刷新上游并查看 Hub 后端读取记录。")
+	}
+	if site.UserID != user || site.AdminAccountID != workspace || site.Session == nil || site.Platform != c.upstreamSite.Platform || site.ImportBaseURL() != sourceURL || !reflect.DeepEqual(*site.Session, c.upstreamSession) {
 		return importInvalid(ErrorRequest, "上游站点地址、登录资料或所属工作区已变化；本次关联未继续，请刷新上游并核对实际资源")
 	}
 	if _, err := resolveImportSourceGroup(site, req.UpstreamGroupID); err != nil {
@@ -268,7 +304,7 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 	}
 	defer releaseAccount()
 	if err = s.checkReusableAccountFree(ctx, user, workspace, req.AdminResourceID); err != nil {
-		return RealConnectResponse{}, importValidationFailure(err)
+		return RealConnectResponse{}, importValidationFailure(importInvalid(err.Error(), reuseDiagnosticDetail(err, "本次未创建或修改资源。请按具体原因处理后重试。")))
 	}
 	observed, original, err := s.readReusableAccount(ctx, c, req)
 	if err != nil {
@@ -276,7 +312,12 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 	}
 	c.groupType = observed.Platform
 	if _, _, err = s.resolveAdminGroups(ctx, c.state, importedGroupIDs(observed)); err != nil {
-		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "所选主站账号的真实分组无法确认，本次未创建或修改资源；请刷新主站账号列表后重试"))
+		diagnosed := reusableSelectionFailure(err, "main", "读取主站账号所属分组时失败", "本次未创建或修改资源。请刷新主站账号列表并检查权限后重试。", http.StatusBadRequest)
+		var failure *ImportFailure
+		if errors.As(diagnosed, &failure) {
+			return RealConnectResponse{}, failure
+		}
+		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "所选主站账号的真实分组无法确认，本次未创建或修改资源。请刷新主站账号列表后重试。"))
 	}
 	if !req.reusesKey() && !req.ReplaceAdminCredential {
 		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "新建 Key 并沿用已有账号会替换该账号的上游地址和 Key；请确认后再提交，本次未创建资源或修改主站"))
@@ -293,7 +334,7 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		var release func()
 		credential, release, err = s.lockReusableImportKey(ctx, user, c, req)
 		if err != nil {
-			return RealConnectResponse{}, reusableSelectionFailure(err, "upstream", "本次未创建或修改资源；请到上游 Key 管理核对所选编号、分组或登录权限，然后刷新重新选择")
+			return RealConnectResponse{}, importValidationFailure(err)
 		}
 		defer release()
 	} else {
@@ -310,10 +351,10 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		keysMatch = keysMatch || (copied && unpadded != "" && !strings.HasPrefix(replacement.Key, "sk-") && unpadded == replacement.Key)
 	}
 	changed := original.BaseURL != replacement.BaseURL || !keysMatch
-	pending := func(cause error, detail string) *ImportFailure {
-		f := importFailure(ErrorImportConfigurationUnavailable, "configuration_check", "main", "retained", http.StatusConflict, cause)
+	pending := func(cause error, message, stage, target, detail string) *ImportFailure {
+		f := importFailure(message, stage, target, "retained", http.StatusConflict, cause)
 		f.AdminResourceID, f.UpstreamKeyID, f.UpstreamResourceName = req.AdminResourceID, credential.ID, resourceName
-		f.Diagnostics[0] = newImportDiagnostic("configuration_check", "main", f.Message, cause, reuseDiagnosticDetail(cause, detail, original.Key, replacement.Key))
+		f.Diagnostics[0] = newImportDiagnostic(stage, target, f.Message, cause, reuseDiagnosticDetail(cause, detail, original.Key, replacement.Key))
 		return f
 	}
 	guard := func(cctx context.Context) error {
@@ -332,9 +373,14 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		}
 		result, changeErr := s.managedCredentialChanger.ChangeManagedSub2APIAccountCredential(ctx, user, workspace, c.state.Session, observed, original, replacement, guard)
 		if changeErr != nil || !result.Confirmed {
-			f := pending(changeErr, "主站已有账号的上游地址与 Key 修改未确认；账号和 Key 均保留、本地关联未保存，请在主站核对实际地址与 Key 后再使用已有资源绑定，不要重复新建或自动恢复旧凭据")
+			message, stage, target := ErrorImportConfigurationUnavailable, "configuration_check", "main"
+			var local *importValidationError
+			if errors.As(changeErr, &local) {
+				message, stage, target = ErrorRequest, "validation", "local"
+			}
+			f := pending(changeErr, message, stage, target, "主站已有账号的上游地址与 Key 修改未确认。账号和 Key 均保留，本地关联未保存。请在主站核对实际地址与 Key 后使用已有资源绑定，不要重复新建或自动恢复旧凭据。")
 			if result.OriginalUnchanged {
-				f.Diagnostics[0] = newImportDiagnostic("configuration_check", "main", f.Message, changeErr, reuseDiagnosticDetail(changeErr, "主站未接受本次凭据修改，已读回原凭据保持不变；原账号保留，请检查主站实际修改能力和权限后重试", original.Key, replacement.Key))
+				f.Diagnostics[0] = newImportDiagnostic(stage, target, f.Message, changeErr, reuseDiagnosticDetail(changeErr, "本次凭据更换未完成，原账号保留，已确认本次没有修改原凭据。请按具体原因处理。", original.Key, replacement.Key))
 				if !req.reusesKey() {
 					s.cleanupImportKey(ctx, c, credential.ID, f)
 				} else {
@@ -352,30 +398,33 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		// the exact account and credentials without issuing any write.
 		latest, err := s.platformService.ReadSub2APIImportConfigurationContext(ctx, c.state.Session, req.AdminResourceID)
 		if err != nil {
-			return RealConnectResponse{}, pending(err, "主站账号的实际配置无法重新确认；本次未修改已有资源，关联未保存，请刷新后再选择")
+			return RealConnectResponse{}, pending(err, ErrorImportConfigurationUnavailable, "configuration_check", "main", "主站账号的实际配置无法重新确认。本次未修改已有资源，关联未保存，请刷新后再选择。")
 		}
 		currentCred, err := s.platformService.ReadSub2APIImportAccountCredentialContext(ctx, c.state.Session, latest)
-		if err != nil || !sameImportCredential(currentCred, original) || latest.Type != "apikey" || latest.Platform != observed.Platform || !equalImportIDSets(importedGroupIDs(latest), importedGroupIDs(observed)) {
-			return RealConnectResponse{}, pending(err, "主站账号凭据或所属分组在核对时已变化，未保存关联；请刷新后再选择")
+		if err != nil {
+			return RealConnectResponse{}, pending(err, ErrorImportConfigurationUnavailable, "configuration_check", "main", reusableAccountCredentialDetail(err)+"本次未修改已有资源，关联未保存，请核对后再选择。")
+		}
+		if !sameImportCredential(currentCred, original) || latest.Type != "apikey" || latest.Platform != observed.Platform || !equalImportIDSets(importedGroupIDs(latest), importedGroupIDs(observed)) {
+			return RealConnectResponse{}, pending(nil, ErrorImportConfigurationUnavailable, "configuration_check", "main", "主站账号凭据、类型、平台或所属分组在核对时已变化，未保存关联。请刷新后再选择。")
 		}
 		observed = latest
 	}
 	if err = guard(ctx); err != nil {
-		return RealConnectResponse{}, pending(err, "工作区、来源或主站账号的登记关系在导入过程中变化；账号和 Key 保留，关联未保存，请核对已有资源")
+		return RealConnectResponse{}, pending(err, ErrorImportPersistenceFailed, "persistence", "local", "保存关联前的核对未通过。账号和 Key 保留，关联未保存，请核对已有资源。")
 	}
 	ids, names, err := s.resolveAdminGroups(ctx, c.state, importedGroupIDs(observed))
 	if err != nil {
-		return RealConnectResponse{}, pending(err, "无法确认已有主站账号的真实分组；账号和 Key 保留，关联未保存，请核对主站分组后使用已有资源绑定")
+		return RealConnectResponse{}, pending(err, ErrorImportConfigurationUnavailable, "configuration_check", "main", "无法确认已有主站账号的真实分组。账号和 Key 保留，关联未保存，请核对主站分组后使用已有资源绑定。")
 	}
 	// Recheck the source group name for the local mapping (no old cached
 	// ownership assumptions are reused).
 	site, readErr := s.upstreamLookup.GetSite(ctx, req.UpstreamSiteID)
 	if readErr != nil || site == nil {
-		return RealConnectResponse{}, pending(readErr, "上游分组资料未读到，关联未保存；请刷新并核对已有资源")
+		return RealConnectResponse{}, pending(readErr, ErrorImportPersistenceFailed, "persistence", "local", "Hub 未读到上游分组资料，关联未保存。账号和 Key 保留，请刷新并核对已有资源。")
 	}
 	group, err := resolveImportSourceGroup(site, req.UpstreamGroupID)
 	if err != nil {
-		return RealConnectResponse{}, pending(err, "上游分组已变化，关联未保存；请刷新并核对已有资源")
+		return RealConnectResponse{}, pending(err, ErrorImportPersistenceFailed, "persistence", "local", "上游分组未能确认，关联未保存。账号和 Key 保留，请刷新并核对已有资源。")
 	}
 	conn := RealConnection{ID: connID, UserID: user, WorkspaceAdminAccountID: workspace, UpstreamSiteID: req.UpstreamSiteID, UpstreamGroupID: req.UpstreamGroupID, UpstreamGroupName: group.Name, UpstreamKeyID: credential.ID, UpstreamKey: credential.Key, AdminAccountID: observed.ID, AdminAccountName: observed.Name, OwnGroupIDs: ids, OwnGroupNames: names, GroupType: observed.Platform, ProvisioningMode: req.provisioningMode(), Status: ConnectionStatusActive, UpstreamPlatform: string(c.upstreamSession.Platform), AdminPlatform: string(c.state.Session.Platform), PricingMappingEnabled: addToPricingMapping(req.AddToPricingMapping), OperationID: operationID, CreatedAt: time.Now().Format(time.RFC3339)}
 	if err = s.persistImportedConnection(ctx, conn); err != nil {

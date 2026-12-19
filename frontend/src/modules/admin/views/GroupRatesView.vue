@@ -287,10 +287,12 @@ const isAdminReady = computed(() => Boolean(currentAccount.value?.id && ['sub2ap
 const upstreamKeys = ref<UpstreamKeyItem[]>([])
 const selectedKeyId = ref('')
 const isLoadingKeys = ref(false)
+const upstreamKeysError = ref('')
 const selectedAdminGroupId = ref('')
 const adminResources = ref<AdminResourceOption[]>([])
 const selectedAdminResourceId = ref('')
 const isLoadingAdminResources = ref(false)
+const adminResourcesError = ref('')
 const addToPricingMapping = ref(true)
 const connectOperationId = ref('')
 const connectOutcome = ref<'editing' | 'submitting' | 'succeeded' | 'failed' | 'pending'>('editing')
@@ -320,13 +322,17 @@ const eligibleAdminResources = computed(() => {
   return adminResources.value.filter(item => (item.type || '').trim().toLowerCase() === 'apikey' &&
     isImportGroupCompatible(item.platform || '', group?.platform || '') && item.groupIds?.includes(selectedAdminGroupId.value))
 })
-watch([selectedKeyId, selectedAdminGroupId, selectedAdminResourceId, connectKeyMode, connectAccountMode], () => {
-  replaceAdminCredential.value = false
-  if (connectFailure.value?.message === credentialMismatchMessage) {
+const clearRetryableConnectFailure = () => {
+  if (connectOutcome.value === 'failed' && connectFailure.value?.retryAllowed) {
     connectFailure.value = null
     realConnectError.value = ''
   }
+}
+watch([selectedKeyId, selectedAdminGroupId, selectedAdminResourceId, connectKeyMode, connectAccountMode], () => {
+  replaceAdminCredential.value = false
+  clearRetryableConnectFailure()
 })
+watch([selectedGroupType, connectOwnGroups], clearRetryableConnectFailure)
 let upstreamKeyReadGeneration = 0
 let adminResourceReadGeneration = 0
 
@@ -381,7 +387,17 @@ const setConnectPriorityMode = (mode: ImportAccountSettings['priorityMode']) => 
 }
 const connectConfiguration = computed<ImportConfiguration | null>(() => connectResult.value?.configuration ?? null)
 const connectHasModelWarning = computed(() => connectConfiguration.value?.modelState === 'not_synced')
+const initialImportDiagnostic = (failure: ImportFailure): ImportDiagnostic | undefined => {
+  const diagnostics = failure.diagnostics?.filter(diagnostic => diagnostic.stage === failure.stage &&
+    diagnostic.message !== 'admin.mySites.errors.importModelSyncWarning' &&
+    !['account_cleanup', 'key_cleanup'].includes(diagnostic.stage)) ?? []
+  return diagnostics.find(diagnostic => diagnostic.message === failure.message) ?? diagnostics[0]
+}
+const connectInitialDiagnostic = computed(() => connectFailure.value ? initialImportDiagnostic(connectFailure.value) : undefined)
 const connectDiagnostics = computed(() => connectFailure.value?.diagnostics ?? connectResult.value?.diagnostics ?? [])
+const isExplicitUpstreamPermissionDenial = (diagnostic?: ImportDiagnostic): boolean =>
+  diagnostic?.target === 'upstream' && diagnostic.reason === 'admin.upstream.errors.forbidden' &&
+  Boolean(diagnostic.detail?.toLowerCase().includes('the access token lacks the required permission'))
 const connectDiagnosticsUnavailable = computed(() => connectFailure.value?.diagnosticsUnavailable || connectResult.value?.diagnosticsUnavailable)
 const importReasonLabel = (reason: string | undefined, target?: ImportDiagnostic['target']): string => {
   if (!reason) return ''
@@ -410,11 +426,13 @@ const diagnosticGuide = (diagnostic: ImportDiagnostic): string => {
   if (reason === 'admin.upstream.errors.upstreamKeyQuotaExhausted') return t(prefix + 'quota')
   if (reason === 'admin.upstream.errors.upstreamKeyExpired') return t(prefix + 'expired')
   if (reason === 'admin.upstream.errors.announcementAckRequired') return t(prefix + 'announcement')
+  if (isExplicitUpstreamPermissionDenial(diagnostic)) return '请到上游站点的访问令牌权限设置，允许本次失败步骤所需的 Key 管理操作。查询权限可能无法读取完整 Key、创建或清理 Key。具体权限名称以该站点设置为准。'
   if (reason === 'admin.upstream.errors.forbidden' || diagnostic.httpStatus === 403) return t(prefix + 'forbidden', { object })
   if (reason === 'admin.upstream.errors.rateLimited' || diagnostic.httpStatus === 429) return t(prefix + 'rateLimited')
   if (['admin.upstream.errors.networkTimeout', 'admin.upstream.errors.networkUnreachable', 'admin.upstream.errors.tlsFailed'].includes(reason)) return t(prefix + 'network', { object })
   if (diagnostic.stage === 'model_sync') return t(prefix + 'model')
-  if (diagnostic.stage === 'configuration_check') return t(prefix + 'configuration')
+  if (diagnostic.stage === 'configuration_check') return connectFailure.value?.retryAllowed
+    ? '请按具体原因处理，修复后可重新导入。' : t(prefix + 'configuration')
   if (diagnostic.stage === 'account_cleanup' || diagnostic.stage === 'key_cleanup') return t(prefix + 'cleanup', { object })
   if (diagnostic.target === 'local') return t(prefix + 'local')
   return t(prefix + 'records', { object })
@@ -422,9 +440,21 @@ const diagnosticGuide = (diagnostic: ImportDiagnostic): string => {
 const connectPreflightGuide = computed(() => {
   if (connectFailure.value?.message === 'admin.adminAccounts.errors.noCurrentAccount') return t('admin.groupRates.connect.importResult.preflightWorkspace')
   if (connectFailure.value?.message === 'admin.mySites.errors.connectionExists') return t('admin.groupRates.connect.importResult.preflightExisting')
-  if (usingExistingAccount.value) return '本次未创建账号或 Key，请根据具体原因调整所选资源或更换凭据确认后重试。'
   return t('admin.groupRates.connect.importResult.preflightReconnect')
 })
+const selectionReadErrorText = (error: unknown, fallback: string): string => {
+  const failure = error instanceof Error && error.name === 'ImportApiError' ? error as ImportApiError : null
+  const diagnostic = failure?.trusted ? initialImportDiagnostic(failure) : undefined
+  if (diagnostic) {
+    return [fallback, isExplicitUpstreamPermissionDenial(diagnostic) ? '上游访问令牌权限不足。' : importReasonLabel(diagnostic.reason, diagnostic.target),
+      safeScopedErrorText(diagnostic.detail) || t('admin.groupRates.connect.importResult.unknownDetail', { object: t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`) }),
+      diagnosticGuide(diagnostic)].filter(Boolean).join(' ')
+  }
+  const message = error instanceof Error ? error.message : ''
+  const cause = message !== 'admin.mySites.errors.request' && te(message) ? t(message)
+    : message === '读取结果格式未确认，请重新打开窗口检查该步骤。' ? message : '未能确认具体原因，请查看 Hub 后端读取记录。'
+  return `${fallback} ${cause}`
+}
 const connectModelSummary = computed(() => {
   const config = connectConfiguration.value
   if (!config) return ''
@@ -459,6 +489,8 @@ watch([() => currentAccount.value?.id, () => currentAccount.value?.createdAt, ad
   mySiteMappings.value = []
   upstreamKeys.value = []
   adminResources.value = []
+  upstreamKeysError.value = ''
+  adminResourcesError.value = ''
   selectedKeyId.value = ''
   selectedAdminGroupId.value = ''
   selectedAdminResourceId.value = ''
@@ -1434,6 +1466,8 @@ const openConnector = async (rate: GroupRate) => {
   connectResult.value = null
   connectFailure.value = null
   realConnectError.value = ''
+  upstreamKeysError.value = ''
+  adminResourcesError.value = ''
   connectRefreshError.value = ''
   connectGroupSelectionNotice.value = ''
   resetImportSettings()
@@ -1450,8 +1484,12 @@ const openConnector = async (rate: GroupRate) => {
   const generation = connectorGeneration
   const workspace = currentAccount.value?.id
   const isCurrent = () => pageIsMounted && generation === connectorGeneration && workspace === currentAccount.value?.id
-  try { await loadMySiteMappingData(false, isCurrent) } catch {
-    if (isCurrent()) realConnectError.value = t('admin.groupRates.connect.importSettings.loadFailed')
+  try { await loadMySiteMappingData(false, isCurrent) } catch (error) {
+    if (isCurrent()) {
+      const detail = error instanceof Error ? error as Error & { detail?: string; next?: string } : undefined
+      const knownCause = detail?.message && detail.message !== 'admin.mySites.errors.request' && te(detail.message) ? t(detail.message) : ''
+      realConnectError.value = [t('admin.groupRates.connect.importSettings.loadFailed'), safeScopedErrorText(detail?.detail) || knownCause, safeScopedErrorText(detail?.next)].filter(Boolean).join(' ')
+    }
   }
 }
 
@@ -1484,10 +1522,12 @@ const closeConnector = () => {
   selectedGroupType.value = ''
   selectedChannelType.value = 0
   upstreamKeys.value = []
+  upstreamKeysError.value = ''
   selectedKeyId.value = ''
   isLoadingKeys.value = false
   selectedAdminGroupId.value = ''
   adminResources.value = []
+  adminResourcesError.value = ''
   selectedAdminResourceId.value = ''
   isLoadingAdminResources.value = false
   addToPricingMapping.value = true
@@ -1503,6 +1543,8 @@ const setConnectMode = async (mode: 'real' | 'bind') => {
   connectorGeneration++
   isLoadingKeys.value = false
   isLoadingAdminResources.value = false
+  upstreamKeysError.value = ''
+  adminResourcesError.value = ''
   resetImportSettings()
   connectResult.value = null
   connectFailure.value = null
@@ -1528,8 +1570,9 @@ const setConnectKeyMode = async (mode: 'new' | 'existing') => {
   upstreamKeyReadGeneration++
   isLoadingKeys.value = false
   upstreamKeys.value = []
+  upstreamKeysError.value = ''
   selectedKeyId.value = ''
-  realConnectError.value = ''
+  if (hasLoadedMappingOptions.value && connectFailure.value?.retryAllowed !== false) realConnectError.value = ''
   if (mode === 'existing' && connectingRate.value) await loadUpstreamKeys(connectingRate.value)
 }
 const setConnectAccountMode = (mode: 'new' | 'existing') => {
@@ -1540,8 +1583,9 @@ const setConnectAccountMode = (mode: 'new' | 'existing') => {
   selectedAdminGroupId.value = ''
   selectedAdminResourceId.value = ''
   adminResources.value = []
+  adminResourcesError.value = ''
   replaceAdminCredential.value = false
-  realConnectError.value = ''
+  if (hasLoadedMappingOptions.value && connectFailure.value?.retryAllowed !== false) realConnectError.value = ''
 }
 
 const loadAdminResourcesForGroup = async (groupId: string) => {
@@ -1550,6 +1594,7 @@ const loadAdminResourcesForGroup = async (groupId: string) => {
   selectedAdminGroupId.value = groupId
   selectedAdminResourceId.value = ''
   adminResources.value = []
+  adminResourcesError.value = ''
   if (!groupId) { isLoadingAdminResources.value = false; return }
   const generation = connectorGeneration
   const workspace = currentAccount.value?.id
@@ -1558,10 +1603,10 @@ const loadAdminResourcesForGroup = async (groupId: string) => {
   try {
     const resources = await listAdminResources(groupId)
     if (isCurrent()) adminResources.value = resources
-  } catch {
+  } catch (error) {
     if (isCurrent()) {
       adminResources.value = []
-      realConnectError.value = t('admin.groupRates.connect.adminResourcesFailed')
+      adminResourcesError.value = selectionReadErrorText(error, t('admin.groupRates.connect.adminResourcesFailed'))
     }
   } finally {
     if (isCurrent()) isLoadingAdminResources.value = false
@@ -1767,12 +1812,19 @@ const submitRealConnect = async () => {
       const failure = error instanceof Error && error.name === 'ImportApiError' ? error as ImportApiError : null
       connectFailure.value = failure?.trusted ? failure : null
       if (failure?.trusted) {
-        const initialDiagnostics = failure.diagnostics?.filter(diagnostic => diagnostic.stage === failure.stage &&
-          diagnostic.message !== 'admin.mySites.errors.importModelSyncWarning' &&
-          !['account_cleanup', 'key_cleanup'].includes(diagnostic.stage)) ?? []
-        const initialDiagnostic = initialDiagnostics.find(diagnostic => diagnostic.message === failure.message) ?? initialDiagnostics[0]
+        const initialDiagnostic = initialImportDiagnostic(failure)
         const message = initialDiagnostic?.message ?? failure.message
-        realConnectError.value = te(message) ? t(message) : t('admin.groupRates.connect.realFailed')
+        if (failure.message === 'admin.mySites.errors.accountCreationPendingVerification') {
+          realConnectError.value = t(failure.message)
+        } else if (isExplicitUpstreamPermissionDenial(initialDiagnostic)) {
+          realConnectError.value = '上游访问令牌权限不足。'
+        } else if (initialDiagnostic?.stage === 'validation' && initialDiagnostic.target === 'upstream') {
+          realConnectError.value = '核对已有上游 Key 失败。'
+        } else if (message === 'admin.mySites.errors.request') {
+          realConnectError.value = '导入检查未通过，请查看具体原因。'
+        } else {
+          realConnectError.value = te(message) ? t(message) : t('admin.groupRates.connect.realFailed')
+        }
       }
       else if (!(error instanceof Error) || !te(error.message)) realConnectError.value = t('admin.mySites.errors.importResponsePending')
       connectOutcome.value = failure?.trusted && ((failure.stage === 'validation' && failure.cleanup === 'not_needed') || (failure.retryAllowed && ['confirmed', 'not_needed'].includes(failure.cleanup))) ? 'failed' : 'pending'
@@ -1791,11 +1843,15 @@ const loadUpstreamKeys = async (rate: GroupRate) => {
   const readGeneration = ++upstreamKeyReadGeneration
   const isCurrent = () => pageIsMounted && generation === connectorGeneration && workspace === currentAccount.value?.id && connectingRate.value === rate && usingExistingKey.value && readGeneration === upstreamKeyReadGeneration
   isLoadingKeys.value = true
+  upstreamKeysError.value = ''
   try {
     const keys = await listUpstreamKeys(rate.siteId, rate.groupId ?? '', rate.groupName)
     if (isCurrent()) upstreamKeys.value = keys
-  } catch {
-    if (isCurrent()) { upstreamKeys.value = []; realConnectError.value = '读取当前上游分组的已有 Key 失败，请核对上游登录及 API 地址后重新选择。' }
+  } catch (error) {
+    if (isCurrent()) {
+      upstreamKeys.value = []
+      upstreamKeysError.value = selectionReadErrorText(error, '读取当前上游分组的已有 Key 失败，请核对上游登录及 API 地址后重新选择。')
+    }
   } finally {
     if (isCurrent()) isLoadingKeys.value = false
   }
@@ -2834,7 +2890,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 <Button type="button" size="sm" :disabled="connectFormLocked" :variant="connectKeyMode === 'new' ? 'default' : 'secondary'" :aria-pressed="connectKeyMode === 'new'" @click="setConnectKeyMode('new')">新建 Key</Button>
                 <Button type="button" size="sm" :disabled="connectFormLocked" :variant="connectKeyMode === 'existing' ? 'default' : 'secondary'" :aria-pressed="connectKeyMode === 'existing'" @click="setConnectKeyMode('existing')">使用已有 Key</Button>
               </div>
-              <p class="text-xs leading-5 text-muted-foreground">{{ connectKeyMode === 'new' ? '在当前上游分组创建一个专用 Key。' : '从当前上游分组选择已有 Key，不删除原资源。' }}</p>
+              <p class="text-xs leading-5 text-muted-foreground">{{ connectKeyMode === 'existing' ? '从当前上游分组选择已有 Key，提交时需要读取完整 Key。已有资源不会被删除。' : connectingRate.platform === 'newapi' ? '在当前上游分组创建专用 Key，需要创建、查找新 Key 和读取完整 Key 的权限。导入失败时可能需要清理本次新建的 Key。' : '在当前上游分组创建专用 Key，创建时由上游返回完整 Key，需要创建权限。导入失败时可能需要清理本次新建的 Key。' }}</p>
             </div>
             <div class="rounded-xl border border-border/60 bg-surface/50 p-3 space-y-2" role="group" aria-label="主站账号">
               <p class="text-sm font-semibold text-foreground">主站账号</p>
@@ -2983,6 +3039,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               <Loader2 class="mr-2 h-4 w-4 animate-spin" />
               {{ t('admin.groupRates.connect.bindKeysLoading') }}
             </div>
+            <p v-else-if="upstreamKeysError" role="alert" class="text-sm text-warning break-words">{{ upstreamKeysError }}</p>
             <div v-else-if="upstreamKeys.length === 0" class="px-4 py-6 text-center text-sm text-muted-foreground">
               {{ t('admin.groupRates.connect.bindKeysEmpty') }}
             </div>
@@ -3089,6 +3146,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               </select>
               <ChevronDown class="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             </div>
+            <p v-if="!hasLoadedMappingOptions" class="text-xs leading-5 text-warning">{{ isActionLoading ? '正在读取主站分组…' : '主站分组未能读取，请按具体原因处理后重新打开导入窗口。' }}</p>
             <p data-bind-profit-help class="text-xs leading-5 text-muted-foreground">下拉选项里的利润率，是假设账号放进该分组时的估算：（该分组倍率－上方“上游倍率”）÷该分组倍率，只用于参考，不会修改主站。显示“—”表示该分组倍率不大于零（主站没有返回倍率时也按 0 显示），或上方“上游倍率”缺失；前者请到主站检查分组倍率，后者请到上游管理同步后点‘刷新数据’。</p>
           </div>
 
@@ -3102,6 +3160,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               <Loader2 class="mr-2 h-4 w-4 animate-spin" />
               {{ t('admin.groupRates.connect.adminResourcesLoading') }}
             </div>
+            <p v-else-if="adminResourcesError" role="alert" class="text-sm text-warning break-words">{{ adminResourcesError }}</p>
             <div v-else-if="eligibleAdminResources.length === 0" class="rounded-lg border border-dashed border-border/70 px-4 py-6 text-center text-sm text-muted-foreground">
               {{ adminPlatform === 'sub2api' ? '该分组下没有符合平台的 API Key 类型账号，可改选其他分组或新建账号。' : t('admin.groupRates.connect.adminResourcesEmpty') }}
             </div>
@@ -3161,7 +3220,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 </span>
               </label>
               <div v-if="filteredOwnGroups.length === 0" class="px-4 py-3 text-sm text-muted-foreground">
-                {{ t(isC5Import ? (connectAccountPlatform ? 'admin.groupRates.connect.noPlatformGroups' : 'admin.groupRates.connect.selectPlatformFirst') : 'admin.groupRates.connect.ownGroupPlaceholder') }}
+                {{ !hasLoadedMappingOptions ? (isActionLoading ? '正在读取主站分组…' : t('admin.groupRates.connect.importSettings.loadFailed')) : t(isC5Import ? (connectAccountPlatform ? 'admin.groupRates.connect.noPlatformGroups' : 'admin.groupRates.connect.selectPlatformFirst') : 'admin.groupRates.connect.ownGroupPlaceholder') }}
               </div>
             </div>
           </div>
@@ -3200,7 +3259,8 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           </div>
 
           <div v-if="connectFailure && !credentialMismatch" class="space-y-2 break-words text-sm text-warning" data-import-failure>
-            <p>{{ t('admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${connectFailure.stage}`) }}</p>
+            <p v-if="!connectInitialDiagnostic">{{ t('admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${connectFailure.stage}`) }}</p>
+            <p v-if="connectFailure.message === 'admin.mySites.errors.upstreamKeyCleanupPendingVerification' && connectInitialDiagnostic && connectInitialDiagnostic.message !== connectFailure.message">{{ t(connectFailure.message) }}</p>
             <p>{{ t(`admin.groupRates.connect.importResult.cleanup.${connectFailure.cleanup}`) }}<template v-if="usingExistingKey || usingExistingAccount"> 已选择的已有资源不会被删除。</template></p>
             <p v-if="!connectFailure.diagnostics?.length && connectFailure.reason">{{ importReasonLabel(connectFailure.reason) }}</p>
             <p v-if="connectFailure.retryAllowed">{{ t('admin.groupRates.connect.importResult.retry') }}</p>
@@ -3238,8 +3298,8 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           <div v-if="connectDiagnostics.length && !credentialMismatch" class="space-y-3 break-words text-sm text-warning" data-import-diagnostics>
             <div v-for="(diagnostic, index) in connectDiagnostics" :key="index" class="space-y-1">
               <p v-if="diagnostic.stage === 'newapi_group_registration'" class="font-medium">{{ t(diagnostic.message) }}</p>
-              <p v-else class="font-medium">{{ t(diagnostic.stage === 'model_sync' ? 'admin.groupRates.connect.importResult.modelHint' : ['account_cleanup', 'key_cleanup'].includes(diagnostic.stage) ? 'admin.groupRates.connect.importResult.cleanupHint' : 'admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${diagnostic.stage}`) }}</p>
-              <p>{{ t('admin.groupRates.connect.importResult.target') }}：{{ t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`) }}<span v-if="diagnostic.stage === 'model_sync'">；{{ t('admin.groupRates.connect.importResult.modelReturnedByMain') }}</span></p>
+              <p v-else class="font-medium">{{ t(diagnostic.message === 'admin.mySites.errors.importModelSyncWarning' ? 'admin.groupRates.connect.importResult.modelHint' : ['account_cleanup', 'key_cleanup'].includes(diagnostic.stage) ? 'admin.groupRates.connect.importResult.cleanupHint' : 'admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${diagnostic.stage}`) }}</p>
+              <p>{{ t('admin.groupRates.connect.importResult.target') }}：{{ t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`) }}<span v-if="diagnostic.stage === 'model_sync' && diagnostic.target === 'main' && diagnostic.httpStatus">；{{ t('admin.groupRates.connect.importResult.modelReturnedByMain') }}</span></p>
               <p v-if="diagnostic.httpStatus">{{ t('admin.groupRates.connect.importResult.httpStatus') }}：{{ diagnostic.httpStatus }}</p>
               <p v-if="diagnostic.reason">{{ importReasonLabel(diagnostic.reason, diagnostic.target) }}</p>
               <p>{{ t('admin.groupRates.connect.importResult.detail') }}：{{ diagnostic.detail || t('admin.groupRates.connect.importResult.unknownDetail', { object: t(`admin.groupRates.connect.importResult.targets.${diagnostic.target}`) }) }}</p>

@@ -40,6 +40,9 @@ func TestC5REDReplayLookupFailureCannotAuthorizeNewOperation(t *testing.T) {
 		if failure.RetryAllowed || failure.StatusCode != 409 || failure.Cleanup != "pending" || failure.Stage != "persistence" {
 			t.Errorf("unknown prior operation must stay pending without authorizing a new operation: stage=%s cleanup=%s retry=%t HTTP=%d", failure.Stage, failure.Cleanup, failure.RetryAllowed, failure.StatusCode)
 		}
+		if len(failure.Diagnostics) != 1 || !strings.Contains(failure.Diagnostics[0].Detail, "本次尚未发起新建或修改请求") {
+			t.Fatal("failed prior operation read did not explain that this attempt made no mutation")
+		}
 		public, _ := json.Marshal(failure)
 		if strings.Contains(string(public), "synthetic operation lookup") {
 			t.Error("lookup cause escaped the safe response")
@@ -50,5 +53,32 @@ func TestC5REDReplayLookupFailureCannotAuthorizeNewOperation(t *testing.T) {
 	}
 	if base.connection == nil || base.connection.OperationID != "c5-fixed-red" || base.connection.AdminAccountID != "22" || base.connection.UpstreamKeyID != "11" {
 		t.Fatal("lookup failure changed the existing completed binding")
+	}
+}
+
+type importDuplicateLookupFailureRepo struct {
+	*testConnRepo
+	cause error
+}
+
+func (r *importDuplicateLookupFailureRepo) ListRealConnections(context.Context, string, string) ([]RealConnection, error) {
+	return nil, r.cause
+}
+
+func TestImportDuplicateLookupFailureExplainsReadWithoutChangingSharedCallers(t *testing.T) {
+	remote := &c5RedTransport{platform: "openai"}
+	service, base := c5RedService(t, remote)
+	cause := errors.New("synthetic duplicate lookup unavailable")
+	service.connRepository = &importDuplicateLookupFailureRepo{testConnRepo: base, cause: cause}
+	if err := service.rejectDuplicateTarget(t.Context(), "user-1", "admin-1", "site-1", "70", "upstream-only", true); !errors.Is(err, cause) {
+		t.Fatalf("shared legacy caller lost original read error: %v", err)
+	}
+	_, err := service.RealConnect(t.Context(), "user-1", c5RedRequest(t, ""))
+	var failure *ImportFailure
+	if !errors.As(err, &failure) || !errors.Is(err, cause) || failure.StatusCode != 400 || failure.Stage != "validation" || !failure.RetryAllowed || failure.Cleanup != "not_needed" || !strings.Contains(failure.Diagnostics[0].Detail, "Hub 无法读取已有对接") {
+		t.Fatalf("import duplicate read not accurately diagnosed: %#v, %v", failure, err)
+	}
+	if remote.keyCreates != 0 || remote.accountCreates != 0 || remote.keyDeletes != 0 || base.saveCalls != 0 {
+		t.Fatal("duplicate lookup failure entered mutation flow")
 	}
 }

@@ -16,6 +16,11 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:5555',
         changeOrigin: true,
+        configure: proxy => {
+          proxy.on('proxyReq', (proxyReq, req) => {
+            proxyReq.setHeader('CF-Connecting-IP', req.socket.remoteAddress ?? '')
+          })
+        },
       },
     },
   },

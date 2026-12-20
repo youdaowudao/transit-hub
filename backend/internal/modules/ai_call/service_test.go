@@ -2,7 +2,6 @@ package ai_call
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +15,8 @@ import (
 	"transithub/backend/internal/shared/authctx"
 )
 
-const fixtureToken = "th-ai-synthetic-only-token-not-a-real-credential"
+const fixtureIP = "192.0.2.10"
+const wrongIP = "192.0.2.11"
 
 var fixtureOwner = chanshui.Owner{UserID: "fixture-user", WorkspaceID: "fixture-workspace"}
 
@@ -28,20 +28,51 @@ func (fixtureWorkspace) RequireCurrentID(context.Context, string) (string, error
 
 type memoryStore struct {
 	allowed bool
+	ip      string
+	mode    string
 	items   []task
 }
 
 func (m *memoryStore) enabled(_ context.Context, o chanshui.Owner) (bool, error) {
-	return m.allowed && o == fixtureOwner, nil
+	return m.allowed && m.ip != "" && o == fixtureOwner, nil
 }
-func (m *memoryStore) setEnabled(_ context.Context, o chanshui.Owner, enabled bool) error {
+func (m *memoryStore) settings(_ context.Context, o chanshui.Owner) (bool, string, string, error) {
+	if o != fixtureOwner {
+		return false, "", directSource, nil
+	}
+	mode := m.mode
+	if mode == "" {
+		mode = directSource
+	}
+	return m.allowed, m.ip, mode, nil
+}
+func (m *memoryStore) workspaces(_ context.Context, ips sourceIPs, workspace string) ([]authorizedWorkspace, error) {
+	ip := ips.Direct
+	if m.mode == cloudflareSource {
+		ip = ips.Cloudflare
+	}
+	if m.allowed && ip == m.ip && ip != "" && (workspace == "" || workspace == fixtureOwner.WorkspaceID) {
+		return []authorizedWorkspace{{Owner: fixtureOwner, WorkspaceID: fixtureOwner.WorkspaceID, Name: "fixture"}}, nil
+	}
+	return nil, nil
+}
+func (m *memoryStore) setEnabled(_ context.Context, o chanshui.Owner, enabled bool, ip, mode string) error {
 	if o != fixtureOwner {
 		return errDisabled
 	}
 	m.allowed = enabled
+	m.ip = ip
+	m.mode = mode
 	return nil
 }
-func (m *memoryStore) enqueue(_ context.Context, t task) (task, error) {
+func (m *memoryStore) enqueue(_ context.Context, t task, ips sourceIPs) (task, error) {
+	ip := ips.Direct
+	if m.mode == cloudflareSource {
+		ip = ips.Cloudflare
+	}
+	if !m.allowed || ip != m.ip {
+		return task{}, errDisabled
+	}
 	for _, item := range m.items {
 		if item.Owner == t.Owner && item.RequestID == t.RequestID {
 			if item.AIDetectionInput != t.AIDetectionInput {
@@ -63,7 +94,7 @@ func (m *memoryStore) get(_ context.Context, o chanshui.Owner, id string) (task,
 	return task{}, pgx.ErrNoRows
 }
 func (m *memoryStore) recover(context.Context) error { return nil }
-func (m *memoryStore) next(context.Context, string) (task, error) {
+func (m *memoryStore) next(context.Context) (task, error) {
 	for i, item := range m.items {
 		if item.Status == "queued" {
 			item.Status = "submitting"
@@ -121,18 +152,20 @@ func (f *fakeDetector) AIHistoryReport(ctx context.Context, o chanshui.Owner, id
 }
 
 func setupFixture() (*Service, *memoryStore, *fakeDetector, *http.ServeMux) {
-	digest := sha256.Sum256([]byte(fixtureToken))
 	store := &memoryStore{}
 	d := &fakeDetector{status: "running"}
-	service := &Service{store: store, workspace: fixtureWorkspace{}, detector: d, user: fixtureOwner.UserID, tokenHash: digest[:], available: true, wake: make(chan struct{}, 1)}
+	service := &Service{store: store, workspace: fixtureWorkspace{}, detector: d, available: true, wake: make(chan struct{}, 1)}
 	mux := http.NewServeMux()
 	RegisterRoutes(mux, service)
 	return service, store, d, mux
 }
-func request(mux *http.ServeMux, method, path, body, token string, human bool) *httptest.ResponseRecorder {
+func request(mux *http.ServeMux, method, path, body, ip string, human bool) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	if token != "" {
-		r.Header.Set("Authorization", "Bearer "+token)
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	if ip != "" {
+		r.RemoteAddr = ip + ":12345"
 	}
 	if human {
 		r = r.WithContext(authctx.WithUserID(r.Context(), fixtureOwner.UserID))
@@ -143,45 +176,54 @@ func request(mux *http.ServeMux, method, path, body, token string, human bool) *
 }
 func TestAIIndependentPermissionQueueIdempotencyAndReport(t *testing.T) {
 	service, store, d, mux := setupFixture()
-	body := `{"workspaceId":"fixture-workspace","requestId":"first","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
-	if w := request(mux, "POST", "/api/ai/detections", body, "ordinary-session", true); w.Code != 401 {
+	body := `{"requestId":"first","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
+	if w := request(mux, "POST", "/api/ai/detections", body, wrongIP, true); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "POST", "/api/ai/detections", body, fixtureToken, false); w.Code != 403 {
+	if w := request(mux, "POST", "/api/ai/detections", body, fixtureIP, false); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":true}`, fixtureToken, false); w.Code != 401 {
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":true,"allowedIp":"192.0.2.10"}`, fixtureIP, false); w.Code != 401 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":true}`, "", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"enabled":true`) {
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":true,"allowedIp":"192.0.2.10"}`, "", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"enabled":true`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", "/api/ai/workspaces", "", wrongIP, false); w.Code != 403 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", "/api/ai/workspaces", "", fixtureIP, false); w.Code != 200 || !strings.Contains(w.Body.String(), fixtureOwner.WorkspaceID) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", body, wrongIP, false); w.Code != 403 {
 		t.Fatal(w.Code, w.Body)
 	}
 	for i := 0; i < 2; i++ {
-		if w := request(mux, "POST", "/api/ai/detections", body, fixtureToken, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"status":"queued"`) {
+		if w := request(mux, "POST", "/api/ai/detections", body, fixtureIP, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"status":"queued"`) {
 			t.Fatal(w.Code, w.Body)
 		}
 	}
 	if len(store.items) != 1 {
 		t.Fatal("duplicate queue item")
 	}
-	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, "637", "638", 1), fixtureToken, false); w.Code != 409 {
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, "637", "638", 1), fixtureIP, false); w.Code != 409 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, `"preset":"deep"`, `"preset":"deep","key":"injected"`, 1), fixtureToken, false); w.Code != 422 {
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, `"preset":"deep"`, `"preset":"deep","key":"injected"`, 1), fixtureIP, false); w.Code != 422 {
 		t.Fatal(w.Code)
 	}
 	second := strings.Replace(strings.Replace(body, "first", "second", 1), "637", "638", 1)
-	if w := request(mux, "POST", "/api/ai/detections", second, fixtureToken, false); w.Code != 202 {
+	if w := request(mux, "POST", "/api/ai/detections", second, fixtureIP, false); w.Code != 202 {
 		t.Fatal(w.Code)
 	}
-	item, _ := store.next(t.Context(), fixtureOwner.UserID)
+	item, _ := store.next(t.Context())
 	if item.RequestID != "first" || !service.submit(t.Context(), &item) || item.Status != "running" {
 		t.Fatal(item)
 	}
 	path := "/api/ai/detections/first?workspaceId=fixture-workspace"
 	for _, status := range []string{"running", "partial"} {
 		d.status = status
-		w := request(mux, "GET", path, "", fixtureToken, false)
+		w := request(mux, "GET", path, "", fixtureIP, false)
 		if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"`+status+`"`) || !strings.Contains(w.Body.String(), "full evidence") || !strings.Contains(w.Body.String(), "fixture upstream rate limit") {
 			t.Fatal(w.Code, w.Body)
 		}
@@ -190,41 +232,41 @@ func TestAIIndependentPermissionQueueIdempotencyAndReport(t *testing.T) {
 		t.Fatal(d.submitted)
 	}
 	service.waitForReport(t.Context(), &item)
-	next, _ := store.next(t.Context(), fixtureOwner.UserID)
+	next, _ := store.next(t.Context())
 	if next.RequestID != "second" {
 		t.Fatal(next)
 	}
 	d.reject = makeProblem("submission", "上游返回限流，请联系管理员检查额度", "not_started", true)
 	service.submit(t.Context(), &next)
-	w := request(mux, "GET", "/api/ai/detections/second?workspaceId=fixture-workspace", "", fixtureToken, false)
+	w := request(mux, "GET", "/api/ai/detections/second?workspaceId=fixture-workspace", "", fixtureIP, false)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "上游返回限流") || !strings.Contains(w.Body.String(), `"status":"failed"`) {
 		t.Fatal(w.Code, w.Body)
 	}
-	if w := request(mux, "GET", strings.Replace(path, "fixture-workspace", "other", 1), "", fixtureToken, false); w.Code != 403 {
+	if w := request(mux, "GET", strings.Replace(path, "fixture-workspace", "other", 1), "", fixtureIP, false); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "GET", "/api/ai/reports?workspaceId=fixture-workspace&from=2026-12-19T00:00:00Z&to=2026-12-20T00:00:00Z", "", fixtureToken, false); w.Code != 200 || !strings.Contains(w.Body.String(), "old-report") || d.from.Day() != 19 || d.to.Day() != 20 || d.historicalOwner != fixtureOwner {
+	if w := request(mux, "GET", "/api/ai/reports?workspaceId=fixture-workspace&from=2026-12-19T00:00:00Z&to=2026-12-20T00:00:00Z", "", fixtureIP, false); w.Code != 200 || !strings.Contains(w.Body.String(), "old-report") || d.from.Day() != 19 || d.to.Day() != 20 || d.historicalOwner != fixtureOwner {
 		t.Fatal(w.Code, w.Body)
 	}
-	if w := request(mux, "GET", "/api/ai/reports/old-report?workspaceId=fixture-workspace", "", fixtureToken, false); w.Code != 200 || !strings.Contains(w.Body.String(), "full evidence") {
+	if w := request(mux, "GET", "/api/ai/reports/old-report?workspaceId=fixture-workspace", "", fixtureIP, false); w.Code != 200 || !strings.Contains(w.Body.String(), "full evidence") {
 		t.Fatal(w.Code, w.Body)
 	}
-	if w := request(mux, "GET", "/api/ai/reports/old-report/vision.png?workspaceId=fixture-workspace", "", fixtureToken, false); w.Code != 200 || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != "fixture PNG" {
+	if w := request(mux, "GET", "/api/ai/reports/old-report/vision.png?workspaceId=fixture-workspace", "", fixtureIP, false); w.Code != 200 || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != "fixture PNG" {
 		t.Fatal(w.Code, w.Body)
 	}
-	if w := request(mux, "GET", "/api/ai/reports/old-report/vision.png?workspaceId=other", "", fixtureToken, false); w.Code != 403 {
+	if w := request(mux, "GET", "/api/ai/reports/old-report/vision.png?workspaceId=other", "", fixtureIP, false); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "GET", "/api/ai/reports/other?workspaceId=fixture-workspace", "", fixtureToken, false); w.Code != 404 {
+	if w := request(mux, "GET", "/api/ai/reports/other?workspaceId=fixture-workspace", "", fixtureIP, false); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "GET", "/api/ai/reports?workspaceId=fixture-workspace&from=bad", "", fixtureToken, false); w.Code != 422 {
+	if w := request(mux, "GET", "/api/ai/reports?workspaceId=fixture-workspace&from=bad", "", fixtureIP, false); w.Code != 422 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":false}`, "", true); w.Code != 200 {
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":false,"allowedIp":"192.0.2.10"}`, "", true); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
-	if w := request(mux, "GET", path, "", fixtureToken, false); w.Code != 403 {
+	if w := request(mux, "GET", path, "", fixtureIP, false); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
 }
@@ -232,18 +274,19 @@ func TestAIIndependentPermissionQueueIdempotencyAndReport(t *testing.T) {
 func TestUnknownSubmissionNeverRetries(t *testing.T) {
 	service, store, d, mux := setupFixture()
 	store.allowed = true
+	store.ip = fixtureIP
 	body := `{"workspaceId":"fixture-workspace","requestId":"lost","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
-	request(mux, "POST", "/api/ai/detections", body, fixtureToken, false)
-	item, _ := store.next(t.Context(), fixtureOwner.UserID)
+	request(mux, "POST", "/api/ai/detections", body, fixtureIP, false)
+	item, _ := store.next(t.Context())
 	d.reject = makeProblem("submission", "受理响应丢失", "unknown", false)
 	service.submit(t.Context(), &item)
 	if item.Status != "unknown" {
 		t.Fatal(item)
 	}
-	if w := request(mux, "POST", "/api/ai/detections", body, fixtureToken, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"status":"unknown"`) {
+	if w := request(mux, "POST", "/api/ai/detections", body, fixtureIP, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"status":"unknown"`) {
 		t.Fatal(w.Code, w.Body)
 	}
-	if _, err := store.next(t.Context(), fixtureOwner.UserID); err != pgx.ErrNoRows || len(d.submitted) != 1 {
+	if _, err := store.next(t.Context()); err != pgx.ErrNoRows || len(d.submitted) != 1 {
 		t.Fatal(err, d.submitted)
 	}
 }
@@ -251,15 +294,16 @@ func TestUnknownSubmissionNeverRetries(t *testing.T) {
 func TestKnownQueueRejectionWaitsWithoutTreatingItAsAccepted(t *testing.T) {
 	service, store, detector, mux := setupFixture()
 	store.allowed = true
+	store.ip = fixtureIP
 	body := `{"workspaceId":"fixture-workspace","requestId":"wait","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
-	request(mux, "POST", "/api/ai/detections", body, fixtureToken, false)
-	item, _ := store.next(t.Context(), fixtureOwner.UserID)
+	request(mux, "POST", "/api/ai/detections", body, fixtureIP, false)
+	item, _ := store.next(t.Context())
 	detector.reject = &chanshui.Problem{Status: 429, Step: "submission", Message: "检测队列已满", OperationResult: "not_started", Retryable: true}
 	service.submit(t.Context(), &item)
 	if item.Status != "queued" || item.ReportID != "" {
 		t.Fatal(item)
 	}
-	item, _ = store.next(t.Context(), fixtureOwner.UserID)
+	item, _ = store.next(t.Context())
 	detector.reject = nil
 	service.submit(t.Context(), &item)
 	if item.Status != "running" || item.Problem != nil || item.ReportID == "" {
@@ -273,4 +317,74 @@ func (f *fakeDetector) AIHistoryImage(_ context.Context, o chanshui.Owner, id st
 		return nil, &chanshui.Problem{Status: 404, Message: "没有找到此工作区的报告"}
 	}
 	return []byte("fixture PNG"), nil
+}
+
+func TestIPChangeRevokesOldCallerAndAllowsNewCaller(t *testing.T) {
+	_, store, _, mux := setupFixture()
+	store.allowed = true // Previously enabled row has no IP after migration.
+	if w := request(mux, "GET", "/api/ai/workspaces", "", fixtureIP, false); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	save := func(ip string) {
+		body := `{"workspaceId":"fixture-workspace","enabled":true,"allowedIp":"` + ip + `"}`
+		if w := request(mux, "PUT", "/api/settings/ai-call", body, "", true); w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	save(fixtureIP)
+	if w := request(mux, "GET", "/api/ai/detection-targets", "", fixtureIP, false); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	save(wrongIP)
+	if w := request(mux, "GET", "/api/ai/detection-targets", "", fixtureIP, false); w.Code != 403 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", "/api/ai/detection-targets", "", wrongIP, false); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+func TestCloudflareModeRejectsDirectAndForgedHeaders(t *testing.T) {
+	_, _, _, mux := setupFixture()
+	save := func(mode string) {
+		body := `{"workspaceId":"fixture-workspace","enabled":true,"allowedIp":"192.0.2.10","ipSource":"` + mode + `"}`
+		if w := request(mux, "PUT", "/api/settings/ai-call", body, "", true); w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	invoke := func(peer, cf, xff string) int {
+		r := httptest.NewRequest("GET", "/api/ai/workspaces", nil)
+		r.RemoteAddr = peer
+		if cf != "" {
+			r.Header.Set("CF-Connecting-IP", cf)
+		}
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+	save(cloudflareSource)
+	if got := invoke("127.0.0.1:1234", fixtureIP, wrongIP); got != 200 {
+		t.Fatal(got)
+	}
+	for _, peer := range []string{fixtureIP + ":1234", wrongIP + ":1234"} {
+		if got := invoke(peer, fixtureIP, fixtureIP); got != 403 {
+			t.Fatal(got)
+		}
+	}
+	if got := invoke("127.0.0.1:1234", "", fixtureIP); got != 403 {
+		t.Fatal(got)
+	}
+	if got := invoke("127.0.0.1:1234", wrongIP, fixtureIP); got != 403 {
+		t.Fatal(got)
+	}
+	save(directSource)
+	if got := invoke("127.0.0.1:1234", fixtureIP, ""); got != 403 {
+		t.Fatal(got)
+	}
+	if got := invoke(fixtureIP+":1234", wrongIP, wrongIP); got != 200 {
+		t.Fatal(got)
+	}
 }

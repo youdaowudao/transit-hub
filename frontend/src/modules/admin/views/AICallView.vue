@@ -5,7 +5,7 @@ import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { requestJson } from '../api/adminRequest'
 import { t } from '@/locales'
 
-type AICallSettings = { workspaceId: string; userId: string; enabled: boolean; configured: boolean }
+type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean }
 const { currentAccount, isSwitching, isCurrentAccountSession } = useAdminAccounts()
 const workspaceId = computed(() => currentAccount.value?.id ?? '')
 const config = ref<AICallSettings | null>(null)
@@ -13,6 +13,9 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const saved = ref(false)
+const allowedIp = ref('')
+const ipSource = ref<'direct' | 'cloudflare'>('direct')
+const currentIP = computed(() => ipSource.value === 'cloudflare' ? config.value?.cloudflareIp : config.value?.directIp)
 let generation = 0
 const ready = computed(() => !!workspaceId.value && isCurrentAccountSession(workspaceId.value) && !isSwitching.value)
 const canChange = computed(() => ready.value && currentAccount.value?.platform === 'sub2api' && config.value?.workspaceId === workspaceId.value && !loading.value && !saving.value)
@@ -20,26 +23,26 @@ const message = (err: unknown) => err instanceof Error ? t(err.message) : '操�
 
 const load = async () => {
   const current = ++generation
-  config.value = null; error.value = ''; saved.value = false; loading.value = false; saving.value = false
+  config.value = null; allowedIp.value = ''; ipSource.value = 'direct'; error.value = ''; saved.value = false; loading.value = false; saving.value = false
   if (!ready.value) return
   loading.value = true
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call')
-    if (current === generation && ready.value && result.workspaceId === workspaceId.value) config.value = result
+    if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource }
   } catch (err) { if (current === generation) error.value = message(err) }
   finally { if (current === generation) loading.value = false }
 }
 watch([workspaceId, ready], load, { immediate: true })
 
-const toggle = async () => {
+const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value) => {
   if (!canChange.value || !config.value) return
   const current = generation
   saving.value = true; error.value = ''; saved.value = false
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call', {
-      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, enabled: !config.value.enabled }),
+      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, enabled, allowedIp: ip.trim(), ipSource: source }),
     })
-    if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; saved.value = true }
+    if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource; saved.value = true }
   } catch (err) { if (current === generation) error.value = message(err) }
   finally { if (current === generation) saving.value = false }
 }
@@ -59,7 +62,7 @@ const toggle = async () => {
               <h2 class="font-medium">模型检测</h2>
               <button type="button" role="switch" aria-label="AI 模型检测权限" :aria-checked="config?.enabled ?? false" :disabled="!canChange" data-testid="ai-detection-switch"
                 class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-                :class="config?.enabled ? 'bg-primary' : 'bg-muted-foreground/40'" @click="toggle">
+                :class="config?.enabled ? 'bg-primary' : 'bg-muted-foreground/40'" @click="config && save(!config.enabled, config.enabled ? config.allowedIp : allowedIp, config.enabled ? config.ipSource : ipSource)">
                 <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.enabled ? 'translate-x-5' : 'translate-x-0'" />
               </button>
           </div>
@@ -73,24 +76,22 @@ const toggle = async () => {
       <p v-if="currentAccount?.platform !== 'sub2api'" class="mt-4 text-sm text-muted-foreground">请选择 Sub2API 工作区后开启模型检测。</p>
     </section>
     <section v-if="config" class="space-y-3 rounded-lg border border-border bg-card p-5">
-      <h2 class="font-medium">连接信息</h2>
-      <p class="text-sm" :class="config.configured ? 'text-green-600' : 'text-muted-foreground'">{{ config.configured ? '独立 AI 调用凭证已配置' : '独立 AI 调用凭证尚未配置。请由管理员在服务器端完成一次性配置。' }}</p>
-      <p v-if="!config.configured" class="text-xs text-muted-foreground">服务器配置项为 TRANSITHUB_AI_CALL_USER_ID（下方授权用户 ID）和 TRANSITHUB_AI_CALL_TOKEN_SHA256（以 th-ai- 开头的专用随机凭证的 SHA-256 摘要）。调用程序应从受保护的位置使用凭证。</p>
-      <dl class="grid gap-2 text-sm md:grid-cols-[120px_1fr]">
-        <dt class="text-muted-foreground">工作区 ID</dt><dd class="break-all font-mono">{{ config.workspaceId }}</dd>
-        <dt class="text-muted-foreground">授权用户 ID</dt><dd class="break-all font-mono">{{ config.userId }}</dd>
-        <dt class="text-muted-foreground">调用入口</dt><dd class="font-mono">/api/ai/</dd>
-      </dl>
-      <p class="text-sm text-muted-foreground">使用专用调用凭证访问模型检测接口，凭证由受信任的调用程序提供。开启权限后即可使用当前工作区内的账号。</p>
-      <div class="space-y-1 overflow-x-auto rounded-md bg-muted p-3 text-xs font-mono">
-        <div>GET /api/ai/detection-targets?workspaceId=…</div>
-        <div>POST /api/ai/detections</div>
-        <div>GET /api/ai/detections/&lt;requestId&gt;?workspaceId=…</div>
-        <div>GET /api/ai/reports?workspaceId=…&amp;from=…&amp;to=…</div>
-        <div>GET /api/ai/reports/&lt;reportId&gt;?workspaceId=…</div>
-        <div>GET /api/ai/reports/&lt;reportId&gt;/vision.png?workspaceId=…</div>
+      <h2 class="font-medium">AI 访问设置</h2>
+      <div class="flex flex-wrap items-center gap-3 text-sm">
+        <label for="ai-ip-source">连接方式</label>
+        <select id="ai-ip-source" v-model="ipSource" :disabled="!canChange" class="rounded-md border border-border bg-background px-3 py-2">
+          <option value="direct">直接连接</option>
+          <option value="cloudflare">Cloudflare Tunnel</option>
+        </select>
       </div>
-      <p class="text-xs text-muted-foreground">提交参数为 workspaceId、requestId、accountId、groupId、model、preset（fast / standard / deep）。重复提交同一 requestId 会返回原任务。历史时间使用含时区的 RFC3339 格式，开始时间包含、结束时间不包含，报告保存 30 天。</p>
+      <p class="text-sm text-muted-foreground">填入 AI 实际使用的来源 IP。开启模型检测后，此 IP 可以直接调用当前工作区的检测接口。</p>
+      <div class="flex max-w-lg flex-wrap items-center gap-2">
+        <input v-model="allowedIp" :disabled="!canChange" aria-label="允许访问的 AI IP" placeholder="IPv4 或 IPv6" class="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 text-sm" />
+        <button type="button" :disabled="!canChange || (allowedIp.trim() === config.allowedIp && ipSource === config.ipSource)" class="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50" @click="save(config.enabled)">保存设置</button>
+      </div>
+      <div v-if="currentIP" class="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">当前访问 IP {{ currentIP }} <button type="button" class="underline" :disabled="!canChange" @click="allowedIp = currentIP || ''">使用当前 IP</button></div>
+      <p class="text-sm" :class="config.enabled && config.allowedIp && config.available ? 'text-green-600' : 'text-muted-foreground'" role="status">{{ !config.available ? '当前服务不可运行模型检测' : !config.allowedIp ? '尚未设置允许访问的 IP' : config.enabled ? 'AI 模型检测已开放' : 'AI 模型检测已关闭' }}</p>
+      <p class="text-sm text-muted-foreground">调用入口 <code>/api/ai/</code>。只有一个已授权工作区时，AI 自动使用该工作区。</p>
     </section>
   </div>
 </template>

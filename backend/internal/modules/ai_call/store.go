@@ -13,7 +13,7 @@ import (
 
 const taskColumns = `user_id, workspace_id, request_id, account_id, group_id, model, preset, status, report_id, problem, message, created_at`
 
-const permissionQuery = `SELECT EXISTS (SELECT 1 FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' AND p.model_detection_enabled)`
+const permissionQuery = `SELECT EXISTS (SELECT 1 FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' AND p.model_detection_enabled AND p.allowed_ip <> '')`
 
 var errDisabled = errors.New("disabled")
 var errConflict = errors.New("conflict")
@@ -50,7 +50,41 @@ func (r repository) enabled(ctx context.Context, owner chanshui.Owner) (bool, er
 	return enabled, err
 }
 
-func (r repository) setEnabled(ctx context.Context, owner chanshui.Owner, enabled bool) error {
+type authorizedWorkspace struct {
+	Owner       chanshui.Owner `json:"-"`
+	WorkspaceID string         `json:"workspaceId"`
+	Name        string         `json:"name"`
+}
+
+func (r repository) settings(ctx context.Context, owner chanshui.Owner) (bool, string, string, error) {
+	var enabled bool
+	var ip, mode string
+	err := r.db.QueryRow(ctx, `SELECT model_detection_enabled,allowed_ip,ip_source FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2`, owner.UserID, owner.WorkspaceID).Scan(&enabled, &ip, &mode)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, "", directSource, nil
+	}
+	return enabled, ip, mode, err
+}
+
+func (r repository) workspaces(ctx context.Context, ips sourceIPs, workspace string) ([]authorizedWorkspace, error) {
+	rows, err := r.db.Query(ctx, `SELECT p.user_id,p.workspace_id,a.display_name FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.model_detection_enabled AND p.allowed_ip<>'' AND ((p.ip_source='direct' AND p.allowed_ip=$1) OR (p.ip_source='cloudflare' AND p.allowed_ip=$2)) AND a.platform='sub2api' AND ($3='' OR p.workspace_id=$3) ORDER BY a.display_name,p.workspace_id`, ips.Direct, ips.Cloudflare, workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []authorizedWorkspace{}
+	for rows.Next() {
+		var item authorizedWorkspace
+		if err := rows.Scan(&item.Owner.UserID, &item.Owner.WorkspaceID, &item.Name); err != nil {
+			return nil, err
+		}
+		item.WorkspaceID = item.Owner.WorkspaceID
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+func (r repository) setEnabled(ctx context.Context, owner chanshui.Owner, enabled bool, ip, mode string) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		// Avoid authorizing a deleted, foreign or non-Sub2API workspace.
 		var id string
@@ -61,7 +95,7 @@ func (r repository) setEnabled(ctx context.Context, owner chanshui.Owner, enable
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO ai_call_permissions(user_id, workspace_id, model_detection_enabled) VALUES ($1,$2,$3) ON CONFLICT(user_id, workspace_id) DO UPDATE SET model_detection_enabled=EXCLUDED.model_detection_enabled`, owner.UserID, owner.WorkspaceID, enabled)
+		_, err = tx.Exec(ctx, `INSERT INTO ai_call_permissions(user_id, workspace_id, model_detection_enabled, allowed_ip,ip_source) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(user_id, workspace_id) DO UPDATE SET model_detection_enabled=EXCLUDED.model_detection_enabled,allowed_ip=EXCLUDED.allowed_ip,ip_source=EXCLUDED.ip_source`, owner.UserID, owner.WorkspaceID, enabled, ip, mode)
 		if err != nil || enabled {
 			return err
 		}
@@ -70,12 +104,12 @@ func (r repository) setEnabled(ctx context.Context, owner chanshui.Owner, enable
 	})
 }
 
-func (r repository) enqueue(ctx context.Context, item task) (task, error) {
+func (r repository) enqueue(ctx context.Context, item task, ips sourceIPs) (task, error) {
 	var result task
 	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		// The permission row also serializes concurrent admissions per workspace.
 		var enabled bool
-		err := tx.QueryRow(ctx, `SELECT p.model_detection_enabled FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' FOR UPDATE OF p`, item.Owner.UserID, item.Owner.WorkspaceID).Scan(&enabled)
+		err := tx.QueryRow(ctx, `SELECT p.model_detection_enabled AND p.allowed_ip<>'' AND ((p.ip_source='direct' AND p.allowed_ip=$3) OR (p.ip_source='cloudflare' AND p.allowed_ip=$4)) FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' FOR UPDATE OF p`, item.Owner.UserID, item.Owner.WorkspaceID, ips.Direct, ips.Cloudflare).Scan(&enabled)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
 			return errDisabled
 		}
@@ -114,13 +148,13 @@ func (r repository) recover(ctx context.Context) error {
 	return err
 }
 
-func (r repository) next(ctx context.Context, user string) (task, error) {
+func (r repository) next(ctx context.Context) (task, error) {
 	// A previously accepted task is resumed before another queued task is sent.
-	item, err := scanTask(r.db.QueryRow(ctx, `SELECT `+taskColumns+` FROM ai_detection_tasks WHERE user_id=$1 AND status='running' ORDER BY sequence LIMIT 1`, user))
+	item, err := scanTask(r.db.QueryRow(ctx, `SELECT `+taskColumns+` FROM ai_detection_tasks WHERE status='running' ORDER BY sequence LIMIT 1`))
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return item, err
 	}
-	return scanTask(r.db.QueryRow(ctx, `UPDATE ai_detection_tasks SET status='submitting' WHERE sequence=(SELECT sequence FROM ai_detection_tasks WHERE user_id=$1 AND status='queued' ORDER BY sequence LIMIT 1 FOR UPDATE) RETURNING `+taskColumns, user))
+	return scanTask(r.db.QueryRow(ctx, `UPDATE ai_detection_tasks SET status='submitting' WHERE sequence=(SELECT sequence FROM ai_detection_tasks WHERE status='queued' ORDER BY sequence LIMIT 1 FOR UPDATE) RETURNING `+taskColumns))
 }
 
 func (r repository) update(ctx context.Context, item task) error {
@@ -128,7 +162,7 @@ func (r repository) update(ctx context.Context, item task) error {
 		// Serialize authorization revocation and returning a rejected task to the queue.
 		return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 			var enabled bool
-			err := tx.QueryRow(ctx, `SELECT model_detection_enabled FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2 FOR UPDATE`, item.Owner.UserID, item.Owner.WorkspaceID).Scan(&enabled)
+			err := tx.QueryRow(ctx, `SELECT model_detection_enabled AND allowed_ip<>'' FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2 FOR UPDATE`, item.Owner.UserID, item.Owner.WorkspaceID).Scan(&enabled)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
 				item.Status = "failed"
 				item.Problem = makeProblem("permission", "AI 模型检测权限已关闭，这项检测尚未提交", "not_started", true)

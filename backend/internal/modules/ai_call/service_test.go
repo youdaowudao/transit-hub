@@ -1,0 +1,276 @@
+package ai_call
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"transithub/backend/internal/modules/chanshui"
+	"transithub/backend/internal/modules/connection_health"
+	"transithub/backend/internal/shared/authctx"
+)
+
+const fixtureToken = "th-ai-synthetic-only-token-not-a-real-credential"
+
+var fixtureOwner = chanshui.Owner{UserID: "fixture-user", WorkspaceID: "fixture-workspace"}
+
+type fixtureWorkspace struct{}
+
+func (fixtureWorkspace) RequireCurrentID(context.Context, string) (string, error) {
+	return fixtureOwner.WorkspaceID, nil
+}
+
+type memoryStore struct {
+	allowed bool
+	items   []task
+}
+
+func (m *memoryStore) enabled(_ context.Context, o chanshui.Owner) (bool, error) {
+	return m.allowed && o == fixtureOwner, nil
+}
+func (m *memoryStore) setEnabled(_ context.Context, o chanshui.Owner, enabled bool) error {
+	if o != fixtureOwner {
+		return errDisabled
+	}
+	m.allowed = enabled
+	return nil
+}
+func (m *memoryStore) enqueue(_ context.Context, t task) (task, error) {
+	for _, item := range m.items {
+		if item.Owner == t.Owner && item.RequestID == t.RequestID {
+			if item.AIDetectionInput != t.AIDetectionInput {
+				return task{}, errConflict
+			}
+			return item, nil
+		}
+	}
+	t.Status = "queued"
+	m.items = append(m.items, t)
+	return t, nil
+}
+func (m *memoryStore) get(_ context.Context, o chanshui.Owner, id string) (task, error) {
+	for _, item := range m.items {
+		if item.Owner == o && item.RequestID == id {
+			return item, nil
+		}
+	}
+	return task{}, pgx.ErrNoRows
+}
+func (m *memoryStore) recover(context.Context) error { return nil }
+func (m *memoryStore) next(context.Context, string) (task, error) {
+	for i, item := range m.items {
+		if item.Status == "queued" {
+			item.Status = "submitting"
+			m.items[i] = item
+			return item, nil
+		}
+	}
+	return task{}, pgx.ErrNoRows
+}
+func (m *memoryStore) update(_ context.Context, t task) error {
+	for i, item := range m.items {
+		if item.RequestID == t.RequestID && item.Owner == t.Owner {
+			m.items[i] = t
+		}
+	}
+	return nil
+}
+
+type fakeDetector struct {
+	submitted       []string
+	status          string
+	reject          *chanshui.Problem
+	from, to        time.Time
+	historicalOwner chanshui.Owner
+}
+
+func (f *fakeDetector) SubmitAI(_ context.Context, o chanshui.Owner, i chanshui.AIDetectionInput, begin func() bool) (chanshui.AIDetectionReceipt, error) {
+	if o != fixtureOwner || !begin() {
+		return chanshui.AIDetectionReceipt{}, makeProblem("permission", "denied", "not_started", false)
+	}
+	f.submitted = append(f.submitted, i.AccountID)
+	if f.reject != nil {
+		return chanshui.AIDetectionReceipt{}, f.reject
+	}
+	return chanshui.AIDetectionReceipt{ReportID: strings.Repeat("a", 32)}, nil
+}
+func (f *fakeDetector) ReadAIReport(_ context.Context, _ string) (json.RawMessage, error) {
+	return json.RawMessage(`{"status":"` + f.status + `","probes":[{"id":"iq","error":"fixture upstream rate limit"}],"verdict":{"iq":{"answers":[{"answer":"full evidence"}]},"cache":{"samples":[1,2]}}}`), nil
+}
+func (f *fakeDetector) AICatalog(_ context.Context, owner chanshui.Owner) (connection_health.AuditCatalog, error) {
+	return connection_health.AuditCatalog{WorkspaceID: owner.WorkspaceID}, nil
+}
+func (f *fakeDetector) AIHistory(_ context.Context, o chanshui.Owner, from, to time.Time) ([]chanshui.Report, error) {
+	f.from = from
+	f.to = to
+	f.historicalOwner = o
+	return []chanshui.Report{{ReportID: "old-report", Model: "model-a"}}, nil
+}
+func (f *fakeDetector) AIHistoryReport(ctx context.Context, o chanshui.Owner, id string) (json.RawMessage, error) {
+	f.historicalOwner = o
+	if id != "old-report" {
+		return nil, &chanshui.Problem{Status: 404, Message: "没有找到此工作区的报告"}
+	}
+	return f.ReadAIReport(ctx, id)
+}
+
+func setupFixture() (*Service, *memoryStore, *fakeDetector, *http.ServeMux) {
+	digest := sha256.Sum256([]byte(fixtureToken))
+	store := &memoryStore{}
+	d := &fakeDetector{status: "running"}
+	service := &Service{store: store, workspace: fixtureWorkspace{}, detector: d, user: fixtureOwner.UserID, tokenHash: digest[:], available: true, wake: make(chan struct{}, 1)}
+	mux := http.NewServeMux()
+	RegisterRoutes(mux, service)
+	return service, store, d, mux
+}
+func request(mux *http.ServeMux, method, path, body, token string, human bool) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	if human {
+		r = r.WithContext(authctx.WithUserID(r.Context(), fixtureOwner.UserID))
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	return w
+}
+func TestAIIndependentPermissionQueueIdempotencyAndReport(t *testing.T) {
+	service, store, d, mux := setupFixture()
+	body := `{"workspaceId":"fixture-workspace","requestId":"first","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
+	if w := request(mux, "POST", "/api/ai/detections", body, "ordinary-session", true); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", body, fixtureToken, false); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":true}`, fixtureToken, false); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":true}`, "", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"enabled":true`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	for i := 0; i < 2; i++ {
+		if w := request(mux, "POST", "/api/ai/detections", body, fixtureToken, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"status":"queued"`) {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	if len(store.items) != 1 {
+		t.Fatal("duplicate queue item")
+	}
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, "637", "638", 1), fixtureToken, false); w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, `"preset":"deep"`, `"preset":"deep","key":"injected"`, 1), fixtureToken, false); w.Code != 422 {
+		t.Fatal(w.Code)
+	}
+	second := strings.Replace(strings.Replace(body, "first", "second", 1), "637", "638", 1)
+	if w := request(mux, "POST", "/api/ai/detections", second, fixtureToken, false); w.Code != 202 {
+		t.Fatal(w.Code)
+	}
+	item, _ := store.next(t.Context(), fixtureOwner.UserID)
+	if item.RequestID != "first" || !service.submit(t.Context(), &item) || item.Status != "running" {
+		t.Fatal(item)
+	}
+	path := "/api/ai/detections/first?workspaceId=fixture-workspace"
+	for _, status := range []string{"running", "partial"} {
+		d.status = status
+		w := request(mux, "GET", path, "", fixtureToken, false)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"`+status+`"`) || !strings.Contains(w.Body.String(), "full evidence") || !strings.Contains(w.Body.String(), "fixture upstream rate limit") {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	if len(d.submitted) != 1 {
+		t.Fatal(d.submitted)
+	}
+	service.waitForReport(t.Context(), &item)
+	next, _ := store.next(t.Context(), fixtureOwner.UserID)
+	if next.RequestID != "second" {
+		t.Fatal(next)
+	}
+	d.reject = makeProblem("submission", "上游返回限流，请联系管理员检查额度", "not_started", true)
+	service.submit(t.Context(), &next)
+	w := request(mux, "GET", "/api/ai/detections/second?workspaceId=fixture-workspace", "", fixtureToken, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "上游返回限流") || !strings.Contains(w.Body.String(), `"status":"failed"`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", strings.Replace(path, "fixture-workspace", "other", 1), "", fixtureToken, false); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "GET", "/api/ai/reports?workspaceId=fixture-workspace&from=2026-12-19T00:00:00Z&to=2026-12-20T00:00:00Z", "", fixtureToken, false); w.Code != 200 || !strings.Contains(w.Body.String(), "old-report") || d.from.Day() != 19 || d.to.Day() != 20 || d.historicalOwner != fixtureOwner {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", "/api/ai/reports/old-report?workspaceId=fixture-workspace", "", fixtureToken, false); w.Code != 200 || !strings.Contains(w.Body.String(), "full evidence") {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", "/api/ai/reports/old-report/vision.png?workspaceId=fixture-workspace", "", fixtureToken, false); w.Code != 200 || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != "fixture PNG" {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := request(mux, "GET", "/api/ai/reports/old-report/vision.png?workspaceId=other", "", fixtureToken, false); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "GET", "/api/ai/reports/other?workspaceId=fixture-workspace", "", fixtureToken, false); w.Code != 404 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "GET", "/api/ai/reports?workspaceId=fixture-workspace&from=bad", "", fixtureToken, false); w.Code != 422 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":false}`, "", true); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if w := request(mux, "GET", path, "", fixtureToken, false); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestUnknownSubmissionNeverRetries(t *testing.T) {
+	service, store, d, mux := setupFixture()
+	store.allowed = true
+	body := `{"workspaceId":"fixture-workspace","requestId":"lost","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
+	request(mux, "POST", "/api/ai/detections", body, fixtureToken, false)
+	item, _ := store.next(t.Context(), fixtureOwner.UserID)
+	d.reject = makeProblem("submission", "受理响应丢失", "unknown", false)
+	service.submit(t.Context(), &item)
+	if item.Status != "unknown" {
+		t.Fatal(item)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", body, fixtureToken, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"status":"unknown"`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if _, err := store.next(t.Context(), fixtureOwner.UserID); err != pgx.ErrNoRows || len(d.submitted) != 1 {
+		t.Fatal(err, d.submitted)
+	}
+}
+
+func TestKnownQueueRejectionWaitsWithoutTreatingItAsAccepted(t *testing.T) {
+	service, store, detector, mux := setupFixture()
+	store.allowed = true
+	body := `{"workspaceId":"fixture-workspace","requestId":"wait","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"deep"}`
+	request(mux, "POST", "/api/ai/detections", body, fixtureToken, false)
+	item, _ := store.next(t.Context(), fixtureOwner.UserID)
+	detector.reject = &chanshui.Problem{Status: 429, Step: "submission", Message: "检测队列已满", OperationResult: "not_started", Retryable: true}
+	service.submit(t.Context(), &item)
+	if item.Status != "queued" || item.ReportID != "" {
+		t.Fatal(item)
+	}
+	item, _ = store.next(t.Context(), fixtureOwner.UserID)
+	detector.reject = nil
+	service.submit(t.Context(), &item)
+	if item.Status != "running" || item.Problem != nil || item.ReportID == "" {
+		t.Fatal(item)
+	}
+}
+
+func (f *fakeDetector) AIHistoryImage(_ context.Context, o chanshui.Owner, id string) ([]byte, error) {
+	f.historicalOwner = o
+	if id != "old-report" {
+		return nil, &chanshui.Problem{Status: 404, Message: "没有找到此工作区的报告"}
+	}
+	return []byte("fixture PNG"), nil
+}

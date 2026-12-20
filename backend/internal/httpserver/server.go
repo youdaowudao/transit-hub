@@ -15,6 +15,7 @@ import (
 
 	"transithub/backend/internal/config"
 	"transithub/backend/internal/modules/admin_accounts"
+	"transithub/backend/internal/modules/ai_call"
 	"transithub/backend/internal/modules/auth"
 	"transithub/backend/internal/modules/chanshui"
 	"transithub/backend/internal/modules/connection_health"
@@ -62,6 +63,7 @@ type Server struct {
 	reportsService                 *reports.Service
 	mainAccountCheckSchedule       *my_sites.InventorySchedule
 	chanshuiService                *chanshui.Service
+	aiCallService                  *ai_call.Service
 	signupRiskService              *signup_risk.Service
 	upstreamService                interface {
 		StopSiteSyncRetries()
@@ -266,6 +268,8 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	server.chanshuiService.SetSessionAuthenticator(authService)
 	server.chanshuiService.SetReportDB(db)
 	chanshui.RegisterRoutes(server.mux, server.chanshuiService)
+	server.aiCallService = ai_call.New(db, adminAccountsService, server.chanshuiService, cfg.AICallUserID, cfg.AICallTokenSHA256, cfg.ChanshuiEnabled && !cfg.APIOnly)
+	ai_call.RegisterRoutes(server.mux, server.aiCallService)
 
 	userActivityRepository := user_activity.NewRepository(db)
 	runStorageStartup(cfg, userActivityRepository.EnsureSchema)
@@ -309,6 +313,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 		}
 		connHealthService.StartScheduler(context.Background())
 		server.chanshuiService.StartMaintenance()
+		server.aiCallService.Start()
 	}
 
 	// 策略设置变更时通知上游服务更新定时同步配置。
@@ -586,6 +591,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	if s.userActivityService != nil {
 		if err := s.userActivityService.Shutdown(ctx); err != nil {
+			shutdownErrors = append(shutdownErrors, err)
+		}
+	}
+	if s.aiCallService != nil {
+		if err := s.aiCallService.Shutdown(ctx); err != nil {
 			shutdownErrors = append(shutdownErrors, err)
 		}
 	}

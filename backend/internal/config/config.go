@@ -14,7 +14,7 @@ const (
 	defaultPublicDir = "/app/public"
 	// 升级、回滚脚本的 read_app_version 和新版本检查都按行首读这一行；
 	// 不要改这一行的格式，否则已部署的旧版本收不到新版本提示。
-	defaultAppVersion = "V3.2.57"
+	defaultAppVersion = "V3.2.58"
 )
 
 type Config struct {
@@ -58,6 +58,8 @@ type Config struct {
 
 	ProbeGlobalConcurrency int
 
+	AICallUserID                    string
+	AICallTokenSHA256               string
 	ChanshuiEnabled                 bool
 	ChanshuiBinaryPath              string
 	ChanshuiWebDir                  string
@@ -100,6 +102,8 @@ func Load() Config {
 		SMTPEncryptionKey:               os.Getenv("SMTP_ENCRYPTION_KEY"),
 		CredentialEncryptionKey:         os.Getenv("CREDENTIAL_ENCRYPTION_KEY"),
 		ProbeGlobalConcurrency:          envPositiveInt("TRANSITHUB_PROBE_GLOBAL_CONCURRENCY", 12),
+		AICallUserID:                    os.Getenv("TRANSITHUB_AI_CALL_USER_ID"),
+		AICallTokenSHA256:               os.Getenv("TRANSITHUB_AI_CALL_TOKEN_SHA256"),
 		ChanshuiEnabled:                 true,
 		ChanshuiBinaryPath:              os.Getenv("CHANSHUI_BINARY_PATH"),
 		ChanshuiWebDir:                  os.Getenv("CHANSHUI_WEB_DIR"),

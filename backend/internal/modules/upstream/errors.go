@@ -27,11 +27,13 @@ type RequestError struct {
 	StatusCode   int
 	UpstreamCode string
 	// Only allowlisted response metadata is retained; never keep a raw body.
-	RemoteReason    string
-	RemoteMessage   string
-	RemoteCode      *int
-	MutationOutcome string
-	Cause           error
+	RemoteReason       string
+	RemoteMessage      string
+	RemoteCode         *int
+	RemoteResponseType string
+	RemoteChallenge    bool
+	MutationOutcome    string
+	Cause              error
 }
 
 func (e *RequestError) Error() string {

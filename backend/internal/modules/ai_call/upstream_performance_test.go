@@ -21,10 +21,14 @@ func (f *performanceFixtureReader) ReadAIStationPerformance(ctx context.Context,
 	}
 	f.calls = append(f.calls, target)
 	rate := 99.25
-	if f.composite {
-		return upstream.StationPerformance{Status: "ok", PlatformResults: []upstream.StationPerformance{{SiteID: target.SiteID, Model: target.Model, Platform: "grok", Status: "ok"}, {SiteID: target.SiteID, Model: target.Model, Platform: "openai", Status: "ok"}}}
+	model := ""
+	if len(target.Models) > 0 {
+		model = target.Models[0]
 	}
-	return upstream.StationPerformance{SiteID: target.SiteID, GroupName: target.GroupName, Model: target.Model, Adapter: "newapi_perf", Status: "ok", Visibility: "user", Metrics: map[string]upstream.StationMetric{"success_rate": {Value: &rate, Unit: "percent"}}}
+	if f.composite {
+		return upstream.StationPerformance{Status: "ok", PlatformResults: []upstream.StationPerformance{{SiteID: target.SiteID, Model: model, Platform: "grok", Status: "ok"}, {SiteID: target.SiteID, Model: model, Platform: "openai", Status: "ok"}}}
+	}
+	return upstream.StationPerformance{SiteID: target.SiteID, GroupName: "station-other-group", Model: model, Adapter: "newapi_perf", Status: "ok", Visibility: "user", Metrics: map[string]upstream.StationMetric{"success_rate": {Value: &rate, Unit: "percent"}}}
 }
 
 func TestAIUpstreamPerformanceScopedAndIndependent(t *testing.T) {
@@ -51,14 +55,14 @@ func TestAIUpstreamPerformanceScopedAndIndependent(t *testing.T) {
 		}
 	}
 	w := request(mux, "GET", path, "", fixtureIP, false)
-	if w.Code != 200 || len(fixture.calls) != 1 || fixture.calls[0].Model != "actual" || fixture.calls[0].GroupName != "vip" {
+	if w.Code != 200 || len(fixture.calls) != 1 || len(fixture.calls[0].Models) != 1 || fixture.calls[0].Models[0] != "actual" || len(fixture.calls[0].MonitorMatches) == 0 || fixture.calls[0].MonitorMatches[0].GroupName != "vip" {
 		t.Fatalf("scope/dedup failed status=%d calls=%d", w.Code, len(fixture.calls))
 	}
 	var response struct {
 		Upstream []upstream.StationPerformance
 		Targets  []readTarget
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Upstream) != 1 || len(response.Targets) != 2 {
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Upstream) != 1 || len(response.Targets) != 2 || response.Upstream[0].GroupName != "station-other-group" {
 		t.Fatal("missing scoped result")
 	}
 	if strings.Contains(w.Body.String(), "synthetic-user") || strings.Contains(w.Body.String(), "outside") {
@@ -76,5 +80,44 @@ func TestAIUpstreamPerformanceCompositeResult(t *testing.T) {
 	var response struct{ Upstream []upstream.StationPerformance }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Upstream) != 2 || response.Upstream[0].Platform != "grok" || response.Upstream[1].Platform != "openai" {
 		t.Fatal("actual concrete platform rows not preserved")
+	}
+}
+
+func TestAIUpstreamPerformanceSiteOnly(t *testing.T) {
+	price := newPriceFixture(upstream.PlatformNewAPI)
+	fixture := &performanceFixtureReader{priceFixture: price}
+	s, _, mux := fixturePriceService(price)
+	s.upstreamRead.sites = fixture
+	priceEnable(t, mux)
+	w := request(mux, "GET", "/api/ai/upstream-performance?siteId=site&range=24h", "", fixtureIP, false)
+	if w.Code != 200 || len(fixture.calls) != 1 {
+		t.Fatalf("explicit owned site without group or model was not read: HTTP %d, calls %d", w.Code, len(fixture.calls))
+	}
+}
+
+func TestAIUpstreamPerformanceGroupSelectionKeepsBoundaries(t *testing.T) {
+	price := newPriceFixture(upstream.PlatformSub2API)
+	// Missing upstream group ID is now irrelevant for selecting the station.
+	price.bindings[0].GroupID = ""
+	price.bindings[1].GroupID = ""
+	fixture := &performanceFixtureReader{priceFixture: price}
+	s, _, mux := fixturePriceService(price)
+	s.upstreamRead.sites = fixture
+	priceEnable(t, mux)
+	path := "/api/ai/upstream-performance?groupId=61&range=24h"
+	w := request(mux, "GET", path, "", fixtureIP, false)
+	if w.Code != 200 || len(fixture.calls) != 1 || len(fixture.calls[0].Models) != 0 {
+		t.Fatal("station group selection still requires upstream group/model")
+	}
+	price.bindings[0].Status = "inactive"
+	price.bindings[1].Status = "inactive"
+	w = request(mux, "GET", path, "", fixtureIP, false)
+	if w.Code != 200 || len(fixture.calls) != 1 {
+		t.Fatal("inactive binding selected for station reads")
+	}
+	price.sites["site"].UserID = "outside"
+	w = request(mux, "GET", "/api/ai/upstream-performance?siteId=site&range=24h", "", fixtureIP, false)
+	if w.Code != 422 || len(fixture.calls) != 1 {
+		t.Fatal("foreign owner allowed explicit site read")
 	}
 }

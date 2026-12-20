@@ -4,25 +4,41 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"strconv"
-	"strings"
+	"slices"
 	"time"
 )
 
-// StationPerformanceTarget comes from the authorized workspace's resolved
-// binding, not from a caller-provided origin or a free-form path.
+// StationMonitorMatch preserves the old unique monitor detail lookup alongside
+// the complete directory. It never identifies or filters the station's data.
+type StationMonitorMatch struct {
+	GroupName string
+	Model     string
+}
+
+// StationPerformanceTarget contains only the authorized station and optional
+// model/detail selection. The configured origin is never supplied by the AI.
 type StationPerformanceTarget struct {
-	SiteID, GroupID, GroupName, Platform, Model, Range string
-	ExpectedBaseURL                                    string
-	ExpectedSitePlatform                               Platform
-	IncludeErrorBreakdown                              bool
+	SiteID, Range         string
+	Models                []string
+	MonitorMatches        []StationMonitorMatch
+	MonitorID             string
+	ExpectedBaseURL       string
+	ExpectedSitePlatform  Platform
+	IncludeErrorBreakdown bool
+}
+
+func StationSiteOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 func stationPerformanceResult(target StationPerformanceTarget) StationPerformance {
 	return StationPerformance{
-		SiteID: target.SiteID, UpstreamGroupID: target.GroupID, GroupName: target.GroupName,
-		Platform: target.Platform, Model: target.Model, Source: "station_reported",
-		Scope: "group_model", ObservedAt: time.Now().UTC(), Window: map[string]any{"requestedRange": target.Range},
+		SiteID: target.SiteID, Source: "station_reported",
+		Scope: "site", ObservedAt: time.Now().UTC(), Window: map[string]any{"requestedRange": target.Range},
 		Metrics: map[string]StationMetric{}, Series: []StationPerformancePoint{}, Status: "partial",
 	}
 }
@@ -44,13 +60,38 @@ func stationPerformanceFailure(out *StationPerformance, err error) {
 	var response *RequestError
 	if errors.As(err, &response) {
 		out.HTTPStatus = response.StatusCode
+		if knownStationRemoteReason(response.RemoteReason) {
+			out.RemoteReason = response.RemoteReason
+		}
+		switch response.RemoteResponseType {
+		case "json", "html", "other":
+			out.ResponseType = response.RemoteResponseType
+			challenge := response.RemoteChallenge
+			out.Challenge = &challenge
+		}
 		if response.Stage == "refresh" && response.Reason == ErrorRefreshTokenRejected {
 			out.Status, out.Reason, out.Retryable = "not_authorized", "站方拒绝原登录续期，需要在本站重新登录", false
 			return
 		}
 		switch response.StatusCode {
-		case 401, 403:
-			out.Status, out.Reason, out.Retryable = "not_authorized", "站方未接受当前登录或读取权限，请核对本站登录", false
+		case 401:
+			out.Status, out.Reason, out.Retryable = "not_authorized", "站方拒绝当前登录，请在本站重新登录", false
+			return
+		case 403:
+			out.Status, out.Reason, out.Retryable = "not_authorized", "站方拒绝此统计接口，当前登录是否失效未确认", false
+			switch response.RemoteReason {
+			case "CHANNEL_MONITOR_DISABLED":
+				out.Status, out.Reason = "disabled", "站方统计接口报告监控已关闭"
+			case "CHANNEL_MONITOR_MODE_MISMATCH":
+				out.Status, out.Reason = "not_supported", "站方统计接口报告监控版本不匹配"
+			case "GLOBAL_ACCESS_IP_BLOCKED":
+				out.Reason = "站方报告访问来源 IP 被封禁，请联系站点管理员核对"
+			case "BACKEND_MODE_ACTIVE":
+				out.Reason = "站方后台模式限制普通用户访问此接口"
+			}
+			if response.RemoteChallenge {
+				out.Reason = "站方返回访问防护挑战，请核对本站允许的正常访问方式"
+			}
 			return
 		case 404:
 			out.Status, out.Reason = "not_supported", "站方没有返回该统计接口，请核对站点版本"
@@ -81,14 +122,17 @@ func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Con
 	if scope.base.Scheme != "https" {
 		return ctx, errors.New("站点需使用HTTPS安全地址后才能读取用户统计")
 	}
-	// The statistics reader inherits no price or broad account routes.
+	scope.stationDiagnostics = true
 	scope.paths = map[string]bool{}
 	switch site.Platform {
 	case PlatformNewAPI:
 		scope.paths["/api/perf-metrics"] = true
+		scope.paths["/api/perf-metrics/summary"] = true
 	case PlatformSub2API:
 		scope.paths["/api/v1/settings/public"] = true
+		scope.paths["/api/v1/channel-monitor-v2/snapshot"] = true
 		scope.paths["/api/v1/channel-monitor-v2/matrix"] = true
+		scope.paths["/api/v1/channel-monitor-v2/models"] = true
 		scope.paths["/api/v1/channel-monitor-v2/errors"] = true
 		scope.paths["/api/v1/channel-monitors"] = true
 		scope.paths["/api/v1/auth/refresh"] = true
@@ -99,13 +143,13 @@ func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Con
 	return context.WithValue(ctx, aiReadContextKey{}, scope), nil
 }
 
-// ReadAIStationPerformance uses the original service-managed user session.
-// Only the typed performance projection leaves the upstream module.
+// ReadAIStationPerformance reads a station once using its service-managed
+// session. Independent station views retain their own successful or failed rows.
 func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace string, target StationPerformanceTarget, allowed func(context.Context) bool, slots chan struct{}) StationPerformance {
 	out := stationPerformanceResult(target)
 	hours := map[string]string{"90m": "2", "24h": "24", "7d": "168", "30d": "720"}[target.Range]
-	if hours == "" || target.Model == "" || !allowed(ctx) {
-		out.Status, out.Reason = "not_mapped", "目标分组、模型、时间范围或权限无法确认"
+	if hours == "" || !allowed(ctx) {
+		out.Status, out.Reason = "not_mapped", "目标站点、时间范围或权限无法确认"
 		return out
 	}
 	site, err := s.GetAIReadSite(ctx, user, workspace, target.SiteID)
@@ -113,6 +157,7 @@ func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace 
 		out.Status, out.Reason = "not_mapped", "当前工作区内的站点不存在或读取失败"
 		return out
 	}
+	out.SiteName, out.SiteOrigin = site.Name, StationSiteOrigin(site.BaseURL)
 	if target.ExpectedBaseURL != "" && (site.BaseURL != target.ExpectedBaseURL || site.Platform != target.ExpectedSitePlatform) {
 		out.Status, out.Reason = "partial", "站点配置已变化，请重新读取目标"
 		return out
@@ -121,9 +166,13 @@ func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace 
 		out.Status, out.Reason = "disabled", "站点已停用"
 		return out
 	}
+	if err := SiteReadAuthError(site); err != nil {
+		out.Status, out.Reason = "not_authorized", "本站上次登录已被拒绝或尚未验证，请在上游站点编辑中重新登录"
+		return out
+	}
 	ctx, err = withAIStationRead(ctx, site, allowed, slots)
 	if err != nil {
-		out.Status, out.Reason = "not_supported", "站点地址或平台无法确认"
+		out.Status, out.Reason = "not_supported", err.Error()
 		return out
 	}
 	userSession := AIReadUserSession(site)
@@ -144,134 +193,275 @@ func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace 
 	if userSession {
 		out.Visibility = "user"
 	}
+	var rows []StationPerformance
 	if site.Platform == PlatformNewAPI {
-		if target.GroupName == "" {
-			out.Status, out.Reason = "not_mapped", "站方实际分组名称无法确认"
+		if target.MonitorID != "" {
+			out.Status, out.Reason = "not_supported", "本站不提供 SUB V1 监控详情"
 			return out
 		}
-		body, err := s.platformService.AIReadGET(ctx, site, "/api/perf-metrics", url.Values{
-			"model": {target.Model}, "group": {target.GroupName}, "hours": {hours},
-		}, userSession)
-		if err != nil {
-			stationPerformanceFailure(&out, err)
-			return out
-		}
-		projectNewAPIStationPerformance(&out, body)
+		rows = s.readNewStationPerformance(ctx, site, target, out, hours, userSession)
 	} else {
 		if !userSession {
 			out.Status, out.Reason = "not_authorized", "本站没有可用普通用户登录，请重新登录"
 			return out
 		}
-		s.readSubStationPerformance(ctx, site, target, &out)
+		rows = s.readSubStationPerformance(ctx, site, target, out)
 	}
 	// A concurrent reconfiguration or logout makes the captured data stale.
-	current, currentErr := s.GetAIReadSite(ctx, user, workspace, target.SiteID)
+	checkCtx := ctx
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// The outbound budget has expired; permit only the final bounded local
+		// state check so earlier successful views can still be returned safely.
+		var cancel context.CancelFunc
+		checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+	}
+	current, currentErr := s.GetAIReadSite(checkCtx, user, workspace, target.SiteID)
 	if currentErr != nil || current == nil || !current.IsEnabled() || current.BaseURL != original.BaseURL || current.Platform != original.Platform ||
-		(userSession && (site.Session == nil || s.validateSiteReadResult(ctx, *original, *site.Session) != nil)) {
-		out = stationPerformanceResult(target)
+		(userSession && (site.Session == nil || s.validateSiteReadResult(checkCtx, *original, *site.Session) != nil)) {
 		out.Status, out.Reason, out.Retryable = "partial", "查询期间本站登录或配置已变化，请重新查询", true
+		return out
 	}
-	out.ObservedAt = time.Now().UTC()
-	for i := range out.PlatformResults {
-		out.PlatformResults[i].ObservedAt = out.ObservedAt
-	}
+	stationFinish(&out, rows)
 	return out
 }
 
-func (s *Service) readSubStationPerformance(ctx context.Context, site *Site, target StationPerformanceTarget, out *StationPerformance) {
-	settings, err := s.platformService.AIReadGET(ctx, site, "/api/v1/settings/public", nil, true)
+func stationParts(out StationPerformance) []StationPerformance {
+	if len(out.PlatformResults) != 0 {
+		return out.PlatformResults
+	}
+	return []StationPerformance{out}
+}
+
+func (s *Service) stationGET(ctx context.Context, site *Site, out *StationPerformance, path string, query url.Values, user bool) (map[string]any, error) {
+	started := time.Now()
+	payload, err := s.platformService.AIReadGET(ctx, site, path, query, user)
+	elapsed := time.Since(started).Milliseconds()
+	out.ElapsedMS, out.ObservedAt = &elapsed, time.Now().UTC()
 	if err != nil {
 		stationPerformanceFailure(out, err)
-		return
-	}
-	config := stationObject(settings["data"])
-	enabled, ok := config["channel_monitor_enabled"].(bool)
-	if !ok {
+	} else {
 		out.HTTPStatus = 200
-		out.Status, out.Reason = "shape_changed", "站方未提供可信的监控启用状态"
-		return
 	}
-	if !enabled {
-		out.HTTPStatus = 200
-		out.Status, out.Reason = "disabled", "站方没有开启监控"
-		return
+	return payload, err
+}
+
+func (s *Service) readNewStationPerformance(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance, hours string, user bool) []StationPerformance {
+	var rows []StationPerformance
+	if len(target.Models) == 0 {
+		part := stationRow(base)
+		part.Adapter, part.Step = "newapi_perf", "summary"
+		payload, err := s.stationGET(ctx, site, &part, "/api/perf-metrics/summary", url.Values{"hours": {hours}}, user)
+		if err == nil {
+			projectNewAPISummary(&part, payload)
+		}
+		if part.Status == "not_supported" || part.Status == "shape_changed" {
+			part.Reason += "；请指定模型查询本站可用的模型详情"
+		}
+		return stationParts(part)
 	}
-	switch stationString(config, "channel_monitor_mode") {
-	case "v2":
-		out.Adapter = "sub_v2"
-		groupID, err := strconv.ParseInt(target.GroupID, 10, 64)
-		if err != nil || groupID <= 0 || strings.Contains(target.Model, ",") || strings.Contains(target.Platform, ",") {
-			out.Status, out.Reason = "not_mapped", "无法确定站方统计所需的实际分组编号、平台或模型"
-			return
+	for _, model := range target.Models {
+		part := stationRow(base)
+		part.Adapter, part.Step, part.Model, part.Scope = "newapi_perf", "model", model, "model"
+		payload, err := s.stationGET(ctx, site, &part, "/api/perf-metrics", url.Values{"model": {model}, "hours": {hours}}, user)
+		if err == nil {
+			projectNewAPIStationPerformance(&part, payload)
 		}
-		query := url.Values{"range": {target.Range}, "model": {target.Model}, "group_id": {strconv.FormatInt(groupID, 10)}}
-		if target.Platform != "" {
-			query.Set("platform", target.Platform)
+		rows = append(rows, stationParts(part)...)
+	}
+	return rows
+}
+
+func stationHasData(rows []StationPerformance) bool {
+	return slices.ContainsFunc(rows, func(row StationPerformance) bool { return row.Status == "ok" })
+}
+
+func stationUnsupported(rows []StationPerformance) bool {
+	return len(rows) > 0 && !slices.ContainsFunc(rows, func(row StationPerformance) bool {
+		return row.Status != "not_supported" && row.Status != "shape_changed"
+	})
+}
+
+func (s *Service) readSubStationPerformance(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance) []StationPerformance {
+	settings := stationRow(base)
+	settings.Step = "settings"
+	payload, err := s.stationGET(ctx, site, &settings, "/api/v1/settings/public", nil, true)
+	config := stationObject(payload["data"])
+	enabled, enabledKnown := config["channel_monitor_enabled"].(bool)
+	if enabledKnown && !enabled {
+		settings.Status, settings.Reason = "disabled", "站方没有开启监控"
+		return []StationPerformance{settings}
+	}
+	if err != nil && !stationUnsupported([]StationPerformance{settings}) {
+		return []StationPerformance{settings}
+	}
+	mode := stationString(config, "channel_monitor_mode")
+	if !enabledKnown {
+		mode = ""
+	}
+	quotaVisible, _ := config["channel_monitor_show_quota"].(bool)
+	if mode == "v2" {
+		rows := s.readSubV2(ctx, site, target, base)
+		if stationUnsupported(rows) && target.MonitorID == "" {
+			rows = append(rows, s.readSubV1(ctx, site, target, base, quotaVisible)...)
 		}
-		query.Set("group_by", "platform_group_model")
-		body, err := s.platformService.AIReadGET(ctx, site, "/api/v1/channel-monitor-v2/matrix", query, true)
-		if err != nil {
-			stationPerformanceFailure(out, err)
-			return
+		return rows
+	}
+	// An unknown or legacy mode starts with the existing V1 directory.
+	rows := s.readSubV1(ctx, site, target, base, quotaVisible)
+	if (mode == "v1" && stationUnsupported(rows)) || (mode != "v1" && !stationHasData(rows)) {
+		rows = append(rows, s.readSubV2(ctx, site, target, base)...)
+	}
+	return rows
+}
+
+func (s *Service) readSubV2(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance) []StationPerformance {
+	if target.MonitorID != "" {
+		part := stationRow(base)
+		part.Adapter, part.Step = "sub_v2", "monitor"
+		part.Status, part.Reason = "not_supported", "V2 不提供 V1 监控编号详情"
+		return []StationPerformance{part}
+	}
+	var rows []StationPerformance
+	type step struct {
+		path, name, scope string
+		filterModels      bool
+		project           func(*StationPerformance, map[string]any)
+	}
+	steps := []step{
+		{"/api/v1/channel-monitor-v2/matrix", "platform_group", "platform_group", false, projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/snapshot", "snapshot", "site", true, projectSubV2Snapshot},
+		{"/api/v1/channel-monitor-v2/matrix", "platform_group_model", "platform_group_model", true, projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/models", "models", "platform_model", true, projectSubV2Models},
+		{"/api/v1/channel-monitor-v2/matrix", "platform", "platform", false, projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/matrix", "platform_model", "platform_model", true, projectSubV2StationPerformance},
+	}
+	for _, entry := range steps {
+		part := stationRow(base)
+		part.Adapter, part.Step, part.Scope, part.Shape = "sub_v2", entry.name, entry.scope, entry.name
+		query := url.Values{"range": {target.Range}}
+		if entry.path == "/api/v1/channel-monitor-v2/matrix" {
+			query.Set("group_by", entry.name)
 		}
-		projectSubV2StationPerformance(out, body)
-		if target.IncludeErrorBreakdown && out.Status == "ok" {
-			query.Del("group_by")
-			if len(out.PlatformResults) == 0 {
-				s.readStationErrorBreakdown(ctx, site, query, out)
-			} else {
-				for index := range out.PlatformResults {
-					s.readStationErrorBreakdown(ctx, site, query, &out.PlatformResults[index])
-				}
+		if entry.filterModels && len(target.Models) > 0 {
+			query["model"] = target.Models
+			part.SelectedModels = target.Models
+		}
+		payload, err := s.stationGET(ctx, site, &part, entry.path, query, true)
+		if err == nil {
+			entry.project(&part, payload)
+		}
+		rows = append(rows, stationParts(part)...)
+	}
+	if target.IncludeErrorBreakdown {
+		part := stationRow(base)
+		part.Adapter, part.Step, part.Shape = "sub_v2", "errors", "error_breakdown"
+		query := url.Values{"range": {target.Range}}
+		if len(target.Models) > 0 {
+			query["model"] = target.Models
+			part.SelectedModels = target.Models
+		}
+		payload, err := s.stationGET(ctx, site, &part, "/api/v1/channel-monitor-v2/errors", query, true)
+		if err == nil {
+			projectSubV2Errors(&part, payload)
+			part.Status, part.Reason = part.ErrorBreakdownStatus, part.ErrorBreakdownReason
+			if part.Status == "ok" && len(part.ErrorBreakdown) == 0 {
+				part.Status, part.Reason = "no_data", "站方未返回当前窗口的错误分类"
 			}
 		}
-	case "v1":
-		out.Adapter = "sub_v1"
-		if target.GroupName == "" {
-			out.Status, out.Reason = "not_mapped", "站方实际分组名称无法确认"
-			return
+		rows = append(rows, part)
+	}
+	return rows
+}
+
+func (s *Service) readSubV1(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance, quotaVisible bool) []StationPerformance {
+	part := stationRow(base)
+	part.Adapter, part.Step = "sub_v1", "monitor_list"
+	if quotaVisible {
+		part.Status, part.Reason = "not_supported", "站方V1目录包含配额展示，未读取该目录"
+		return []StationPerformance{part}
+	}
+	list, err := s.stationGET(ctx, site, &part, "/api/v1/channel-monitors", nil, true)
+	if err != nil {
+		return []StationPerformance{part}
+	}
+	rows := projectSubV1Directory(&part, list)
+	items, valid := stationList(stationObject(list["data"]), "items")
+	if !valid {
+		return rows
+	}
+	// Retain the previous uniquely matched monitor's richer detail, while
+	// treating its label only as a label. Explicit IDs come from this list.
+	details := map[string]map[string]any{}
+	if target.MonitorID != "" {
+		for _, value := range items {
+			row := stationObject(value)
+			if id, ok := stationPositiveID(row["id"]); ok && id == target.MonitorID {
+				details[id] = row
+				break
+			}
 		}
-		quotaVisible, known := config["channel_monitor_show_quota"].(bool)
-		if !known || quotaVisible {
-			out.Status, out.Reason = "not_supported", "站方未明确关闭配额展示，尚无已确认监控编号"
-			return
+		if len(details) == 0 {
+			fail := stationRow(base)
+			fail.Adapter, fail.Step, fail.MonitorID = "sub_v1", "monitor_detail", target.MonitorID
+			fail.Status, fail.Reason = "not_mapped", "该监控编号未出现在本站当前用户可见目录"
+			rows = append(rows, fail)
 		}
-		list, err := s.platformService.AIReadGET(ctx, site, "/api/v1/channel-monitors", nil, true)
-		if err != nil {
-			stationPerformanceFailure(out, err)
-			return
+	} else {
+		for _, match := range target.MonitorMatches {
+			if id, row := selectSubV1Monitor(list, match.GroupName, match.Model); id != "" {
+				details[id] = row
+			}
 		}
-		if _, valid := stationList(stationObject(list["data"]), "items"); !valid {
-			out.Status, out.Reason, out.HTTPStatus = "shape_changed", "站方未返回有效的监控目录数组", 200
-			return
+	}
+	// Visit IDs in the station's original directory order.
+	for _, value := range items {
+		row := stationObject(value)
+		id, ok := stationPositiveID(row["id"])
+		if !ok || details[id] == nil {
+			continue
 		}
-		id, row := selectSubV1Monitor(list, target.GroupName, target.Model)
-		if id == "" {
-			out.Status, out.Reason, out.HTTPStatus = "not_mapped", "站方没有唯一对应当前分组和模型的监控项目", 200
-			return
-		}
+		delete(details, id)
+		detail := stationRow(base)
+		detail.Adapter, detail.Step, detail.MonitorID = "sub_v1", "monitor_detail", id
+		detail.MonitorName, detail.MonitorProvider = stationString(row, "name"), stationString(row, "provider")
+		detail.GroupName, detail.Scope = stationString(row, "group_name"), "monitor_model"
 		path := "/api/v1/channel-monitors/" + id + "/status"
 		scope := ctx.Value(aiReadContextKey{}).(aiReadScope)
 		scope.paths[path] = true
-		detail, err := s.platformService.AIReadGET(context.WithValue(ctx, aiReadContextKey{}, scope), site, path, nil, true)
+		payload, err := s.stationGET(context.WithValue(ctx, aiReadContextKey{}, scope), site, &detail, path, nil, true)
 		if err != nil {
-			stationPerformanceFailure(out, err)
-			return
+			rows = append(rows, detail)
+			continue
 		}
-		projectSubV1StationPerformance(out, detail, row, id)
-	default:
-		out.Status, out.Reason = "not_supported", "站方监控方式尚未确认"
+		data := stationObject(payload["data"])
+		models, valid := stationList(data, "models")
+		if !valid || len(models) == 0 {
+			detail.Status, detail.Reason = "no_data", "站方未返回监控详情模型"
+			if !valid {
+				detail.Status, detail.Reason = "shape_changed", "站方监控详情没有有效模型数组"
+			}
+			rows = append(rows, detail)
+			continue
+		}
+		before := len(rows)
+		for _, value := range models {
+			model := stationString(stationObject(value), "model")
+			if model == "" {
+				continue
+			}
+			record := stationRow(detail)
+			record.Model, record.ModelRole = model, "extra"
+			if stationString(row, "primary_model") == model {
+				record.ModelRole = "primary"
+			}
+			projectSubV1StationPerformance(&record, payload, row, id)
+			rows = append(rows, record)
+		}
+		if len(rows) == before {
+			detail.Status, detail.Reason = "shape_changed", "站方监控详情缺少有效模型名称"
+			rows = append(rows, detail)
+		}
 	}
-}
-
-func (s *Service) readStationErrorBreakdown(ctx context.Context, site *Site, query url.Values, out *StationPerformance) {
-	query.Set("platform", out.Platform)
-	payload, err := s.platformService.AIReadGET(ctx, site, "/api/v1/channel-monitor-v2/errors", query, true)
-	if err != nil {
-		failure := StationPerformance{}
-		stationPerformanceFailure(&failure, err)
-		out.ErrorBreakdownReason, out.ErrorBreakdownStatus, out.ErrorBreakdownHTTPStatus = failure.Reason, failure.Status, failure.HTTPStatus
-		return
-	}
-	projectSubV2Errors(out, payload)
+	return rows
 }

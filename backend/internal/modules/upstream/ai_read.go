@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,11 +18,12 @@ import (
 // authorization check and shared concurrency gate for every outgoing request.
 type aiReadContextKey struct{}
 type aiReadScope struct {
-	base         *url.URL
-	paths        map[string]bool
-	allowed      func(context.Context) bool
-	slots        chan struct{}
-	allowRefresh bool
+	base               *url.URL
+	paths              map[string]bool
+	allowed            func(context.Context) bool
+	slots              chan struct{}
+	allowRefresh       bool
+	stationDiagnostics bool
 }
 
 func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
@@ -84,7 +86,11 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		if scope.allowRefresh && req.Method == http.MethodPost && path == "/api/v1/auth/refresh" && resp.StatusCode == http.StatusUnauthorized {
 			messageKey = ErrorAuth
 		}
-		return jsonResponse{}, &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
+		failure := &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
+		if scope.stationDiagnostics && readAllowed {
+			readStationFailureMetadata(resp, failure)
+		}
+		return jsonResponse{}, failure
 	}
 	limit := int64(8 << 20)
 	if path == "/api/v1/settings/public" {
@@ -109,6 +115,58 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "上游拒绝读取（业务状态失败），请在本站核对登录及读取权限", httpStatus: resp.StatusCode}
 	}
 	return jsonResponse{Payload: payload, StatusCode: resp.StatusCode, ReceivedAt: time.Now().UTC(), Header: resp.Header, Direct: true}, nil
+}
+
+// Preserve only documented rejection identifiers. An error body may contain
+// private upstream details, so neither arbitrary fields nor messages escape.
+func readStationFailureMetadata(resp *http.Response, failure *RequestError) {
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	switch {
+	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
+		failure.RemoteResponseType = "json"
+	case mediaType == "text/html":
+		failure.RemoteResponseType = "html"
+	default:
+		failure.RemoteResponseType = "other"
+	}
+	failure.RemoteChallenge = strings.EqualFold(strings.TrimSpace(resp.Header.Get("cf-mitigated")), "challenge")
+	const limit = 8 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return
+	}
+	var body struct {
+		Reason  json.RawMessage `json:"reason"`
+		Code    json.RawMessage `json:"code"`
+		Message json.RawMessage `json:"message"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return
+	}
+	failure.RemoteResponseType = "json"
+	var reason, code, message string
+	_ = json.Unmarshal(body.Reason, &reason)
+	_ = json.Unmarshal(body.Code, &code)
+	for _, value := range []string{reason, code} {
+		if knownStationRemoteReason(value) {
+			failure.RemoteReason = value
+			return
+		}
+	}
+	_ = json.Unmarshal(body.Message, &message)
+	if message == "Backend mode is active. User self-service is disabled." {
+		failure.RemoteReason = "BACKEND_MODE_ACTIVE"
+	}
+}
+
+func knownStationRemoteReason(value string) bool {
+	switch value {
+	case "CHANNEL_MONITOR_DISABLED", "CHANNEL_MONITOR_MODE_MISMATCH", "GLOBAL_ACCESS_IP_BLOCKED",
+		"FORBIDDEN", "RATE_LIMITED", "UNAUTHORIZED", "TOKEN_EXPIRED", "INVALID_TOKEN",
+		"USER_NOT_FOUND", "USER_INACTIVE", "TOKEN_REVOKED", "SESSION_BINDING_MISMATCH", "BACKEND_MODE_ACTIVE":
+		return true
+	}
+	return false
 }
 
 // AIReadGET is used only with the restricted context. It must never use an

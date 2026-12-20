@@ -17,10 +17,11 @@ import (
 // authorization check and shared concurrency gate for every outgoing request.
 type aiReadContextKey struct{}
 type aiReadScope struct {
-	base    *url.URL
-	paths   map[string]bool
-	allowed func(context.Context) bool
-	slots   chan struct{}
+	base         *url.URL
+	paths        map[string]bool
+	allowed      func(context.Context) bool
+	slots        chan struct{}
+	allowRefresh bool
 }
 
 func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
@@ -37,13 +38,24 @@ func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(con
 			paths[path] = true
 		}
 	}
-	return context.WithValue(ctx, aiReadContextKey{}, aiReadScope{base, paths, allowed, slots}), nil
+	return context.WithValue(ctx, aiReadContextKey{}, aiReadScope{base: base, paths: paths, allowed: allowed, slots: slots}), nil
 }
+
+// aiReadFailure contains only fixed diagnostic text from the restricted reader.
+type aiReadFailure struct {
+	status     string
+	message    string
+	httpStatus int
+}
+
+func (e *aiReadFailure) Error() string { return e.message }
 
 func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scope aiReadScope) (jsonResponse, error) {
 	path := strings.TrimPrefix(req.URL.Path, scope.base.Path)
-	if req.Method != http.MethodGet || req.Body != nil || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || !scope.paths[path] || req.URL.Path != scope.base.Path+path {
-		return jsonResponse{}, errors.New("请求地址超出已授权的只读接口范围")
+	readAllowed := req.Method == http.MethodGet && req.Body == nil && path != "/api/v1/auth/refresh"
+	refreshAllowed := scope.allowRefresh && req.Method == http.MethodPost && path == "/api/v1/auth/refresh" && req.Body != nil && req.URL.RawQuery == ""
+	if (!readAllowed && !refreshAllowed) || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || !scope.paths[path] || req.URL.Path != scope.base.Path+path {
+		return jsonResponse{}, &aiReadFailure{status: "not_supported", message: "请求地址超出已授权的只读接口范围"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -54,7 +66,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		return jsonResponse{}, ctx.Err()
 	}
 	if !scope.allowed(ctx) {
-		return jsonResponse{}, errors.New("AI 读取许可已关闭或无法确认")
+		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "AI 读取许可已关闭或无法确认"}
 	}
 	client := *c.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -64,26 +76,37 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		if ctx.Err() != nil {
 			return jsonResponse{}, ctx.Err()
 		}
-		return jsonResponse{}, errors.New("连接上游失败，请检查站点地址、网络和证书后重试")
+		return jsonResponse{}, &aiReadFailure{status: "network_error", message: "连接上游失败，请检查站点地址、网络和证书后重试"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return jsonResponse{}, &RequestError{StatusCode: resp.StatusCode, MessageKey: ErrorRequest}
+		messageKey := ErrorRequest
+		if scope.allowRefresh && req.Method == http.MethodPost && path == "/api/v1/auth/refresh" && resp.StatusCode == http.StatusUnauthorized {
+			messageKey = ErrorAuth
+		}
+		return jsonResponse{}, &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
 	}
-	const limit = 8 << 20
+	limit := int64(8 << 20)
+	if path == "/api/v1/settings/public" {
+		limit = 2 << 20
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return jsonResponse{}, errors.New("读取上游响应失败，请检查网络后重试")
+		return jsonResponse{}, &aiReadFailure{status: "network_error", message: "读取上游响应失败，请检查网络后重试", httpStatus: resp.StatusCode}
 	}
-	if len(raw) > limit {
-		return jsonResponse{}, errors.New("上游目录超过 8 MiB，请检查站点返回内容")
+	if int64(len(raw)) > limit {
+		message := "上游目录超过 8 MiB，请检查站点返回内容"
+		if path == "/api/v1/settings/public" {
+			message = "上游公开设置超过 2 MiB，请检查站点返回内容"
+		}
+		return jsonResponse{}, &aiReadFailure{status: "partial", message: message, httpStatus: resp.StatusCode}
 	}
 	var payload map[string]any
 	if json.Unmarshal(raw, &payload) != nil || payload == nil {
-		return jsonResponse{}, errors.New("上游没有返回有效 JSON，请核对接口版本")
+		return jsonResponse{}, &aiReadFailure{status: "shape_changed", message: "上游没有返回有效 JSON，请核对接口版本", httpStatus: resp.StatusCode}
 	}
 	if payload["success"] == false || businessFailureCode(payload["code"]) {
-		return jsonResponse{}, errors.New("上游拒绝读取（业务状态失败），请在本站核对登录及读取权限")
+		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "上游拒绝读取（业务状态失败），请在本站核对登录及读取权限", httpStatus: resp.StatusCode}
 	}
 	return jsonResponse{Payload: payload, StatusCode: resp.StatusCode, ReceivedAt: time.Now().UTC(), Header: resp.Header, Direct: true}, nil
 }

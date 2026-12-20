@@ -27,6 +27,7 @@ func RegisterRoutes(mux *http.ServeMux, s *Service) {
 	mux.HandleFunc("GET /api/ai/upstream-groups", s.upstreamGroups)
 	mux.HandleFunc("GET /api/ai/upstream-targets", s.upstreamTargets)
 	mux.HandleFunc("GET /api/ai/upstream-model-prices", s.upstreamModelPrices)
+	mux.HandleFunc("GET /api/ai/upstream-performance", s.upstreamPerformance)
 	mux.HandleFunc("POST /api/ai/detections", s.create)
 	mux.HandleFunc("GET /api/ai/detections/{requestId}", s.get)
 	mux.HandleFunc("GET /api/ai/reports", s.history)

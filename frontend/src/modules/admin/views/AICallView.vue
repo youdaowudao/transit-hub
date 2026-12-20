@@ -72,7 +72,7 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
       </div>
       <div class="mt-5 border-t border-border pt-5">
         <div class="flex items-center gap-3">
-          <h2 class="font-medium">上游数据读取（模型价格）</h2>
+          <h2 class="font-medium">上游数据读取（性能与模型价格）</h2>
           <button type="button" role="switch" aria-label="AI 上游数据读取权限" :aria-checked="config?.upstreamReadEnabled ?? false" :disabled="!canChange || !config?.upstreamReadAvailable" data-testid="ai-upstream-read-switch"
             class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             :class="config?.upstreamReadEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
@@ -80,9 +80,9 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
             <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.upstreamReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
           </button>
         </div>
-        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定分组的模型价格。仅读取，不改主站或调度，不发送模型请求。两个开关共用来源 IP。</p>
-        <p v-if="config && !config.upstreamReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供上游价格读取，请检查服务版本。</p>
-        <p v-if="config?.upstreamReadEnabled" class="mt-1 text-sm text-green-600">AI 上游价格读取已开放</p>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定分组的站方性能统计和模型价格。沿用本站已有登录与续期机制，不改主站调度，不发送模型请求。两个开关共用来源 IP。</p>
+        <p v-if="config && !config.upstreamReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供上游数据读取，请检查服务版本。</p>
+        <p v-if="config?.upstreamReadEnabled" class="mt-1 text-sm text-green-600">AI 上游数据读取已开放</p>
       </div>
       <p v-if="loading || saving" class="mt-4 text-sm text-muted-foreground" role="status">{{ saving ? '正在保存权限…' : '正在读取权限…' }}</p>
       <p v-else-if="saved" class="mt-4 flex items-center gap-1 text-sm text-green-600" role="status"><Check class="size-4" />权限已保存</p>

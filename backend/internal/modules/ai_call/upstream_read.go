@@ -200,7 +200,8 @@ func (u *upstreamReadService) groups(ctx context.Context, owner chanshui.Owner, 
 	return groups, session, nil
 }
 
-func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner, groupID string, models, siteIDs []string, allowed func(context.Context) bool) ([]readTarget, map[string]selectedSite, error) {
+func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner, groupID string, models, siteIDs []string, allowed func(context.Context) bool, station ...bool) ([]readTarget, map[string]selectedSite, error) {
+	stationRead := len(station) > 0 && station[0]
 	groups, session, err := u.groups(ctx, owner, allowed)
 	if err != nil {
 		return nil, nil, err
@@ -279,8 +280,11 @@ func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner,
 			site := item.site
 			enabled := site.IsEnabled()
 			t.SiteName, t.SitePlatform, t.SiteEnabled = site.Name, site.Platform, &enabled
-			if !enabled || site.Settings.PriceAdapter == "off" {
+			if !enabled || (!stationRead && site.Settings.PriceAdapter == "off") {
 				t.Status, t.Reason = "disabled", "本站已停用或已停止价格读取，请在上游站点设置中核对"
+				if stationRead {
+					t.Reason = "本站已停用，请在上游站点设置中核对"
+				}
 				break
 			}
 			if b.GroupID == "" && (site.Platform != upstream.PlatformNewAPI || b.GroupName == "") {
@@ -303,6 +307,9 @@ func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner,
 				for _, g := range site.Metrics.Groups {
 					if g.ID == b.GroupID && g.Platform != nil {
 						t.UpstreamPlatform = knownPricePlatform(*g.Platform)
+						if stationRead && validReadText(*g.Platform, 128) && *g.Platform != "composite" && !strings.Contains(*g.Platform, ",") {
+							t.UpstreamPlatform = *g.Platform
+						}
 						if t.UpstreamPlatform != "" {
 							t.PlatformSource = "saved_group"
 						}

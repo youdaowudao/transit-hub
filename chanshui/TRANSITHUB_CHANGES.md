@@ -33,3 +33,9 @@ P11 的作者测试差异：用户要求直接删除公开接口说明页，且 
 
 - TransitHub 使用原目录内的 `history.db`，旧 `hub.sqlite` 保留但不读。用 `scripts/build-chanshui.sh` 成对构建/替换 Go 程序和静态页面；部署按 TransitHub 升级流程另行审批。
 - 要提前检查指纹库：确认没有排队或正在跑的检测，等程序空闲关闭；备份当前 `history.db` 后，经运行环境授权在该数据库执行 `DELETE FROM runtime_state WHERE name = 'fingerprint_bank_checked_at';`（只重置检查时间，不删除指纹库、报告或行情）。下次正常打开检测页会启动作者的后台检查；在服务日志确认 `model bank background sync checked`。若下载失败，已核实的旧库不变，之后会再检查。
+
+## 调度站页内适配（V3.3.1）
+
+- `web/app/page.tsx` 原连接卡改为调度站分组、账号、模型和批量选择，使用作者的 ModelPicker、预设、原生协议、高级选项和单问单答。地址、Key、浏览器记住密钥和本地部署提示从此页删除。新的 `web/lib/hub-bridge.tsx`、`use-hub-accounts.ts` 和 `HubAccountPicker`、`HubBatchProgress` 接入调度站既有会话、名单及服务端账号提交；选定账号后获取真实模型列表，不使用指纹名单冒充账号模型。
+- `web/components/RetryFailedBar.tsx` 与 `web/app/history/page.tsx` 使用当前报告 ID 调调度站重试，服务端找回原账号。作者 `internal/history/store.go` 的历史查询和 Sidebar/ReportIndex 不再过滤零分或无分失败报告，沿用过期、私有报告与分页限制。
+- `web/app/globals.css` 的 page-shell 占用完整可用宽度，保留原响应式布局。此处只修改页面接入和历史展示，检测作者的任务、探针、评分、指纹及原报告处理规则由原代码执行。

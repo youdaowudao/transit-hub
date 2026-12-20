@@ -28,6 +28,7 @@ export function chanshuiRequestSpec(op: string, p: Params = {}): { path: string;
     case 'context': return { path: `/targets/${key(p.targetId)}/context${p.groupId ? `?groupId=${key(p.groupId)}` : ''}`, method: 'GET' }
     case 'models': return { path: `/targets/${key(p.targetId)}/models`, method: 'POST', body: { groupId: p.groupId, expectedContext: p.expectedContext } }
     case 'detect': return { path: '/detect', method: 'POST', body: p }
+    case 'ask': return { path: '/ask', method: 'POST', body: p }
     case 'reports': return { path: '/reports', method: 'GET' }
     case 'retry': return { path: `/reports/${key(p.reportId)}/retry`, method: 'POST' }
     case 'start-batch': return { path: '/batches', method: 'POST', body: p }
@@ -43,15 +44,19 @@ export async function requestChanshui<T = unknown>(op: string, params: Params, w
   const token = getAccessToken()
   if (!token) throw new ChanshuiError('登录已失效，请重新登录后打开检测页。', 401)
   const catalog = op === 'catalog'
-  const changesTask = ['detect', 'retry', 'start-batch', 'stop-batch'].includes(op)
+  const asking = op === 'ask'
+  const changesTask = ['detect', 'ask', 'retry', 'start-batch', 'stop-batch'].includes(op)
+  const unknownAsk = '不能确认问题是否已发送或产生费用，请检查网络及后端日志，避免重复发送。'
   const discard = () => {
     if (!signal?.aborted && getAccessToken() === token) return
     if (catalog) throw new ChanshuiError('本次分组账号读取已取消，请在当前工作区重新打开模型检测；没有开始检测。')
+    if (asking) throw new ChanshuiError(`页面已关闭或登录已切换，${unknownAsk}`, 0, { operationResult: 'unknown' })
     throw new ChanshuiError(changesTask ? '页面已关闭或登录已切换，无法确认操作结果，请在原报告或批量状态核查；不要重复发送。' : '读取已取消或登录已切换，请重新打开模型检测后重试。', 0, changesTask ? { operationResult: 'unknown' } : {})
   }
   const failTransport = (reason: string, status = 0): never => {
     discard()
     if (catalog) throw new ChanshuiError(`分组账号名单${reason}，请检查网络和后端日志后点击“更新分组和账号”重试；本次没有修改主站或开始检测。`, status)
+    if (asking) throw new ChanshuiError(`调度站${reason}，${unknownAsk}`, status, { operationResult: 'unknown' })
     if (changesTask) throw new ChanshuiError(`调度站${reason}，不能确认操作是否受理；请检查网络并查阅原报告或批量状态，不要重复提交。`, status, { operationResult: 'unknown' })
     throw new ChanshuiError(`调度站${reason}，本次没有提交检测；请检查网络和后端日志后重试读取。`, status)
   }
@@ -72,7 +77,7 @@ export async function requestChanshui<T = unknown>(op: string, params: Params, w
   discard()
   if (response.status === 401) {
     handleAuthExpired()
-    throw new ChanshuiError(catalog ? '调度站登录已失效，请重新登录后读取分组账号；本次没有开始检测。' : '登录已失效，请重新登录后查看原报告。', 401)
+    throw new ChanshuiError(catalog ? '调度站登录已失效，请重新登录后读取分组账号；本次没有开始检测。' : asking ? '登录已失效，请重新登录后重新选择问答账号。' : '登录已失效，请重新登录后查看原报告。', 401)
   }
   let text: string
   try { text = await response.text() } catch { return failTransport('传输中断或没有读完', response.status) }
@@ -83,7 +88,7 @@ export async function requestChanshui<T = unknown>(op: string, params: Params, w
   if (!response.ok) {
     let message = typeof body.message === 'string' && (!catalog || body.message.trim()) ? body.message : catalog
       ? `读取分组和账号失败（HTTP ${response.status}），原因尚未确认，请检查后端日志后重试；没有开始检测。`
-      : `检测操作没有返回可用结果（HTTP ${response.status}），原因尚未确认；请检查后端日志，并在原报告核查后再决定是否重试。`
+      : asking ? `问答没有返回可用结果（HTTP ${response.status}），${unknownAsk}` : `检测操作没有返回可用结果（HTTP ${response.status}），原因尚未确认；请检查后端日志，并在原报告核查后再决定是否重试。`
     if (catalog && response.status === 409) message += ' 请刷新页面或重新选择工作区后，再更新分组和账号；本次没有替换已有名单或开始检测。'
     if (!catalog && typeof body.detail === 'string' && body.detail.trim() && body.detail !== body.message) message += ` ${body.detail}`
     throw new ChanshuiError(message, response.status, body)

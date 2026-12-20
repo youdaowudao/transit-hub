@@ -21,7 +21,7 @@ const PILLARS = [
   {
     num: "04",
     title: "隐私保护",
-    body: "API Key 仅在单次检测内存中调用，绝不落盘。",
+    body: "检测使用所选账号，由调度站在服务器上读取所需凭据。",
   },
 ] as const;
 
@@ -39,8 +39,8 @@ const FAQS = [
     a: "DeepSeek 原厂鉴定核验 Logprobs 透传、prompt_cache_hit/miss_tokens、call_00_ 工具 ID、非法参数软着陆与原生 SSE 帧；Kimi KVV 校验依据官方 Kimi-Vendor-Verifier 核验参数边界、128 字符工具名、正则防截断、严格 json_schema、Prompt Token 基准与 K3 动态工具。",
   },
   {
-    q: "在检测站填写 API Key 安全吗？结果会公开或保存多久？",
-    a: "API Key 仅在本次检测请求内存中直连你填写的上游地址，绝不写入数据库、公开报告、日志或分享链接；全站报告保留 30 天后自动清理。",
+    q: "检测如何使用账号？报告保存多久？",
+    a: "检测由调度站使用所选账号连接上游，检测页面无需填写密钥。报告保留 30 天后自动清理。",
   },
 ] as const;
 

@@ -6,6 +6,7 @@ import TopBar from "@/components/TopBar";
 import { SkipLink } from "@/components/LanguageMenu";
 import Sidebar from "@/components/Sidebar";
 import { I18nProvider } from "@/lib/i18n";
+import { HubBridgeProvider } from "@/lib/hub-bridge";
 import { THEME_PRE_PAINT_SNIPPET } from "@/lib/themes";
 import type { Metadata, Viewport } from "next";
 
@@ -158,12 +159,14 @@ export default function RootLayout({
       </head>
       <body>
         <I18nProvider>
-          <SkipLink />
-          <Sidebar />
-          <main className="main" id="main-content">
-            <TopBar />
-            <div className="main-stage">{children}</div>
-          </main>
+          <HubBridgeProvider>
+            <SkipLink />
+            <Sidebar />
+            <main className="main" id="main-content">
+              <TopBar />
+              <div className="main-stage">{children}</div>
+            </main>
+          </HubBridgeProvider>
         </I18nProvider>
       </body>
     </html>

@@ -7,6 +7,7 @@ import { authTokenStorageKey } from '../src/modules/auth/api/auth'
 import { chanshuiOpenEvent } from '../src/modules/admin/composables/useChanshuiLauncher'
 import { chanshuiCatalog, chanshuiCatalogSession, clearChanshuiCatalogForSession, publishChanshuiCatalog } from '../src/modules/admin/composables/chanshuiCatalog'
 import type { AdminGroupHealth } from '../src/modules/admin/types/connectionHealth'
+import { connectChanshuiFrame } from './fixtures/chanshui-frame'
 
 const api = vi.hoisted(() => ({ request: vi.fn() }))
 vi.mock('@/modules/admin/api/chanshui', async original => ({ ...await original<typeof import('@/modules/admin/api/chanshui')>(), openChanshuiSession: async () => {}, requestChanshui: (op: string, ...args: any[]) => {
@@ -24,13 +25,11 @@ let confirmed = ref(true)
 const mountHost = () => { wrapper = mount(ChanshuiHost, { attachTo: document.body, props: { workspaceId: workspace, isWorkspaceConfirmed: () => confirmed.value } as any, global: { stubs: { Teleport: false } } }) }
 const launch = async (target = {}) => { window.dispatchEvent(new CustomEvent(chanshuiOpenEvent, { detail: target })); await flushPromises() }
 const expectCatalogInSelection = async (name: string, account?: string) => {
-  expect(portal().get('select[name="chanshui-group"]').text()).toContain(name)
-  if (account) {
-    const select = portal().get('select[name="chanshui-group"]')
-    const option = Array.from((select.element as HTMLSelectElement).options).find(item => item.text === name)!
-    await select.setValue(option.value)
-    expect(portal().get('select[name="chanshui-account"]').text()).toContain(account)
-  }
+  const bridge = await connectChanshuiFrame()
+  const groups = bridge.snapshot().catalog?.groups ?? []
+  const found = groups.find((group: any) => group.name === name)
+  expect(found).toBeDefined()
+  if (account) expect(found.accounts.some((item: any) => item.accountName === account)).toBe(true)
 }
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
 beforeEach(() => {
@@ -67,14 +66,15 @@ it('手动更新失败保留旧名单并显示具体原因，重试成功空名�
   localStorage.setItem(storageKey, JSON.stringify(fixture()))
   mountHost(); await launch()
   api.request.mockRejectedValueOnce(new Error('读取分组10的账号失败：主站要求先确认公告'))
-  await portal().get('button[aria-label="更新分组和账号"]').trigger('click'); await flushPromises()
-  expect(portal().text()).toContain('主站要求先确认公告')
-  expect(portal().text()).toContain('已保留上次名单')
+  const bridge = await connectChanshuiFrame()
+  await bridge.request('refresh-catalog')
+  expect(bridge.snapshot().catalogError).toContain('主站要求先确认公告')
+  expect(bridge.snapshot().catalogError).toContain('已保留上次名单')
   expect(chanshuiCatalog.value?.groups[0]?.accounts[0]?.accountName).toBe('已存账号')
   api.request.mockResolvedValueOnce({ catalog: { workspaceId: workspace, groups: [] } })
-  await portal().get('button[aria-label="更新分组和账号"]').trigger('click'); await flushPromises()
+  await bridge.request('refresh-catalog')
   expect(chanshuiCatalog.value?.groups).toEqual([])
-  expect(portal().text()).not.toContain('主站要求先确认公告')
+  expect(bridge.snapshot().catalogError).not.toContain('主站要求先确认公告')
   expect(JSON.parse(localStorage.getItem(storageKey)!).groups).toEqual([])
 })
 
@@ -86,7 +86,7 @@ it('未确认工作区只显示等待壳，同ID确认后继续打开并清掉�
   expect(portal().text()).not.toContain('不该显示的账号')
   expect(api.request).not.toHaveBeenCalled()
   confirmed.value = true; await flushPromises()
-  expect((portal().get('select[name="chanshui-account"]').element as HTMLSelectElement).value).toBe('')
+  expect((await connectChanshuiFrame()).snapshot().target.targetId).toBeUndefined()
   await expectCatalogInSelection('已存分组', '已存账号')
 })
 
@@ -106,7 +106,7 @@ it('同ID确认后自动消费分享报告，工作区不匹配的账号预填�
   confirmed.value = true; await flushPromises()
   expect(portal().get('iframe').attributes('src')).toBe(`/chanshui/history?id=${'a'.repeat(32)}`)
   await launch({ targetId: 'sub2api:another:7', accountName: '其他工作区名字', groupId: '10', groupName: '其他组' })
-  expect(portal().text()).not.toContain('其他工作区名字')
+  expect((await connectChanshuiFrame()).snapshot().target.targetId).toBeUndefined()
   expect(portal().text()).not.toContain('其他组')
 })
 

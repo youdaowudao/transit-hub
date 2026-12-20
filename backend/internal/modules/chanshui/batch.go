@@ -20,9 +20,10 @@ type workspaceTargetReader interface {
 }
 
 type BatchInput struct {
-	GroupID string `json:"groupId"`
-	Model   string `json:"model"`
-	Preset  string `json:"preset"`
+	GroupID   string   `json:"groupId"`
+	TargetIDs []string `json:"targetIds"`
+	Model     string   `json:"model"`
+	Preset    string   `json:"preset"`
 	DetectionOptions
 }
 
@@ -53,6 +54,19 @@ func (s *Service) startBatch(ctx context.Context, owner Owner, input BatchInput)
 	if err := input.DetectionOptions.normalize(); err != nil {
 		return Batch{}, err
 	}
+	if len(input.TargetIDs) == 0 {
+		return Batch{}, problem(422, "account", "请在检测页勾选要检测的账号；本次没有提交检测")
+	}
+	selected := make(map[string]struct{}, len(input.TargetIDs))
+	for _, id := range input.TargetIDs {
+		if id == "" {
+			return Batch{}, problem(422, "account", "所选账号编号为空，请重新选择账号；本次没有提交检测")
+		}
+		if _, exists := selected[id]; exists {
+			return Batch{}, problem(422, "account", "所选账号重复，请重新选择账号；本次没有提交检测")
+		}
+		selected[id] = struct{}{}
+	}
 	reader, ok := s.targets.(catalogReader)
 	if !ok {
 		return Batch{}, problem(503, "catalog", "无法读取分组账号，请更新调度站后重新打开分组；没有提交检测")
@@ -75,13 +89,17 @@ func (s *Service) startBatch(ctx context.Context, owner Owner, input BatchInput)
 	for _, group := range catalog.Groups {
 		if group.ID == input.GroupID {
 			for _, account := range group.Accounts {
+				if _, exists := selected[account.TargetID]; !exists {
+					continue
+				}
 				batch.Items = append(batch.Items, BatchItem{TargetID: account.TargetID, AccountName: account.AccountName, State: "waiting"})
+				delete(selected, account.TargetID)
 			}
 			break
 		}
 	}
-	if len(batch.Items) == 0 {
-		return Batch{}, problem(422, "catalog", "所选分组没有可检测账号或已不在名单中，请更新分组和账号后重试；没有提交检测")
+	if len(selected) != 0 || len(batch.Items) == 0 {
+		return Batch{}, problem(422, "catalog", "有选中的账号已经不属于当前分组名单，请更新分组和账号后重新选择；本次没有提交任何检测")
 	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {

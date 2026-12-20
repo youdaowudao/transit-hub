@@ -29,7 +29,7 @@ export function sidebarBadgeTone(
   if (item.anticheat_detected) return " is-bad";
   const score = item.total_score ?? item.iq_score;
   if (score == null) {
-    return isLiveHistoryStatus(item.status) ? " is-pending" : " is-bad";
+    return isLiveHistoryStatus(item.status) ? " is-pending" : item.status === "done" ? "" : " is-bad";
   }
   if (score >= 85) return " is-ok";
   if (score >= 60) return " is-warn";
@@ -210,11 +210,7 @@ export default function Sidebar() {
     void refresh(true);
   }, [pathname, refresh]);
 
-  const visibleItems = items.filter((x) => {
-    const score = x.total_score ?? x.iq_score;
-    if (score == null) return isLiveHistoryStatus(x.status);
-    return score !== 0 || x.anticheat_detected;
-  });
+  const visibleItems = items;
 
   useEffect(() => {
     syncScrollCue();
@@ -360,7 +356,7 @@ export default function Sidebar() {
                         score == null
                           ? isLiveHistoryStatus(x.status)
                             ? tr("检测进行中")
-                            : tr("检测失败")
+                            : x.status === "done" ? tr("总分") : x.status === "interrupted" ? tr("检测已中断") : tr("检测失败")
                           : x.total_score == null
                             ? tr("旧报告只有推理分")
                             : tr("总分")
@@ -374,6 +370,10 @@ export default function Sidebar() {
                           </>
                         ) : x.status === "cancelled" ? (
                           tr("已停止")
+                        ) : x.status === "interrupted" ? (
+                          tr("检测已中断")
+                        ) : x.status === "done" ? (
+                          "—"
                         ) : (
                           tr("检测失败")
                         )

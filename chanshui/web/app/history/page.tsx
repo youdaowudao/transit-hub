@@ -39,6 +39,7 @@ import ErrorFold from "@/components/ErrorFold";
 import ReportShare from "@/components/ReportShare";
 import ReportStage, { ProvenanceBanner } from "@/components/ReportStage";
 import RetryFailedBar from "@/components/RetryFailedBar";
+import { useHub } from "@/lib/hub-bridge";
 import Icon from "@/components/Icon";
 import { formatLocaleDate, formatLocaleNumber, Lang, useI18n } from "@/lib/i18n";
 import { formatCompactTokens, formatTokenTotal } from "@/lib/token-usage";
@@ -595,11 +596,7 @@ function ReportIndex() {
     }
   }
 
-  const rows = (items || []).filter((row) => {
-    const score = row.total_score ?? row.iq_score;
-    if (score == null) return !row.status || row.status === "queued" || row.status === "running";
-    return score !== 0 || row.anticheat_detected;
-  });
+  const rows = items || [];
   const isFlaggedRow = (row: HistorySummary) => {
     const score = row.total_score ?? row.iq_score;
     return Boolean(row.anticheat_detected || (score != null && score < 60));
@@ -793,7 +790,13 @@ function ReportIndex() {
               </button>
               <Link href={reportPath(row.report_id)} prefetch={false}>
                 <b className="report-index-score is-pill" data-tone={scoreTone}>
-                  {score == null ? "—" : score}
+                  {score == null
+                    ? !row.status || row.status === "queued" || row.status === "running"
+                      ? tr("待完成")
+                      : row.status === "cancelled" ? tr("已停止")
+                        : row.status === "interrupted" ? tr("检测已中断")
+                          : row.status === "done" ? "—" : tr("检测失败")
+                    : score}
                 </b>
                 <span className="report-index-model">
                   {row.model}
@@ -853,6 +856,7 @@ function ReportIndex() {
 
 function HistoryDetailInner() {
   const { t: tr, lang, locale } = useI18n();
+  const { snapshot, reportNotice } = useHub();
   const search = useSearchParams(),
     router = useRouter();
   const id = search.get("id") || "";
@@ -1122,8 +1126,15 @@ function HistoryDetailInner() {
           verifySig={verifySig}
         />
       )}
+      {data && reportNotice?.reportId === data.report_id && (
+        <p role="status" className="hero-card">{reportNotice.message}</p>
+      )}
+      {data && !isActive && failedProbesCount > 0 && !snapshot && (
+        <p className="muted">请从调度站的模型检测入口打开后重试。</p>
+      )}
       {data && !isActive && !abortedReport && failedProbesCount > 0 && (
         <RetryFailedBar
+          key={data.report_id}
           reportId={data.report_id}
           failedCount={failedProbesCount}
           onRetried={triggerReload}
@@ -1164,6 +1175,7 @@ function HistoryDetailInner() {
           retrySlot={
             failedProbesCount > 0 ? (
               <RetryFailedBar
+                key={data.report_id}
                 reportId={data.report_id}
                 failedCount={failedProbesCount}
                 onRetried={triggerReload}

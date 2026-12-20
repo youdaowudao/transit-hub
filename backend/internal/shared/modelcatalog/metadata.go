@@ -56,3 +56,18 @@ func DecodeAvailability(raw json.RawMessage) string {
 	}
 	return NormalizeAvailability(value)
 }
+
+func MappedModel(mapping map[string]string, key string) string {
+	if value, ok := mapping[key]; ok {
+		return value
+	}
+	best := ""
+	value := key
+	for pattern, mapped := range mapping {
+		if strings.HasSuffix(pattern, "*") && strings.HasPrefix(key, strings.TrimSuffix(pattern, "*")) && (len(pattern) > len(best) || len(pattern) == len(best) && pattern < best) {
+			best = pattern
+			value = mapped
+		}
+	}
+	return value
+}

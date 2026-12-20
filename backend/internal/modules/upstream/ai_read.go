@@ -1,0 +1,169 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// AIReadContext restricts the existing group/account reads and price reads to
+// the configured origin and fixed GET endpoints. The caller supplies the same
+// authorization check and shared concurrency gate for every outgoing request.
+type aiReadContextKey struct{}
+type aiReadScope struct {
+	base    *url.URL
+	paths   map[string]bool
+	allowed func(context.Context) bool
+	slots   chan struct{}
+}
+
+func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
+	base, err := url.Parse(strings.TrimRight(baseURL, "/"))
+	if err != nil || base.User != nil || base.Host == "" || (base.Scheme != "https" && base.Scheme != "http") || base.RawQuery != "" || base.Fragment != "" || base.RawPath != "" {
+		return ctx, errors.New("站点地址无效，请在站点设置中检查 API 地址")
+	}
+	paths := map[string]bool{}
+	if main {
+		paths["/api/v1/admin/groups"] = true
+		paths["/api/v1/admin/accounts"] = true
+	} else {
+		for _, path := range []string{"/api/pricing", "/api/user/self/groups", "/api/status", "/api/v1/model-plaza", "/api/v1/groups/available", "/api/v1/groups/rates", "/api/v1/channels/available", "/api/v1/usage", "/api/log/self"} {
+			paths[path] = true
+		}
+	}
+	return context.WithValue(ctx, aiReadContextKey{}, aiReadScope{base, paths, allowed, slots}), nil
+}
+
+func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scope aiReadScope) (jsonResponse, error) {
+	path := strings.TrimPrefix(req.URL.Path, scope.base.Path)
+	if req.Method != http.MethodGet || req.Body != nil || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || !scope.paths[path] || req.URL.Path != scope.base.Path+path {
+		return jsonResponse{}, errors.New("请求地址超出已授权的只读接口范围")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	select {
+	case scope.slots <- struct{}{}:
+		defer func() { <-scope.slots }()
+	case <-ctx.Done():
+		return jsonResponse{}, ctx.Err()
+	}
+	if !scope.allowed(ctx) {
+		return jsonResponse{}, errors.New("AI 读取许可已关闭或无法确认")
+	}
+	client := *c.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.Jar = nil
+	resp, err := client.Do(req.WithContext(ctx))
+	if err != nil {
+		if ctx.Err() != nil {
+			return jsonResponse{}, ctx.Err()
+		}
+		return jsonResponse{}, errors.New("连接上游失败，请检查站点地址、网络和证书后重试")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return jsonResponse{}, &RequestError{StatusCode: resp.StatusCode, MessageKey: ErrorRequest}
+	}
+	const limit = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return jsonResponse{}, errors.New("读取上游响应失败，请检查网络后重试")
+	}
+	if len(raw) > limit {
+		return jsonResponse{}, errors.New("上游目录超过 8 MiB，请检查站点返回内容")
+	}
+	var payload map[string]any
+	if json.Unmarshal(raw, &payload) != nil || payload == nil {
+		return jsonResponse{}, errors.New("上游没有返回有效 JSON，请核对接口版本")
+	}
+	if payload["success"] == false || businessFailureCode(payload["code"]) {
+		return jsonResponse{}, errors.New("上游拒绝读取（业务状态失败），请在本站核对登录及读取权限")
+	}
+	return jsonResponse{Payload: payload, StatusCode: resp.StatusCode, ReceivedAt: time.Now().UTC(), Header: resp.Header, Direct: true}, nil
+}
+
+// AIReadGET is used only with the restricted context. It must never use an
+// admin key against ordinary user endpoints or refresh a stored session.
+func (s *PlatformService) AIReadGET(ctx context.Context, site *Site, path string, query url.Values, user bool) (map[string]any, error) {
+	if _, ok := ctx.Value(aiReadContextKey{}).(aiReadScope); !ok {
+		return nil, errors.New("缺少限定读取范围")
+	}
+	options := requestOptions{}
+	if user {
+		if !AIReadUserSession(site) {
+			return nil, errors.New("本站无可用普通用户登录，请在上游站点编辑中重新登录")
+		}
+		if site.Platform == PlatformNewAPI {
+			options = newAPIAuthOptions(*site.Session)
+		} else {
+			options = sub2APIUserAuthOptions(*site.Session)
+		}
+	}
+	endpoint := strings.TrimRight(site.BaseURL, "/") + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	response, err := s.httpClient.requestJSONWithContext(ctx, endpoint, options)
+	if err != nil {
+		return nil, err
+	}
+	result, ok := response.Payload.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("上游响应形态未确认")
+	}
+	return result, nil
+}
+
+func AIReadUserSession(site *Site) bool {
+	if site == nil || site.Session == nil || SiteReadAuthError(site) != nil {
+		return false
+	}
+	session := site.Session
+	if session.BaseURL != site.BaseURL || session.Platform != site.Platform || !session.IsAuthenticated() {
+		return false
+	}
+	if session.ExpiresAt != nil && *session.ExpiresAt <= time.Now().UnixMilli() {
+		return false
+	}
+	switch site.Platform {
+	case PlatformNewAPI:
+		return session.AuthMode != AuthModeToken
+	case PlatformSub2API:
+		return session.AccessToken != ""
+	default:
+		return false
+	}
+}
+
+func AIReadGroupRate(name string, userRate, pricingRate *float64) *float64 {
+	return selectNewAPIGroupRate(name, userRate, pricingRate)
+}
+
+func AIReadAccountingAmount(amount *float64, rate float64) *float64 {
+	return convertedGroupCost(amount, rate)
+}
+
+// GetAIReadSite uses the existing site's runtime cache while holding the
+// publication lock. Only a site belonging to the authorized workspace may be
+// used as a stored user-session source.
+func (s *Service) GetAIReadSite(ctx context.Context, user, workspace, id string) (*Site, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, deleted := s.deletedSites[id]; deleted {
+		return nil, nil
+	}
+	site, err := s.readCurrentSite(ctx, id)
+	if err != nil || site == nil {
+		return nil, err
+	}
+	if site.UserID != user || site.AdminAccountID != workspace {
+		return nil, nil
+	}
+	return site, nil
+}

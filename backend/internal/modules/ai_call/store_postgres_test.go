@@ -55,6 +55,20 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if enabled, err := r.enabled(ctx, fixtureOwner); err != nil || enabled {
 		t.Fatal(enabled, err)
 	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.UpstreamReadEnabled || current.Enabled {
+		t.Fatal("new permission must default off")
+	}
+	readEnabled := true
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, &readEnabled, fixtureIP, directSource); err != nil {
+		t.Fatal(err)
+	}
+	if items, err := r.workspaces(ctx, sourceIPs{Direct: fixtureIP}, "", true); err != nil || len(items) != 1 {
+		t.Fatal("independent read permission", err)
+	}
+	if items, err := r.workspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(items) != 0 {
+		t.Fatal("read permission enabled detection", err)
+	}
+
 	if err := r.setEnabled(ctx, fixtureOwner, true, fixtureIP, directSource); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +118,24 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" || got.DetectionOptions != first.DetectionOptions {
 		t.Fatal(got, err)
 	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || !current.UpstreamReadEnabled {
+		t.Fatal("legacy settings write cleared new permission", err)
+	}
+	readEnabled = false
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, &readEnabled, fixtureIP, directSource); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.get(ctx, fixtureOwner, "first"); err != nil || got.Status != "queued" {
+		t.Fatal("closing read permission altered detection queue", err)
+	}
+	if enabled, err := r.enabled(ctx, fixtureOwner); err != nil || !enabled {
+		t.Fatal("closing read disabled detection", err)
+	}
+	readEnabled = true
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, &readEnabled, fixtureIP, directSource); err != nil {
+		t.Fatal(err)
+	}
+
 	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" || got.DetectionOptions != first.DetectionOptions {
 		t.Fatal(got, err)
 	}
@@ -151,6 +183,10 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if err := r.setEnabled(ctx, fixtureOwner, false, fixtureIP, directSource); err != nil {
 		t.Fatal(err)
 	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || !current.UpstreamReadEnabled || current.Enabled {
+		t.Fatal("closing detection must preserve independent read", err)
+	}
+
 	if got, err := r.get(ctx, fixtureOwner, "third"); err != nil || got.Status != "failed" || got.Problem == nil {
 		t.Fatal(got, err)
 	}

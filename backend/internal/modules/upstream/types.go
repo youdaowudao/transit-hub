@@ -254,6 +254,7 @@ type UpdatePinnedRequest struct {
 
 // SiteSettings 保存站点视频选择和余额预警覆盖，nil 表示沿用原默认值。
 type SiteSettings struct {
+	PriceAdapter     string   `json:"priceAdapter,omitempty"`
 	VideoSite        *bool    `json:"videoSite,omitempty"`
 	BalanceThreshold *float64 `json:"balanceThreshold"`
 }

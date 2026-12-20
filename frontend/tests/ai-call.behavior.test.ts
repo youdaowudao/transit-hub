@@ -44,3 +44,17 @@ it('连接方式选择 Cloudflare 时使用其来源 IP，保存时同时更新�
   expect(wrapper.text()).not.toContain('授权用户 ID')
   wrapper.unmount()
 })
+
+it('上游读取许可单独开启，检测状态延续服务返回', async () => {
+  request.mockReset().mockResolvedValueOnce({ ...initial, upstreamReadEnabled: false, upstreamReadAvailable: true })
+    .mockResolvedValueOnce({ ...initial, upstreamReadEnabled: true, upstreamReadAvailable: true, allowedIp: '192.0.2.10' })
+  const wrapper = mount(AICallView)
+  await flushPromises()
+  await wrapper.get('input[aria-label="允许访问的 AI IP"]').setValue('192.0.2.10')
+  await wrapper.get('[data-testid="ai-upstream-read-switch"]').trigger('click')
+  await flushPromises()
+  expect(request).toHaveBeenCalledWith('/settings/ai-call', { method: 'PUT', body: JSON.stringify({ workspaceId: initial.workspaceId, upstreamReadEnabled: true, allowedIp: '192.0.2.10', ipSource: 'direct' }) })
+  expect(wrapper.get('[data-testid="ai-upstream-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-detection-switch"]').attributes('aria-checked')).toBe('false')
+  wrapper.unmount()
+})

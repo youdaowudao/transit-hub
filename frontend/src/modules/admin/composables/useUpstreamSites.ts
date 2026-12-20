@@ -13,7 +13,7 @@ import {
   updateUpstreamSiteEnabled,
   updateUpstreamSitePinned,
   updateUpstreamSite,
-  updateSiteSettings,
+  updateSiteSettings, updatePriceAdapter,
 } from '../api/upstream'
 import type { CreateUpstreamSiteOptions, SiteSettings, SiteSyncRetry, UpstreamFailure, SiteSyncState, UpstreamMetricValue, UpstreamMetrics, UpstreamSite, UpstreamSiteForm, UpstreamSiteResponse } from '../types/upstream'
 
@@ -371,7 +371,7 @@ export const useUpstreamSites = () => {
       applySite({
         ...nextSite, enabled: current.enabled,
         metrics: billCleared ? { ...nextSite.metrics, todayNetConsume: undefined } : nextSite.metrics,
-        settings: { ...nextSite.settings, balanceThreshold: current.settings.balanceThreshold },
+        settings: { ...nextSite.settings, balanceThreshold: current.settings.balanceThreshold, priceAdapter: current.settings.priceAdapter },
       })
       if (nextSite.status === 'connected' && [form.password, form.accessToken, form.refreshToken].some(value => value.trim() !== '') && siteSyncStates.value.get(id)?.errorKey === upstreamRefreshRejectedKey) siteSyncStates.value.delete(id)
       return true
@@ -395,6 +395,18 @@ export const useUpstreamSites = () => {
       if (!sameWorkspace(token)) return
       const site = sites.value.find(site => site.id === id)
       if (site) site.settings.balanceThreshold = submitted.balanceThreshold
+    } finally {
+      finishOperation(token)
+    }
+  }
+
+  const savePriceAdapter = async (id: string, adapter: import('../types/upstream').PriceAdapter): Promise<void> => {
+    const token = beginOperation(id, false)
+    try {
+      const result = await updatePriceAdapter(id, adapter)
+      if (!sameWorkspace(token)) return
+      const site = sites.value.find(site => site.id === id)
+      if (site) site.settings.priceAdapter = result.priceAdapter
     } finally {
       finishOperation(token)
     }
@@ -655,7 +667,7 @@ export const useUpstreamSites = () => {
     sites: displayedSites, workspaceId, isAdding, isForceSaving, isRefreshing, addErrorKey, addFailure, clearAddFailure,
     connectedCount, enabledSiteCount, enabledUpdatingIds, enabledErrorKeys, pinnedUpdatingIds, pinnedErrorKeys, siteSyncStates, retryReadErrors,
     syncingSiteIds, siteOperationVersions, pendingSiteOperations, readSiteSnapshot,
-    addSite, updateSite, saveSiteSettings, syncSite, refreshSingleSite, refreshSites,
+    addSite, updateSite, saveSiteSettings, savePriceAdapter, syncSite, refreshSingleSite, refreshSites,
     streamRefreshSites, deleteSite, setSiteEnabled, setSitePinned, loadSites,
   }
 }

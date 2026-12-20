@@ -28,7 +28,7 @@ const { currentAccount } = useAdminAccounts()
 const isSub2APIMain = computed(() => currentAccount.value?.platform === 'sub2api')
 const searchQuery = ref('')
 const isAddModalOpen = ref(false)
-const { sites: upstreamSites, isAdding, isForceSaving, isRefreshing, addErrorKey, addFailure, clearAddFailure, connectedCount, enabledSiteCount, enabledUpdatingIds, enabledErrorKeys, pinnedUpdatingIds, pinnedErrorKeys, siteSyncStates, retryReadErrors, syncingSiteIds, addSite, updateSite, deleteSite, setSiteEnabled, setSitePinned, streamRefreshSites, refreshSingleSite, workspaceId, readSiteSnapshot, pendingSiteOperations, saveSiteSettings } = useUpstreamSites()
+const { sites: upstreamSites, isAdding, isForceSaving, isRefreshing, addErrorKey, addFailure, clearAddFailure, connectedCount, enabledSiteCount, enabledUpdatingIds, enabledErrorKeys, pinnedUpdatingIds, pinnedErrorKeys, siteSyncStates, retryReadErrors, syncingSiteIds, addSite, updateSite, deleteSite, setSiteEnabled, setSitePinned, streamRefreshSites, refreshSingleSite, workspaceId, readSiteSnapshot, pendingSiteOperations, saveSiteSettings, savePriceAdapter } = useUpstreamSites()
 const deletingSite = shallowRef<{ id: string; name: string } | null>(null)
 const deletePending = ref(false)
 const deleteRemoteResult = ref<Partial<SiteRemovalResult> | null>(null)
@@ -2054,6 +2054,7 @@ onBeforeUnmount(() => {
       :site="selectedSiteForSettings"
       @close="closeSiteSettings"
       :save-settings="saveSiteSettings"
+      :save-price-adapter="savePriceAdapter"
     />
   </div>
 </template>

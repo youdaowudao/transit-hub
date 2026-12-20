@@ -1931,6 +1931,24 @@ func validateUpdate(dto UpdateRequest) error {
 func (s *Service) UpdateSettings(ctx context.Context, userID, siteID string, dto SiteSettings) (Response, error) {
 	return s.updateLocalSiteFields(ctx, userID, siteID, func(site *Site) { site.Settings.BalanceThreshold = dto.BalanceThreshold })
 }
+
+// UpdatePriceAdapter saves only the selected read method, without rescheduling.
+func validPriceAdapter(adapter string) bool {
+	switch adapter {
+	case "auto", "off", "newapi_pricing", "sub_model_plaza":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) UpdatePriceAdapter(ctx context.Context, userID, siteID, adapter string) (Response, error) {
+	if !validPriceAdapter(adapter) {
+		return Response{}, &FieldValidationError{Fields: []string{"priceAdapter"}, Detail: "请选择已有的价格读取方式；未保存本站设置。"}
+	}
+	return s.saveLocalSiteFields(ctx, userID, siteID, false, func(site *Site) { site.Settings.PriceAdapter = adapter }, true)
+}
+
 func (s *Service) UpdateEnabled(ctx context.Context, userID, siteID string, enabled bool) (Response, error) {
 	return s.updateLocalSiteFields(ctx, userID, siteID, func(site *Site) { site.Enabled = boolPointer(enabled) })
 }
@@ -1942,7 +1960,7 @@ func (s *Service) UpdatePinned(ctx context.Context, userID, siteID string, pinne
 func (s *Service) updateLocalSiteFields(ctx context.Context, userID, siteID string, change func(*Site)) (Response, error) {
 	return s.saveLocalSiteFields(ctx, userID, siteID, true, change)
 }
-func (s *Service) saveLocalSiteFields(ctx context.Context, userID, siteID string, reschedule bool, change func(*Site)) (Response, error) {
+func (s *Service) saveLocalSiteFields(ctx context.Context, userID, siteID string, reschedule bool, change func(*Site), localOnly ...bool) (Response, error) {
 	aid, err := s.requireCurrentAdminAccountID(ctx, userID)
 	if err != nil {
 		return Response{}, err
@@ -1975,6 +1993,9 @@ func (s *Service) saveLocalSiteFields(ctx context.Context, userID, siteID string
 	s.mu.Unlock()
 	if err != nil {
 		return Response{}, err
+	}
+	if len(localOnly) > 0 && localOnly[0] {
+		return toResponse(&candidate), nil
 	}
 	return s.toResponse(ctx, &candidate), nil
 }

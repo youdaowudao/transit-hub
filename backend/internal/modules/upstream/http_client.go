@@ -122,7 +122,6 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 	if err != nil {
 		return jsonResponse{}, &RequestError{MessageKey: ErrorInvalidURL, MutationOutcome: MutationNotSent}
 	}
-	options = optionsWithURLSecrets(options, reqURL)
 	req.Header.Set("Accept", "application/json")
 	if options.standardAccountContract {
 		req.Header.Set("X-Admin-Account-Contract", "standard")
@@ -149,6 +148,11 @@ func (c *HTTPClient) requestJSONWithContextLimit(ctx context.Context, reqURL str
 	if options.UserID != "" {
 		req.Header.Set("New-Api-User", options.UserID)
 	}
+
+	if scope, ok := ctx.Value(aiReadContextKey{}).(aiReadScope); ok {
+		return c.restrictedRead(ctx, req, scope)
+	}
+	options = optionsWithURLSecrets(options, reqURL)
 
 	if err := ctx.Err(); err != nil {
 		if method == http.MethodGet || method == http.MethodHead {

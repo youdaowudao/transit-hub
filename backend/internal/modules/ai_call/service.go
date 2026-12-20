@@ -2,13 +2,9 @@ package ai_call
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
@@ -31,11 +27,13 @@ type detector interface {
 }
 type taskStore interface {
 	enabled(context.Context, chanshui.Owner) (bool, error)
-	setEnabled(context.Context, chanshui.Owner, bool) error
-	enqueue(context.Context, task) (task, error)
+	settings(context.Context, chanshui.Owner) (bool, string, string, error)
+	setEnabled(context.Context, chanshui.Owner, bool, string, string) error
+	workspaces(context.Context, sourceIPs, string) ([]authorizedWorkspace, error)
+	enqueue(context.Context, task, sourceIPs) (task, error)
 	get(context.Context, chanshui.Owner, string) (task, error)
 	recover(context.Context) error
-	next(context.Context, string) (task, error)
+	next(context.Context) (task, error)
 	update(context.Context, task) error
 }
 
@@ -43,32 +41,14 @@ type Service struct {
 	store     taskStore
 	workspace workspaceResolver
 	detector  detector
-	user      string
-	tokenHash []byte
 	available bool
 	wake      chan struct{}
 	cancel    context.CancelFunc
 	worker    sync.WaitGroup
 }
 
-func New(db *pgxpool.Pool, workspace workspaceResolver, detector detector, user, hash string, available bool) *Service {
-	digest, err := hex.DecodeString(hash)
-	if err != nil || len(digest) != sha256.Size {
-		digest = nil
-	}
-	return &Service{store: repository{db}, workspace: workspace, detector: detector, user: user, tokenHash: digest, available: available, wake: make(chan struct{}, 1)}
-}
-
-func (s *Service) configured() bool {
-	return s.user != "" && len(s.tokenHash) == sha256.Size && s.available
-}
-
-func (s *Service) authorized(token string) bool {
-	if !s.configured() || !strings.HasPrefix(token, "th-ai-") || len(token) < 38 || len(token) > 256 {
-		return false
-	}
-	digest := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare(digest[:], s.tokenHash) == 1
+func New(db *pgxpool.Pool, workspace workspaceResolver, detector detector, available bool) *Service {
+	return &Service{store: repository{db}, workspace: workspace, detector: detector, available: available, wake: make(chan struct{}, 1)}
 }
 
 func makeProblem(step, message, result string, retryable bool) *chanshui.Problem {
@@ -91,7 +71,7 @@ func (s *Service) signal() {
 }
 
 func (s *Service) Start() {
-	if !s.configured() {
+	if !s.available {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -125,7 +105,7 @@ func (s *Service) run(ctx context.Context) {
 		}
 	}
 	for ctx.Err() == nil {
-		item, err := s.store.next(ctx, s.user)
+		item, err := s.store.next(ctx)
 		if err == nil {
 			if item.Status == "submitting" {
 				if !s.submit(ctx, &item) {

@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,7 +20,8 @@ func RegisterRoutes(mux *http.ServeMux, s *Service) {
 	// Normal Hub login is required by the server for these settings routes.
 	mux.HandleFunc("GET /api/settings/ai-call", s.settings)
 	mux.HandleFunc("PUT /api/settings/ai-call", s.settings)
-	// Each machine endpoint validates the independent credential and workspace.
+	// Each AI endpoint checks the caller IP and the enabled workspace.
+	mux.HandleFunc("GET /api/ai/workspaces", s.workspaces)
 	mux.HandleFunc("GET /api/ai/detection-targets", s.targets)
 	mux.HandleFunc("POST /api/ai/detections", s.create)
 	mux.HandleFunc("GET /api/ai/detections/{requestId}", s.get)
@@ -49,34 +50,51 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-func (s *Service) machine(w http.ResponseWriter, r *http.Request) bool {
-	values := r.Header.Values("Authorization")
-	if len(values) == 1 {
-		parts := strings.Fields(values[0])
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && s.authorized(parts[1]) {
-			return true
-		}
+func (s *Service) allowedWorkspaces(w http.ResponseWriter, r *http.Request, workspace string) ([]authorizedWorkspace, bool) {
+	if !s.available {
+		fail(w, 503, makeProblem("configuration", "当前实例未提供模型检测，请使用正常调度站实例", "not_started", false))
+		return nil, false
 	}
-	fail(w, 401, makeProblem("authentication", "AI 调用凭证无效或服务尚未配置，请联系人类管理员检查独立调用配置；未执行操作", "not_started", false))
-	return false
+	ips := sourceIP(r)
+	ip := ips.address()
+	if ip == "" {
+		fail(w, 403, makeProblem("ip", "无法确认 AI 的真实来源 IP，请检查访问入口或本机反向代理；未执行操作", "not_started", false))
+		return nil, false
+	}
+	if len(workspace) > 128 {
+		fail(w, 422, makeProblem("workspace", "工作区编号过长，请查询可用工作区后重试", "not_started", true))
+		return nil, false
+	}
+	items, err := s.store.workspaces(r.Context(), ips, workspace)
+	if err != nil {
+		fail(w, 503, makeProblem("permission", "读取 AI 调用权限失败，请检查调度站数据库后重试；未执行操作", "not_started", true))
+		return nil, false
+	}
+	if len(items) == 0 {
+		fail(w, 403, makeProblem("ip", "当前来源 IP "+ip+" 未获模型检测权限，请在对应工作区 AI 调用页面允许此 IP 并开启开关；未执行操作", "not_started", false))
+		return nil, false
+	}
+	return items, true
 }
 
 func (s *Service) owner(w http.ResponseWriter, r *http.Request, workspace string) (chanshui.Owner, bool) {
-	owner := chanshui.Owner{UserID: s.user, WorkspaceID: workspace}
-	if workspace == "" || len(workspace) > 128 {
-		fail(w, 422, makeProblem("workspace", "请提供有效的工作区编号", "not_started", true))
-		return owner, false
+	items, ok := s.allowedWorkspaces(w, r, workspace)
+	if !ok {
+		return chanshui.Owner{}, false
 	}
-	enabled, err := s.store.enabled(r.Context(), owner)
-	if err != nil {
-		fail(w, 503, makeProblem("permission", "读取 AI 调用权限失败，请检查调度站数据库后重试；未执行操作", "not_started", true))
-		return owner, false
+	if len(items) != 1 {
+		fail(w, 409, makeProblem("workspace", "此 IP 可使用多个工作区，请先查询 /api/ai/workspaces 并选择工作区", "not_started", true))
+		return chanshui.Owner{}, false
 	}
-	if !enabled {
-		fail(w, 403, makeProblem("permission", "该工作区未开启 AI 模型检测权限，请联系人类管理员打开 AI 调用开关；未执行操作", "not_started", false))
-		return owner, false
+	return items[0].Owner, true
+}
+
+func (s *Service) workspaces(w http.ResponseWriter, r *http.Request) {
+	items, ok := s.allowedWorkspaces(w, r, "")
+	if !ok {
+		return
 	}
-	return owner, true
+	reply(w, 200, map[string]any{"workspaces": items})
 }
 
 func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +113,8 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			WorkspaceID string `json:"workspaceId"`
 			Enabled     *bool  `json:"enabled"`
+			AllowedIP   string `json:"allowedIp"`
+			IPSource    string `json:"ipSource"`
 		}
 		if !readJSON(w, r, &input) {
 			return
@@ -103,7 +123,20 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, makeProblem("workspace", "工作区已变化或缺少开关状态，请刷新设置后重试；原值未保存", "not_started", true))
 			return
 		}
-		if err := s.store.setEnabled(r.Context(), owner, *input.Enabled); err != nil {
+		ip := allowedIP(input.AllowedIP)
+		if (*input.Enabled || input.AllowedIP != "") && ip == "" {
+			fail(w, 422, makeProblem("ip", "请填写有效的 AI 来源 IP 地址（IPv4 或 IPv6），启用前必须保存 IP；原值未修改", "not_started", true))
+			return
+		}
+		mode := input.IPSource
+		if mode == "" {
+			mode = directSource
+		}
+		if mode != directSource && mode != cloudflareSource {
+			fail(w, 422, makeProblem("ip", "请选择直接连接或 Cloudflare Tunnel；原值未修改", "not_started", true))
+			return
+		}
+		if err := s.store.setEnabled(r.Context(), owner, *input.Enabled, ip, mode); err != nil {
 			if errors.Is(err, errDisabled) {
 				fail(w, 422, makeProblem("workspace", "AI 模型检测仅支持 Sub2API 工作区，请选择对应工作区；原值未保存", "not_started", true))
 				return
@@ -112,16 +145,19 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	enabled, err := s.store.enabled(r.Context(), owner)
+	enabled, ip, mode, err := s.store.settings(r.Context(), owner)
 	if err != nil {
 		fail(w, 503, makeProblem("storage", "读取 AI 调用设置失败，请检查调度站数据库后刷新", "not_started", true))
 		return
 	}
-	reply(w, 200, map[string]any{"workspaceId": current, "enabled": enabled, "configured": s.configured() && user == s.user, "userId": user})
+	ips := sourceIP(r)
+	reply(w, 200, map[string]any{"workspaceId": current, "enabled": enabled, "allowedIp": ip, "ipSource": mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
 }
 
 func (s *Service) create(w http.ResponseWriter, r *http.Request) {
-	if !s.machine(w, r) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		fail(w, 415, makeProblem("input", "检测提交请使用 application/json 格式；未提交任务", "not_started", true))
 		return
 	}
 	var input struct {
@@ -144,10 +180,10 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, safeProblem(err))
 		return
 	}
-	item, err := s.store.enqueue(r.Context(), task{Owner: owner, RequestID: input.RequestID, AIDetectionInput: input.AIDetectionInput})
+	item, err := s.store.enqueue(r.Context(), task{Owner: owner, RequestID: input.RequestID, AIDetectionInput: input.AIDetectionInput}, sourceIP(r))
 	switch {
 	case errors.Is(err, errDisabled):
-		fail(w, 403, makeProblem("permission", "AI 模型检测权限已关闭，未提交任务", "not_started", false))
+		fail(w, 403, makeProblem("permission", "AI 模型检测权限或允许的 IP 已变化，请检查设置；未提交任务", "not_started", false))
 	case errors.Is(err, errConflict):
 		fail(w, 409, makeProblem("requestId", "此任务编号已用于不同的检测参数，请查询原任务或使用新的编号", "not_started", true))
 	case errors.Is(err, errQueueFull):
@@ -161,9 +197,6 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) get(w http.ResponseWriter, r *http.Request) {
-	if !s.machine(w, r) {
-		return
-	}
 	owner, ok := s.owner(w, r, r.URL.Query().Get("workspaceId"))
 	if !ok {
 		return
@@ -202,9 +235,6 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) targets(w http.ResponseWriter, r *http.Request) {
-	if !s.machine(w, r) {
-		return
-	}
 	owner, ok := s.owner(w, r, r.URL.Query().Get("workspaceId"))
 	if !ok {
 		return
@@ -218,9 +248,6 @@ func (s *Service) targets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) history(w http.ResponseWriter, r *http.Request) {
-	if !s.machine(w, r) {
-		return
-	}
 	owner, ok := s.owner(w, r, r.URL.Query().Get("workspaceId"))
 	if !ok {
 		return
@@ -253,9 +280,6 @@ func (s *Service) history(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) historyReport(w http.ResponseWriter, r *http.Request) {
-	if !s.machine(w, r) {
-		return
-	}
 	owner, ok := s.owner(w, r, r.URL.Query().Get("workspaceId"))
 	if !ok {
 		return
@@ -278,9 +302,6 @@ func writeDetectorError(w http.ResponseWriter, err error) {
 }
 
 func (s *Service) historyImage(w http.ResponseWriter, r *http.Request) {
-	if !s.machine(w, r) {
-		return
-	}
 	owner, ok := s.owner(w, r, r.URL.Query().Get("workspaceId"))
 	if !ok {
 		return

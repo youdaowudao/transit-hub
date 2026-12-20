@@ -48,33 +48,58 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if err := migrations.Run(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE TABLE admin_accounts (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,platform TEXT NOT NULL); INSERT INTO admin_accounts VALUES ('fixture-workspace','fixture-user','sub2api'),('other','other-user','sub2api')`); err != nil {
+	if _, err := pool.Exec(ctx, `CREATE TABLE admin_accounts (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,platform TEXT NOT NULL, display_name TEXT NOT NULL); INSERT INTO admin_accounts VALUES ('fixture-workspace','fixture-user','sub2api','fixture'),('other','other-user','sub2api','other')`); err != nil {
 		t.Fatal(err)
 	}
 	r := repository{pool}
 	if enabled, err := r.enabled(ctx, fixtureOwner); err != nil || enabled {
 		t.Fatal(enabled, err)
 	}
-	if err := r.setEnabled(ctx, fixtureOwner, true); err != nil {
+	if err := r.setEnabled(ctx, fixtureOwner, true, fixtureIP, directSource); err != nil {
 		t.Fatal(err)
 	}
 	create := func(id, account string) task {
 		return task{Owner: fixtureOwner, RequestID: id, AIDetectionInput: chanshui.AIDetectionInput{AccountID: account, GroupID: "61", Model: "model-a", Preset: "deep"}}
 	}
 	first := create("first", "637")
-	if got, err := r.enqueue(ctx, first); err != nil || got.Status != "queued" {
-		t.Fatal(got, err)
+	if items, err := r.workspaces(ctx, sourceIPs{Direct: wrongIP}, ""); err != nil || len(items) != 0 {
+		t.Fatal(items, err)
 	}
-	if got, err := r.enqueue(ctx, first); err != nil || got.Status != "queued" {
-		t.Fatal(got, err)
+	if items, err := r.workspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(items) != 1 || items[0].Owner != fixtureOwner {
+		t.Fatal(items, err)
 	}
-	if _, err := r.enqueue(ctx, create("first", "638")); err != errConflict {
+	if _, err := r.enqueue(ctx, first, sourceIPs{Direct: wrongIP}); err != errDisabled {
 		t.Fatal(err)
 	}
-	if _, err := r.enqueue(ctx, create("second", "638")); err != nil {
+	if err := r.setEnabled(ctx, fixtureOwner, true, fixtureIP, cloudflareSource); err != nil {
 		t.Fatal(err)
 	}
-	got, err := r.next(ctx, fixtureOwner.UserID)
+	if items, err := r.workspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(items) != 0 {
+		t.Fatal(items, err)
+	}
+	if items, err := r.workspaces(ctx, sourceIPs{Cloudflare: fixtureIP}, ""); err != nil || len(items) != 1 {
+		t.Fatal(items, err)
+	}
+	if _, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != errDisabled {
+		t.Fatal(err)
+	}
+	if err := r.setEnabled(ctx, fixtureOwner, true, fixtureIP, directSource); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" {
+		t.Fatal(got, err)
+	}
+	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" {
+		t.Fatal(got, err)
+	}
+	if _, err := r.enqueue(ctx, create("first", "638"), sourceIPs{Direct: fixtureIP}); err != errConflict {
+		t.Fatal(err)
+	}
+	if _, err := r.enqueue(ctx, create("second", "638"), sourceIPs{Direct: fixtureIP}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.next(ctx)
 	if err != nil || got.RequestID != "first" || got.Status != "submitting" {
 		t.Fatal(got, err)
 	}
@@ -83,14 +108,14 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if err := r.update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := r.next(ctx, fixtureOwner.UserID); err != nil || again.RequestID != "first" {
+	if again, err := r.next(ctx); err != nil || again.RequestID != "first" {
 		t.Fatal(again, err)
 	}
 	got.Status = "partial"
 	if err := r.update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
-	got, err = r.next(ctx, fixtureOwner.UserID)
+	got, err = r.next(ctx)
 	if err != nil || got.RequestID != "second" {
 		t.Fatal(got, err)
 	}
@@ -101,19 +126,19 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if err != nil || got.Status != "unknown" || got.Problem == nil || got.Problem.Retryable {
 		t.Fatal(got, err)
 	}
-	if _, err := r.enqueue(ctx, create("third", "639")); err != nil {
+	if _, err := r.enqueue(ctx, create("third", "639"), sourceIPs{Direct: fixtureIP}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.setEnabled(ctx, fixtureOwner, false); err != nil {
+	if err := r.setEnabled(ctx, fixtureOwner, false, fixtureIP, directSource); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := r.get(ctx, fixtureOwner, "third"); err != nil || got.Status != "failed" || got.Problem == nil {
 		t.Fatal(got, err)
 	}
-	if _, err := r.next(ctx, fixtureOwner.UserID); err != pgx.ErrNoRows {
+	if _, err := r.next(ctx); err != pgx.ErrNoRows {
 		t.Fatal(err)
 	}
-	if _, err := r.enqueue(ctx, create("fourth", "640")); err != errDisabled {
+	if _, err := r.enqueue(ctx, create("fourth", "640"), sourceIPs{Direct: fixtureIP}); err != errDisabled {
 		t.Fatal(err)
 	}
 	if _, err := r.get(ctx, chanshui.Owner{UserID: "other-user", WorkspaceID: "other"}, "first"); err != pgx.ErrNoRows {

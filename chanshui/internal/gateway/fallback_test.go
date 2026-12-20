@@ -690,3 +690,343 @@ func TestResponsesStreamRecoveryAndChatToolsReset(t *testing.T) {
 		}
 	})
 }
+
+func TestAdaptationExecutesAfterTransientRetriesExhausted(t *testing.T) {
+	calls := 0
+	var sawForced []bool
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, forced := body["tool_choice"]
+		sawForced = append(sawForced, forced)
+		w.Header().Set("Content-Type", "application/json")
+		if calls <= 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"overloaded_error","message":"No available accounts"}}`))
+			return
+		}
+		if forced {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"claude-opus-5-5 does not support forced tool_choice; use auto or none"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content":     []any{map[string]any{"type": "tool_use", "id": "toolu_ok", "name": "audit_echo", "input": map[string]any{"nonce": "n", "sum": 42}}},
+			"stop_reason": "tool_use",
+			"usage":       map[string]int{"input_tokens": 10, "output_tokens": 5},
+		})
+	}))
+	defer s.Close()
+
+	c := Client{BaseURL: s.URL, Mode: "anthropic", RetryDelay: time.Millisecond}
+	m, err := c.CallMessages(context.Background(), CallRequest{
+		Model:     "claude-opus-5.5",
+		Tools:     []ToolDefinition{{Name: "audit_echo", Parameters: map[string]any{"type": "object"}}},
+		ForceTool: "audit_echo",
+	})
+	if err != nil || m.Err != "" || len(m.ToolCalls) != 1 || calls != 5 || m.Attempts != 5 {
+		t.Fatalf("expected adapted request to run after 3 transient 503s: m=%+v err=%v calls=%d sawForced=%v", m, err, calls, sawForced)
+	}
+	if sawForced[4] {
+		t.Fatalf("attempt 5 must omit tool_choice after adaptation: sawForced=%v", sawForced)
+	}
+}
+
+func TestAdaptationAfterTransientRetriesStopsOnFurther503AndRespectsNoRetry(t *testing.T) {
+	t.Run("bounded_when_adapted_attempt_also_503", func(t *testing.T) {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, forced := body["tool_choice"]
+			w.Header().Set("Content-Type", "application/json")
+			if calls == 4 && forced {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"claude-opus-5-5 does not support forced tool_choice"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"overloaded_error","message":"busy"}}`))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "anthropic", RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{
+			Model:     "claude-opus-5.5",
+			Tools:     []ToolDefinition{{Name: "audit_echo", Parameters: map[string]any{"type": "object"}}},
+			ForceTool: "audit_echo",
+		})
+		if err != nil || m.Err == "" || calls != 5 || m.Attempts != 5 {
+			t.Fatalf("expected single bounded adapted attempt after exhausted 503s: calls=%d m=%+v err=%v", calls, m, err)
+		}
+	})
+
+	t.Run("no_retry_never_adapts", func(t *testing.T) {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"claude-opus-5-5 does not support forced tool_choice"}}`))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "anthropic", NoRetry: true, RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{
+			Model:     "claude-opus-5.5",
+			Tools:     []ToolDefinition{{Name: "audit_echo", Parameters: map[string]any{"type": "object"}}},
+			ForceTool: "audit_echo",
+		})
+		if err != nil || m.Err == "" || calls != 1 || m.Attempts != 1 {
+			t.Fatalf("NoRetry must stop after 1 call: calls=%d m=%+v err=%v", calls, m, err)
+		}
+	})
+}
+
+func TestClaudeRejectsForcedToolMatrix(t *testing.T) {
+	yes := []string{
+		"claude-opus-5-5",
+		"claude-opus-5.5",
+		"claude-opus-5-5-20260701",
+		"[pool]anthropic/claude-opus-5.5",
+		"claude-sonnet-5-5",
+		"claude-sonnet-5.5",
+		"claude-fable-5-1",
+		"claude-fable-5.1",
+		"claude-fable-5-2",
+		"claude-fable-5.2",
+	}
+	for _, mdl := range yes {
+		if !ClaudeRejectsForcedTool(mdl) {
+			t.Errorf("ClaudeRejectsForcedTool(%q) = false, want true", mdl)
+		}
+	}
+	no := []string{
+		"claude-haiku-5-5",
+		"claude-haiku-5.5",
+		"claude-opus-5",
+		"claude-opus-5-20260701",
+		"claude-sonnet-5",
+		"claude-fable-5",
+		"claude-opus-4-8",
+		"claude-opus-4-7",
+		"claude-opus-4-6",
+		"claude-haiku-4-5-20251001",
+		"claude-opus-5-50",
+		"gpt-6.3-astra",
+		"deepseek-v4.1-flash",
+	}
+	for _, mdl := range no {
+		if ClaudeRejectsForcedTool(mdl) {
+			t.Errorf("ClaudeRejectsForcedTool(%q) = true, want false", mdl)
+		}
+	}
+}
+
+func TestMessagesStreamPreservesSSEErrorDetail(t *testing.T) {
+	var m Metrics
+	sse := "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+	err := parseStream(strings.NewReader(sse), &m)
+	if err == nil || !strings.Contains(err.Error(), "overloaded_error") || !strings.Contains(err.Error(), "Overloaded") {
+		t.Fatalf("expected SSE error type and message preserved, got err=%v", err)
+	}
+
+	var bare Metrics
+	err = parseStream(strings.NewReader("data: {\"type\":\"error\"}\n\n"), &bare)
+	if err == nil || err.Error() != "upstream SSE error" {
+		t.Fatalf("expected bare upstream SSE error fallback, got err=%v", err)
+	}
+}
+
+func TestResponsesWebSearchRequestsActionSourcesIncludeAndFallsBackCleanly(t *testing.T) {
+	t.Run("sends_include_only_for_web_search", func(t *testing.T) {
+		var sawIncludes []any
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sawIncludes = append(sawIncludes, body["include"])
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"sources\":[{\"type\":\"url\",\"url\":\"https://go.dev/doc/devel/release\"}]}},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n"))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "openai", RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "search", WebSearch: true, Stream: true, MaxTokens: 64})
+		if err != nil || m.Err != "" || !m.WebSearchCompleted || len(m.SearchURLs) != 1 || m.Attempts != 1 {
+			t.Fatalf("web search call failed: m=%+v err=%v", m, err)
+		}
+		_, err = c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "hi", Stream: true, MaxTokens: 32})
+		if err != nil {
+			t.Fatalf("plain call failed: %v", err)
+		}
+		if len(sawIncludes) != 2 {
+			t.Fatalf("sawIncludes=%#v", sawIncludes)
+		}
+		inc, ok := sawIncludes[0].([]any)
+		if !ok || len(inc) != 1 || inc[0] != "web_search_call.action.sources" {
+			t.Fatalf("web search include = %#v, want [web_search_call.action.sources]", sawIncludes[0])
+		}
+		if sawIncludes[1] != nil {
+			t.Fatalf("non-web-search call unexpectedly sent include = %#v", sawIncludes[1])
+		}
+	})
+
+	t.Run("explicit_include_400_retries_on_responses_without_chat_downgrade", func(t *testing.T) {
+		var responses, chat int
+		var sawIncludeFlags []bool
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if r.URL.Path != "/v1/responses" {
+				chat++
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			responses++
+			_, hasInc := body["include"]
+			sawIncludeFlags = append(sawIncludeFlags, hasInc)
+			if hasInc {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"Invalid value: 'web_search_call.action.sources' in include[0]"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"golang\"}},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://go.dev\"}]}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n"))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "auto", RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "search", WebSearch: true, Stream: true, MaxTokens: 64})
+		if err != nil || m.Err != "" || m.Protocol != "responses" || !m.WebSearchCompleted || len(m.SearchURLs) != 1 || responses != 2 || chat != 0 {
+			t.Fatalf("m=%+v err=%v responses=%d chat=%d sawIncludeFlags=%v", m, err, responses, chat, sawIncludeFlags)
+		}
+		if len(sawIncludeFlags) != 2 || !sawIncludeFlags[0] || sawIncludeFlags[1] {
+			t.Fatalf("sawIncludeFlags=%v want [true false]", sawIncludeFlags)
+		}
+	})
+
+	t.Run("redacted_400_on_streaming_web_search_drops_include_before_chat", func(t *testing.T) {
+		var responses, chat int
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if r.URL.Path != "/v1/responses" {
+				chat++
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			responses++
+			if _, hasInc := body["include"]; hasInc {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"请求被拒绝"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"open_page\",\"url\":\"https://go.dev\"}},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n"))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "auto", RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "search", WebSearch: true, Stream: true, MaxTokens: 64})
+		if err != nil || m.Err != "" || m.Protocol != "responses" || !m.WebSearchCompleted || len(m.SearchURLs) != 1 || responses != 2 || chat != 0 {
+			t.Fatalf("m=%+v err=%v responses=%d chat=%d", m, err, responses, chat)
+		}
+	})
+
+	t.Run("explicit_web_search_unsupported_does_not_waste_include_retry", func(t *testing.T) {
+		var responses, chat int
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/responses":
+				responses++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"Tool type 'web_search' is not supported"}}`))
+			case "/v1/chat/completions":
+				chat++
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"no web"},"finish_reason":"stop"}]}`))
+			default:
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "auto", RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "search", WebSearch: true, Stream: true, MaxTokens: 64})
+		if err != nil || m.Err != "" || m.Protocol != "chat" || responses != 1 || chat != 1 {
+			t.Fatalf("m=%+v err=%v responses=%d chat=%d", m, err, responses, chat)
+		}
+	})
+}
+
+func TestAllowAdaptationWithNoRetry(t *testing.T) {
+	t.Run("stream_only_responses_redacted_400_adapts_once", func(t *testing.T) {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["stream"] != true {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"请求被拒绝"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}],\"usage\":{\"input_tokens\":42,\"output_tokens\":2}}}\n\n"))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "openai", NoRetry: true, AllowAdaptation: true, RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "hi", MaxTokens: 16, Stream: false, SuppressDefaultEffort: true})
+		if err != nil || m.Err != "" || calls != 2 || m.Attempts != 2 || m.RawInputTokens != 42 || !m.UsagePresent {
+			t.Fatalf("expected single stream adaptation: calls=%d m=%+v err=%v", calls, m, err)
+		}
+	})
+
+	t.Run("requires_stream_chinese_accept_phrase_adapts_once", func(t *testing.T) {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["stream"] != true {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"仅接受流式输出，请在客户端把 stream 设为 true 后再试。"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "chat", NoRetry: true, AllowAdaptation: true, RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{Model: "deepseek-v4.1-flash", Prompt: "hi", MaxTokens: 16, Stream: false, SuppressDefaultEffort: true})
+		if err != nil || m.Err != "" || calls != 2 || m.RawInputTokens != 64 || !m.UsagePresent {
+			t.Fatalf("expected requiresStream adaptation: calls=%d m=%+v err=%v", calls, m, err)
+		}
+	})
+
+	t.Run("transient_503_and_429_still_do_not_retry", func(t *testing.T) {
+		for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"type":"overloaded_error","message":"busy"}}`))
+			}))
+			c := Client{BaseURL: s.URL, Mode: "openai", NoRetry: true, AllowAdaptation: true, RetryDelay: time.Millisecond}
+			m, err := c.CallMessages(context.Background(), CallRequest{Model: "gpt-6.3-astra", Prompt: "hi", MaxTokens: 16, Stream: true, SuppressDefaultEffort: true})
+			s.Close()
+			if err != nil || m.Err == "" || calls != 1 || m.Attempts != 1 {
+				t.Fatalf("status=%d must not retry transient errors: calls=%d m=%+v err=%v", status, calls, m, err)
+			}
+		}
+	})
+}

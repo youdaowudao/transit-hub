@@ -146,6 +146,11 @@ export const updateSiteSettings = async (id: string, settings: SiteSettings): Pr
   })
 )
 
+export const updatePriceAdapter = async (id: string, priceAdapter: import('../types/upstream').PriceAdapter) =>
+  requestJson<{ id: string; priceAdapter: import('../types/upstream').PriceAdapter }>(`/upstream-sites/${id}/read-settings`, {
+    method: 'PATCH', body: JSON.stringify({ priceAdapter }),
+  })
+
 /** 以 SSE 流方式逐站同步，每个站点的进度通过 onEvent 回调实时推送。 */
 export const streamSyncAllUpstreamSites = async (
   onEvent: (event: SyncStreamEvent) => void,

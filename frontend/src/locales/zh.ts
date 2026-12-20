@@ -2714,7 +2714,7 @@ export default {
         actions: '操作'
       },
       siteSettings: {
-        title: '站点预警设置',
+        title: '站点设置',
         balanceThreshold: '自定义余额预警阈值',
         balanceThresholdHelp: '开启后使用站点专属阈值，关闭则使用全局默认值。',
         balanceThresholdPlaceholder: '输入阈值金额',

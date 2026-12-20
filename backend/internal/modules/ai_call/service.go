@@ -27,9 +27,9 @@ type detector interface {
 }
 type taskStore interface {
 	enabled(context.Context, chanshui.Owner) (bool, error)
-	settings(context.Context, chanshui.Owner) (bool, string, string, error)
-	setEnabled(context.Context, chanshui.Owner, bool, string, string) error
-	workspaces(context.Context, sourceIPs, string) ([]authorizedWorkspace, error)
+	settings(context.Context, chanshui.Owner) (permissionSettings, error)
+	updatePermissions(context.Context, chanshui.Owner, *bool, *bool, string, string) error
+	workspaces(context.Context, sourceIPs, string, ...bool) ([]authorizedWorkspace, error)
 	enqueue(context.Context, task, sourceIPs) (task, error)
 	get(context.Context, chanshui.Owner, string) (task, error)
 	recover(context.Context) error
@@ -38,13 +38,14 @@ type taskStore interface {
 }
 
 type Service struct {
-	store     taskStore
-	workspace workspaceResolver
-	detector  detector
-	available bool
-	wake      chan struct{}
-	cancel    context.CancelFunc
-	worker    sync.WaitGroup
+	store        taskStore
+	workspace    workspaceResolver
+	detector     detector
+	available    bool
+	upstreamRead *upstreamReadService
+	wake         chan struct{}
+	cancel       context.CancelFunc
+	worker       sync.WaitGroup
 }
 
 func New(db *pgxpool.Pool, workspace workspaceResolver, detector detector, available bool) *Service {

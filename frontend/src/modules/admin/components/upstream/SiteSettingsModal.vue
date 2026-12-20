@@ -4,12 +4,13 @@ import { onBeforeUnmount, ref, watch } from 'vue'
 import { Settings2, X, Save, Loader2, CheckCircle2 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import type { SiteSettings, UpstreamSite } from '../../types/upstream'
+import type { SiteSettings, UpstreamSite, PriceAdapter } from '../../types/upstream'
 
 const props = defineProps<{
   open: boolean
   site: UpstreamSite | null
   saveSettings: (siteId: string, settings: SiteSettings) => Promise<void>
+  savePriceAdapter?: (siteId: string, adapter: PriceAdapter) => Promise<void>
 }>()
 
 const emit = defineEmits<{
@@ -20,6 +21,9 @@ const emit = defineEmits<{
 import { t } from '@/locales'
 const useCustomThreshold = ref(false)
 const balanceThreshold = ref('')
+const priceAdapter = ref<PriceAdapter>('auto')
+const priceSaving = ref(false)
+const priceSaved = ref(false)
 const isSaving = ref(false)
 const showSuccess = ref(false)
 const errorMsg = ref<string | null>(null)
@@ -31,6 +35,8 @@ watch([() => props.open, () => props.site?.id], ([isOpen]) => {
   if (successTimer) clearTimeout(successTimer)
   if (!isOpen || !props.site) return
   const s = props.site.settings
+  priceAdapter.value = s.priceAdapter ?? "auto"
+  priceSaved.value = false
   useCustomThreshold.value = s.balanceThreshold != null
   balanceThreshold.value = s.balanceThreshold != null ? String(s.balanceThreshold) : ''
   errorMsg.value = null
@@ -55,6 +61,22 @@ const save = async () => {
     if (props.open && props.site?.id === siteId && generation === displayGeneration) errorMsg.value = err instanceof Error && 'failure' in err ? (err.failure as {errorDetail?:string}|undefined)?.errorDetail ?? err.message : err instanceof Error ? err.message : 'admin.upstream.errors.unknown'
   } finally {
     isSaving.value = false
+  }
+}
+const savePrice = async () => {
+  if (!props.site || !props.savePriceAdapter || priceSaving.value) return
+  const siteId = props.site.id
+  const generation = displayGeneration
+  priceSaving.value = true
+  priceSaved.value = false
+  errorMsg.value = null
+  try {
+    await props.savePriceAdapter(siteId, priceAdapter.value)
+    if (generation === displayGeneration) priceSaved.value = true
+  } catch (err) {
+    if (generation === displayGeneration) errorMsg.value = err instanceof Error && 'failure' in err ? (err.failure as {errorDetail?:string}|undefined)?.errorDetail ?? err.message : err instanceof Error ? err.message : '价格读取方式保存失败，请刷新本站设置后重试。'
+  } finally {
+    priceSaving.value = false
   }
 }
 onBeforeUnmount(() => { displayGeneration++; if (successTimer) clearTimeout(successTimer) })
@@ -115,6 +137,18 @@ onBeforeUnmount(() => { displayGeneration++; if (successTimer) clearTimeout(succ
             </div>
           </div>
 
+          <div v-if="savePriceAdapter" class="space-y-2 border-t border-border pt-4">
+            <label for="price-adapter" class="text-sm font-medium">价格读取方式</label>
+            <p class="text-xs text-muted-foreground">查询已配置的上游模型价格，目录缺价时读取该模型和分组的少量历史计费记录。设置仅影响 AI 读取，不改主站。新标准站自动识别，特殊站可选已支持方式。</p>
+            <select id="price-adapter" v-model="priceAdapter" @change="priceSaved = false" :disabled="priceSaving || isSaving" class="w-full rounded-md border border-border bg-background px-3 py-2 text-sm">
+              <option value="auto">自动（{{ site.platform === "newapi" ? "NewAPI 价格目录" : site.platform === "sub2api" ? "SUB 模型广场" : "按站点识别" }}）</option>
+              <option value="off">停止读取</option>
+              <option value="newapi_pricing">NewAPI 价格目录</option>
+              <option value="sub_model_plaza">SUB 模型广场</option>
+            </select>
+            <Button variant="secondary" :disabled="priceSaving || isSaving || priceAdapter === (site.settings.priceAdapter ?? 'auto')" @click="savePrice">{{ priceSaving ? '正在保存…' : '保存价格读取方式' }}</Button>
+            <p v-if="priceSaved" role="status" class="text-sm text-green-600">价格读取方式已保存</p>
+          </div>
           <p v-if="errorMsg" class="text-sm text-destructive rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
             {{ costFailureText(errorMsg) }}
           </p>

@@ -124,7 +124,10 @@ export interface Sub2ApiSession {
 
 export type UpstreamSession = NewApiSession | Sub2ApiSession
 
+export type PriceAdapter = "auto" | "off" | "newapi_pricing" | "sub_model_plaza"
+
 export interface SiteSettings {
+  priceAdapter?: PriceAdapter
   balanceThreshold: number | null
   videoSite?: boolean
 }

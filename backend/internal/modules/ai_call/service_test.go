@@ -27,42 +27,55 @@ func (fixtureWorkspace) RequireCurrentID(context.Context, string) (string, error
 }
 
 type memoryStore struct {
-	allowed bool
-	ip      string
-	mode    string
-	items   []task
+	allowed     bool
+	readAllowed bool
+	ip          string
+	mode        string
+	items       []task
 }
 
 func (m *memoryStore) enabled(_ context.Context, o chanshui.Owner) (bool, error) {
 	return m.allowed && m.ip != "" && o == fixtureOwner, nil
 }
-func (m *memoryStore) settings(_ context.Context, o chanshui.Owner) (bool, string, string, error) {
+func (m *memoryStore) settings(_ context.Context, o chanshui.Owner) (permissionSettings, error) {
 	if o != fixtureOwner {
-		return false, "", directSource, nil
+		return permissionSettings{Mode: directSource}, nil
 	}
 	mode := m.mode
 	if mode == "" {
 		mode = directSource
 	}
-	return m.allowed, m.ip, mode, nil
+	return permissionSettings{Enabled: m.allowed, UpstreamReadEnabled: m.readAllowed, IP: m.ip, Mode: mode}, nil
 }
-func (m *memoryStore) workspaces(_ context.Context, ips sourceIPs, workspace string) ([]authorizedWorkspace, error) {
+func (m *memoryStore) workspaces(_ context.Context, ips sourceIPs, workspace string, read ...bool) ([]authorizedWorkspace, error) {
 	ip := ips.Direct
 	if m.mode == cloudflareSource {
 		ip = ips.Cloudflare
 	}
-	if m.allowed && ip == m.ip && ip != "" && (workspace == "" || workspace == fixtureOwner.WorkspaceID) {
+	allowed := m.allowed
+	if len(read) > 0 && read[0] {
+		allowed = m.readAllowed
+	}
+	if allowed && ip == m.ip && ip != "" && (workspace == "" || workspace == fixtureOwner.WorkspaceID) {
 		return []authorizedWorkspace{{Owner: fixtureOwner, WorkspaceID: fixtureOwner.WorkspaceID, Name: "fixture"}}, nil
 	}
 	return nil, nil
 }
-func (m *memoryStore) setEnabled(_ context.Context, o chanshui.Owner, enabled bool, ip, mode string) error {
+func (m *memoryStore) updatePermissions(_ context.Context, o chanshui.Owner, enabled, read *bool, ip, mode string) error {
 	if o != fixtureOwner {
 		return errDisabled
 	}
-	m.allowed = enabled
-	m.ip = ip
-	m.mode = mode
+	detection, reading := m.allowed, m.readAllowed
+	if enabled != nil {
+		detection = *enabled
+	}
+	if read != nil {
+		reading = *read
+	}
+	if (detection || reading) && ip == "" {
+		return errInvalidPermissionIP
+	}
+	m.allowed, m.readAllowed, m.ip, m.mode = detection, reading, ip, mode
 	return nil
 }
 func (m *memoryStore) enqueue(_ context.Context, t task, ips sourceIPs) (task, error) {

@@ -24,6 +24,10 @@ func RegisterRoutes(mux *http.ServeMux, s *Service) {
 	// Each AI endpoint checks the caller IP and the enabled workspace.
 	mux.HandleFunc("GET /api/ai/workspaces", s.workspaces)
 	mux.HandleFunc("GET /api/ai/detection-targets", s.targets)
+	mux.HandleFunc("GET /api/ai/upstream-groups", s.upstreamGroups)
+	mux.HandleFunc("GET /api/ai/upstream-targets", s.upstreamTargets)
+	mux.HandleFunc("GET /api/ai/upstream-model-prices", s.upstreamModelPrices)
+	mux.HandleFunc("GET /api/ai/upstream-performance", s.upstreamPerformance)
 	mux.HandleFunc("POST /api/ai/detections", s.create)
 	mux.HandleFunc("GET /api/ai/detections/{requestId}", s.get)
 	mux.HandleFunc("GET /api/ai/reports", s.history)
@@ -51,9 +55,10 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-func (s *Service) allowedWorkspaces(w http.ResponseWriter, r *http.Request, workspace string) ([]authorizedWorkspace, bool) {
-	if !s.available {
-		fail(w, 503, makeProblem("configuration", "当前实例未提供模型检测，请使用正常调度站实例", "not_started", false))
+func (s *Service) allowedWorkspaces(w http.ResponseWriter, r *http.Request, workspace string, read ...bool) ([]authorizedWorkspace, bool) {
+	upstreamRead := len(read) > 0 && read[0]
+	if (!upstreamRead && !s.available) || (upstreamRead && s.upstreamRead == nil) {
+		fail(w, 503, makeProblem("configuration", "当前实例无法提供所选 AI 功能，请检查调度站服务配置", "not_started", false))
 		return nil, false
 	}
 	ips := sourceIP(r)
@@ -66,32 +71,37 @@ func (s *Service) allowedWorkspaces(w http.ResponseWriter, r *http.Request, work
 		fail(w, 422, makeProblem("workspace", "工作区编号过长，请查询可用工作区后重试", "not_started", true))
 		return nil, false
 	}
-	items, err := s.store.workspaces(r.Context(), ips, workspace)
+	items, err := s.store.workspaces(r.Context(), ips, workspace, upstreamRead)
 	if err != nil {
 		fail(w, 503, makeProblem("permission", "读取 AI 调用权限失败，请检查调度站数据库后重试；未执行操作", "not_started", true))
 		return nil, false
 	}
 	if len(items) == 0 {
-		fail(w, 403, makeProblem("ip", "当前来源 IP "+ip+" 未获模型检测权限，请在对应工作区 AI 调用页面允许此 IP 并开启开关；未执行操作", "not_started", false))
+		fail(w, 403, makeProblem("ip", "当前来源 IP "+ip+" 未获所选 AI 功能权限，请在对应工作区 AI 调用页面允许此 IP 并开启开关；未执行操作", "not_started", false))
 		return nil, false
 	}
 	return items, true
 }
 
-func (s *Service) owner(w http.ResponseWriter, r *http.Request, workspace string) (chanshui.Owner, bool) {
-	items, ok := s.allowedWorkspaces(w, r, workspace)
+func (s *Service) owner(w http.ResponseWriter, r *http.Request, workspace string, read ...bool) (chanshui.Owner, bool) {
+	items, ok := s.allowedWorkspaces(w, r, workspace, read...)
 	if !ok {
 		return chanshui.Owner{}, false
 	}
 	if len(items) != 1 {
-		fail(w, 409, makeProblem("workspace", "此 IP 可使用多个工作区，请先查询 /api/ai/workspaces 并选择工作区", "not_started", true))
+		fail(w, 409, makeProblem("workspace", "此 IP 可使用多个工作区，请先查询对应功能的 /api/ai/workspaces（上游读取加 feature=upstream-read）并选择工作区", "not_started", true))
 		return chanshui.Owner{}, false
 	}
 	return items[0].Owner, true
 }
 
 func (s *Service) workspaces(w http.ResponseWriter, r *http.Request) {
-	items, ok := s.allowedWorkspaces(w, r, "")
+	feature := r.URL.Query().Get("feature")
+	if feature != "" && feature != "upstream-read" {
+		fail(w, 422, makeProblem("feature", "未知功能，请查询模型检测或 upstream-read 工作区", "not_started", true))
+		return
+	}
+	items, ok := s.allowedWorkspaces(w, r, "", feature == "upstream-read")
 	if !ok {
 		return
 	}
@@ -112,20 +122,21 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 	owner := chanshui.Owner{UserID: user, WorkspaceID: current}
 	if r.Method == http.MethodPut {
 		var input struct {
-			WorkspaceID string `json:"workspaceId"`
-			Enabled     *bool  `json:"enabled"`
-			AllowedIP   string `json:"allowedIp"`
-			IPSource    string `json:"ipSource"`
+			WorkspaceID         string `json:"workspaceId"`
+			Enabled             *bool  `json:"enabled"`
+			UpstreamReadEnabled *bool  `json:"upstreamReadEnabled"`
+			AllowedIP           string `json:"allowedIp"`
+			IPSource            string `json:"ipSource"`
 		}
 		if !readJSON(w, r, &input) {
 			return
 		}
-		if input.WorkspaceID != current || input.Enabled == nil {
+		if input.WorkspaceID != current || (input.Enabled == nil && input.UpstreamReadEnabled == nil) {
 			fail(w, 409, makeProblem("workspace", "工作区已变化或缺少开关状态，请刷新设置后重试；原值未保存", "not_started", true))
 			return
 		}
 		ip := allowedIP(input.AllowedIP)
-		if (*input.Enabled || input.AllowedIP != "") && ip == "" {
+		if input.AllowedIP != "" && ip == "" {
 			fail(w, 422, makeProblem("ip", "请填写有效的 AI 来源 IP 地址（IPv4 或 IPv6），启用前必须保存 IP；原值未修改", "not_started", true))
 			return
 		}
@@ -137,22 +148,26 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, makeProblem("ip", "请选择直接连接或 Cloudflare Tunnel；原值未修改", "not_started", true))
 			return
 		}
-		if err := s.store.setEnabled(r.Context(), owner, *input.Enabled, ip, mode); err != nil {
+		if err := s.store.updatePermissions(r.Context(), owner, input.Enabled, input.UpstreamReadEnabled, ip, mode); err != nil {
+			if errors.Is(err, errInvalidPermissionIP) {
+				fail(w, 422, makeProblem("ip", "启用 AI 功能必须设置有效来源 IP；原值未修改", "not_started", true))
+				return
+			}
 			if errors.Is(err, errDisabled) {
-				fail(w, 422, makeProblem("workspace", "AI 模型检测仅支持 Sub2API 工作区，请选择对应工作区；原值未保存", "not_started", true))
+				fail(w, 422, makeProblem("workspace", "AI 调用仅支持 Sub2API 工作区，请选择对应工作区；原值未保存", "not_started", true))
 				return
 			}
 			fail(w, 503, makeProblem("storage", "保存 AI 调用权限失败，请检查调度站数据库并刷新页面确认实际状态", "unknown", false))
 			return
 		}
 	}
-	enabled, ip, mode, err := s.store.settings(r.Context(), owner)
+	settings, err := s.store.settings(r.Context(), owner)
 	if err != nil {
 		fail(w, 503, makeProblem("storage", "读取 AI 调用设置失败，请检查调度站数据库后刷新", "not_started", true))
 		return
 	}
 	ips := sourceIP(r)
-	reply(w, 200, map[string]any{"workspaceId": current, "enabled": enabled, "allowedIp": ip, "ipSource": mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
+	reply(w, 200, map[string]any{"workspaceId": current, "enabled": settings.Enabled, "upstreamReadEnabled": settings.UpstreamReadEnabled, "upstreamReadAvailable": s.upstreamRead != nil, "allowedIp": settings.IP, "ipSource": settings.Mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
 }
 
 func (s *Service) create(w http.ResponseWriter, r *http.Request) {

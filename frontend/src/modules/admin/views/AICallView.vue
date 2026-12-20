@@ -5,7 +5,7 @@ import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { requestJson } from '../api/adminRequest'
 import { t } from '@/locales'
 
-type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean }
+type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean }
 const { currentAccount, isSwitching, isCurrentAccountSession } = useAdminAccounts()
 const workspaceId = computed(() => currentAccount.value?.id ?? '')
 const config = ref<AICallSettings | null>(null)
@@ -34,13 +34,13 @@ const load = async () => {
 }
 watch([workspaceId, ready], load, { immediate: true })
 
-const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value) => {
+const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false) => {
   if (!canChange.value || !config.value) return
   const current = generation
   saving.value = true; error.value = ''; saved.value = false
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call', {
-      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, enabled, allowedIp: ip.trim(), ipSource: source }),
+      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...(upstreamRead ? { upstreamReadEnabled: enabled } : { enabled }), allowedIp: ip.trim(), ipSource: source }),
     })
     if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource; saved.value = true }
   } catch (err) { if (current === generation) error.value = message(err) }
@@ -70,6 +70,20 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
           <p class="mt-1 text-sm text-muted-foreground">默认深度取证，GPT 和 Claude 优先使用原生接口。AI 可自行选择检测方案、接口格式及高级设置。检测会向所选上游账号发出付费请求，深度取证耗时与消耗较高。关闭权限会停止尚未提交的排队任务，已开始的检测继续完成。</p>
         </div>
       </div>
+      <div class="mt-5 border-t border-border pt-5">
+        <div class="flex items-center gap-3">
+          <h2 class="font-medium">上游数据读取（性能与模型价格）</h2>
+          <button type="button" role="switch" aria-label="AI 上游数据读取权限" :aria-checked="config?.upstreamReadEnabled ?? false" :disabled="!canChange || !config?.upstreamReadAvailable" data-testid="ai-upstream-read-switch"
+            class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+            :class="config?.upstreamReadEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
+            @click="config && save(!config.upstreamReadEnabled, config.upstreamReadEnabled ? config.allowedIp : allowedIp, config.upstreamReadEnabled ? config.ipSource : ipSource, true)">
+            <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.upstreamReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
+          </button>
+        </div>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定分组的站方性能统计和模型价格。沿用本站已有登录与续期机制，不改主站调度，不发送模型请求。两个开关共用来源 IP。</p>
+        <p v-if="config && !config.upstreamReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供上游数据读取，请检查服务版本。</p>
+        <p v-if="config?.upstreamReadEnabled" class="mt-1 text-sm text-green-600">AI 上游数据读取已开放</p>
+      </div>
       <p v-if="loading || saving" class="mt-4 text-sm text-muted-foreground" role="status">{{ saving ? '正在保存权限…' : '正在读取权限…' }}</p>
       <p v-else-if="saved" class="mt-4 flex items-center gap-1 text-sm text-green-600" role="status"><Check class="size-4" />权限已保存</p>
       <p v-if="error" class="mt-4 flex items-center gap-1 text-sm text-destructive" role="alert"><CircleAlert class="size-4" />{{ error }} <button type="button" class="ml-2 underline" @click="load">重新读取</button></p>
@@ -84,7 +98,7 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
           <option value="cloudflare">Cloudflare Tunnel</option>
         </select>
       </div>
-      <p class="text-sm text-muted-foreground">填入 AI 实际使用的来源 IP。开启模型检测后，此 IP 可以直接调用当前工作区的检测接口。</p>
+      <p class="text-sm text-muted-foreground">填入 AI 实际使用的来源 IP。启用任一权限后，此 IP 可直接使用当前工作区已开放的功能。</p>
       <div class="flex max-w-lg flex-wrap items-center gap-2">
         <input v-model="allowedIp" :disabled="!canChange" aria-label="允许访问的 AI IP" placeholder="IPv4 或 IPv6" class="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 text-sm" />
         <button type="button" :disabled="!canChange || (allowedIp.trim() === config.allowedIp && ipSource === config.ipSource)" class="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50" @click="save(config.enabled)">保存设置</button>

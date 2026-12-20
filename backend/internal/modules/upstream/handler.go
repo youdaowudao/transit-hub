@@ -168,6 +168,23 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if id, ok := pathID(r.URL.Path, "/api/upstream-sites/", "/read-settings"); ok && r.Method == http.MethodPatch {
+		var dto struct {
+			PriceAdapter *string `json:"priceAdapter"`
+		}
+		if _, err := httpjson.DecodeStrictObject(w, r, &dto); err != nil || dto.PriceAdapter == nil || !validPriceAdapter(*dto.PriceAdapter) {
+			httpjson.WriteError(w, 422, "请选择价格读取方式后再保存；本站设置未修改")
+			return
+		}
+		response, err := h.service.UpdatePriceAdapter(r.Context(), userID, id, *dto.PriceAdapter)
+		if err != nil {
+			writeUpstreamFormError(w, err)
+			return
+		}
+		httpjson.Write(w, http.StatusOK, map[string]any{"id": response.ID, "priceAdapter": response.Settings.PriceAdapter})
+		return
+	}
+
 	// PATCH /api/upstream-sites/{id}/settings → 站点级预警覆盖设置
 	if id, ok := pathID(r.URL.Path, "/api/upstream-sites/", "/settings"); ok && r.Method == http.MethodPatch {
 		h.updateSettings(w, r, userID, id)

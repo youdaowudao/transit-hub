@@ -75,11 +75,14 @@ func (m *memoryStore) enqueue(_ context.Context, t task, ips sourceIPs) (task, e
 	}
 	for _, item := range m.items {
 		if item.Owner == t.Owner && item.RequestID == t.RequestID {
-			if item.AIDetectionInput != t.AIDetectionInput {
+			if !item.matchesRequest(t) {
 				return task{}, errConflict
 			}
 			return item, nil
 		}
+	}
+	if t.Preset == "" {
+		t.Preset = chanshui.DefaultDetectionPreset
 	}
 	t.Status = "queued"
 	m.items = append(m.items, t)
@@ -115,6 +118,7 @@ func (m *memoryStore) update(_ context.Context, t task) error {
 
 type fakeDetector struct {
 	submitted       []string
+	lastInput       chanshui.AIDetectionInput
 	status          string
 	reject          *chanshui.Problem
 	from, to        time.Time
@@ -126,6 +130,7 @@ func (f *fakeDetector) SubmitAI(_ context.Context, o chanshui.Owner, i chanshui.
 		return chanshui.AIDetectionReceipt{}, makeProblem("permission", "denied", "not_started", false)
 	}
 	f.submitted = append(f.submitted, i.AccountID)
+	f.lastInput = i
 	if f.reject != nil {
 		return chanshui.AIDetectionReceipt{}, f.reject
 	}
@@ -386,5 +391,46 @@ func TestCloudflareModeRejectsDirectAndForgedHeaders(t *testing.T) {
 	}
 	if got := invoke(fixtureIP+":1234", wrongIP, wrongIP); got != 200 {
 		t.Fatal(got)
+	}
+}
+
+func TestDetectionQueueKeepsAdvancedOptionsAndRejectsChangedRequest(t *testing.T) {
+	service, store, detector, mux := setupFixture()
+	store.allowed, store.ip = true, "192.0.2.10"
+	body := `{"requestId":"options","accountId":"637","groupId":"61","model":"gpt-6.2-sol","preset":"standard","protocol":"openai","conversation":true,"force_cache":true,"concurrency":8,"timeout":120}`
+	for i := 0; i < 2; i++ {
+		if w := request(mux, "POST", "/api/ai/detections", body, fixtureIP, false); w.Code != 202 {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, `"concurrency":8`, `"concurrency":9`, 1), fixtureIP, false); w.Code != 409 {
+		t.Fatal("altered options accepted with same request ID", w.Code)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, `"concurrency":8`, `"concurrency":65`, 1), fixtureIP, false); w.Code != 422 {
+		t.Fatal("invalid concurrency queued", w.Code)
+	}
+	item, err := store.next(t.Context())
+	if err != nil || !service.submit(t.Context(), &item) || len(store.items) != 1 {
+		t.Fatal(item, err)
+	}
+	want := chanshui.DetectionOptions{Protocol: "openai", Conversation: true, ForceCache: true, Concurrency: 8, Timeout: 120}
+	if detector.lastInput.DetectionOptions != want {
+		t.Fatalf("queue lost options: %+v", detector.lastInput.DetectionOptions)
+	}
+}
+
+func TestExistingTaskWithoutPresetRemainsIdempotentAfterDefaultChange(t *testing.T) {
+	_, store, _, mux := setupFixture()
+	store.allowed, store.ip = true, fixtureIP
+	store.items = []task{{Owner: fixtureOwner, RequestID: "old", Status: "done", AIDetectionInput: chanshui.AIDetectionInput{AccountID: "637", GroupID: "61", Model: "gpt-6.2-sol", Preset: "fast", DetectionOptions: chanshui.DetectionOptions{Protocol: chanshui.LegacyGroupProtocol}}}}
+	body := `{"requestId":"old","accountId":"637","groupId":"61","model":"gpt-6.2-sol"}`
+	if w := request(mux, "POST", "/api/ai/detections", body, fixtureIP, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"preset":"fast"`) {
+		t.Fatal("old task not returned", w.Code)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", strings.TrimSuffix(body, "}")+`,"preset":"deep"}`, fixtureIP, false); w.Code != 409 {
+		t.Fatal("explicit change accepted", w.Code)
+	}
+	if w := request(mux, "POST", "/api/ai/detections", strings.Replace(body, `"old"`, `"new"`, 1), fixtureIP, false); w.Code != 202 || !strings.Contains(w.Body.String(), `"preset":"deep"`) {
+		t.Fatal("new default incorrect", w.Code)
 	}
 }

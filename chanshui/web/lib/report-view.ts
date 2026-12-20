@@ -92,6 +92,14 @@ function stripRoutingVariantSuffix(model: string): string {
   return model;
 }
 
+// Match the detector gateway's native GPT and Claude protocol choice.
+export function nativeDetectionProtocol(model: string): "openai" | "anthropic" | "auto" {
+  const m = unqualifiedModel(model);
+  if (m.startsWith("claude-")) return "anthropic";
+  if (/^(gpt-|o1|o3|o4|codex-)/.test(m) || m === "codex") return "openai";
+  return "auto";
+}
+
 export function modelFamily(model: string): string {
   const m = unqualifiedModel(model);
   if (m.startsWith("claude")) return "claude";

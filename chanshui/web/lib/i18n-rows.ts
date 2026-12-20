@@ -62,6 +62,7 @@ export const rows: [string, string, string, string, string, string][] = [
 ["密钥安全说明","Key handling","密鑰安全說明","キーの扱い","키 처리","О безопасности ключа"],
 ["密钥仅用于当前任务，不写入历史或浏览器存储。","The key is used only for this job. It is not saved in history or browser storage.","密鑰僅用於當前任務，不寫入歷史或瀏覽器存儲。","キーはこのジョブだけに使い、履歴やブラウザには残さない。","키는 이 작업에만 쓰고 기록이나 브라우저에 저장하지 않는다.","Ключ используется только для текущей задачи и не сохраняется в истории или браузере."],
 ["接口格式","API format","接口格式","API 形式","API 형식","Формат API"],
+["按模型优先原生","Prefer native protocol by model","按模型優先原生","モデル別にネイティブを優先","모델별 기본 프로토콜 우선","Предпочитать нативный протокол модели"],
 ["接口格式说明","API format","接口格式說明","API 形式の説明","API 형식 설명","О формате API"],
 ["自适应按模型选择协议。Chat使用 /v1/chat/completions；Anthropic原生使用 /v1/messages；OpenAI原生使用 /v1/responses。手动选择不会自动换协议。","Auto picks a protocol from the model. Chat uses /v1/chat/completions. Anthropic native uses /v1/messages. OpenAI native uses /v1/responses. A manual choice does not switch protocols.","自適應按模型選擇協議。Chat使用 /v1/chat/completions；Anthropic原生使用 /v1/messages；OpenAI原生使用 /v1/responses。手動選擇不會自動換協議。","自動はモデルからプロトコルを選ぶ。Chat は /v1/chat/completions、Anthropic ネイティブは /v1/messages、OpenAI ネイティブは /v1/responses。手動選択は自動で切り替えない。","자동은 모델에 따라 프로토콜을 고른다. Chat은 /v1/chat/completions, Anthropic 원본은 /v1/messages, OpenAI 원본은 /v1/responses. 직접 고르면 자동으로 바꾸지 않는다.","Авто выбирает протокол по модели. Chat — /v1/chat/completions, Anthropic — /v1/messages, OpenAI — /v1/responses. Ручной выбор не переключается автоматически."],
 ["自适应","Auto","自適應","自動","자동","Авто"],

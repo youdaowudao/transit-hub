@@ -11,7 +11,7 @@ import (
 	"transithub/backend/internal/modules/chanshui"
 )
 
-const taskColumns = `user_id, workspace_id, request_id, account_id, group_id, model, preset, status, report_id, problem, message, created_at`
+const taskColumns = `user_id, workspace_id, request_id, account_id, group_id, model, preset, detection_options, status, report_id, problem, message, created_at`
 
 const permissionQuery = `SELECT EXISTS (SELECT 1 FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' AND p.model_detection_enabled AND p.allowed_ip <> '')`
 
@@ -32,12 +32,25 @@ type task struct {
 	CreatedAt time.Time         `json:"createdAt"`
 }
 
+func (t task) matchesRequest(input task) bool {
+	if input.Preset == "" {
+		input.Preset = t.Preset
+	}
+	if t.Protocol == chanshui.LegacyGroupProtocol && input.Protocol == "" {
+		input.Protocol = t.Protocol
+	}
+	return t.AIDetectionInput == input.AIDetectionInput
+}
+
 type repository struct{ db *pgxpool.Pool }
 
 func scanTask(row pgx.Row) (task, error) {
 	var item task
-	var raw []byte
-	err := row.Scan(&item.Owner.UserID, &item.Owner.WorkspaceID, &item.RequestID, &item.AccountID, &item.GroupID, &item.Model, &item.Preset, &item.Status, &item.ReportID, &raw, &item.Message, &item.CreatedAt)
+	var raw, options []byte
+	err := row.Scan(&item.Owner.UserID, &item.Owner.WorkspaceID, &item.RequestID, &item.AccountID, &item.GroupID, &item.Model, &item.Preset, &options, &item.Status, &item.ReportID, &raw, &item.Message, &item.CreatedAt)
+	if err == nil {
+		err = json.Unmarshal(options, &item.DetectionOptions)
+	}
 	if err == nil && len(raw) > 0 {
 		err = json.Unmarshal(raw, &item.Problem)
 	}
@@ -118,7 +131,7 @@ func (r repository) enqueue(ctx context.Context, item task, ips sourceIPs) (task
 		}
 		result, err = scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM ai_detection_tasks WHERE user_id=$1 AND workspace_id=$2 AND request_id=$3`, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID))
 		if err == nil {
-			if result.AIDetectionInput != item.AIDetectionInput {
+			if !result.matchesRequest(item) {
 				return errConflict
 			}
 			return nil
@@ -133,7 +146,10 @@ func (r repository) enqueue(ctx context.Context, item task, ips sourceIPs) (task
 		if count >= 128 {
 			return errQueueFull
 		}
-		result, err = scanTask(tx.QueryRow(ctx, `INSERT INTO ai_detection_tasks(user_id, workspace_id, request_id, account_id, group_id, model, preset) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING `+taskColumns, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID, item.AccountID, item.GroupID, item.Model, item.Preset))
+		if item.Preset == "" {
+			item.Preset = chanshui.DefaultDetectionPreset
+		}
+		result, err = scanTask(tx.QueryRow(ctx, `INSERT INTO ai_detection_tasks(user_id, workspace_id, request_id, account_id, group_id, model, preset, detection_options) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING `+taskColumns, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID, item.AccountID, item.GroupID, item.Model, item.Preset, item.DetectionOptions))
 		return err
 	})
 	return result, err

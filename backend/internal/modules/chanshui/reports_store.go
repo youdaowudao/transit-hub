@@ -14,12 +14,13 @@ type Report struct {
 	Model       string    `json:"model"`
 	CreatedAt   time.Time `json:"createdAt"`
 
-	Owner     Owner  `json:"-"`
-	TargetID  string `json:"-"`
-	AccountID string `json:"-"`
-	GroupID   string `json:"-"`
-	BaseURL   string `json:"-"`
-	Protocol  string `json:"-"`
+	Owner           Owner  `json:"-"`
+	TargetID        string `json:"-"`
+	AccountID       string `json:"-"`
+	GroupID         string `json:"-"`
+	BaseURL         string `json:"-"`
+	Protocol        string `json:"-"`
+	ContextProtocol string `json:"-"`
 }
 
 type reportRepository interface {
@@ -42,9 +43,9 @@ func (p pgReports) save(ctx context.Context, r Report) error {
 			return err
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO chanshui_tasks
-            (report_id, workspace_id, user_id, target_id, account_id, account_name, group_id, model, base_url, protocol, created_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-			r.ReportID, r.Owner.WorkspaceID, r.Owner.UserID, r.TargetID, r.AccountID, r.AccountName, r.GroupID, r.Model, r.BaseURL, r.Protocol, r.CreatedAt)
+            (report_id, workspace_id, user_id, target_id, account_id, account_name, group_id, model, base_url, protocol, context_protocol, created_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			r.ReportID, r.Owner.WorkspaceID, r.Owner.UserID, r.TargetID, r.AccountID, r.AccountName, r.GroupID, r.Model, r.BaseURL, r.Protocol, r.ContextProtocol, r.CreatedAt)
 		return err
 	})
 }
@@ -70,9 +71,9 @@ func (p pgReports) list(ctx context.Context, user string) ([]Report, error) {
 
 func (p pgReports) get(ctx context.Context, user, id string) (Report, error) {
 	var r Report
-	err := p.db.QueryRow(ctx, `SELECT report_id, workspace_id, user_id, target_id, account_id, account_name, group_id, model, base_url, protocol, created_at
+	err := p.db.QueryRow(ctx, `SELECT report_id, workspace_id, user_id, target_id, account_id, account_name, group_id, model, base_url, protocol, context_protocol, created_at
         FROM chanshui_tasks WHERE user_id = $1 AND report_id = $2 AND created_at >= now() - INTERVAL '30 days'`, user, id).
-		Scan(&r.ReportID, &r.Owner.WorkspaceID, &r.Owner.UserID, &r.TargetID, &r.AccountID, &r.AccountName, &r.GroupID, &r.Model, &r.BaseURL, &r.Protocol, &r.CreatedAt)
+		Scan(&r.ReportID, &r.Owner.WorkspaceID, &r.Owner.UserID, &r.TargetID, &r.AccountID, &r.AccountName, &r.GroupID, &r.Model, &r.BaseURL, &r.Protocol, &r.ContextProtocol, &r.CreatedAt)
 	return r, err
 }
 

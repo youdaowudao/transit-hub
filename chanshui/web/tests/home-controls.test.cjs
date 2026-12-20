@@ -159,11 +159,11 @@ test("DetectPage renders 3 calibrated presets, collapsible custom options, hones
   }).default;
 
   const html = renderToStaticMarkup(React.createElement(DetectPage));
-  // 3 calibrated preset cards with fast selected by default
+  // 3 calibrated preset cards with deep selected by default
   assert.match(html, /role="radiogroup"/);
-  assert.match(html, /data-preset="fast"[^>]*aria-checked="true"|aria-checked="true"[^>]*data-preset="fast"/);
+  assert.match(html, /data-preset="deep"[^>]*aria-checked="true"|aria-checked="true"[^>]*data-preset="deep"/);
   assert.match(html, /data-preset="standard"[^>]*aria-checked="false"|aria-checked="false"[^>]*data-preset="standard"/);
-  assert.match(html, /data-preset="deep"[^>]*aria-checked="false"|aria-checked="false"[^>]*data-preset="deep"/);
+  assert.match(html, /data-preset="fast"[^>]*aria-checked="false"|aria-checked="false"[^>]*data-preset="fast"/);
   assert.match(html, /极速验真/);
   assert.match(html, /≈ 1\.5–3 万 tok/);
   assert.match(html, /约 30 秒/);

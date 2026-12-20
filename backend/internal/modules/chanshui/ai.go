@@ -20,6 +20,7 @@ type AIDetectionInput struct {
 	GroupID   string `json:"groupId"`
 	Model     string `json:"model"`
 	Preset    string `json:"preset"`
+	DetectionOptions
 }
 
 func (input *AIDetectionInput) Normalize() error {
@@ -28,7 +29,10 @@ func (input *AIDetectionInput) Normalize() error {
 	if input.AccountID == "" || input.GroupID == "" || len(input.AccountID) > 128 || len(input.GroupID) > 128 || strings.ContainsAny(input.AccountID+input.GroupID, ":\r\n\t") {
 		return problem(422, "account", "请填写有效的主站账号和分组编号；尚未提交检测")
 	}
-	return normalizeChoice(&input.Model, &input.Preset)
+	if err := normalizeChoice(&input.Model, &input.Preset); err != nil {
+		return err
+	}
+	return input.DetectionOptions.normalize()
 }
 
 type AIDetectionReceipt struct {
@@ -41,6 +45,10 @@ type AIDetectionReceipt struct {
 func (s *Service) SubmitAI(ctx context.Context, owner Owner, input AIDetectionInput, begin func() bool) (AIDetectionReceipt, error) {
 	if !s.cfg.ChanshuiEnabled {
 		return AIDetectionReceipt{}, disabled()
+	}
+	legacyProtocol := input.Protocol == LegacyGroupProtocol
+	if legacyProtocol {
+		input.Protocol = ""
 	}
 	if err := input.Normalize(); err != nil {
 		return AIDetectionReceipt{}, err
@@ -60,7 +68,10 @@ func (s *Service) SubmitAI(ctx context.Context, owner Owner, input AIDetectionIn
 	if audit.WorkspaceID != owner.WorkspaceID || audit.TargetID != targetID || audit.AccountID != input.AccountID || audit.GroupID != input.GroupID {
 		return AIDetectionReceipt{}, problem(409, "account", "账号已不属于指定工作区或分组，请重新核对账号；没有提交检测")
 	}
-	result, err := s.submit(ctx, owner, audit, input.Model, input.Preset, begin)
+	if legacyProtocol {
+		input.Protocol = audit.Protocol
+	}
+	result, err := s.submit(ctx, owner, audit, input.Model, input.Preset, input.DetectionOptions, begin)
 	return AIDetectionReceipt{ReportID: result.ReportID, Message: result.Message}, err
 }
 

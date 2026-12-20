@@ -9,7 +9,7 @@ import { openChanshuiSession, requestChanshui, type ChanshuiAccepted, type Chans
 const props = defineProps<{ workspaceId: string; isWorkspaceConfirmed: (workspaceId: string) => boolean }>()
 const open = ref(false), minimized = ref(false), pageError = ref(''), pageLoading = ref(false), authorized = ref(false)
 const frameKey = ref(0), frameReportId = ref(''), target = ref<ChanshuiTargetInput>({})
-const groupId = ref(''), targetId = ref(''), model = ref(''), preset = ref('fast')
+const groupId = ref(''), targetId = ref(''), model = ref(''), preset = ref('deep'), protocol = ref('')
 const context = ref<ChanshuiContext>(), models = ref<{ id: string }[]>([]), accountLoading = ref(false), accountError = ref('')
 const catalogLoading = ref(false), catalogError = ref(''), catalogWarning = ref('')
 const reports = ref<ChanshuiReport[]>([]), selectedReport = ref(''), reportsError = ref('')
@@ -50,7 +50,7 @@ const resetPage = () => {
   cancelCatalog(); cancelPoll(); resetSelection()
   authorized.value = false; pageLoading.value = false; actionBusy.value = false
   pageError.value = ''; actionError.value = ''; notice.value = ''; catalogError.value = ''; catalogWarning.value = ''; reportsError.value = ''
-  groupId.value = ''; targetId.value = ''; preset.value = 'fast'; reports.value = []; selectedReport.value = ''; frameReportId.value = ''
+  groupId.value = ''; targetId.value = ''; preset.value = 'deep'; protocol.value = ''; reports.value = []; selectedReport.value = ''; frameReportId.value = ''
 }
 const close = () => { resetPage(); open.value = false; minimized.value = false }
 const waitForWorkspace = () => {
@@ -189,7 +189,7 @@ const runAction = async (run: (scope: AbortController) => Promise<void>) => {
 const startDetect = () => {
   const ctx = context.value
   if (!ctx?.canRun || !model.value.trim() || accountLoading.value) return
-  const input = { targetId: targetId.value, groupId: groupId.value, model: model.value.trim(), preset: preset.value, expectedContext: ctx.expectedContext }
+  const input = { targetId: targetId.value, groupId: groupId.value, model: model.value.trim(), preset: preset.value, protocol: protocol.value, expectedContext: ctx.expectedContext }
   const name = accountName.value
   return runAction(async scope => {
     const result = await requestChanshui<ChanshuiAccepted>('detect', input, props.workspaceId, scope.signal)
@@ -217,7 +217,7 @@ const retryReport = () => {
 }
 const startBatch = () => {
   if (!groupId.value || !model.value.trim() || (batch.value && !batch.value.done)) return
-  const input = { groupId: groupId.value, model: model.value.trim(), preset: preset.value }
+  const input = { groupId: groupId.value, model: model.value.trim(), preset: preset.value, protocol: protocol.value }
   return runAction(async scope => {
     const value = await requestChanshui<ChanshuiBatch>('start-batch', input, props.workspaceId, scope.signal)
     if (current(scope)) { batch.value = value; batchError.value = ''; schedulePoll() }
@@ -306,8 +306,10 @@ onBeforeUnmount(() => {
               <label>账号 <select name="chanshui-account" v-model="targetId" class="control" :disabled="!groupId" @change="selectAccount"><option value="">请选择账号</option><option v-for="account in accountOptions" :key="account.targetId" :value="account.targetId">{{ account.accountName }}</option></select></label>
               <label>模型 <input v-model="model" class="control" list="chanshui-model-options" maxlength="256" placeholder="选择或填写模型名称" /><datalist id="chanshui-model-options"><option v-for="item in models" :key="item.id" :value="item.id" /></datalist></label>
               <button type="button" class="control" :disabled="!targetId || accountLoading" title="读取所选账号的模型，不修改主站或开始检测" @click="readAccount(false)">重读模型</button>
-              <label>预设 <select v-model="preset" class="control"><option value="fast">快速</option><option value="standard">标准</option><option value="deep">深度</option></select></label>
+              <label>接口格式 <select name="chanshui-protocol" v-model="protocol" class="control"><option value="">按模型优先原生</option><option value="openai">OpenAI 原生 (Responses)</option><option value="anthropic">Anthropic 原生 (Messages)</option><option value="chat">Chat Completions</option><option value="auto">自适应</option></select></label>
+              <label>预设 <select name="chanshui-preset" v-model="preset" class="control"><option value="fast">极速验真</option><option value="standard">完整体检</option><option value="deep">深度取证</option></select></label>
             </div>
+            <p class="text-muted-foreground">默认 GPT 使用 Responses，Claude 使用 Messages。深度取证包含完整体检和多轮缓存检测，耗时与消耗更高。</p>
             <p v-if="accountLoading" role="status">正在读取所选账号和模型，没有开始检测。</p><p v-if="accountError" role="alert" class="text-destructive">{{ accountError }}</p>
             <div class="flex flex-wrap items-center gap-2"><button type="button" class="control primary" :disabled="!authorized || !context?.canRun || !model.trim() || accountLoading || actionBusy" @click="startDetect">开始检测</button><p>用所选账号的地址和 Key 在本服务器上检测，不修改主站。</p></div>
             <div class="flex flex-wrap items-center gap-2"><label>我的报告 <select name="chanshui-my-report" v-model="selectedReport" class="control" @change="changeReport"><option value="">请选择报告</option><option v-for="report in reports" :key="report.reportId" :value="report.reportId">{{ report.accountName }} · {{ report.model }} · {{ report.reportId.slice(0, 8) }}</option></select></label><p>你在这里提交的报告。重试只对选中的这一份生效；在下方报告页里点到别的报告不会改变它。</p></div>

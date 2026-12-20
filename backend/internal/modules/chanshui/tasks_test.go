@@ -193,3 +193,53 @@ func TestTransitHubBatchOnlyAdvancesOnTerminalOrRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeDetectionDefaultsAndOriginalReportRetry(t *testing.T) {
+	s, author, targets := fixture(t)
+	targets.auth = "x_api_key"
+	var payload map[string]any
+	author.fn = func(r *http.Request) (*http.Response, error) {
+		payload = nil
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		return fakeResponse(202, `{"report_id":"`+testReportID+`"}`)
+	}
+	input := startInput()
+	input.Model = "[flow]openai/gpt-6.2-sol"
+	if w := request(t, s, "POST", "/detect", input); w.Code != 202 || payload["protocol"] != "openai" || payload["preset"] != "deep" {
+		t.Fatalf("default GPT detection: HTTP %d, protocol=%v preset=%v", w.Code, payload["protocol"], payload["preset"])
+	}
+	if w := request(t, s, "POST", "/reports/"+testReportID+"/retry", nil); w.Code != 202 {
+		t.Fatalf("native report retry rejected: %d", w.Code)
+	}
+	if payload["protocol"] != nil {
+		t.Fatal("retry changed original author protocol")
+	}
+	input.Model = "claude-sonnet-5-5"
+	if w := request(t, s, "POST", "/detect", input); w.Code != 202 || payload["protocol"] != "anthropic" {
+		t.Fatalf("default Claude detection: HTTP %d, protocol=%v", w.Code, payload["protocol"])
+	}
+}
+
+func TestAdaptiveUnknownModelRequiresMessagesAuthentication(t *testing.T) {
+	s, author, targets := fixture(t)
+	targets.auth = ""
+	input := startInput()
+	input.Model = "vendor/my-custom-model"
+	input.Protocol = "auto"
+	if w := request(t, s, "POST", "/detect", input); w.Code != 422 || author.starts.Load() != 0 {
+		t.Fatalf("adaptive Messages accepted without configured authentication: %d", w.Code)
+	}
+	s.reports.(*fakeReports).items = []Report{{ReportID: testReportID, Owner: testOwner, TargetID: "account-a", AccountID: "a", GroupID: "group-a", Model: input.Model, BaseURL: "https://fixture.invalid", Protocol: "auto", ContextProtocol: "chat"}}
+	if w := request(t, s, "POST", "/reports/"+testReportID+"/retry", nil); w.Code != 422 || author.starts.Load() != 0 {
+		t.Fatalf("adaptive Messages retry bypassed auth check: %d", w.Code)
+	}
+	input.Model = "deepseek-v4-1"
+	author.fn = func(r *http.Request) (*http.Response, error) {
+		return fakeResponse(202, `{"report_id":"`+testReportID+`"}`)
+	}
+	if w := request(t, s, "POST", "/detect", input); w.Code != 202 {
+		t.Fatalf("adaptive Chat unexpectedly rejected: %d", w.Code)
+	}
+}

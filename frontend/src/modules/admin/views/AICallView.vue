@@ -67,7 +67,7 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
               </button>
           </div>
           <p class="mt-1 text-sm text-muted-foreground">允许 AI 提交检测、排队执行，查看实时进度、完整报告、报错及按时间查询历史报告。</p>
-          <p class="mt-1 text-sm text-muted-foreground">检测会向所选上游账号发出付费请求。关闭权限会停止尚未提交的排队任务，已开始的检测继续完成。</p>
+          <p class="mt-1 text-sm text-muted-foreground">默认深度取证，GPT 和 Claude 优先使用原生接口。AI 可自行选择检测方案、接口格式及高级设置。检测会向所选上游账号发出付费请求，深度取证耗时与消耗较高。关闭权限会停止尚未提交的排队任务，已开始的检测继续完成。</p>
         </div>
       </div>
       <p v-if="loading || saving" class="mt-4 text-sm text-muted-foreground" role="status">{{ saving ? '正在保存权限…' : '正在读取权限…' }}</p>

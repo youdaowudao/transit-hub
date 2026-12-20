@@ -1237,3 +1237,10 @@ test("GPT effort_clamped, effort_scaling chip, identity_signals swallowed/named_
   );
   assert.equal(rvHaiku.level, "ok");
 });
+
+test("native protocol default recognizes relayed GPT and Claude models", () => {
+  const { nativeDetectionProtocol } = scope.exports;
+  assert.equal(nativeDetectionProtocol("[flow]openai/gpt-6.2-sol"), "openai");
+  assert.equal(nativeDetectionProtocol("anthropic/claude-sonnet-5-5"), "anthropic");
+  assert.equal(nativeDetectionProtocol("deepseek-v4-1"), "auto");
+});

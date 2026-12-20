@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useI18n } from "@/lib/i18n";
-import { reportPath, modelFamily } from "@/lib/report-view";
+import { reportPath, modelFamily, nativeDetectionProtocol } from "@/lib/report-view";
 import {
   AUDIT_PRESETS,
   AuditPreset,
@@ -49,9 +49,10 @@ export default function DetectPage() {
   const [copiedLocalCmd, setCopiedLocalCmd] = useState(false);
   const [model, setModel] = useState("");
   const [protocol, setProtocol] = useState<
-    "auto" | "chat" | "anthropic" | "openai"
-  >("auto");
-  const [preset, setPreset] = useState<AuditPreset>("fast");
+    "native" | "auto" | "chat" | "anthropic" | "openai"
+  >("native");
+  const wireProtocol = protocol === "native" ? nativeDetectionProtocol(model) : protocol;
+  const [preset, setPreset] = useState<AuditPreset>("deep");
   const [customOpen, setCustomOpen] = useState(false);
   const [stats, setStats] = useState<BankStats | null>(null);
   const [models, setModels] = useState<string[] | null>(null);
@@ -67,10 +68,10 @@ export default function DetectPage() {
   const [concurrency, setConcurrency] = useState(32);
   const [timeout, setTimeoutValue] = useState(360);
   const [cacheOn, setCacheOn] = useState(false);
-  const [conversationOn, setConversationOn] = useState(false);
-  const [claudeDeep, setClaudeDeep] = useState(false);
+  const [conversationOn, setConversationOn] = useState(true);
+  const [claudeDeep, setClaudeDeep] = useState(true);
   const [deepSpotlight, setDeepSpotlight] = useState(false);
-  const [forceCache, setForceCache] = useState(false);
+  const [forceCache, setForceCache] = useState(true);
   const [pelicanOn, setPelicanOn] = useState(false);
   const [iqVisionOnly, setIqVisionOnly] = useState(false);
   const [prompt, setPrompt] = useState("");
@@ -143,7 +144,7 @@ export default function DetectPage() {
           : storedBaseUrl;
       setBaseUrl(cleanedBaseUrl);
       setModel(p.model || "");
-      if (["auto", "chat", "anthropic", "openai"].includes(p.protocol))
+      if (["native", "auto", "chat", "anthropic", "openai"].includes(p.protocol))
         setProtocol(p.protocol);
       const savedPreset: AuditPreset | null =
         p.preset === "fast" || p.preset === "standard" || p.preset === "deep"
@@ -190,7 +191,7 @@ export default function DetectPage() {
         }
         setPelicanOn(p.pelican === true);
       } else {
-        setPreset("fast");
+        setPreset("deep");
         setPelicanOn(p.pelican === true);
       }
       if (cleanedBaseUrl !== storedBaseUrl) {
@@ -285,7 +286,7 @@ export default function DetectPage() {
         base_url: cleanUrl,
         key: cleanKey,
         model: model.trim(),
-        protocol,
+        protocol: wireProtocol,
         concurrency,
         timeout,
         cache: false,
@@ -298,7 +299,7 @@ export default function DetectPage() {
         base_url: cleanUrl,
         key: cleanKey,
         model: model.trim(),
-        protocol,
+        protocol: wireProtocol,
         preset: "fast" as const,
         concurrency,
         timeout,
@@ -312,7 +313,7 @@ export default function DetectPage() {
         base_url: cleanUrl,
         key: cleanKey,
         model: model.trim(),
-        protocol,
+        protocol: wireProtocol,
         preset: "deep" as const,
         concurrency,
         timeout,
@@ -327,7 +328,7 @@ export default function DetectPage() {
       base_url: cleanUrl,
       key: cleanKey,
       model: model.trim(),
-      protocol,
+      protocol: wireProtocol,
       preset: "standard" as const,
       concurrency,
       timeout,
@@ -424,7 +425,7 @@ export default function DetectPage() {
       const d = await getModels({
         base_url: cleanedUrl.value,
         key: cleanedKey.value,
-        protocol,
+        protocol: wireProtocol,
       });
       setModels(d.models);
       if (!model.trim()) setModel(d.models[0] || "");
@@ -597,7 +598,7 @@ export default function DetectPage() {
                   if (cleaned.changed && cleaned.value) {
                     e.preventDefault();
                     setBaseUrl(cleaned.value);
-                    if (cleaned.protocol && protocol === "auto") {
+                    if (cleaned.protocol && (protocol === "auto" || protocol === "native")) {
                       setProtocol(cleaned.protocol);
                     }
                     setModels(null);
@@ -611,7 +612,7 @@ export default function DetectPage() {
                   const cleaned = cleanBaseUrl(baseUrl);
                   if (cleaned.changed) {
                     setBaseUrl(cleaned.value);
-                    if (cleaned.protocol && protocol === "auto") {
+                    if (cleaned.protocol && (protocol === "auto" || protocol === "native")) {
                       setProtocol(cleaned.protocol);
                     }
                     setModels(null);
@@ -766,6 +767,7 @@ export default function DetectPage() {
                   setModelStatus(null);
                 }}
               >
+                <option value="native">{tr("按模型优先原生")}</option>
                 <option value="auto">{tr("自适应")}</option>
                 <option value="chat">{tr("Chat Completions · OpenAI 兼容")}</option>
                 <option value="anthropic">{tr("Anthropic 原生")}</option>

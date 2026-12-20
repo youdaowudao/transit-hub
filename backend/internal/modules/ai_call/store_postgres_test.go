@@ -61,7 +61,21 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	create := func(id, account string) task {
 		return task{Owner: fixtureOwner, RequestID: id, AIDetectionInput: chanshui.AIDetectionInput{AccountID: account, GroupID: "61", Model: "model-a", Preset: "deep"}}
 	}
+	// An old writer omits detection_options. The migration must preserve its original protocol.
+	if _, err := pool.Exec(ctx, `INSERT INTO ai_detection_tasks(user_id,workspace_id,request_id,account_id,group_id,model,preset,status) VALUES ($1,$2,'legacy','637','61','model-a','fast','done')`, fixtureOwner.UserID, fixtureOwner.WorkspaceID); err != nil {
+		t.Fatal(err)
+	}
+	legacy := create("legacy", "637")
+	legacy.Preset = ""
+	if got, err := r.enqueue(ctx, legacy, sourceIPs{Direct: fixtureIP}); err != nil || got.Preset != "fast" || got.Protocol != chanshui.LegacyGroupProtocol {
+		t.Fatal("omitted preset must return the old task", got, err)
+	}
+	legacy.Preset = "deep"
+	if _, err := r.enqueue(ctx, legacy, sourceIPs{Direct: fixtureIP}); err != errConflict {
+		t.Fatal("explicitly changed preset must conflict", err)
+	}
 	first := create("first", "637")
+	first.DetectionOptions = chanshui.DetectionOptions{Protocol: "openai", Conversation: true, Concurrency: 8, Timeout: 120}
 	if items, err := r.workspaces(ctx, sourceIPs{Direct: wrongIP}, ""); err != nil || len(items) != 0 {
 		t.Fatal(items, err)
 	}
@@ -87,20 +101,25 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" {
+	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" || got.DetectionOptions != first.DetectionOptions {
 		t.Fatal(got, err)
 	}
-	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" {
+	if got, err := r.enqueue(ctx, first, sourceIPs{Direct: fixtureIP}); err != nil || got.Status != "queued" || got.DetectionOptions != first.DetectionOptions {
 		t.Fatal(got, err)
 	}
 	if _, err := r.enqueue(ctx, create("first", "638"), sourceIPs{Direct: fixtureIP}); err != errConflict {
 		t.Fatal(err)
 	}
+	changed := first
+	changed.Concurrency = 9
+	if _, err := r.enqueue(ctx, changed, sourceIPs{Direct: fixtureIP}); err != errConflict {
+		t.Fatal("changed options must conflict", err)
+	}
 	if _, err := r.enqueue(ctx, create("second", "638"), sourceIPs{Direct: fixtureIP}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := r.next(ctx)
-	if err != nil || got.RequestID != "first" || got.Status != "submitting" {
+	if err != nil || got.RequestID != "first" || got.Status != "submitting" || got.DetectionOptions != first.DetectionOptions {
 		t.Fatal(got, err)
 	}
 	got.Status = "running"
@@ -108,7 +127,7 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if err := r.update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := r.next(ctx); err != nil || again.RequestID != "first" {
+	if again, err := r.next(ctx); err != nil || again.RequestID != "first" || again.DetectionOptions != first.DetectionOptions {
 		t.Fatal(again, err)
 	}
 	got.Status = "partial"

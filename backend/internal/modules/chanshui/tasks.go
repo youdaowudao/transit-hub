@@ -122,11 +122,11 @@ func (s *Service) submit(ctx context.Context, owner Owner, audit connection_heal
 		return detectResult{ReportID: report.ReportID, Saved: true}, nil
 	}
 	log.Print("chanshui: author accepted a report, but its account association could not be saved")
-	return detectResult{ReportID: report.ReportID, Message: fmt.Sprintf("检测已提交（报告编号 %s），但没能记进“我的报告”，不能在这里重试；请不要重复提交。", report.ReportID)}, nil
+	return detectResult{ReportID: report.ReportID, Message: fmt.Sprintf("检测已提交（报告编号 %s），但未能记录原账号，不能重试；请不要重复提交。", report.ReportID)}, nil
 }
 
 func (s *Service) retryReport(ctx context.Context, owner Owner, id string) error {
-	missing := problem(404, "report", "没有找到你的这份报告，可能已超过 30 天；请选择“我的报告”里的报告或新建检测。原报告没有修改")
+	missing := problem(404, "report", "没有找到当前登录可用的原账号记录，可能已超过30天、由其他用户提交或提交时未保存账号。请核对报告和工作区或新建检测；原报告没有修改")
 	if !reportIDPattern.MatchString(id) {
 		return missing
 	}
@@ -169,7 +169,7 @@ func (s *Service) retryReport(ctx context.Context, owner Owner, id string) error
 }
 
 func reportReadProblem() *Problem {
-	return problem(503, "reports", "读取“我的报告”失败，未重试任何报告；请检查调度站数据库与后端日志后重试")
+	return problem(503, "reports", "读取报告账号关联失败，未重试任何报告；请检查调度站数据库与后端日志后重试")
 }
 
 func (s *Service) targetInfo(w http.ResponseWriter, r *http.Request, owner Owner, target, action string) {
@@ -237,7 +237,7 @@ func (s *Service) targetInfo(w http.ResponseWriter, r *http.Request, owner Owner
 }
 
 func unknownSubmission(cause string) *Problem {
-	p := problem(502, "submission", cause+"，不能确认是否已提交；请先在下方报告列表核查，不要重复提交")
+	p := problem(502, "submission", cause+"，不能确认是否已提交；请先在左侧报告列表核查，不要重复提交")
 	p.OperationResult, p.Retryable = "unknown", false
 	return p
 }
@@ -270,11 +270,16 @@ func (s *Service) callAuthor(ctx context.Context, method, path, action string, b
 		return problem(409, "batch-stop", "已停止批量，未开始此项检测")
 	}
 	res, err := s.runtime.client.Do(req)
-	mutation := want == http.StatusAccepted
+	asking := path == "/api/ask"
+	mutation := want == http.StatusAccepted || asking
+	unknown := unknownSubmission
+	if asking {
+		unknown = unknownAsk
+	}
 	if err != nil {
 		cause := redactKey(err.Error(), key)
 		if mutation {
-			return unknownSubmission(action + "未收到检测程序响应：" + cause)
+			return unknown(action + "未收到检测程序响应：" + cause)
 		}
 		return problem(502, action, action+"未收到检测程序响应："+cause+"；没有提交检测，请检查检测服务后重试")
 	}
@@ -288,8 +293,11 @@ func (s *Service) callAuthor(ctx context.Context, method, path, action string, b
 		if why == "" {
 			why = fmt.Sprintf("检测程序未返回具体原因（HTTP %d），请查看检测服务日志", res.StatusCode)
 			if mutation && (res.StatusCode >= 500 || res.StatusCode < 400) {
-				return unknownSubmission(action + "失败：" + why)
+				return unknown(action + "失败：" + why)
 			}
+		}
+		if asking && (res.StatusCode >= 500 || res.StatusCode < 400) {
+			return unknown(action + "失败：" + why)
 		}
 		status := res.StatusCode
 		if status < 400 || status > 599 {
@@ -299,7 +307,7 @@ func (s *Service) callAuthor(ctx context.Context, method, path, action string, b
 	}
 	if out != nil && json.NewDecoder(res.Body).Decode(out) != nil {
 		if mutation {
-			return unknownSubmission(action + "的受理响应无法读取")
+			return unknown(action + "的受理响应无法读取")
 		}
 		return problem(502, action, action+"的响应格式无法读取，请检查检测服务版本后重试；没有提交检测")
 	}
@@ -321,6 +329,18 @@ func (s *Service) taskRoute(w http.ResponseWriter, r *http.Request, owner Owner,
 			return
 		}
 		reply(w, 202, out)
+	case len(parts) == 1 && parts[0] == "ask" && r.Method == http.MethodPost:
+		var input AskInput
+		if err := decode(r, &input); err != nil {
+			fail(w, err)
+			return
+		}
+		out, err := s.ask(ctx, owner, input)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, 200, out)
 	case len(parts) == 1 && parts[0] == "reports" && r.Method == http.MethodGet:
 		if s.reports == nil {
 			fail(w, reportReadProblem())

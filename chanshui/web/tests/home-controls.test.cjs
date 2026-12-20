@@ -149,7 +149,7 @@ test("AuditHero renders site-wide today and total audit counts including API bre
   assert.match(html, /网页 14,617 · API 50,784/);
 });
 
-test("DetectPage renders 3 calibrated presets, collapsible custom options, honest key-storage, and zero-trust local-run callout", () => {
+test("DetectPage renders the Hub account form, native protocol and all three presets", () => {
   const DetectPage = loadComponent("app/page.tsx", {
     "next/navigation": { useRouter: () => ({ push: () => {} }) },
     "next/link": {
@@ -176,20 +176,16 @@ test("DetectPage renders 3 calibrated presets, collapsible custom options, hones
   assert.match(html, /≈ 15–28 万 tok/);
   assert.match(html, /约 3–5 分钟/);
   assert.match(html, /约 \$1\.0–\$3\.5/);
-  assert.match(html, /提交即分享 · 报告保留 30 天/);
-
-  // Key-storage honesty + Zero-Trust Local-Run Callout (relocated outside connection-card)
-  assert.match(html, /id="remember-key"[^>]*type="checkbox"/);
-  assert.doesNotMatch(html, /id="remember-key"[^>]*checked=""/);
-  assert.match(html, /在本机浏览器加密记住密钥（AES-GCM）/);
-  assert.match(html, /不放心填入付费 Key/);
-  assert.match(html, /docker run --rm -p 8770:8770 ghcr\.io\/kiss-kedaya\/chanshui:latest/);
-  assert.match(html, /https:\/\/github\.com\/kiss-kedaya\/chanshui\/releases\/latest/);
+  assert.match(html, /报告保留 30 天/);
   const cardMatch = html.match(/<section class="hero-card connection-card"[\s\S]*?<\/section>/);
   assert.ok(cardMatch, "DetectPage should render .connection-card");
-  assert.doesNotMatch(cardMatch[0], /local-run-callout/, "local-run-callout must live outside primary .connection-card");
-  assert.match(cardMatch[0], /class="utility-strip"/);
-  assert.match(cardMatch[0], /class="local-run-jump"[^>]*href="#local-run"/);
+  assert.match(cardMatch[0], /选择检测账号/);
+  assert.match(cardMatch[0], /id="hub-group"/);
+  assert.match(cardMatch[0], /id="hub-account"/);
+  assert.match(cardMatch[0], /单账号检测/);
+  assert.match(cardMatch[0], /批量检测/);
+  assert.match(cardMatch[0], /按模型优先原生/);
+  assert.doesNotMatch(html, /id="(?:gateway|api-key|remember-key)"|local-run-callout|local-run-jump|不放心填入付费 Key/);
 
   // Collapsible custom options retain all 5 fine-grained toggles cleanly
   assert.match(html, /<details class="custom-options">/);
@@ -225,9 +221,9 @@ test("DetectPage renders 3 calibrated presets, collapsible custom options, hones
 
   const src = fs.readFileSync(path.join(__dirname, "../app/page.tsx"), "utf8");
   assert.match(src, /\{tr\("高级设置"\)\}/);
-  assert.match(src, /密钥默认仅留内存、不写历史库；勾选「记住密钥」时才以 AES-GCM 加密存于本机浏览器/);
-  assert.match(src, /if \(rememberKey\)\s*\{\s*const saved = await saveKey\(key\)/);
-  assert.match(src, /setMemoryKey\(key\)/);
+  assert.doesNotMatch(src, /loadKey\(|saveKey\(|setMemoryKey\(|base_url:|cleanApiKey\(/);
+  assert.match(src, /call<HubAccepted>\("detect"/);
+  assert.match(src, /call\("start-batch"/);
   // Hint must not be nested inside any <label>
   assert.doesNotMatch(src, /<label\b(?:(?!<\/label>)[\s\S])*?<Hint\b(?:(?!<\/label>)[\s\S])*?<\/label>/);
   // 缓存读写 chip remains mounted even when conversationOn is true
@@ -288,11 +284,11 @@ test("home.css establishes non-trapping stacking clearance, wrapped ModelPicker 
   assert.match(css, /\.form-bottom \.detect-button:disabled\s*\{[^}]*background:\s*var\(--surface-active\)/);
   assert.match(css, /\.seo-overview\s*\{[^}]*background:\s*var\(--card\)/);
   assert.match(css, /\.seo-pillar\s*\{[^}]*border-radius:\s*var\(--r-ctrl\);[^}]*background:\s*var\(--surface-inset\)/);
-  // Connection grid gateway + API Key inputs share identical label-row height and bottom alignment
+  // The connection grid continues to align the group and account controls.
   assert.match(css, /\.connection-card \.connection-grid\s*\{[^}]*align-items:\s*end;/);
   assert.match(css, /\.field \.label-row\s*\{[^}]*min-height:\s*25px;/);
   const pageSrc = fs.readFileSync(path.join(__dirname, "../app/page.tsx"), "utf8");
-  assert.match(pageSrc, /<div className="label-row">\s*<label htmlFor="api-key">API Key<\/label>\s*<\/div>/);
+  assert.match(pageSrc, /<HubAccountPicker accounts=\{accounts\}/);
 });
 
 test("M2 i18n keys resolve across all 6 locales with zero duplicates", () => {
@@ -351,7 +347,7 @@ test("DeepCheckBanner is retired and returns empty markup", () => {
   assert.equal(html, "");
 });
 
-test("DetectPage translates presets, key honesty copy, and local-run callout across all non-zh locales", () => {
+test("DetectPage translates existing presets and omits the manual gateway callout", () => {
   const realI18n = appRequire("@/lib/i18n");
   for (const lang of ["en", "zh-Hant", "ja", "ko", "ru"]) {
     const DetectPage = loadComponent("app/page.tsx", {
@@ -374,7 +370,7 @@ test("DetectPage translates presets, key honesty copy, and local-run callout acr
 
     const html = renderToStaticMarkup(React.createElement(DetectPage));
     assert.doesNotMatch(html, /极速验真|完整体检|深度取证|高级自定义选项|不放心填入付费|本地零信任运行/, `Leaked Simplified Chinese on / in locale ${lang}`);
-    assert.match(html, /docker run --rm -p 8770:8770 ghcr\.io\/kiss-kedaya\/chanshui:latest/);
+    assert.doesNotMatch(html, /docker run --rm -p 8770|id="api-key"/);
   }
 });
 

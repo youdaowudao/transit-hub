@@ -215,7 +215,7 @@ func TestOpenCreatesFile(t *testing.T) {
 	}
 }
 
-func TestListHidesZeroScoresButKeepsOpenAndLookup(t *testing.T) {
+func TestListIncludesZeroScoresAndUnscoredFailures(t *testing.T) {
 	s := tempDB(t)
 	zero := sampleRecord(0)
 	zero.IQScore = intPtr(0)
@@ -258,8 +258,8 @@ func TestListHidesZeroScoresButKeepsOpenAndLookup(t *testing.T) {
 	for _, item := range list {
 		got[item.ID] = true
 	}
-	if got[zeroID] || got[abortedID] || !got[openID] || !got[goodID] {
-		t.Fatalf("list ids = %v, want open %d and good %d only (excluding zero %d and aborted %d)", got, openID, goodID, zeroID, abortedID)
+	if !got[zeroID] || !got[abortedID] || !got[openID] || !got[goodID] {
+		t.Fatalf("list ids = %v, want all four reports (open %d, good %d, zero %d and aborted %d)", got, openID, goodID, zeroID, abortedID)
 	}
 	rec, err := s.Get(zeroID)
 	if err != nil || rec.IQScore == nil || *rec.IQScore != 0 {

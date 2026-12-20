@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,12 @@ func TestChanshuiActualAuthorPlainBearer(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":[{"id":"z-fixture"},{"id":"a-fixture"}]}`))
 		case "/v1/messages":
 			messages.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "fixture truncated stream") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n")
+				return
+			}
 			// Deterministically leave failed probes for the real author retry.
 			http.Error(w, `{"error":{"message":"fixture probe failed"}}`, 400)
 		default:
@@ -153,6 +160,31 @@ with sqlite3.connect(sys.argv[1]) as conn:
 			waitTerminal()
 			if messages.Load() <= before || unauthorized.Load() != 0 {
 				t.Fatal("retry did not send Anthropic Bearer to the upstream")
+			}
+			var historyRows []struct {
+				ReportID string `json:"report_id"`
+			}
+			if err := s.callAuthor(ctx, "GET", "/api/history", "读取测试历史", nil, "", 200, &historyRows, nil); err != nil ||
+				len(historyRows) != 1 || historyRows[0].ReportID != report.ReportID {
+				t.Fatal("failed report is missing from the single public history")
+			}
+			beforeAsk := messages.Load()
+			w = request(t, s, "POST", "/ask", AskInput{DetectInput: input, Prompt: "fixture question"})
+			var answer struct{ Err string }
+			// The author reports a received upstream rejection in Metrics.Err
+			// with HTTP 200. Transport failures are covered independently.
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &answer) != nil || !strings.Contains(answer.Err, "fixture probe failed") ||
+				strings.Contains(w.Body.String(), testKey) || messages.Load() <= beforeAsk || unauthorized.Load() != 0 {
+				t.Fatalf("author ask did not preserve the selected credential and upstream rejection: HTTP %d", w.Code)
+			}
+			w = request(t, s, "POST", "/ask", AskInput{DetectInput: input, Prompt: "fixture truncated stream"})
+			var truncated struct {
+				Status int
+				Err    string
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &truncated) != nil || truncated.Status != 200 ||
+				!strings.Contains(truncated.Err, "中断") || strings.Contains(w.Body.String(), testKey) {
+				t.Fatalf("author truncated stream outcome missing: HTTP %d", w.Code)
 			}
 		}()
 	}

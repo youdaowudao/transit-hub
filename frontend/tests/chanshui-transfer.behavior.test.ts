@@ -16,3 +16,15 @@ it('保留路由及前置错误继续兼容原平面 JSON', async () => {
   expect(error.message).toContain('本次没有提交')
   expect(error.details.step).toBe('context')
 })
+
+it('单问响应读取失败时说明问题可能已发送及费用，不指向报告', async () => {
+  const fetch = vi.fn(async () => new Response('invalid response', { status: 200 }))
+  vi.stubGlobal('fetch', fetch)
+  const error = await requestChanshui('ask', { targetId: 'fixture-account', prompt: 'hello' }, 'w').catch(e => e)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(fetch.mock.calls[0]![0]).toBe('/api/chanshui/ask')
+  expect(error.message).toContain('产生费用')
+  expect(error.message).toContain('避免重复发送')
+  expect(error.message).not.toContain('报告')
+  expect(error.details.operationResult).toBe('unknown')
+})

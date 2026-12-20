@@ -368,10 +368,7 @@ test("Password inputs suppress native browser reveal/clear/autofill icons withou
   const homeSrc = fs.readFileSync(path.join(__dirname, "../app/page.tsx"), "utf8");
   const adminSrc = fs.readFileSync(path.join(__dirname, "../app/admin/page.tsx"), "utf8");
 
-  assert.match(
-    homeSrc,
-    /<div className="input-action">\s*<input[\s\S]*?id="api-key"[\s\S]*?type=\{showKey \? "text" : "password"\}[\s\S]*?autoComplete="off"[\s\S]*?autoCapitalize="off"[\s\S]*?autoCorrect="off"[\s\S]*?spellCheck=\{false\}[\s\S]*?<\/div>/,
-  );
+  assert.doesNotMatch(homeSrc, /id="api-key"|showKey/);
   assert.match(
     adminSrc,
     /<div className="input-action">\s*<input[\s\S]*?id="admin-token"[\s\S]*?type=\{show \? "text" : "password"\}[\s\S]*?autoComplete="current-password"[\s\S]*?spellCheck=\{false\}[\s\S]*?autoCapitalize="off"[\s\S]*?autoCorrect="off"[\s\S]*?<\/div>/,
@@ -381,7 +378,7 @@ test("Password inputs suppress native browser reveal/clear/autofill icons withou
     /<div className="input-action">\s*<input[\s\S]*?id="capture-key"[\s\S]*?type=\{showCaptureKey \? "text" : "password"\}[\s\S]*?autoComplete="off"[\s\S]*?autoCapitalize="off"[\s\S]*?autoCorrect="off"[\s\S]*?spellCheck=\{false\}[\s\S]*?<\/div>/,
   );
 
-  // SSR render of / confirms exactly one eye toggle button inside #api-key's .input-action wrapper
+  // The Hub account form does not receive browser passwords.
   const DetectPage = loadComponent("app/page.tsx", {
     "next/navigation": { useRouter: () => ({ push: () => {} }) },
     "next/link": {
@@ -390,9 +387,7 @@ test("Password inputs suppress native browser reveal/clear/autofill icons withou
     },
   }).default;
   const html = renderToStaticMarkup(React.createElement(DetectPage));
-  const wrapMatch = html.match(/<div class="input-action">([\s\S]*?)<\/div>/);
-  assert.ok(wrapMatch, "DetectPage should render .input-action wrapper for #api-key");
-  assert.match(wrapMatch[1], /id="api-key"[^>]*type="password"/);
-  const buttons = wrapMatch[1].match(/<button\b/g) || [];
-  assert.equal(buttons.length, 1, "API Key .input-action should contain exactly one custom eye toggle button");
+  assert.doesNotMatch(html, /id="api-key"|type="password"|id="remember-key"/);
+  assert.match(html, /id="hub-group"/);
+
 });

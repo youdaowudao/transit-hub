@@ -54,7 +54,7 @@ export default function AuditHero({
           {tr("你的模型，")}
           <span>{tr("掺水了吗？")}</span>
         </h1>
-        <p>{tr("填一次网关，看声称模型和实际回答是不是同一只。")}</p>
+        <p>{tr("选取检测账号，核查声称模型和实际回答是否一致。")}</p>
         <ul className="hero-points">
           {points.map(([num, label]) => (
             <li key={label}>

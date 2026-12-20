@@ -87,6 +87,42 @@ func isExactSonnet5(m string) bool {
 	return true
 }
 
+// ClaudeRejectsForcedTool reports whether a Claude model natively rejects
+// forced tool_choice ("tool"/"any") on official Anthropic 1P /v1/messages
+// (only accepting "auto" or "none").
+func ClaudeRejectsForcedTool(model string) bool {
+	if !IsClaude(model) {
+		return false
+	}
+	m := strings.ReplaceAll(modelWithoutProvider(model), ".", "-")
+	for _, tok := range []string{
+		"opus-5-5", "5-5-opus",
+		"sonnet-5-5", "5-5-sonnet",
+		"fable-5-1", "5-1-fable",
+		"fable-5-2", "5-2-fable",
+	} {
+		if containsModelToken(m, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsModelToken(m, tok string) bool {
+	for off := 0; off < len(m); {
+		i := strings.Index(m[off:], tok)
+		if i < 0 {
+			return false
+		}
+		end := off + i + len(tok)
+		if end == len(m) || m[end] < '0' || m[end] > '9' {
+			return true
+		}
+		off += i + 1
+	}
+	return false
+}
+
 // IsDeepSeek gates DeepSeek's default-on thinking. reasoning_effort=none is
 // the one value that produced an answer without burning max_tokens.
 func IsDeepSeek(model string) bool {
@@ -143,7 +179,10 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		v.EffortFallback = effortFallback
 		return v
 	}
-	for attempt := 0; attempt <= c.retries(); attempt++ {
+	const maxAdaptations = 6
+	adaptations := 0
+	transientAttempt := 0
+	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return done(m), ctx.Err()
 		}
@@ -215,6 +254,13 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			q.PromptCacheKey = ""
 			adapted = true
 		}
+		// Drop include=["web_search_call.action.sources"] on /v1/responses if a
+		// proxy or restricted endpoint explicitly rejects the include parameter,
+		// keeping the probe on native /v1/responses instead of downgrading to chat.
+		if !adapted && isParamErr && protocol == "responses" && q.WebSearch && !q.suppressWebSearchInclude && isWebSearchIncludeRejectionError(lowerErr) {
+			q.suppressWebSearchInclude = true
+			adapted = true
+		}
 		// Drop Effort on the current protocol when the 400/422 explicitly
 		// rejects effort/reasoning/output_config, preserving ForceTool and
 		// keeping /v1/messages or /v1/responses models on their native path.
@@ -245,6 +291,16 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			q.ForceTool = ""
 			adapted = true
 		}
+		// If a /v1/responses proxy rejects a streaming web_search probe with a
+		// generic/redacted 400 (without explicitly rejecting tools/web_search),
+		// drop optional include=["web_search_call.action.sources"] once before
+		// downgrading to chat.
+		if !adapted && isParamErr && protocol == "responses" && q.Stream && q.WebSearch && !q.suppressWebSearchInclude &&
+			!strings.Contains(lowerErr, "tools") && !strings.Contains(lowerErr, "tool_choice") &&
+			(!strings.Contains(lowerErr, "web_search") || strings.Contains(lowerErr, "web_search_call")) {
+			q.suppressWebSearchInclude = true
+			adapted = true
+		}
 		if !adapted && (c.Mode == "" || c.Mode == "auto") && q.protocolOverride == "" {
 			baseProtocol := c.ProtocolFor(q.Model)
 			unsupportedPath := m.Status == 404 || m.Status == 405
@@ -269,18 +325,27 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			effortFallback = true
 			adapted = true
 		}
+		// Always execute a deterministic parameter/protocol adaptation (within a
+		// strict cap) rather than discarding it when transient retries already
+		// reached c.retries().
+		if adapted {
+			if (c.NoRetry && !c.AllowAdaptation) || adaptations >= maxAdaptations {
+				break
+			}
+			adaptations++
+			continue
+		}
 		// Retrying authentication, billing or unchanged parameter/path errors
 		// only adds latency. Transient statuses retain their independent budget.
-		if !adapted && PermanentRequestError(m.Status) {
+		if PermanentRequestError(m.Status) || attempt >= c.retries() {
 			break
 		}
-		if !adapted && attempt < c.retries() {
-			select {
-			case <-ctx.Done():
-				return m, ctx.Err()
-			case <-time.After(c.backoff(attempt, m.Status)):
-			}
+		select {
+		case <-ctx.Done():
+			return done(m), ctx.Err()
+		case <-time.After(c.backoff(transientAttempt, m.Status)):
 		}
+		transientAttempt++
 	}
 	m.Ms = time.Since(start).Milliseconds()
 	m.Effort = effortUsed
@@ -301,7 +366,9 @@ func PermanentRequestError(status int) bool {
 
 func requiresStream(reason string) bool {
 	lower := strings.ToLower(reason)
-	if strings.Contains(reason, "只支持流式") || strings.Contains(reason, "仅支持流式") || strings.Contains(reason, "开启流式") {
+	if strings.Contains(reason, "只支持流式") || strings.Contains(reason, "仅支持流式") ||
+		strings.Contains(reason, "只接受流式") || strings.Contains(reason, "仅接受流式") ||
+		strings.Contains(reason, "开启流式") {
 		return true
 	}
 	return strings.Contains(lower, "stream") && (strings.Contains(lower, "streaming is required") ||
@@ -320,7 +387,29 @@ func isPromptCacheKeyRejectionError(lower string) bool {
 			!strings.Contains(lower, "effort") &&
 			!strings.Contains(lower, "reasoning") &&
 			!strings.Contains(lower, "output_config") &&
-			!strings.Contains(lower, "thinking")
+			!strings.Contains(lower, "thinking") &&
+			!strings.Contains(lower, "include") &&
+			!strings.Contains(lower, "action.sources")
+	}
+	return false
+}
+
+// isWebSearchIncludeRejectionError reports whether a 400/422 error explicitly
+// rejects include=["web_search_call.action.sources"] on /v1/responses.
+func isWebSearchIncludeRejectionError(lower string) bool {
+	if strings.Contains(lower, "web_search_call.action.sources") || strings.Contains(lower, "action.sources") {
+		return true
+	}
+	if strings.Contains(lower, "include") {
+		for _, kw := range []string{
+			"invalid", "unsupported", "not supported", "does not support",
+			"unknown", "unrecognized", "not allowed", "disallowed",
+			"forbidden", "unexpected", "additional",
+		} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
 	}
 	return false
 }

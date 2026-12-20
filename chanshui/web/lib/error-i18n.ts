@@ -418,12 +418,36 @@ export function translateError(text: string, tr: Translator): string {
     return tr("有效核心 KVV 样本不足（{n} 项），上游限流或超时，暂无法判定。", { n: kvvUnk[1] });
   }
 
+  const translateStrictNotes = (raw: string): string =>
+    raw
+      .replace(/含官方request_id/g, tr("含官方request_id"))
+      .replace(/不定\(/g, `${tr("探针不定")}(`)
+      .replace(/；/g, tr("；"));
+
   const dsStrictRewritten = trimmed.match(/^严格拒绝非法参数（(\d+)\/(\d+) 返回 400，报错文本经网关改写）：([\s\S]+)$/);
   if (dsStrictRewritten) {
     return tr("严格拒绝非法参数（{ok}/{total} 返回 400，报错文本经网关改写）：{detail}", {
       ok: dsStrictRewritten[1],
       total: dsStrictRewritten[2],
-      detail: dsStrictRewritten[3],
+      detail: translateStrictNotes(dsStrictRewritten[3]),
+    });
+  }
+
+  const dsStrictThin = trimmed.match(/^非法参数有效探针不足（(\d+)\/(\d+) 返回严格 400，其余受限流或超时影响），标不定：([\s\S]+)$/);
+  if (dsStrictThin) {
+    return tr("非法参数有效探针不足（{ok}/{total} 返回严格 400，其余受限流或超时影响），标不定：{detail}", {
+      ok: dsStrictThin[1],
+      total: dsStrictThin[2],
+      detail: translateStrictNotes(dsStrictThin[3]),
+    });
+  }
+
+  const kimiRejectThin = trimmed.match(/^异常工具请求有效探针不足（(\d+)\/(\d+) 返回严格 400，其余受限流或超时影响），标不定：([\s\S]+)$/);
+  if (kimiRejectThin) {
+    return tr("异常工具请求有效探针不足（{ok}/{total} 返回严格 400，其余受限流或超时影响），标不定：{detail}", {
+      ok: kimiRejectThin[1],
+      total: kimiRejectThin[2],
+      detail: translateStrictNotes(kimiRejectThin[3]),
     });
   }
 
@@ -740,6 +764,15 @@ export function translateError(text: string, tr: Translator): string {
     });
   }
 
+  const fpTrapMismatchNonMatch = trimmed.match(/^(\d+) 次带动态锚点规则的 1\.\.355 挑战归因指向 (.+)（置信度 ([0-9.]+)%），与声称型号不符，确认底层模型被替换或混池回落。$/);
+  if (fpTrapMismatchNonMatch) {
+    return tr("{n} 次带动态锚点规则的 1..355 挑战归因指向 {model}（置信度 {pct}%），与声称型号不符，确认底层模型被替换或混池回落。", {
+      n: fpTrapMismatchNonMatch[1],
+      model: fpTrapMismatchNonMatch[2],
+      pct: fpTrapMismatchNonMatch[3],
+    });
+  }
+
   const pelStaticReplay = trimmed.match(/^鹈鹕画图在异常耗时\/零 Token 条件下（(\d+) 字节\/(\d+)ms）忽略动态 K 线总和或命中克隆模板，确认为本地预置静态回放。$/);
   if (pelStaticReplay) {
     return tr("鹈鹕画图在异常耗时/零 Token 条件下（{bytes} 字节/{ms}ms）忽略动态 K 线总和或命中克隆模板，确认为本地预置静态回放。", {
@@ -916,6 +949,21 @@ export function translateError(text: string, tr: Translator): string {
       detail: gptSSEStructReject[2],
     });
   }
+  const gptHTTP200StructReject = trimmed.match(/^HTTP 200 错误响应严格拒绝(.+?)（([\s\S]+)）$/);
+  if (gptHTTP200StructReject) {
+    return tr("HTTP 200 错误响应严格拒绝{probe}（{detail}）", {
+      probe: tr(gptHTTP200StructReject[1]),
+      detail: gptHTTP200StructReject[2],
+    });
+  }
+  const gptHTTP200WireFail = trimmed.match(/^HTTP 200 返回错误响应（([\s\S]+)）$/);
+  if (gptHTTP200WireFail) {
+    return tr("HTTP 200 返回错误响应（{detail}）", { detail: gptHTTP200WireFail[1] });
+  }
+  const gptHTTP200FluctStrict = trimmed.match(/^HTTP 200 上游波动\/限流（([\s\S]+)），标不定$/);
+  if (gptHTTP200FluctStrict) {
+    return tr("HTTP 200 上游波动/限流（{detail}），标不定", { detail: gptHTTP200FluctStrict[1] });
+  }
   const gptStructBadreq = trimmed.match(/^(.+)返回 HTTP 200 软着陆伪装标记（badreq）$/);
   if (gptStructBadreq) {
     return tr("{probe}返回 HTTP 200 软着陆伪装标记（badreq）", {
@@ -955,6 +1003,12 @@ export function translateError(text: string, tr: Translator): string {
       detail: gptSSEPassthrough1P[1],
     });
   }
+  const gptHTTP200Passthrough1P = trimmed.match(/^HTTP 200 错误响应拒收越界采样参数（1P API 直连特征：([\s\S]+)）$/);
+  if (gptHTTP200Passthrough1P) {
+    return tr("HTTP 200 错误响应拒收越界采样参数（1P API 直连特征：{detail}）", {
+      detail: gptHTTP200Passthrough1P[1],
+    });
+  }
   const gptStrictUnavailable = trimmed.match(/^HTTP (\d+)，上游不可用、鉴权受限或不支持端点，标不定$/);
   if (gptStrictUnavailable) {
     return tr("HTTP {status}，上游不可用、鉴权受限或不支持端点，标不定", { status: gptStrictUnavailable[1] });
@@ -983,9 +1037,17 @@ export function translateError(text: string, tr: Translator): string {
   if (gptSSEFluctParam) {
     return tr("SSE 流式上游波动/限流（{detail}），跳过采样参数透传检查", { detail: gptSSEFluctParam[1] });
   }
+  const gptHTTP200FluctParam = trimmed.match(/^HTTP 200 上游波动\/限流（([\s\S]+)），跳过采样参数透传检查$/);
+  if (gptHTTP200FluctParam) {
+    return tr("HTTP 200 上游波动/限流（{detail}），跳过采样参数透传检查", { detail: gptHTTP200FluctParam[1] });
+  }
   const gptSSEFluctEnc = trimmed.match(/^SSE 流式上游波动\/限流（([\s\S]+)），跳过加密推理块检查$/);
   if (gptSSEFluctEnc) {
     return tr("SSE 流式上游波动/限流（{detail}），跳过加密推理块检查", { detail: gptSSEFluctEnc[1] });
+  }
+  const gptHTTP200FluctEnc = trimmed.match(/^HTTP 200 上游波动\/限流（([\s\S]+)），跳过加密推理块检查$/);
+  if (gptHTTP200FluctEnc) {
+    return tr("HTTP 200 上游波动/限流（{detail}），跳过加密推理块检查", { detail: gptHTTP200FluctEnc[1] });
   }
   const gptTimeoutParam = trimmed.match(/^请求超时或网络波动（([\s\S]+)），跳过采样参数透传检查$/);
   if (gptTimeoutParam) {
@@ -1033,6 +1095,10 @@ export function translateError(text: string, tr: Translator): string {
   const gptEffSSEFluct = trimmed.match(/^SSE 流式上游波动\/限流（([\s\S]+)），跳过推理档位实效检查$/);
   if (gptEffSSEFluct) {
     return tr("SSE 流式上游波动/限流（{detail}），跳过推理档位实效检查", { detail: gptEffSSEFluct[1] });
+  }
+  const gptEffHTTP200Fluct = trimmed.match(/^HTTP 200 上游波动\/限流（([\s\S]+)），跳过推理档位实效检查$/);
+  if (gptEffHTTP200Fluct) {
+    return tr("HTTP 200 上游波动/限流（{detail}），跳过推理档位实效检查", { detail: gptEffHTTP200Fluct[1] });
   }
   const gptEffSSEFail = trimmed.match(/^SSE 返回失败事件（([\s\S]+)），跳过推理档位实效检查$/);
   if (gptEffSSEFail) {

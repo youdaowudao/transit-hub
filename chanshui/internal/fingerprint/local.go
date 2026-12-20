@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
 // LocalReference retains raw training sequences so centroids can be projected
@@ -199,13 +201,7 @@ func stripRelayPrefixes(id string) string {
 }
 
 func normNumericModelID(id string) string {
-	lower := strings.ToLower(stripRelayPrefixes(id))
-	for _, suffix := range []string{"-nothinking", "-thinking"} {
-		if strings.HasSuffix(lower, suffix) && len(lower) > len(suffix) {
-			lower = strings.TrimSuffix(lower, suffix)
-			break
-		}
-	}
+	lower := integrity.StripRoutingVariantSuffix(stripRelayPrefixes(id))
 	lower = strings.ReplaceAll(lower, ".", "-")
 	if strings.HasPrefix(lower, "claude-") {
 		if len(lower) > 9 && lower[len(lower)-9] == '-' && lower[len(lower)-8] == '2' && lower[len(lower)-7] == '0' {
@@ -245,6 +241,17 @@ func (b *Bank) NumericModel(id string) *ModelDef {
 		}
 		for _, alias := range m.Aliases {
 			if normNumericModelID(alias) == want {
+				return m
+			}
+		}
+	}
+	// Upstream numeric bank merges gpt-6-astra and gpt-6.1-sol into one
+	// baseline ("gpt-6-astra", display "gpt-6-astra/6.1-sol"). Recognize
+	// gpt-6.1-sol only while that merged entry is active.
+	if want == "gpt-6-1-sol" {
+		for i := range b.Numeric.Models {
+			m := &b.Numeric.Models[i]
+			if normNumericModelID(m.ID) == "gpt-6-astra" && strings.Contains(strings.ToLower(m.DisplayName), "6.1-sol") {
 				return m
 			}
 		}

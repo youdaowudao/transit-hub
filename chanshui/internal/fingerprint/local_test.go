@@ -45,6 +45,17 @@ func TestNumericModelRelayPrefixesAndVariants(t *testing.T) {
 		{"claude-opus-5.5", "claude-opus-5.5"},
 		{"[ent-0.1]gemini-4-argon", "gemini-4-argon"},
 		{"deepseek-v4-1-flash-1017", "deepseek-v4.1-flash-1017"},
+		{"gpt-6.1-sol", "gpt-6-astra"},
+		{"openai/gpt-6.1-sol", "gpt-6-astra"},
+		{"[ent-0.1]gpt-6-1-sol", "gpt-6-astra"},
+		{"deepseek/deepseek-v4.1-flash-1214-free", "deepseek-v4.1-flash-1214"},
+		{"deepseek/deepseek-v4.1-flash-1214:free", "deepseek-v4.1-flash-1214"},
+		{"deepseek-v4.1-flash-free", "deepseek-v4.1-flash"},
+		{"claude-opus-5-5-high", "claude-opus-5.5"},
+		{"claude-opus-5-5-thinking:free", "claude-opus-5.5"},
+		{"[官逆]gemini-4-argon-high", "gemini-4-argon"},
+		{"gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"},
+		{"openai/gpt-6.3-astra:nitro", "gpt-6.3-astra"},
 	}
 	for _, tc := range cases {
 		m := b.NumericModel(tc.query)

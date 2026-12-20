@@ -75,3 +75,22 @@ func (p pgReports) get(ctx context.Context, user, id string) (Report, error) {
 		Scan(&r.ReportID, &r.Owner.WorkspaceID, &r.Owner.UserID, &r.TargetID, &r.AccountID, &r.AccountName, &r.GroupID, &r.Model, &r.BaseURL, &r.Protocol, &r.CreatedAt)
 	return r, err
 }
+
+func (p pgReports) listWorkspace(ctx context.Context, owner Owner, from, to time.Time) ([]Report, error) {
+	rows, err := p.db.Query(ctx, `SELECT report_id, account_name, model, created_at
+        FROM chanshui_tasks WHERE user_id=$1 AND workspace_id=$2 AND created_at >= now() - INTERVAL '30 days'
+        AND created_at >= $3 AND created_at < $4 ORDER BY created_at DESC, report_id`, owner.UserID, owner.WorkspaceID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	reports := []Report{}
+	for rows.Next() {
+		var report Report
+		if err := rows.Scan(&report.ReportID, &report.AccountName, &report.Model, &report.CreatedAt); err != nil {
+			return nil, err
+		}
+		reports = append(reports, report)
+	}
+	return reports, rows.Err()
+}

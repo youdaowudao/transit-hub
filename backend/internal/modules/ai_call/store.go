@@ -1,0 +1,144 @@
+package ai_call
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"transithub/backend/internal/modules/chanshui"
+)
+
+const taskColumns = `user_id, workspace_id, request_id, account_id, group_id, model, preset, status, report_id, problem, message, created_at`
+
+const permissionQuery = `SELECT EXISTS (SELECT 1 FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' AND p.model_detection_enabled)`
+
+var errDisabled = errors.New("disabled")
+var errConflict = errors.New("conflict")
+var errQueueFull = errors.New("queue full")
+
+// task keeps only request metadata and the original report reference. The
+// detector remains the only store for the report and its progress.
+type task struct {
+	Owner     chanshui.Owner `json:"-"`
+	RequestID string         `json:"requestId"`
+	chanshui.AIDetectionInput
+	Status    string            `json:"status"`
+	ReportID  string            `json:"reportId,omitempty"`
+	Problem   *chanshui.Problem `json:"error,omitempty"`
+	Message   string            `json:"message,omitempty"`
+	CreatedAt time.Time         `json:"createdAt"`
+}
+
+type repository struct{ db *pgxpool.Pool }
+
+func scanTask(row pgx.Row) (task, error) {
+	var item task
+	var raw []byte
+	err := row.Scan(&item.Owner.UserID, &item.Owner.WorkspaceID, &item.RequestID, &item.AccountID, &item.GroupID, &item.Model, &item.Preset, &item.Status, &item.ReportID, &raw, &item.Message, &item.CreatedAt)
+	if err == nil && len(raw) > 0 {
+		err = json.Unmarshal(raw, &item.Problem)
+	}
+	return item, err
+}
+
+func (r repository) enabled(ctx context.Context, owner chanshui.Owner) (bool, error) {
+	var enabled bool
+	err := r.db.QueryRow(ctx, permissionQuery, owner.UserID, owner.WorkspaceID).Scan(&enabled)
+	return enabled, err
+}
+
+func (r repository) setEnabled(ctx context.Context, owner chanshui.Owner, enabled bool) error {
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		// Avoid authorizing a deleted, foreign or non-Sub2API workspace.
+		var id string
+		err := tx.QueryRow(ctx, `SELECT id FROM admin_accounts WHERE user_id=$1 AND id=$2 AND platform='sub2api' FOR SHARE`, owner.UserID, owner.WorkspaceID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errDisabled
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO ai_call_permissions(user_id, workspace_id, model_detection_enabled) VALUES ($1,$2,$3) ON CONFLICT(user_id, workspace_id) DO UPDATE SET model_detection_enabled=EXCLUDED.model_detection_enabled`, owner.UserID, owner.WorkspaceID, enabled)
+		if err != nil || enabled {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE ai_detection_tasks SET status='failed', problem=$3 WHERE user_id=$1 AND workspace_id=$2 AND status='queued'`, owner.UserID, owner.WorkspaceID, makeProblem("permission", "模型检测权限已关闭，这项排队任务未提交；请重新开启权限后新建任务", "not_started", true))
+		return err
+	})
+}
+
+func (r repository) enqueue(ctx context.Context, item task) (task, error) {
+	var result task
+	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		// The permission row also serializes concurrent admissions per workspace.
+		var enabled bool
+		err := tx.QueryRow(ctx, `SELECT p.model_detection_enabled FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE p.user_id=$1 AND p.workspace_id=$2 AND a.platform='sub2api' FOR UPDATE OF p`, item.Owner.UserID, item.Owner.WorkspaceID).Scan(&enabled)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
+			return errDisabled
+		}
+		if err != nil {
+			return err
+		}
+		result, err = scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM ai_detection_tasks WHERE user_id=$1 AND workspace_id=$2 AND request_id=$3`, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID))
+		if err == nil {
+			if result.AIDetectionInput != item.AIDetectionInput {
+				return errConflict
+			}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM ai_detection_tasks WHERE user_id=$1 AND workspace_id=$2 AND status IN ('queued','submitting','running')`, item.Owner.UserID, item.Owner.WorkspaceID).Scan(&count); err != nil {
+			return err
+		}
+		if count >= 128 {
+			return errQueueFull
+		}
+		result, err = scanTask(tx.QueryRow(ctx, `INSERT INTO ai_detection_tasks(user_id, workspace_id, request_id, account_id, group_id, model, preset) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING `+taskColumns, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID, item.AccountID, item.GroupID, item.Model, item.Preset))
+		return err
+	})
+	return result, err
+}
+
+func (r repository) get(ctx context.Context, owner chanshui.Owner, requestID string) (task, error) {
+	return scanTask(r.db.QueryRow(ctx, `SELECT `+taskColumns+` FROM ai_detection_tasks WHERE user_id=$1 AND workspace_id=$2 AND request_id=$3`, owner.UserID, owner.WorkspaceID, requestID))
+}
+
+func (r repository) recover(ctx context.Context) error {
+	_, err := r.db.Exec(ctx, `UPDATE ai_detection_tasks SET status='unknown', problem=$1 WHERE status='submitting'`, makeProblem("submission", "上次服务退出时未确认检测是否已提交，请核查原报告，勿重复提交", "unknown", false))
+	return err
+}
+
+func (r repository) next(ctx context.Context, user string) (task, error) {
+	// A previously accepted task is resumed before another queued task is sent.
+	item, err := scanTask(r.db.QueryRow(ctx, `SELECT `+taskColumns+` FROM ai_detection_tasks WHERE user_id=$1 AND status='running' ORDER BY sequence LIMIT 1`, user))
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return item, err
+	}
+	return scanTask(r.db.QueryRow(ctx, `UPDATE ai_detection_tasks SET status='submitting' WHERE sequence=(SELECT sequence FROM ai_detection_tasks WHERE user_id=$1 AND status='queued' ORDER BY sequence LIMIT 1 FOR UPDATE) RETURNING `+taskColumns, user))
+}
+
+func (r repository) update(ctx context.Context, item task) error {
+	if item.Status == "queued" {
+		// Serialize authorization revocation and returning a rejected task to the queue.
+		return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+			var enabled bool
+			err := tx.QueryRow(ctx, `SELECT model_detection_enabled FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2 FOR UPDATE`, item.Owner.UserID, item.Owner.WorkspaceID).Scan(&enabled)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
+				item.Status = "failed"
+				item.Problem = makeProblem("permission", "AI 模型检测权限已关闭，这项检测尚未提交", "not_started", true)
+			} else if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE ai_detection_tasks SET status=$4, problem=$5 WHERE user_id=$1 AND workspace_id=$2 AND request_id=$3`, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID, item.Status, item.Problem)
+			return err
+		})
+	}
+	_, err := r.db.Exec(ctx, `UPDATE ai_detection_tasks SET status=$4, report_id=$5, problem=$6, message=$7 WHERE user_id=$1 AND workspace_id=$2 AND request_id=$3`, item.Owner.UserID, item.Owner.WorkspaceID, item.RequestID, item.Status, item.ReportID, item.Problem, item.Message)
+	return err
+}

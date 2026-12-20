@@ -28,6 +28,7 @@ const primaryEntries = [
   ['分组倍率', '/admin/group-rates'],
   ['调价映射', '/admin/group-associations'],
   ['分组健康', '/admin/connection-health'],
+  ['AI 调用', '/admin/ai-call'],
 ] as const
 const legacySecondaryEntries = [
   ['排行榜', '/admin/leaderboard'],
@@ -74,7 +75,7 @@ describe('左侧菜单层级', () => {
     const { wrapper, router } = await mountMenu()
     const nav = wrapper.get('nav')
     expect(nav.findAll(':scope > a').map(link => link.text())).toEqual([
-      '仪表盘', '上游管理', '分组倍率', '调价映射', '分组健康', '系统设置',
+      '仪表盘', '上游管理', '分组倍率', '调价映射', '分组健康', '系统设置', 'AI 调用',
     ])
     expect(nav.text()).not.toContain('分组管理')
     expect(nav.text()).not.toContain('嵌入功能')

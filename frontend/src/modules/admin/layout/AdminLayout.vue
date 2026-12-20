@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onBeforeUnmount, provide, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { LayoutDashboard, Network, Settings, LogOut, Moon, Sun, Percent, Megaphone, ChevronDown, ArrowRightLeft, Link2, Activity, MessageSquare, Github, Mail, Menu, X, Trophy, Gift, Boxes, Clock3, FlaskConical } from 'lucide-vue-next'
+import { LayoutDashboard, Network, Settings, LogOut, Moon, Sun, Percent, Megaphone, ChevronDown, ArrowRightLeft, Link2, Activity, MessageSquare, Github, Mail, Menu, X, Trophy, Gift, Boxes, Clock3, FlaskConical, Bot } from 'lucide-vue-next'
 import { useDark, useToggle } from '@vueuse/core'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { NotificationControllerKey, useNotifications } from '../composables/useNotifications'
@@ -139,6 +139,7 @@ const menuItems = computed<MenuEntry[]>(() => [
     ],
   },
   { type: 'leaf', name: t('admin.menu.settings'), path: '/admin/settings', icon: Settings },
+  { type: 'leaf', name: 'AI 调用', path: '/admin/ai-call', icon: Bot },
 ])
 
 // 分组展开状态：未手动切换过时，按当前路由是否命中该分组的子项自动展开。

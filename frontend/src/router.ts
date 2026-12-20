@@ -87,6 +87,12 @@ const routes = [
         component: () => import('./modules/admin/views/SettingsView.vue')
       },
       {
+        path: 'ai-call',
+        name: 'AdminAICall',
+        meta: { requiresWorkspace: true },
+        component: () => import('./modules/admin/views/AICallView.vue')
+      },
+      {
         path: 'tickets',
         name: 'AdminTickets',
         meta: { requiresWorkspace: true },

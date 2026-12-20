@@ -23,13 +23,41 @@ func stationFixtureJSON(t *testing.T, raw string) map[string]any {
 	return out
 }
 func stationFixtureTarget() StationPerformanceTarget {
-	return StationPerformanceTarget{SiteID: "fixture-site", GroupID: "15", GroupName: "example-group", Platform: "openai", Model: "example-model", Range: "24h"}
+	return StationPerformanceTarget{SiteID: "fixture-site", Models: []string{"example-model"}, MonitorMatches: []StationMonitorMatch{{GroupName: "example-group", Model: "example-model"}}, Range: "24h"}
 }
 func stationNoSecret(t *testing.T, value any) {
 	t.Helper()
+	if out, ok := value.(StationPerformance); ok {
+		value = stationParts(out)
+	}
 	raw, err := json.Marshal(value)
 	if err != nil || strings.Contains(string(raw), "synthetic-secret") {
 		t.Fatal("sensitive or unapproved field escaped projection")
+	}
+}
+
+func stationFind(t *testing.T, out StationPerformance, matches func(StationPerformance) bool) StationPerformance {
+	t.Helper()
+	for _, row := range stationParts(out) {
+		if matches(row) {
+			return row
+		}
+	}
+	t.Fatal("expected station statistics row missing")
+	return StationPerformance{}
+}
+
+func stationV2Fixture(t *testing.T, r *http.Request) map[string]any {
+	t.Helper()
+	metric := map[string]any{"success_rate": 0.98}
+	row := map[string]any{"group_id": 15, "platform": "openai", "model": "example-model", "metrics": metric}
+	switch r.URL.Path {
+	case "/api/v1/channel-monitor-v2/snapshot":
+		return map[string]any{"data": map[string]any{"metrics": metric, "trend": []any{}}}
+	case "/api/v1/channel-monitor-v2/models":
+		return map[string]any{"data": map[string]any{"items": []any{row}}}
+	default:
+		return map[string]any{"data": map[string]any{"group_by": r.URL.Query().Get("group_by"), "items": []any{row}}}
 	}
 }
 
@@ -44,7 +72,11 @@ func TestAIStationPerformanceNewAPIProjection(t *testing.T) {
 		t.Run(sample.name, func(t *testing.T) {
 			out := stationPerformanceResult(stationFixtureTarget())
 			body := stationFixtureJSON(t, `{"success":true,"data":{"model_name":"example-model","series_schema":"synthetic-secret","groups":[{"group":"wrong","success_rate":100},{"group":"example-group","success_rate":0,"avg_latency_ms":120,"avg_ttft_ms":25,"avg_tps":10.125,"series":[{"ts":1766203600,"success_rate":0,"unknown":"synthetic-secret"},{"ts":1766200000,"avg_tps":2}]}]`+sample.extra+`,"access_token":"synthetic-secret"}}`)
+			out.Model = "example-model"
 			projectNewAPIStationPerformance(&out, body)
+			stationFind(t, out, func(r StationPerformance) bool { return r.GroupName == "wrong" })
+			stationNoSecret(t, out)
+			out = stationFind(t, out, func(r StationPerformance) bool { return r.GroupName == "example-group" })
 			if out.Status != "ok" || !out.SeriesSchemaPresent || out.Metrics["success_rate"].Value == nil || *out.Metrics["success_rate"].Value != 0 ||
 				out.Metrics["request_count"].Value != nil || *out.Metrics["avg_tps"].Value != 10.125 {
 				t.Fatal("numeric projection mismatch")
@@ -59,6 +91,7 @@ func TestAIStationPerformanceNewAPIProjection(t *testing.T) {
 		})
 	}
 	out := stationPerformanceResult(stationFixtureTarget())
+	out.Model = "example-model"
 	projectNewAPIStationPerformance(&out, stationFixtureJSON(t, `{"data":{"model_name":"different","groups":[]}}`))
 	if out.Status != "shape_changed" {
 		t.Fatal("accepted wrong model")
@@ -69,6 +102,8 @@ func TestAIStationPerformanceSUBV2Projection(t *testing.T) {
 	out := stationPerformanceResult(stationFixtureTarget())
 	body := stationFixtureJSON(t, `{"data":{"group_by":"platform_group_model","coverage":{"requested_start":"2026-12-19T10:00:00Z","requested_end":"2026-12-20T10:00:00Z","coverage_start":"2026-12-19T10:00:00Z","data_through":"2026-12-20T09:55:00Z","coverage_complete":true,"bucket_seconds":3600},"items":[{"group_id":15,"platform":"anthropic","model":"example-model","metrics":{"success_rate":1}},{"group_id":15,"platform":"openai","model":"example-model","metrics":{"request_count":0,"success_requests":0,"cache_rate":0,"cache_rate_denominator":0,"success_rate":0.98,"error_rate":0.01,"rpm":2.5,"ttft":{"avg_ms":85,"p95_ms":160,"sample_count":0}},"health":{"overall":"healthy","score":92,"unexpected":"synthetic-secret"},"buckets":[{"bucket_start":"2026-12-19T10:00:00Z","metrics":{"cache_rate":0,"cache_rate_denominator":20,"cache_rate_numerator":0}}]}]}}`)
 	projectSubV2StationPerformance(&out, body)
+	stationFind(t, out, func(r StationPerformance) bool { return r.Platform == "anthropic" })
+	out = stationFind(t, out, func(r StationPerformance) bool { return r.Platform == "openai" })
 	if out.Status != "ok" || out.Metrics["request_count"].Value != nil || out.Metrics["request_count"].Reported == nil || out.Metrics["cache_rate"].Value != nil {
 		t.Fatal("hidden count or undefined denominator treated as actual")
 	}
@@ -92,6 +127,7 @@ func TestAIStationPerformanceSUBV2Projection(t *testing.T) {
 func TestAIStationPerformanceSUBV1Projection(t *testing.T) {
 	out := stationPerformanceResult(stationFixtureTarget())
 	list := stationFixtureJSON(t, `{"data":{"items":[{"id":99,"group_name":"wrong","primary_model":"example-model"},{"id":5,"group_name":"example-group","primary_model":"example-model","primary_ping_latency_ms":20,"latest_quota":{"hidden":"synthetic-secret"},"timeline":[{"status":"failed","latency_ms":1200,"checked_at":"2026-12-20T10:00:00Z"}]}]}}`)
+	out.GroupName, out.Model = "example-group", "example-model"
 	id, row := selectSubV1Monitor(list, out.GroupName, out.Model)
 	if id != "5" {
 		t.Fatal("monitor matching failed")
@@ -122,7 +158,7 @@ func TestAIStationPerformanceNewAPIStoredUser(t *testing.T) {
 		requests.Add(1)
 		if r.Method != "GET" || r.URL.Host != "fixture.invalid" || r.URL.Path != "/api/perf-metrics" ||
 			r.Header.Get("Authorization") != "Bearer synthetic-secret" || r.Header.Get("New-Api-User") != "123" ||
-			r.URL.Query().Get("group") != "example-group" || r.URL.Query().Get("model") != "example-model" {
+			r.URL.Query().Get("group") != "" || r.URL.Query().Get("model") != "example-model" {
 			t.Error("stored user or scoped request missing")
 		}
 		return 200, stationFixtureJSON(t, `{"success":true,"data":{"model_name":"example-model","groups":[{"group":"example-group","avg_latency_ms":20,"success_rate":99}],"session":"synthetic-secret"}}`)
@@ -156,7 +192,7 @@ func TestAIStationPerformanceSUBRefreshIsSaved(t *testing.T) {
 				t.Error("existing refresh not used")
 			}
 			return 200, map[string]any{"data": map[string]any{"access_token": "synthetic-secret-new", "refresh_token": "synthetic-secret-next", "expires_in": 3600}}
-		case "/api/v1/settings/public", "/api/v1/channel-monitor-v2/matrix":
+		case "/api/v1/settings/public", "/api/v1/channel-monitor-v2/matrix", "/api/v1/channel-monitor-v2/snapshot", "/api/v1/channel-monitor-v2/models":
 			reads.Add(1)
 			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer synthetic-secret-new" {
 				t.Error("statistics did not use renewed session")
@@ -167,7 +203,7 @@ func TestAIStationPerformanceSUBRefreshIsSaved(t *testing.T) {
 			if r.URL.Path == "/api/v1/settings/public" {
 				return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v2"}}
 			}
-			return 200, stationFixtureJSON(t, `{"data":{"group_by":"platform_group_model","items":[{"group_id":15,"platform":"openai","model":"example-model","metrics":{"success_rate":0.98}}]}}`)
+			return 200, stationV2Fixture(t, r)
 		default:
 			t.Error("unapproved endpoint")
 			return 500, nil
@@ -212,9 +248,17 @@ func TestAIStationPerformanceSUBV1QuotaGuard(t *testing.T) {
 				case "/api/v1/settings/public":
 					return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v1", "channel_monitor_show_quota": enabled}}
 				case "/api/v1/channel-monitors":
+					if enabled {
+						t.Fatal("quota-bearing directory queried")
+					}
 					return 200, stationFixtureJSON(t, `{"data":{"items":[{"id":5,"group_name":"example-group","primary_model":"example-model"}]}}`)
 				case "/api/v1/channel-monitors/5/status":
 					return 200, stationFixtureJSON(t, `{"data":{"id":5,"group_name":"example-group","models":[{"model":"example-model","latest_status":"failed","availability_7d":0}]}}`)
+				case "/api/v1/channel-monitor-v2/matrix", "/api/v1/channel-monitor-v2/snapshot", "/api/v1/channel-monitor-v2/models":
+					if !enabled {
+						t.Error("unexpected fallback")
+					}
+					return 404, nil
 				default:
 					t.Error("unknown endpoint")
 					return 500, nil
@@ -222,10 +266,10 @@ func TestAIStationPerformanceSUBV1QuotaGuard(t *testing.T) {
 			})
 			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
 			if enabled {
-				if called.Load() != 1 || out.Status != "not_supported" {
-					t.Fatal("quota-bearing directory queried")
+				if called.Load() != 7 || out.Status != "not_supported" {
+					t.Fatal("expected V2 fallback without quota-bearing directory")
 				}
-			} else if called.Load() != 3 || out.Status != "ok" || out.Source != "station_probe" {
+			} else if called.Load() != 3 || out.Status != "ok" {
 				t.Fatal("V1 reads failed")
 			}
 			stationNoSecret(t, out)
@@ -329,8 +373,10 @@ func TestAIStationPerformanceSUBV2NoActualCoverage(t *testing.T) {
 func TestAIStationPerformanceNewAPISummaryAndSchema(t *testing.T) {
 	out := stationPerformanceResult(stationFixtureTarget())
 	body := stationFixtureJSON(t, `{"data":{"model_name":"example-model","series_schema":"synthetic-secret","summary":{"success_rate":99},"series":[{"ts":1766200000,"success_rate":99}],"groups":[{"group":"example-group","success_rate":99}]}}`)
+	out.Model = "example-model"
 	projectNewAPIStationPerformance(&out, body)
-	if !out.SeriesSchemaPresent || !out.SummarySeriesPresent || len(out.SummarySeries) != 1 || out.Summary["success_rate"].Value == nil {
+	summary := stationFind(t, out, func(r StationPerformance) bool { return r.Scope == "model" })
+	if !summary.SeriesSchemaPresent || !summary.SummarySeriesPresent || len(summary.Series) != 1 || summary.Metrics["success_rate"].Value == nil {
 		t.Fatal("summary or schema evidence lost")
 	}
 	stationNoSecret(t, out)
@@ -370,8 +416,8 @@ func TestAIStationPerformanceErrorBreakdownFailurePreservesMatrix(t *testing.T) 
 				switch r.URL.Path {
 				case "/api/v1/settings/public":
 					return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v2"}}
-				case "/api/v1/channel-monitor-v2/matrix":
-					return 200, stationFixtureJSON(t, `{"data":{"group_by":"platform_group_model","items":[{"group_id":15,"platform":"openai","model":"example-model","metrics":{"success_rate":0.98}}]}}`)
+				case "/api/v1/channel-monitor-v2/matrix", "/api/v1/channel-monitor-v2/snapshot", "/api/v1/channel-monitor-v2/models":
+					return 200, stationV2Fixture(t, r)
 				case "/api/v1/channel-monitor-v2/errors":
 					return code, map[string]any{"message": "synthetic-secret"}
 				default:
@@ -383,7 +429,9 @@ func TestAIStationPerformanceErrorBreakdownFailurePreservesMatrix(t *testing.T) 
 			target.IncludeErrorBreakdown = true
 			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
 			expected := map[int]string{403: "not_authorized", 429: "network_error"}[code]
-			if out.Status != "ok" || out.HTTPStatus != 200 || out.Metrics["success_rate"].Value == nil || out.ErrorBreakdownHTTPStatus != code || out.ErrorBreakdownStatus != expected || out.ErrorBreakdownReason == "" {
+			matrix := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "platform_group_model" })
+			errorsRow := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "errors" })
+			if out.Status != "ok" || matrix.HTTPStatus != 200 || matrix.Metrics["success_rate"].Value == nil || errorsRow.HTTPStatus != code || errorsRow.Status != expected || errorsRow.Reason == "" {
 				t.Fatal("matrix success or error classification lost")
 			}
 			stationNoSecret(t, out)
@@ -393,11 +441,10 @@ func TestAIStationPerformanceErrorBreakdownFailurePreservesMatrix(t *testing.T) 
 
 func TestAIStationPerformanceCompositePlatformRows(t *testing.T) {
 	target := stationFixtureTarget()
-	target.Platform = ""
 	out := stationPerformanceResult(target)
 	body := stationFixtureJSON(t, `{"data":{"group_by":"platform_group_model","items":[{"group_id":15,"model":"example-model","platform":"grok","metrics":{"success_rate":0.77},"buckets":[{"bucket_start":"2026-12-20T09:00:00Z","metrics":{"success_rate":0.77}}]},{"group_id":15,"model":"example-model","platform":"openai","metrics":{"success_rate":0.99},"buckets":[{"bucket_start":"2026-12-20T10:00:00Z","metrics":{"success_rate":0.99}}]},{"group_id":16,"model":"example-model","platform":"anthropic","metrics":{"success_rate":1}}]}}`)
 	projectSubV2StationPerformance(&out, body)
-	if out.Status != "ok" || len(out.PlatformResults) != 2 || out.PlatformResults[0].Platform != "grok" || out.PlatformResults[1].Platform != "openai" || *out.PlatformResults[0].Metrics["success_rate"].Value != 0.77 || *out.PlatformResults[1].Metrics["success_rate"].Value != 0.99 {
+	if out.Status != "ok" || len(out.PlatformResults) != 3 || out.PlatformResults[0].Platform != "grok" || out.PlatformResults[1].Platform != "openai" || *out.PlatformResults[0].Metrics["success_rate"].Value != 0.77 || *out.PlatformResults[1].Metrics["success_rate"].Value != 0.99 {
 		t.Fatal("different concrete platforms were merged or omitted")
 	}
 	if out.PlatformResults[0].Window["observedFirst"] == out.PlatformResults[1].Window["observedFirst"] {
@@ -407,11 +454,13 @@ func TestAIStationPerformanceCompositePlatformRows(t *testing.T) {
 
 func TestAIStationPerformanceMissingArraysVersusEmpty(t *testing.T) {
 	out := stationPerformanceResult(stationFixtureTarget())
+	out.Model = "example-model"
 	projectNewAPIStationPerformance(&out, stationFixtureJSON(t, `{"data":{"model_name":"example-model","groups":[]}}`))
 	if out.Status != "no_data" || out.HTTPStatus != 200 {
 		t.Fatal("empty response classified as failure")
 	}
 	out = stationPerformanceResult(stationFixtureTarget())
+	out.Model = "example-model"
 	projectNewAPIStationPerformance(&out, stationFixtureJSON(t, `{"data":{"model_name":"example-model"}}`))
 	if out.Status != "shape_changed" || out.HTTPStatus != 200 {
 		t.Fatal("missing response structure not distinguished")
@@ -421,4 +470,221 @@ func TestAIStationPerformanceMissingArraysVersusEmpty(t *testing.T) {
 		t.Fatal("malformed errors response represented as success")
 	}
 	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceLegacyV1WholeDirectory(t *testing.T) {
+	session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+	svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/api/v1/settings/public":
+			return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true}}
+		case "/api/v1/channel-monitors":
+			return 200, stationFixtureJSON(t, `{"data":{"items":[{"id":5,"name":"line","group_name":"different-label","primary_model":"example-model","availability_7d":91.5,"latest_quota":{"secret":"synthetic-secret"}}]}}`)
+		default:
+			t.Error("unexpected endpoint")
+			return 404, nil
+		}
+	})
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+	raw, _ := json.Marshal(out)
+	if out.Status != "ok" || !strings.Contains(string(raw), "different-label") {
+		t.Fatal("legacy monitor data discarded because mode or label does not match")
+	}
+	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceAllSixV2Views(t *testing.T) {
+	session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+	var paths []string
+	svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+		if r.URL.Query().Has("group_id") || r.URL.Query().Has("model") {
+			t.Error("default station query filtered group or model")
+		}
+		if r.Header.Get("Authorization") != "Bearer synthetic-secret" {
+			t.Error("stored session not used")
+		}
+		switch r.URL.Path {
+		case "/api/v1/settings/public":
+			return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v2"}}
+		case "/api/v1/channel-monitor-v2/matrix":
+			view := r.URL.Query().Get("group_by")
+			paths = append(paths, view)
+			if view == "platform_group_model" {
+				return 403, map[string]any{"code": "GLOBAL_ACCESS_IP_BLOCKED", "message": "synthetic-secret"}
+			}
+			if view == "platform_group" {
+				return 200, stationFixtureJSON(t, `{"data":{"group_by":"platform_group","items":[{"group_id":19,"group_name":"other group","platform":"openai","metrics":{"success_rate":0.98,"request_count":0}},{"group_id":20,"group_name":"empty group","platform":"openai","metrics":{"success_rate":0,"request_count":0},"buckets":[]}]}}`)
+			}
+			return 200, stationV2Fixture(t, r)
+		case "/api/v1/channel-monitor-v2/snapshot", "/api/v1/channel-monitor-v2/models":
+			paths = append(paths, r.URL.Path)
+			return 200, stationV2Fixture(t, r)
+		case "/api/v1/channel-monitor-v2/errors":
+			paths = append(paths, "errors")
+			return 200, stationFixtureJSON(t, `{"data":{"items":[{"category":"timeout","rate":0.01,"details":[{"message":"synthetic-secret"}]}]}}`)
+		default:
+			t.Error("unexpected endpoint")
+			return 404, nil
+		}
+	})
+	target := StationPerformanceTarget{SiteID: "fixture-site", Range: "90m", IncludeErrorBreakdown: true}
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	if len(paths) != 7 || out.Status != "ok" {
+		t.Fatalf("expected six views plus one error aggregation, got %v", paths)
+	}
+	for _, step := range []string{"snapshot", "platform_group", "platform_group_model", "platform", "platform_model", "models", "errors"} {
+		stationFind(t, out, func(r StationPerformance) bool { return r.Step == step })
+	}
+	group := stationFind(t, out, func(r StationPerformance) bool { return r.UpstreamGroupID == "19" })
+	if group.Status != "ok" || group.GroupName != "other group" || group.Metrics["request_count"].Value != nil {
+		t.Fatal("returned group or hidden count incorrect")
+	}
+	empty := stationFind(t, out, func(r StationPerformance) bool { return r.UpstreamGroupID == "20" })
+	if empty.Status != "no_data" || empty.Metrics["success_rate"].Value != nil {
+		t.Fatal("preseeded empty row presented as real data")
+	}
+	refused := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "platform_group_model" })
+	if refused.HTTPStatus != 403 || refused.RemoteReason != "GLOBAL_ACCESS_IP_BLOCKED" || refused.ElapsedMS == nil || refused.ResponseType != "json" {
+		t.Fatal("403 diagnostic lost")
+	}
+	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceUnknownModeFallbackToV2(t *testing.T) {
+	for _, code := range []int{404, 200} {
+		t.Run(map[int]string{404: "missing", 200: "empty_preseed"}[code], func(t *testing.T) {
+			session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+			var calls []string
+			svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+				calls = append(calls, r.URL.Path)
+				switch r.URL.Path {
+				case "/api/v1/settings/public":
+					return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "legacy"}}
+				case "/api/v1/channel-monitors":
+					if code == 200 {
+						return 200, stationFixtureJSON(t, `{"data":{"items":[{"id":5,"group_name":"empty","primary_model":"gpt-empty","availability_7d":0,"timeline":[]}]}}`)
+					}
+					return 404, map[string]any{"message": "synthetic-secret"}
+				case "/api/v1/channel-monitor-v2/matrix", "/api/v1/channel-monitor-v2/snapshot", "/api/v1/channel-monitor-v2/models":
+					return 200, stationV2Fixture(t, r)
+				default:
+					t.Error("unexpected endpoint")
+					return 404, nil
+				}
+			})
+			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, make(chan struct{}, 4))
+			if len(calls) != 8 || calls[1] != "/api/v1/channel-monitors" || calls[2] != "/api/v1/channel-monitor-v2/matrix" {
+				t.Fatalf("fallback ordering incorrect: %v", calls)
+			}
+			if out.Status != "ok" {
+				t.Fatal("fallback did not preserve V2 data")
+			}
+			stationNoSecret(t, out)
+		})
+	}
+}
+
+func TestAIStationPerformanceSafeRemoteDiagnostic(t *testing.T) {
+	for _, sample := range []struct {
+		name, body, contentType, challenge, reason, responseType string
+	}{
+		{"handler", `{"reason":"CHANNEL_MONITOR_DISABLED","message":"synthetic-secret"}`, "application/json", "", "CHANNEL_MONITOR_DISABLED", "json"},
+		{"middleware", `{"code":"GLOBAL_ACCESS_IP_BLOCKED","message":"synthetic-secret"}`, "application/json", "", "GLOBAL_ACCESS_IP_BLOCKED", "json"},
+		{"unknown", `{"code":403,"reason":"synthetic-secret","message":"synthetic-secret"}`, "application/json", "", "", "json"},
+		{"edge", "<html>synthetic-secret</html>", "text/html", "challenge", "", "html"},
+		{"backend", `{"code":403,"message":"Backend mode is active. User self-service is disabled."}`, "application/json", "", "BACKEND_MODE_ACTIVE", "json"},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			client := NewHTTPClient(&http.Client{Transport: keyUsageRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 403, Header: http.Header{"Content-Type": []string{sample.contentType}, "Cf-Mitigated": []string{sample.challenge}}, Body: io.NopCloser(strings.NewReader(sample.body)), Request: r}, nil
+			})})
+			ctx, err := withAIStationRead(t.Context(), &Site{BaseURL: "https://fixture.invalid", Platform: PlatformSub2API}, func(context.Context) bool { return true }, make(chan struct{}, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.requestJSONWithContext(ctx, "https://fixture.invalid/api/v1/channel-monitor-v2/matrix", requestOptions{})
+			out := stationPerformanceResult(stationFixtureTarget())
+			stationPerformanceFailure(&out, err)
+			if out.HTTPStatus != 403 || out.RemoteReason != sample.reason || out.ResponseType != sample.responseType || out.Challenge == nil || *out.Challenge != (sample.challenge == "challenge") {
+				t.Fatalf("wrong diagnostic: %+v", out)
+			}
+			stationNoSecret(t, out)
+		})
+	}
+}
+
+func TestAIStationPerformanceNewAPISummaryWholeSite(t *testing.T) {
+	session := &Session{Platform: PlatformNewAPI, AuthMode: AuthModeUserKey, BaseURL: "https://fixture.invalid", UserID: "123", AccessToken: "synthetic-secret"}
+	svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+		if r.URL.Path != "/api/perf-metrics/summary" || r.URL.Query().Get("hours") != "24" || r.Header.Get("Authorization") != "Bearer synthetic-secret" {
+			t.Error("wrong all-model summary query")
+		}
+		return 200, stationFixtureJSON(t, `{"data":{"window_start":1766200000,"window_end":1766286400,"summary":{"success_rate":99,"avg_latency_ms":300},"models":[{"model_name":"gpt-one","success_rate":99},{"model_name":"claude-two","avg_tps":5}],"recent_success_series":{"gpt-one":[{"ts":1766200000,"success_rate":98}]},"unexpected":"synthetic-secret"}}`)
+	})
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	model := stationFind(t, out, func(r StationPerformance) bool { return r.Model == "gpt-one" })
+	if len(stationParts(out)) != 3 || len(model.SummarySeries) != 1 || model.Scope != "model" || model.Window["actualTo"] == nil {
+		t.Fatal("station summary, model rows or actual time missing")
+	}
+	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceExplicitMonitorDetail(t *testing.T) {
+	session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+	var details int
+	svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/api/v1/settings/public":
+			return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v1", "channel_monitor_show_quota": false}}
+		case "/api/v1/channel-monitors":
+			return 200, stationFixtureJSON(t, `{"data":{"items":[{"id":5,"group_name":"billing-label","primary_model":"example-model","primary_status":"operational"},{"id":6,"group_name":"different-label","primary_model":"gpt-x","primary_status":"operational","extra_models":[{"model":"extra","status":"failed","latency_ms":20}]}]}}`)
+		case "/api/v1/channel-monitors/6/status":
+			details++
+			return 200, stationFixtureJSON(t, `{"data":{"id":6,"group_name":"different-label","models":[{"model":"gpt-x","latest_status":"operational","availability_7d":95,"availability_30d":82},{"model":"extra","latest_status":"failed","availability_7d":0}]}}`)
+		default:
+			t.Error("unexpected monitor detail read")
+			return 404, nil
+		}
+	})
+	target := StationPerformanceTarget{SiteID: "fixture-site", Range: "24h", MonitorID: "6", MonitorMatches: []StationMonitorMatch{{GroupName: "billing-label", Model: "example-model"}}}
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	record := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_detail" && r.Model == "gpt-x" })
+	stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_list" && r.MonitorID == "5" })
+	extra := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_list" && r.Model == "extra" })
+	if details != 1 || record.Metrics["availability_30d"].Value == nil || extra.Metrics["availability_7d"].Value != nil {
+		t.Fatal("explicit detail or extra-model projection incorrect")
+	}
+	target.MonitorID = "99"
+	out = svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	if details != 1 || stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_detail" }).Status != "not_mapped" {
+		t.Fatal("unlisted monitor requested")
+	}
+	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceEmptyMonitorAndActualZero(t *testing.T) {
+	base := stationPerformanceResult(stationFixtureTarget())
+	list := stationFixtureJSON(t, `{"data":{"items":[{"id":1,"group_name":"empty","primary_model":"gpt-empty","availability_7d":0,"primary_status":"","timeline":[]},{"id":2,"group_name":"failed","primary_model":"gpt-failed","availability_7d":0,"primary_status":"failed","timeline":[{"checked_at":"2026-12-20T03:00:00Z","status":"failed"}]}]}}`)
+	rows := projectSubV1Directory(&base, list)
+	if len(rows) != 2 || rows[0].Status != "no_data" || rows[0].Metrics["availability_7d"].Value != nil || rows[0].Metrics["availability_7d"].Reported == nil {
+		t.Fatal("V1 default zero without history counted as a measurement")
+	}
+	if rows[1].Status != "ok" || rows[1].Metrics["availability_7d"].Value == nil || *rows[1].Metrics["availability_7d"].Value != 0 {
+		t.Fatal("V1 actual failed probe zero disappeared")
+	}
+	detail := stationRow(base)
+	detail.GroupName, detail.Model = "empty", "gpt-empty"
+	projectSubV1StationPerformance(&detail, stationFixtureJSON(t, `{"data":{"id":1,"group_name":"empty","models":[{"model":"gpt-empty","latest_status":"","availability_7d":0,"availability_15d":0,"availability_30d":0}]}}`), stationObject(stationRows(stationObject(list["data"])["items"])[0]), "1")
+	if detail.Status != "no_data" || detail.Metrics["availability_30d"].Value != nil {
+		t.Fatal("V1 detail default zero counted as data")
+	}
+}
+
+func TestAIStationPerformancePreseedEmptyModelRow(t *testing.T) {
+	out := stationPerformanceResult(stationFixtureTarget())
+	out.Shape = "platform_group_model"
+	projectSubV2StationPerformance(&out, stationFixtureJSON(t, `{"data":{"group_by":"platform_group_model","items":[{"platform":"openai","group_id":15,"group_name":"real group","model":"","metrics":{"request_count":0,"success_rate":0},"buckets":[]}]}}`))
+	if out.Status != "no_data" || out.UpstreamGroupID != "15" || out.Platform != "openai" || out.Metrics["success_rate"].Reported == nil || out.Metrics["success_rate"].Value != nil {
+		t.Fatal("valid preseeded group/model identity was discarded")
+	}
 }

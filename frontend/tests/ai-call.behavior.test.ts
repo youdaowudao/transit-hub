@@ -55,7 +55,7 @@ it('上游读取许可单独开启，检测状态延续服务返回', async () =
   await flushPromises()
   expect(request).toHaveBeenCalledWith('/settings/ai-call', { method: 'PUT', body: JSON.stringify({ workspaceId: initial.workspaceId, upstreamReadEnabled: true, allowedIp: '192.0.2.10', ipSource: 'direct' }) })
   expect(wrapper.get('[data-testid="ai-upstream-read-switch"]').attributes('aria-checked')).toBe('true')
-  expect(wrapper.text()).toContain('站方性能统计和模型价格')
+  expect(wrapper.text()).toContain('指定站点的站方性能统计，以及指定分组的模型价格')
   expect(wrapper.text()).toContain('AI 上游数据读取已开放')
   expect(wrapper.get('[data-testid="ai-detection-switch"]').attributes('aria-checked')).toBe('false')
   wrapper.unmount()

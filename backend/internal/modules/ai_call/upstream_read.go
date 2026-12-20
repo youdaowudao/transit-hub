@@ -287,11 +287,11 @@ func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner,
 				}
 				break
 			}
-			if b.GroupID == "" && (site.Platform != upstream.PlatformNewAPI || b.GroupName == "") {
+			if !stationRead && b.GroupID == "" && (site.Platform != upstream.PlatformNewAPI || b.GroupName == "") {
 				t.Reason = "绑定缺少可确认的上游组编号，请核对调价映射"
 				break
 			}
-			if site.Platform == upstream.PlatformSub2API {
+			if !stationRead && site.Platform == upstream.PlatformSub2API {
 				if id, e := strconv.ParseInt(b.GroupID, 10, 64); e != nil || id <= 0 || strconv.FormatInt(id, 10) != b.GroupID {
 					t.Reason = "绑定的 SUB 分组编号无效，请核对调价映射"
 					break
@@ -341,12 +341,21 @@ func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner,
 					}
 					if !matched {
 						result.MappingStatus = "not_mapped"
-						result.Status, result.Reason = "not_mapped", "主站账号的已知模型映射不包含所选模型"
+						if stationRead {
+							result.UpstreamModel = name
+							result.MappingStatus = "name_only"
+						} else {
+							result.Status, result.Reason = "not_mapped", "主站账号的已知模型映射不包含所选模型"
+						}
 					}
 				}
 			}
 			if result.UpstreamModel == "" || !validReadText(result.UpstreamModel, 256) {
-				result.Status, result.Reason = "not_mapped", "实际模型名无法确定，请核对主站账号的模型映射"
+				if stationRead {
+					result.UpstreamModel, result.MappingStatus = name, "name_only"
+				} else {
+					result.Status, result.Reason = "not_mapped", "实际模型名无法确定，请核对主站账号的模型映射"
+				}
 			}
 			// The price result references only the selected model, not all unrelated mapping entries.
 			result.ModelMapping = nil

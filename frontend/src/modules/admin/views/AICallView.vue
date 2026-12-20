@@ -80,7 +80,7 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
             <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.upstreamReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
           </button>
         </div>
-        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定分组的站方性能统计和模型价格。沿用本站已有登录与续期机制，不改主站调度，不发送模型请求。两个开关共用来源 IP。</p>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定站点的站方性能统计，以及指定分组的模型价格。沿用本站已有登录与续期机制，不改主站调度，不发送模型请求。两个开关共用来源 IP。</p>
         <p v-if="config && !config.upstreamReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供上游数据读取，请检查服务版本。</p>
         <p v-if="config?.upstreamReadEnabled" class="mt-1 text-sm text-green-600">AI 上游数据读取已开放</p>
       </div>

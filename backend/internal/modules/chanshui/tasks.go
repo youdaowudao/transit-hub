@@ -27,10 +27,11 @@ const retryContextMessage = "原报告的账号、分组、地址或协议已变
 var reportIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type DetectInput struct {
-	TargetID        string          `json:"targetId"`
-	GroupID         string          `json:"groupId"`
-	Model           string          `json:"model"`
-	Preset          string          `json:"preset"`
+	TargetID string `json:"targetId"`
+	GroupID  string `json:"groupId"`
+	Model    string `json:"model"`
+	Preset   string `json:"preset"`
+	DetectionOptions
 	ExpectedContext ExpectedContext `json:"expectedContext"`
 }
 
@@ -40,6 +41,8 @@ type detectResult struct {
 	Message  string `json:"message,omitempty"`
 }
 
+const DefaultDetectionPreset = "deep"
+
 func normalizeChoice(model, preset *string) error {
 	*model = strings.TrimSpace(*model)
 	if *model == "" || len(*model) > 256 || strings.ContainsAny(*model, "\r\n\t") {
@@ -47,7 +50,7 @@ func normalizeChoice(model, preset *string) error {
 	}
 	*preset = strings.ToLower(strings.TrimSpace(*preset))
 	if *preset == "" {
-		*preset = "fast"
+		*preset = DefaultDetectionPreset
 	}
 	if *preset != "fast" && *preset != "standard" && *preset != "deep" {
 		return problem(422, "preset", "检测预设无效，请选择快速、标准或深度后重试；这次没有提交检测")
@@ -69,6 +72,9 @@ func (s *Service) detect(ctx context.Context, owner Owner, input DetectInput) (d
 	if err := normalizeChoice(&input.Model, &input.Preset); err != nil {
 		return detectResult{}, err
 	}
+	if err := input.DetectionOptions.normalize(); err != nil {
+		return detectResult{}, err
+	}
 	audit, err := s.targets.ResolveAuditContext(ctx, owner.UserID, input.TargetID, input.GroupID, true)
 	if err != nil {
 		return detectResult{}, problem(409, "account", err.Error())
@@ -76,18 +82,28 @@ func (s *Service) detect(ctx context.Context, owner Owner, input DetectInput) (d
 	if err := validateTaskContext(owner, input, audit); err != nil {
 		return detectResult{}, err
 	}
-	return s.submit(ctx, owner, audit, input.Model, input.Preset, nil)
+	return s.submit(ctx, owner, audit, input.Model, input.Preset, input.DetectionOptions, nil)
 }
 
-func (s *Service) submit(ctx context.Context, owner Owner, audit connection_health.AuditContext, model, preset string, begin func() bool) (detectResult, error) {
-	cred, err := checkedCredential(audit)
+func (s *Service) submit(ctx context.Context, owner Owner, audit connection_health.AuditContext, model, preset string, options DetectionOptions, begin func() bool) (detectResult, error) {
+	contextProtocol := audit.Protocol
+	options.Protocol = options.protocolFor(model, audit)
+	audit.Protocol = options.Protocol
+	cred, err := detectionCredential(audit, model)
 	if err != nil {
 		return detectResult{}, err
 	}
 	var response struct {
 		ReportID string `json:"report_id"`
 	}
-	body := map[string]string{"protocol": cred.Protocol, "base_url": cred.BaseURL, "key": cred.Key, "anthropic_auth": cred.AnthropicAuth, "model": model, "preset": preset}
+	body := struct {
+		DetectionOptions
+		BaseURL       string `json:"base_url"`
+		Key           string `json:"key"`
+		AnthropicAuth string `json:"anthropic_auth"`
+		Model         string `json:"model"`
+		Preset        string `json:"preset"`
+	}{options, cred.BaseURL, cred.Key, cred.AnthropicAuth, model, preset}
 	if err := s.callAuthor(ctx, http.MethodPost, "/api/detect", "提交检测", body, cred.Key, 202, &response, begin); err != nil {
 		return detectResult{}, err
 	}
@@ -96,7 +112,7 @@ func (s *Service) submit(ctx context.Context, owner Owner, audit connection_heal
 	}
 	report := Report{
 		ReportID: response.ReportID, Owner: owner, TargetID: audit.TargetID, AccountID: audit.AccountID,
-		AccountName: audit.AccountName, GroupID: audit.GroupID, Model: model, BaseURL: audit.BaseURL, Protocol: audit.Protocol, CreatedAt: time.Now().UTC(),
+		AccountName: audit.AccountName, GroupID: audit.GroupID, Model: model, BaseURL: audit.BaseURL, Protocol: audit.Protocol, ContextProtocol: contextProtocol, CreatedAt: time.Now().UTC(),
 	}
 	// The author already accepted the report. Keep the association even if the
 	// browser leaves while waiting for the response, subject to a short limit.
@@ -136,11 +152,16 @@ func (s *Service) retryReport(ctx context.Context, owner Owner, id string) error
 		rejected.Detail = err.Error()
 		return rejected
 	}
-	if !audit.CanRun || audit.WorkspaceID != r.Owner.WorkspaceID || audit.TargetID != r.TargetID || audit.GroupID != r.GroupID || audit.AccountID != r.AccountID || audit.BaseURL != r.BaseURL || audit.Protocol != r.Protocol {
+	contextProtocol := r.ContextProtocol
+	if contextProtocol == "" {
+		contextProtocol = r.Protocol // Reports created before independent protocol selection.
+	}
+	if !audit.CanRun || audit.WorkspaceID != r.Owner.WorkspaceID || audit.TargetID != r.TargetID || audit.GroupID != r.GroupID || audit.AccountID != r.AccountID || audit.BaseURL != r.BaseURL || audit.Protocol != contextProtocol {
 		rejected.Detail = audit.Reason
 		return rejected
 	}
-	cred, err := checkedCredential(audit)
+	audit.Protocol = r.Protocol
+	cred, err := detectionCredential(audit, r.Model)
 	if err != nil {
 		return err
 	}
@@ -228,7 +249,7 @@ func redactKey(message, key string) string {
 	return message
 }
 
-func (s *Service) callAuthor(ctx context.Context, method, path, action string, body map[string]string, key string, want int, out any, begin func() bool) error {
+func (s *Service) callAuthor(ctx context.Context, method, path, action string, body any, key string, want int, out any, begin func() bool) error {
 	if err := s.runtime.ensure(ctx); err != nil {
 		return err
 	}

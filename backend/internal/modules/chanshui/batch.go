@@ -23,6 +23,7 @@ type BatchInput struct {
 	GroupID string `json:"groupId"`
 	Model   string `json:"model"`
 	Preset  string `json:"preset"`
+	DetectionOptions
 }
 
 type BatchItem struct {
@@ -34,10 +35,11 @@ type BatchItem struct {
 }
 
 type Batch struct {
-	ID      string      `json:"id"`
-	GroupID string      `json:"groupId"`
-	Model   string      `json:"model"`
-	Preset  string      `json:"preset"`
+	ID      string `json:"id"`
+	GroupID string `json:"groupId"`
+	Model   string `json:"model"`
+	Preset  string `json:"preset"`
+	DetectionOptions
 	Stopped bool        `json:"stopped"`
 	Done    bool        `json:"done"`
 	Items   []BatchItem `json:"items"`
@@ -46,6 +48,9 @@ type Batch struct {
 
 func (s *Service) startBatch(ctx context.Context, owner Owner, input BatchInput) (Batch, error) {
 	if err := normalizeChoice(&input.Model, &input.Preset); err != nil {
+		return Batch{}, err
+	}
+	if err := input.DetectionOptions.normalize(); err != nil {
 		return Batch{}, err
 	}
 	reader, ok := s.targets.(catalogReader)
@@ -66,7 +71,7 @@ func (s *Service) startBatch(ctx context.Context, owner Owner, input BatchInput)
 	if catalog.WorkspaceID != owner.WorkspaceID {
 		return Batch{}, problem(409, "workspace", "分组账号名单不属于此次工作区，请重新打开模型检测；没有提交检测")
 	}
-	batch := &Batch{owner: owner, GroupID: input.GroupID, Model: input.Model, Preset: input.Preset}
+	batch := &Batch{owner: owner, GroupID: input.GroupID, Model: input.Model, Preset: input.Preset, DetectionOptions: input.DetectionOptions}
 	for _, group := range catalog.Groups {
 		if group.ID == input.GroupID {
 			for _, account := range group.Accounts {
@@ -173,7 +178,7 @@ func (s *Service) submitBatchItem(batch *Batch, target string) (detectResult, er
 	if audit.WorkspaceID != batch.owner.WorkspaceID || audit.TargetID != target || audit.GroupID != batch.GroupID {
 		return detectResult{}, problem(409, "account", "账号已不属于原分组或工作区；本次没有提交检测")
 	}
-	return s.submit(s.ctx, batch.owner, audit, batch.Model, batch.Preset, func() bool {
+	return s.submit(s.ctx, batch.owner, audit, batch.Model, batch.Preset, batch.DetectionOptions, func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return !batch.Stopped && s.ctx.Err() == nil

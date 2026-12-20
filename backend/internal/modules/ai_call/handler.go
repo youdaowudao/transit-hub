@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -176,9 +177,15 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, makeProblem("requestId", "请提供唯一任务编号（1–128 位字母、数字、下划线或连字符），重试相同提交请继续使用原编号", "not_started", true))
 		return
 	}
+	presetOmitted := strings.TrimSpace(input.Preset) == ""
 	if err := input.AIDetectionInput.Normalize(); err != nil {
 		fail(w, 422, safeProblem(err))
 		return
+	}
+	// With an existing request ID, omission means use its original preset.
+	// For a new request the repository applies the current default.
+	if presetOmitted {
+		input.Preset = ""
 	}
 	item, err := s.store.enqueue(r.Context(), task{Owner: owner, RequestID: input.RequestID, AIDetectionInput: input.AIDetectionInput}, sourceIP(r))
 	switch {

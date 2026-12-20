@@ -59,3 +59,54 @@ func (f *aiTargetFixture) ResolveAuditContextInWorkspace(ctx context.Context, us
 	out.AccountID = "637"
 	return
 }
+
+func TestAIAdvancedOptionsReachAuthorAndValidateBeforeSubmission(t *testing.T) {
+	service, author, targets := fixture(t)
+	service.targets = &aiTargetFixture{fakeTargets: targets}
+	var body map[string]any
+	author.fn = func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		return fakeResponse(202, `{"report_id":"`+testReportID+`"}`)
+	}
+	input := AIDetectionInput{AccountID: "637", GroupID: "group-a", Model: "gpt-6.2-sol", Preset: "standard", DetectionOptions: DetectionOptions{
+		Protocol: "chat", IQVisionOnly: true, Cache: true, Conversation: true, ClaudeDeep: true, ForceCache: true, Pelican: true, Concurrency: 12, Timeout: 90,
+	}}
+	if _, err := service.SubmitAI(t.Context(), testOwner, input, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]any{"protocol": "chat", "preset": "standard", "iq_vision_only": true, "cache": true, "conversation": true, "claude_deep": true, "force_cache": true, "pelican": true, "concurrency": float64(12), "timeout": float64(90)} {
+		if body[name] != want {
+			t.Errorf("option %s: got %v, want %v", name, body[name], want)
+		}
+	}
+	for _, invalid := range []DetectionOptions{{Protocol: "bad"}, {Concurrency: 65}, {Timeout: 9}, {Timeout: 601}} {
+		input.DetectionOptions = invalid
+		if _, err := service.SubmitAI(t.Context(), testOwner, input, nil); err == nil {
+			t.Errorf("invalid options accepted: %+v", invalid)
+		}
+	}
+	if author.starts.Load() != 1 {
+		t.Fatal("invalid options reached author")
+	}
+}
+
+func TestLegacyQueuedAIRequestRetainsGroupProtocol(t *testing.T) {
+	service, author, targets := fixture(t)
+	service.targets = &aiTargetFixture{fakeTargets: targets}
+	var body map[string]string
+	author.fn = func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		return fakeResponse(202, `{"report_id":"`+testReportID+`"}`)
+	}
+	input := AIDetectionInput{AccountID: "637", GroupID: "group-a", Model: "gpt-6.2-sol", Preset: "fast", DetectionOptions: DetectionOptions{Protocol: LegacyGroupProtocol}}
+	if err := input.Normalize(); err == nil {
+		t.Fatal("accepted internal migration marker as a public option")
+	}
+	if _, err := service.SubmitAI(t.Context(), testOwner, input, func() bool { return true }); err != nil || body["protocol"] != "chat" || body["preset"] != "fast" {
+		t.Fatalf("old queued task changed: protocol=%s preset=%s err=%v", body["protocol"], body["preset"], err)
+	}
+}

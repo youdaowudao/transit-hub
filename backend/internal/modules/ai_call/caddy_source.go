@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -58,6 +59,7 @@ type caddyService struct {
 	reason      string
 	runtimeSlot chan struct{}
 	localSlot   chan struct{}
+	ranges      *caddyRangeCache
 	// Tests can provide a private synthetic journal stream. Production uses the fixed unit below.
 	journalReader func(context.Context, time.Time, time.Time) (io.ReadCloser, func() error, error)
 }
@@ -68,7 +70,7 @@ const caddySnapshotChanged = "日志已轮转或历史页无法继续，请按�
 const caddyScanInterrupted = "日志扫描时间已到或被取消，已读取的计数为下限；请缩小时间范围重新查询"
 
 func (s *Service) SetCaddySources(config string) {
-	reader := &caddyService{runtimeSlot: make(chan struct{}, 1), localSlot: make(chan struct{}, 1), journalReader: openCaddyJournal}
+	reader := &caddyService{runtimeSlot: make(chan struct{}, 1), localSlot: make(chan struct{}, 1), ranges: &caddyRangeCache{}, journalReader: openCaddyJournal}
 	s.caddy = reader
 	if strings.TrimSpace(config) == "" {
 		reader.reason = caddyNoSource
@@ -335,6 +337,8 @@ type caddyFile struct {
 	compressed bool
 	current    bool
 	modified   time.Time
+	version    caddyFileVersion
+	capturedAt time.Time
 }
 
 func caddyHash(value any) string {
@@ -406,7 +410,7 @@ func openCaddySnapshot(source caddySource, plan caddySnapshotPlan, prior []caddy
 		}
 		seenInode[inode] = true
 		boundary := caddyFileBoundary{ID: caddyHash([]any{source.ID, path, stat.Dev, stat.Ino}), Size: info.Size()}
-		files = append(files, caddyFile{file: file, boundary: boundary, compressed: strings.HasSuffix(path, ".gz"), current: path == source.AccessFile, modified: info.ModTime()})
+		files = append(files, caddyFile{file: file, boundary: boundary, compressed: strings.HasSuffix(path, ".gz"), current: path == source.AccessFile, modified: info.ModTime(), version: caddyVersion(info), capturedAt: time.Now()})
 	}
 	if len(files) == 0 {
 		return nil, errors.New("没有可读的固定访问日志文件")
@@ -478,6 +482,7 @@ type caddyCoverage struct {
 	Complete           bool       `json:"complete"`
 	Reasons            []string   `json:"reasons,omitempty"`
 	RotationConfigured bool       `json:"rotationConfigured"`
+	reusedNonempty     bool
 }
 
 func (coverage *caddyCoverage) observe(t time.Time) {
@@ -591,12 +596,152 @@ func caddyDecode(line []byte) (map[string]any, bool) {
 	return obj, true
 }
 
-func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files []caddyFile, start, end time.Time, coverage *caddyCoverage, visit func(caddyRecord)) {
+// A rotation name describes when Caddy rotated the file. It cannot prove
+// that every record precedes that instant when clocks or write order change.
+// Remember only ranges verified by a complete scan of an unchanged archive.
+type caddyFileVersion struct {
+	Size              int64
+	Modified, Changed syscall.Timespec
+}
+
+func caddyVersion(info os.FileInfo) caddyFileVersion {
+	stat := info.Sys().(*syscall.Stat_t)
+	return caddyFileVersion{info.Size(), stat.Mtim, stat.Ctim}
+}
+
+func (file caddyFile) unchangedArchive() bool {
+	// Avoid remembering a freshly written archive. A rewrite within the
+	// filesystem's timestamp tick can otherwise retain the same size and
+	// ctime even if its mtime is restored. Established archives are immutable
+	// during normal Caddy rotation; a new or still-changing archive is read.
+	changed := time.Unix(file.version.Changed.Sec, file.version.Changed.Nsec)
+	if file.current || file.version.Size != file.boundary.Size || file.capturedAt.Sub(changed) < 2*time.Second {
+		return false
+	}
+	info, err := file.file.Stat()
+	return err == nil && caddyVersion(info) == file.version
+}
+
+type caddyRangeKey struct {
+	fileID, grant string
+}
+
+type caddyFileRange struct {
+	version    caddyFileVersion
+	start, end *time.Time
+	nonempty   bool
+}
+
+type caddyRangeCache struct {
+	mu    sync.Mutex
+	files map[caddyRangeKey]caddyFileRange
+}
+
+func (cache *caddyRangeCache) lookup(key caddyRangeKey, file caddyFile, start, end time.Time) (caddyFileRange, bool) {
+	cache.mu.Lock()
+	bounds, exists := cache.files[key]
+	cache.mu.Unlock()
+	if !exists || bounds.version != file.version || !file.unchangedArchive() {
+		return caddyFileRange{}, false
+	}
+	return bounds, bounds.start == nil || bounds.end.Before(start) || !bounds.start.Before(end)
+}
+
+func (cache *caddyRangeCache) remember(key caddyRangeKey, file caddyFile, coverage caddyCoverage) {
+	if !coverage.Complete || !file.unchangedArchive() {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	// The rolling files and host grants may change over the process lifetime.
+	// Keep this metadata small; eviction simply causes a fresh scan.
+	if len(cache.files) >= 256 || cache.files == nil {
+		cache.files = make(map[caddyRangeKey]caddyFileRange)
+	}
+	cache.files[key] = caddyFileRange{file.version, coverage.Start, coverage.End, coverage.Lines > 0}
+}
+
+// Only the authorization host and timestamp are needed before the time filter.
+// Caddy's normal JSON has literal, unique field names. Unusual encodings use
+// the original decoder, which matches keys case-sensitively and replaces
+// duplicate objects instead of merging them into a struct.
+func caddyAccessScope(line []byte) (string, time.Time, bool, bool, map[string]any) {
+	var fields struct {
+		TS      float64 `json:"ts"`
+		Request struct {
+			Host string `json:"host"`
+		} `json:"request"`
+	}
+	if caddyPlainAccessKeys(line) && json.Unmarshal(line, &fields) == nil {
+		stamp, ok := caddyTime(fields.TS)
+		return caddyHost(fields.Request.Host), stamp, ok, true, nil
+	}
+	raw, valid := caddyDecode(line)
+	if !valid {
+		return "", time.Time{}, false, false, nil
+	}
+	stamp, ok := caddyTime(raw["ts"])
+	return caddyHost(mainGet(raw["request"], "host")), stamp, ok, true, raw
+}
+
+func caddyPlainAccessKeys(line []byte) bool {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 || line[0] != '{' || bytes.IndexByte(line, '\\') >= 0 {
+		return false
+	}
+	// The struct decoder is case-insensitive and merges repeated fields. Use
+	// it only if these three names cannot have alternate spellings or repeats.
+	// Checking all quoted strings (including values) is conservative.
+	var ts, request, host bool
+	for {
+		start := bytes.IndexByte(line, '"')
+		if start < 0 {
+			return true
+		}
+		line = line[start+1:]
+		end := bytes.IndexByte(line, '"')
+		if end < 0 {
+			return false
+		}
+		value := line[:end]
+		line = line[end+1:]
+		switch {
+		case bytes.EqualFold(value, []byte("ts")):
+			if ts || !bytes.Equal(value, []byte("ts")) {
+				return false
+			}
+			ts = true
+		case bytes.EqualFold(value, []byte("request")):
+			if request || !bytes.Equal(value, []byte("request")) {
+				return false
+			}
+			request = true
+		case bytes.EqualFold(value, []byte("host")):
+			if host || !bytes.Equal(value, []byte("host")) {
+				return false
+			}
+			host = true
+		}
+	}
+}
+
+func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files []caddyFile, start, end time.Time, coverage *caddyCoverage, cache *caddyRangeCache, visit func(caddyRecord)) {
+	grantID := caddyHash(grant)
 	for _, file := range files {
 		if ctx.Err() != nil {
 			coverage.incomplete(caddyScanInterrupted)
 			break
 		}
+		key := caddyRangeKey{file.boundary.ID, grantID}
+		if bounds, skip := cache.lookup(key, file, start, end); skip {
+			coverage.reusedNonempty = coverage.reusedNonempty || bounds.nonempty
+			if bounds.start != nil {
+				coverage.observe(*bounds.start)
+				coverage.observe(*bounds.end)
+			}
+			continue
+		}
+		fileCoverage := caddyCoverage{Complete: true}
 		count := &caddyCountReader{reader: io.LimitReader(file.file, file.boundary.Size)}
 		var reader io.Reader = count
 		var gzipFile *gzip.Reader
@@ -610,23 +755,30 @@ func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files
 			}
 			reader = gzipFile
 		}
-		scanCaddyLines(ctx, reader, coverage, func(line []byte, position int64) {
-			raw, ok := caddyDecode(line)
-			if !ok {
-				coverage.incomplete("日志中存在无法解析的记录，请由运维核查日志编码或损坏记录")
+		scanCaddyLines(ctx, reader, &fileCoverage, func(line []byte, position int64) {
+			host, stamp, validTime, validJSON, raw := caddyAccessScope(line)
+			if !validJSON {
+				fileCoverage.incomplete("日志中存在无法解析的记录，请由运维核查日志编码或损坏记录")
 				return
 			}
-			if !grant.allows(caddyHost(mainGet(raw["request"], "host"))) {
+			if !grant.allows(host) {
 				return
 			}
-			stamp, ok := caddyTime(raw["ts"])
-			if !ok {
-				coverage.incomplete("已授权域名的部分访问记录缺少有效时间，未计入；请由运维核对日志编码")
+			if !validTime {
+				fileCoverage.incomplete("已授权域名的部分访问记录缺少有效时间，未计入；请由运维核对日志编码")
 				return
 			}
-			coverage.observe(stamp)
+			fileCoverage.observe(stamp)
 			if stamp.Before(start) || !stamp.Before(end) {
 				return
+			}
+			if raw == nil {
+				var ok bool
+				raw, ok = caddyDecode(line)
+				if !ok {
+					fileCoverage.incomplete("日志中存在无法解析的记录，请由运维核查日志编码或损坏记录")
+					return
+				}
 			}
 			record, ok := projectAccess(source, grant, raw)
 			if !ok {
@@ -638,9 +790,18 @@ func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files
 		if gzipFile != nil {
 			gzipFile.Close()
 		}
-		coverage.Bytes += count.bytes
 		if ctx.Err() == nil && count.bytes < file.boundary.Size {
-			coverage.incomplete("日志文件长度发生变化，未能完整读取原有记录；请重新查询")
+			fileCoverage.incomplete("日志文件长度发生变化，未能完整读取原有记录；请重新查询")
+		}
+		cache.remember(key, file, fileCoverage)
+		coverage.Bytes += count.bytes
+		coverage.Lines += fileCoverage.Lines
+		if fileCoverage.Start != nil {
+			coverage.observe(*fileCoverage.Start)
+			coverage.observe(*fileCoverage.End)
+		}
+		for _, reason := range fileCoverage.Reasons {
+			coverage.incomplete(reason)
 		}
 	}
 }

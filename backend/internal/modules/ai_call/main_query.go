@@ -69,15 +69,16 @@ type mainQuerySource struct {
 }
 
 type mainQueryBatch struct {
-	service    *Service
-	owner      chanshui.Owner
-	session    upstream.Session
-	allowed    func(context.Context, bool) bool
-	platform   mainQueryPlatform
-	mu         sync.Mutex
-	cached     map[string]*mainQueryCached
-	outputSize int
-	outputFull bool
+	service     *Service
+	owner       chanshui.Owner
+	session     upstream.Session
+	allowed     func(context.Context, bool) bool
+	platform    mainQueryPlatform
+	mu          sync.Mutex
+	cached      map[string]*mainQueryCached
+	outputSize  int
+	outputFull  bool
+	rosterBytes int
 }
 
 type mainQueryCached struct {
@@ -241,8 +242,7 @@ func (b *mainQueryBatch) execute(ctx context.Context, item mainQueryItem) mainQu
 				}
 				return nil, errors.New("主站分组配置未读取成功")
 			}
-			value, _, err := b.service.upstreamRead.targets(ctx, b.owner, plan.TargetGroup, plan.TargetModels, nil, func(c context.Context) bool { return b.allowed(c, false) })
-			return value, err
+			return b.catalogTargets(ctx, plan.TargetGroup, plan.TargetModels)
 		})
 		b.appendResult(&result, value, source, err)
 	}
@@ -363,15 +363,94 @@ func mainQueryReason(err error) string {
 	return "未能读取或确认该项主站数据，请检查主站接口状态与服务版本后重试"
 }
 
+// The directory and roster depend on the selected group and session, not on
+// requested models. Share these safe business reads within this batch.
+func (b *mainQueryBatch) catalogTargets(ctx context.Context, group string, models []string) (any, error) {
+	value, _, err := b.readCached(ctx, "catalog-group-directory", mainQuerySource{}, func() (any, error) {
+		groups, err := b.service.upstreamRead.mainGroups(ctx, b.session, func(c context.Context) bool { return b.allowed(c, false) })
+		if err != nil {
+			return nil, err
+		}
+		ids := make(map[string]bool, len(groups))
+		for _, g := range groups {
+			ids[g.ID] = true
+		}
+		return ids, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !value.(map[string]bool)[group] {
+		return nil, errReadGroup
+	}
+	roster, err := b.catalogRoster(ctx, group)
+	if err != nil {
+		return nil, err
+	}
+	targets, _, err := b.service.upstreamRead.targetsFromRoster(ctx, b.owner, group, models, nil, roster, false)
+	return targets, err
+}
+
+func (b *mainQueryBatch) catalogRoster(ctx context.Context, group string) ([]upstream.AdminGroupAccountInfo, error) {
+	key := "catalog-group-roster:" + group
+	value, _, err := b.readCached(ctx, key, mainQuerySource{}, func() (any, error) {
+		scope, err := upstream.WithAIRead(ctx, b.session.BaseURL, true, func(c context.Context) bool { return b.allowed(c, false) }, b.service.upstreamRead.slots)
+		if err != nil {
+			return nil, err
+		}
+		accounts, err := b.service.upstreamRead.platform.ListAdminGroupAccountsContext(scope, b.session, upstream.AdminGroupInfo{ID: group})
+		if err != nil {
+			return nil, err
+		}
+		roster := make([]upstream.AdminGroupAccountInfo, 0, len(accounts))
+		// The output budget does not account for an internal roster's unused
+		// models. Bound additional retained memory across all groups using a
+		// conservative estimate of strings, slice entries and map entries.
+		const rosterBudget = 8 << 20
+		retainedBytes := 0
+		for _, account := range accounts {
+			roster = append(roster, upstream.AdminGroupAccountInfo{
+				ID: account.ID, Name: account.Name, Platform: account.Platform, GroupIDs: account.GroupIDs,
+				ModelMapping: account.ModelMapping, ModelMappingKnown: account.ModelMappingKnown, OpenAIPassthrough: account.OpenAIPassthrough,
+				Status: account.Status, Schedulable: account.Schedulable, RateLimitResetAt: account.RateLimitResetAt,
+				OverloadUntil: account.OverloadUntil, TempUnschedulableUntil: account.TempUnschedulableUntil,
+				AutoPauseOnExpired: account.AutoPauseOnExpired, ExpiresAt: account.ExpiresAt,
+			})
+			if retainedBytes <= rosterBudget {
+				retainedBytes += 512 + len(account.ID) + len(account.Name) + len(account.Platform) + len(account.Status)
+				for _, id := range account.GroupIDs {
+					retainedBytes += 16 + len(id)
+				}
+				for model, mapped := range account.ModelMapping {
+					retainedBytes += 64 + len(model) + len(mapped)
+					if retainedBytes > rosterBudget {
+						break
+					}
+				}
+			}
+		}
+		b.mu.Lock()
+		if retainedBytes > rosterBudget-b.rosterBytes {
+			// Current waiters still receive the result. Later callers can use
+			// the original lookup without accumulating unbounded cached rosters.
+			delete(b.cached, key)
+		} else {
+			b.rosterBytes += retainedBytes
+		}
+		b.mu.Unlock()
+		return roster, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return value.([]upstream.AdminGroupAccountInfo), nil
+}
+
 // supply reports only the accounts whose explicit model mapping and recorded
 // availability establish configured support. A real scheduling decision may
 // also depend on the live scheduler, group allowlist and user constraints.
 func (b *mainQueryBatch) supply(ctx context.Context, group string, models []string, groupInfo map[string]any) (any, error) {
-	scope, err := upstream.WithAIRead(ctx, b.session.BaseURL, true, func(c context.Context) bool { return b.allowed(c, false) }, b.service.upstreamRead.slots)
-	if err != nil {
-		return nil, err
-	}
-	accounts, err := b.service.upstreamRead.platform.ListAdminGroupAccountsContext(scope, b.session, upstream.AdminGroupInfo{ID: group})
+	accounts, err := b.catalogRoster(ctx, group)
 	if err != nil {
 		return nil, err
 	}

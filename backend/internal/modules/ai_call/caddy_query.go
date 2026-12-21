@@ -414,7 +414,7 @@ func (service *caddyService) execute(ctx context.Context, workspace string, item
 					current.Files[source.ID] = append(current.Files[source.ID], file.boundary)
 				}
 				sort.Slice(current.Files[source.ID], func(i, j int) bool { return current.Files[source.ID][i].ID < current.Files[source.ID][j].ID })
-				scanAccess(ctx, source, grant, files, f.Start, f.End, &coverage, func(record caddyRecord) { scan.add(record, &coverage) })
+				scanAccess(ctx, source, grant, files, f.Start, f.End, &coverage, service.ranges, func(record caddyRecord) { scan.add(record, &coverage) })
 				closeCaddyFiles(files)
 				<-source.slot
 			case <-ctx.Done():
@@ -448,7 +448,7 @@ func (service *caddyService) execute(ctx context.Context, workspace string, item
 	complete := true
 	readAny := false
 	for _, coverage := range result.Coverage {
-		if coverage.Complete || coverage.Lines > 0 {
+		if coverage.Complete || coverage.Lines > 0 || coverage.reusedNonempty {
 			readAny = true
 		}
 		if !coverage.Complete {

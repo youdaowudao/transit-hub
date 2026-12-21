@@ -42,6 +42,8 @@ func TestAIUpstreamBillingRecordsUseExistingPermission(t *testing.T) {
 type billingFixture struct {
 	*priceFixture
 	reads           atomic.Int32
+	bindingReads    int
+	siteReads       int
 	queries         []group_rates.AIHistoryQuery
 	recordQueries   []upstream.AIBillingRecordQuery
 	revoke          func()
@@ -66,6 +68,7 @@ func (f *billingFixture) ReadAIBillingRecords(ctx context.Context, user, workspa
 }
 
 func (f *billingFixture) billingSites(_ context.Context, owner chanshui.Owner, name string, _ bool) ([]billingSite, error) {
+	f.siteReads++
 	if owner != fixtureOwner {
 		return nil, nil
 	}
@@ -78,7 +81,8 @@ func (f *billingFixture) billingSites(_ context.Context, owner chanshui.Owner, n
 	return sites, nil
 }
 
-func (f *billingFixture) billingBindings(_ context.Context, owner chanshui.Owner, target billingTarget) ([]billingBinding, error) {
+func (f *billingFixture) billingBindings(_ context.Context, owner chanshui.Owner, target billingSelector) ([]billingBinding, error) {
+	f.bindingReads++
 	if owner != fixtureOwner {
 		return nil, nil
 	}
@@ -156,6 +160,29 @@ func TestAIUpstreamBillingBatchCatalogAndHistory(t *testing.T) {
 	w = request(mux, "POST", path, summary, fixtureIP, false)
 	if w.Code != 403 || strings.Contains(w.Body.String(), "total_requests") {
 		t.Fatal("revoked result was returned")
+	}
+}
+
+func TestAIBillingBatchReusesBusinessBindingAcrossFilters(t *testing.T) {
+	f := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformSub2API)}
+	s, _, mux := fixturePriceService(f.priceFixture)
+	s.upstreamRead.bindings, s.upstreamRead.sites = f, f
+	priceEnable(t, mux)
+	w := request(mux, "POST", "/api/ai/upstream-billing", `{"mode":"request","targets":[{"siteName":"fixture","accountId":"637","requestId":"first-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"},{"siteName":"fixture","accountId":"637","requestId":"second-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"},{"siteName":"fixture","accountId":"637","requestId":"first-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	var response struct{ Results []billingResult }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 3 || len(f.recordQueries) != 2 {
+		t.Fatalf("distinct request filters or duplicate output lost: HTTP %d", w.Code)
+	}
+	if f.bindingReads != 1 || f.siteReads != 1 {
+		t.Fatalf("same business identity was resolved %d times (site %d times)", f.bindingReads, f.siteReads)
+	}
+	for _, q := range f.recordQueries {
+		if q.SiteID != "site" || q.KeyID != "22" || q.BindingGroupID != "125" {
+			t.Fatal("numeric key or group binding lost")
+		}
+	}
+	if f.recordQueries[0].RequestID != "first-request" || f.recordQueries[1].RequestID != "second-request" {
+		t.Fatal("request conditions lost")
 	}
 }
 

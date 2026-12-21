@@ -142,6 +142,220 @@ func TestAICaddyRotationPaginationAndPermissionIndependence(t *testing.T) {
 	}
 }
 
+func TestAICaddyHistoricalRangeReusePreservesCoverageAndPages(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	row := func(stamp int64, status int, host string) string {
+		return fmt.Sprintf(`{"ts":%d,"request":{"host":%q,"method":"POST","uri":"/v1/messages"},"status":%d,"duration":0.5,"size":12}`+"\n", stamp, host, status)
+	}
+	const host = "api.example.test"
+	// The old rotation's filename is later than its real records. The other
+	// rotation is out of timestamp order, including a matching middle line.
+	current := row(1797836700, 200, host)
+	path := configureCaddyFixture(t, service, current)
+	historical := filepath.Join(filepath.Dir(path), "api-access-2026-12-21T06-00-00.000.log.gz")
+	archive := func(path, content string) {
+		t.Helper()
+		file, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zip := gzip.NewWriter(file)
+		if _, err := zip.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zip.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := strings.Repeat(row(1797830000, 400, host), 2000)
+	archive(historical, past+row(1797836750, 503, "other.example.test"))
+	rotated := filepath.Join(filepath.Dir(path), "api-access-2026-12-21T06-30-00.000.log")
+	rotation := row(1797830050, 400, host) + row(1797836600, 502, host) + row(1797830100, 400, host)
+	if err := os.WriteFile(rotated, []byte(rotation), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, _ := json.Marshal([]any{map[string]any{
+		"id": "edge", "name": "Fixture edge", "accessFile": path, "rotationGlob": "api-access-*.log*",
+		"grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{host}}},
+	}})
+	service.SetCaddySources(string(config))
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	// Only archives older than the filesystem timestamp tick are reusable.
+	time.Sleep(2 * time.Second)
+	query := func(cursor string) caddyQueryResult {
+		t.Helper()
+		body := `{"queries":[{"id":"range","view":"access","filters":{` + caddyFixtureWindow + `,"group_by":"status","page_size":1`
+		if cursor != "" {
+			body += `,"cursor":` + strconv.Quote(cursor)
+		}
+		w := request(mux, "POST", "/api/ai/caddy-query", body+`}}]}`, fixtureIP, false)
+		var response struct {
+			Results []caddyQueryResult `json:"results"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 1 {
+			t.Fatalf("query failed: HTTP %d", w.Code)
+		}
+		return response.Results[0]
+	}
+	coldAt := time.Now()
+	cold := query("")
+	coldElapsed := time.Since(coldAt)
+	if cold.Status != "ok" || cold.Aggregate["total"] != float64(2) || !cold.Page.HasMore || cold.Page.NextCursor == "" || cold.Data[0]["status"] != float64(200) {
+		t.Fatalf("cold scan: %+v", cold)
+	}
+	// A new active-file append must remain outside the already issued snapshot.
+	appendFile, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendFile.WriteString(row(1797840000, 200, host)); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	warmAt := time.Now()
+	warm := query(cold.Page.NextCursor)
+	warmElapsed := time.Since(warmAt)
+	if warm.Status != "ok" || warm.Aggregate["total"] != float64(2) || warm.Page.HasMore || warm.Data[0]["status"] != float64(502) {
+		t.Fatalf("warm page: %+v", warm)
+	}
+	before, after := cold.Coverage[0], warm.Coverage[0]
+	if !before.Start.Equal(*after.Start) || !before.End.Equal(*after.End) || after.Lines != 4 || after.Bytes != int64(len(current)+len(rotation)) || before.Lines <= after.Lines || before.Bytes <= after.Bytes {
+		t.Fatalf("history scan was not avoided with unchanged authorized bounds: cold=%+v warm=%+v", before, after)
+	}
+	t.Logf("cold: %d lines %d physical bytes %s; warm continuation: %d lines %d physical bytes %s", before.Lines, before.Bytes, coldElapsed, after.Lines, after.Bytes, warmElapsed)
+	// Rewriting the archive requires a new scan even when its name survives.
+	archive(historical, past+row(1797836650, 503, host))
+	changed := query("")
+	if changed.Status != "ok" || changed.Aggregate["total"] != float64(3) || changed.Coverage[0].Lines <= after.Lines {
+		t.Fatalf("changed archive was not read: %+v", changed)
+	}
+	// Malformed records cannot be remembered as a complete historical range.
+	archive(historical, past+"broken line\n")
+	for i := 0; i < 2; i++ {
+		partial := query("")
+		if partial.Status != "partial" || partial.Coverage[0].Complete || partial.Coverage[0].Lines <= after.Lines || partial.Page.NextCursor != "" {
+			t.Fatalf("bad archive hidden: %+v", partial)
+		}
+	}
+}
+
+func TestAICaddyRangeInvalidatesRewrittenFileAndPreservesPartialRead(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	path := configureCaddyFixture(t, service, "")
+	rotated := filepath.Join(filepath.Dir(path), "api-access-2026-12-21T06-30-00.000.log")
+	old := `{"ts":1797830050,"request":{"host":"api.example.test","method":"POST"},"status":200}` + "\n"
+	if err := os.WriteFile(rotated, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(rotated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, _ := json.Marshal([]any{map[string]any{
+		"id": "edge", "name": "Fixture edge", "accessFile": path, "rotationGlob": "api-access-*.log*",
+		"grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{"api.example.test"}}},
+	}})
+	service.SetCaddySources(string(config))
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	query := func() caddyQueryResult {
+		t.Helper()
+		w := request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"range","view":"access","filters":{`+caddyFixtureWindow+`}}]}`, fixtureIP, false)
+		var response struct {
+			Results []caddyQueryResult `json:"results"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 1 {
+			t.Fatalf("query failed: HTTP %d", w.Code)
+		}
+		return response.Results[0]
+	}
+	for i := 0; i < 2; i++ {
+		if fresh := query(); fresh.Status != "ok" || fresh.Coverage[0].Lines != 1 {
+			t.Fatal("fresh archive should be scanned until its metadata settles")
+		}
+	}
+	time.Sleep(2 * time.Second)
+	if cold := query(); cold.Status != "ok" || cold.Coverage[0].Lines != 1 || cold.Aggregate["total"] != float64(0) {
+		t.Fatalf("cold: %+v", cold)
+	}
+	if warm := query(); warm.Status != "ok" || warm.Coverage[0].Lines != 0 || warm.Aggregate["total"] != float64(0) {
+		t.Fatalf("warm: %+v", warm)
+	}
+	if err := os.Rename(path, path+".missing"); err != nil {
+		t.Fatal(err)
+	}
+	if partial := query(); partial.Status != "partial" || partial.Coverage[0].Complete || partial.Aggregate["total"] != float64(0) {
+		t.Fatalf("known archive coverage lost when current file missing: %+v", partial)
+	}
+	if err := os.Rename(path+".missing", path); err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(old, "1797830050", "1797836600", 1)
+	if err := os.WriteFile(rotated, []byte(updated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(rotated, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if changed := query(); changed.Status != "ok" || changed.Aggregate["total"] != float64(1) || changed.Coverage[0].Lines != 1 {
+		t.Fatalf("same-size rewritten archive incorrectly skipped: %+v", changed)
+	}
+}
+
+// Check the reduced scan against the original decoder's authorization and
+// timestamp semantics for ordinary and unusual JSON records.
+func TestAICaddyAccessScopeMatchesFullDecode(t *testing.T) {
+	for _, line := range []string{
+		`{"ts":1797836700.12345,"request":{"host":"API.example.test:443"},"status":200}`,
+		`{"request":{"host":"first.test"},"ts":0,"request":{"host":"second.test"},"ts":1797836700}`,
+		`{"request":{"host":"first.test"},"request":{"method":"POST"},"ts":1797836700}`,
+		`{"request":{"host":null},"ts":1797836700}`,
+		`{"request":{"Host":"other.test","host":"api.example.test"},"TS":1797836700,"ts":1797836750}`,
+		`{"request":{"hoſt":"other.test"},"ts":1797836700}`,
+		`{"request":{"host":"api.example.test"},"tſ":1797836700}`,
+		`{"request":{"host":"api.example.test"},"ts":1797836700,"ts":null}`,
+		`{"request":{"host":"api.example.test"},"request":null,"ts":1797836700}`,
+		`{"request":{"h\u006fst":"api.example.test"},"t\u0073":1797836700}`,
+		`{"request":{"host":"api.example.test"},"ts":"1797836700"}`,
+		`{"request":{"host":"api.example.test"},"ts":1e999}`,
+		`{"request":{"host":1},"ts":1797836700}`,
+		`{"request":[],"ts":1797836700}`,
+		`{"request":{"host":"api.example.test"},"ts":1797836700} {}`,
+		`{"request":{"host":"api.example.test"},"ts":1797836700`,
+		`null`, `[]`, `true`,
+	} {
+		raw, valid := caddyDecode([]byte(line))
+		wantHost := caddyHost(mainGet(raw["request"], "host"))
+		wantTime, wantValidTime := caddyTime(raw["ts"])
+		host, stamp, validTime, validJSON, _ := caddyAccessScope([]byte(line))
+		if validJSON != valid || host != wantHost || host != "" && (validTime != wantValidTime || !stamp.Equal(wantTime)) {
+			t.Errorf("scope differs for synthetic case %q: got %q %v %t %t, want %q %v %t %t", line, host, stamp, validTime, validJSON, wantHost, wantTime, wantValidTime, valid)
+		}
+	}
+}
+
+func BenchmarkCaddyAccessScope(b *testing.B) {
+	line := []byte(`{"level":"info","ts":1797836700.12345,"logger":"http.log.access.log0","msg":"handled request","request":{"remote_ip":"192.0.2.1","remote_port":"12345","client_ip":"192.0.2.1","proto":"HTTP/2.0","method":"POST","host":"api.example.test","uri":"/v1/messages?stream=true","headers":{"Authorization":["synthetic-only"],"Content-Type":["application/json"]},"tls":{"resumed":true,"version":772,"cipher_suite":4865,"proto":"h2","server_name":"api.example.test"}},"bytes_read":80,"user_id":"","duration":0.0315,"size":120,"status":200,"resp_headers":{"Content-Type":["application/json"]}}`)
+	b.Run("full", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			raw, _ := caddyDecode(line)
+			_ = caddyHost(mainGet(raw["request"], "host"))
+			_, _ = caddyTime(raw["ts"])
+		}
+	})
+	b.Run("scope", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _, _, _, _ = caddyAccessScope(line)
+		}
+	})
+}
+
 func TestAICaddySourceConfigurationPreventsDuplicateCounting(t *testing.T) {
 	service, _, _, mux := mainFixtureService()
 	path := configureCaddyFixture(t, service, "")

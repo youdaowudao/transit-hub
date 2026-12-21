@@ -69,6 +69,27 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 		t.Fatal("read permission enabled detection", err)
 	}
 
+	mainOn, mainOff := true, false
+	const origin = "https://fixture.example.test"
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.MainReadEnabled || current.MainReadDetailsEnabled {
+		t.Fatal("main permission must default off", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, mainPermissionUpdate{Details: &mainOn, Origin: origin}); err != errInvalidMainDetails {
+		t.Fatal("details require main grant", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, mainPermissionUpdate{Enabled: &mainOn, Details: &mainOn, Origin: origin}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := r.mainWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 1 || list[0].MainDetailsOrigin != origin {
+		t.Fatal("main details grant", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, mainPermissionUpdate{Enabled: &mainOff}); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.MainReadEnabled || current.MainReadDetailsEnabled || current.MainDetailsOrigin != "" || !current.UpstreamReadEnabled {
+		t.Fatal("revoking main must revoke details only", err)
+	}
+
 	if err := r.setEnabled(ctx, fixtureOwner, true, fixtureIP, directSource); err != nil {
 		t.Fatal(err)
 	}

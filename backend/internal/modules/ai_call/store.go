@@ -64,21 +64,25 @@ func (r repository) enabled(ctx context.Context, owner chanshui.Owner) (bool, er
 }
 
 type authorizedWorkspace struct {
-	Owner       chanshui.Owner `json:"-"`
-	WorkspaceID string         `json:"workspaceId"`
-	Name        string         `json:"name"`
+	Owner             chanshui.Owner `json:"-"`
+	WorkspaceID       string         `json:"workspaceId"`
+	Name              string         `json:"name"`
+	MainDetailsOrigin string         `json:"-"`
 }
 
 type permissionSettings struct {
-	Enabled             bool
-	UpstreamReadEnabled bool
-	IP                  string
-	Mode                string
+	Enabled                bool
+	UpstreamReadEnabled    bool
+	MainReadEnabled        bool
+	MainReadDetailsEnabled bool
+	MainDetailsOrigin      string
+	IP                     string
+	Mode                   string
 }
 
 func (r repository) settings(ctx context.Context, owner chanshui.Owner) (permissionSettings, error) {
 	result := permissionSettings{Mode: directSource}
-	err := r.db.QueryRow(ctx, `SELECT model_detection_enabled,upstream_read_enabled,allowed_ip,ip_source FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2`, owner.UserID, owner.WorkspaceID).Scan(&result.Enabled, &result.UpstreamReadEnabled, &result.IP, &result.Mode)
+	err := r.db.QueryRow(ctx, `SELECT model_detection_enabled,upstream_read_enabled,main_read_enabled,main_read_details_enabled,main_read_details_origin,allowed_ip,ip_source FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2`, owner.UserID, owner.WorkspaceID).Scan(&result.Enabled, &result.UpstreamReadEnabled, &result.MainReadEnabled, &result.MainReadDetailsEnabled, &result.MainDetailsOrigin, &result.IP, &result.Mode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, nil
 	}
@@ -86,8 +90,19 @@ func (r repository) settings(ctx context.Context, owner chanshui.Owner) (permiss
 }
 
 func (r repository) workspaces(ctx context.Context, ips sourceIPs, workspace string, upstreamRead ...bool) ([]authorizedWorkspace, error) {
-	read := len(upstreamRead) > 0 && upstreamRead[0]
-	rows, err := r.db.Query(ctx, `SELECT p.user_id,p.workspace_id,a.display_name FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE (CASE WHEN $4 THEN p.upstream_read_enabled ELSE p.model_detection_enabled END) AND p.allowed_ip<>'' AND ((p.ip_source='direct' AND p.allowed_ip=$1) OR (p.ip_source='cloudflare' AND p.allowed_ip=$2)) AND a.platform='sub2api' AND ($3='' OR p.workspace_id=$3) ORDER BY a.display_name,p.workspace_id`, ips.Direct, ips.Cloudflare, workspace, read)
+	feature := ""
+	if len(upstreamRead) > 0 && upstreamRead[0] {
+		feature = "upstream-read"
+	}
+	return r.workspacesFor(ctx, ips, workspace, feature)
+}
+
+func (r repository) mainWorkspaces(ctx context.Context, ips sourceIPs, workspace string) ([]authorizedWorkspace, error) {
+	return r.workspacesFor(ctx, ips, workspace, "main-read")
+}
+
+func (r repository) workspacesFor(ctx context.Context, ips sourceIPs, workspace, feature string) ([]authorizedWorkspace, error) {
+	rows, err := r.db.Query(ctx, `SELECT p.user_id,p.workspace_id,a.display_name,CASE WHEN p.main_read_details_enabled THEN p.main_read_details_origin ELSE '' END FROM ai_call_permissions p JOIN admin_accounts a ON a.id=p.workspace_id AND a.user_id=p.user_id WHERE (CASE $4 WHEN 'main-read' THEN p.main_read_enabled WHEN 'upstream-read' THEN p.upstream_read_enabled ELSE p.model_detection_enabled END) AND p.allowed_ip<>'' AND ((p.ip_source='direct' AND p.allowed_ip=$1) OR (p.ip_source='cloudflare' AND p.allowed_ip=$2)) AND a.platform='sub2api' AND ($3='' OR p.workspace_id=$3) ORDER BY a.display_name,p.workspace_id`, ips.Direct, ips.Cloudflare, workspace, feature)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +110,7 @@ func (r repository) workspaces(ctx context.Context, ips sourceIPs, workspace str
 	result := []authorizedWorkspace{}
 	for rows.Next() {
 		var item authorizedWorkspace
-		if err := rows.Scan(&item.Owner.UserID, &item.Owner.WorkspaceID, &item.Name); err != nil {
+		if err := rows.Scan(&item.Owner.UserID, &item.Owner.WorkspaceID, &item.Name, &item.MainDetailsOrigin); err != nil {
 			return nil, err
 		}
 		item.WorkspaceID = item.Owner.WorkspaceID
@@ -104,13 +119,21 @@ func (r repository) workspaces(ctx context.Context, ips sourceIPs, workspace str
 	return result, rows.Err()
 }
 
+type mainPermissionUpdate struct {
+	Enabled *bool
+	Details *bool
+	Origin  string
+}
+
+var errInvalidMainDetails = errors.New("main details require main read and confirmed origin")
+
 var errInvalidPermissionIP = errors.New("invalid permission IP")
 
 func (r repository) setEnabled(ctx context.Context, owner chanshui.Owner, enabled bool, ip, mode string) error {
 	return r.updatePermissions(ctx, owner, &enabled, nil, ip, mode)
 }
 
-func (r repository) updatePermissions(ctx context.Context, owner chanshui.Owner, enabled, read *bool, ip, mode string) error {
+func (r repository) updatePermissions(ctx context.Context, owner chanshui.Owner, enabled, read *bool, ip, mode string, main ...mainPermissionUpdate) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		var id string
 		err := tx.QueryRow(ctx, `SELECT id FROM admin_accounts WHERE user_id=$1 AND id=$2 AND platform='sub2api' FOR SHARE`, owner.UserID, owner.WorkspaceID).Scan(&id)
@@ -124,8 +147,9 @@ func (r repository) updatePermissions(ctx context.Context, owner chanshui.Owner,
 		if err != nil {
 			return err
 		}
-		var currentEnabled, currentRead bool
-		if err = tx.QueryRow(ctx, `SELECT model_detection_enabled,upstream_read_enabled FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2 FOR UPDATE`, owner.UserID, owner.WorkspaceID).Scan(&currentEnabled, &currentRead); err != nil {
+		var currentEnabled, currentRead, currentMain, currentDetails bool
+		var currentOrigin string
+		if err = tx.QueryRow(ctx, `SELECT model_detection_enabled,upstream_read_enabled,main_read_enabled,main_read_details_enabled,main_read_details_origin FROM ai_call_permissions WHERE user_id=$1 AND workspace_id=$2 FOR UPDATE`, owner.UserID, owner.WorkspaceID).Scan(&currentEnabled, &currentRead, &currentMain, &currentDetails, &currentOrigin); err != nil {
 			return err
 		}
 		if enabled != nil {
@@ -134,10 +158,25 @@ func (r repository) updatePermissions(ctx context.Context, owner chanshui.Owner,
 		if read != nil {
 			currentRead = *read
 		}
-		if (currentEnabled || currentRead) && ip == "" {
+		if len(main) > 0 {
+			update := main[0]
+			if update.Enabled != nil {
+				currentMain = *update.Enabled
+			}
+			if update.Details != nil {
+				if *update.Details && (!currentMain || update.Origin == "") {
+					return errInvalidMainDetails
+				}
+				currentDetails, currentOrigin = *update.Details, update.Origin
+			}
+		}
+		if !currentMain || !currentDetails {
+			currentDetails, currentOrigin = false, ""
+		}
+		if (currentEnabled || currentRead || currentMain) && ip == "" {
 			return errInvalidPermissionIP
 		}
-		_, err = tx.Exec(ctx, `UPDATE ai_call_permissions SET model_detection_enabled=$3,upstream_read_enabled=$4,allowed_ip=$5,ip_source=$6 WHERE user_id=$1 AND workspace_id=$2`, owner.UserID, owner.WorkspaceID, currentEnabled, currentRead, ip, mode)
+		_, err = tx.Exec(ctx, `UPDATE ai_call_permissions SET model_detection_enabled=$3,upstream_read_enabled=$4,allowed_ip=$5,ip_source=$6,main_read_enabled=$7,main_read_details_enabled=$8,main_read_details_origin=$9 WHERE user_id=$1 AND workspace_id=$2`, owner.UserID, owner.WorkspaceID, currentEnabled, currentRead, ip, mode, currentMain, currentDetails, currentOrigin)
 		if err != nil || enabled == nil || *enabled {
 			return err
 		}

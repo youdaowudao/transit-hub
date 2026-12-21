@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ type aiReadScope struct {
 	slots              chan struct{}
 	allowRefresh       bool
 	stationDiagnostics bool
+	mainQuery          bool
 }
 
 func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
@@ -56,7 +58,11 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	path := strings.TrimPrefix(req.URL.Path, scope.base.Path)
 	readAllowed := req.Method == http.MethodGet && req.Body == nil && path != "/api/v1/auth/refresh"
 	refreshAllowed := scope.allowRefresh && req.Method == http.MethodPost && path == "/api/v1/auth/refresh" && req.Body != nil && req.URL.RawQuery == ""
-	if (!readAllowed && !refreshAllowed) || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || !scope.paths[path] || req.URL.Path != scope.base.Path+path {
+	routeAllowed := scope.paths[path] && (readAllowed || refreshAllowed)
+	if scope.mainQuery {
+		routeAllowed = (readAllowed && mainReadGETPath(path)) || (req.Method == http.MethodPost && req.Body != nil && req.URL.RawQuery == "" && mainBatchField(path) != "")
+	}
+	if !routeAllowed || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || req.URL.Path != scope.base.Path+path {
 		return jsonResponse{}, &aiReadFailure{status: "not_supported", message: "请求地址超出已授权的只读接口范围"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -88,7 +94,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		}
 		failure := &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
 		if scope.stationDiagnostics && readAllowed {
-			readStationFailureMetadata(resp, failure)
+			readStationFailureMetadata(resp, failure, path == "/api/v1/usage/stats")
 		}
 		return jsonResponse{}, failure
 	}
@@ -108,10 +114,25 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		return jsonResponse{}, &aiReadFailure{status: "partial", message: message, httpStatus: resp.StatusCode}
 	}
 	var payload map[string]any
-	if json.Unmarshal(raw, &payload) != nil || payload == nil {
+	var decodeErr error
+	if scope.mainQuery {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		decodeErr = decoder.Decode(&payload)
+		var extra any
+		if decodeErr == nil && decoder.Decode(&extra) != io.EOF {
+			decodeErr = errors.New("invalid JSON")
+		}
+	} else {
+		decodeErr = json.Unmarshal(raw, &payload)
+	}
+	if decodeErr != nil || payload == nil {
 		return jsonResponse{}, &aiReadFailure{status: "shape_changed", message: "上游没有返回有效 JSON，请核对接口版本", httpStatus: resp.StatusCode}
 	}
 	if payload["success"] == false || businessFailureCode(payload["code"]) {
+		if path == "/api/log/self/stat" || path == "/api/v1/usage/stats" {
+			return jsonResponse{}, billingStatFailure(payload, resp.StatusCode)
+		}
 		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "上游拒绝读取（业务状态失败），请在本站核对登录及读取权限", httpStatus: resp.StatusCode}
 	}
 	return jsonResponse{Payload: payload, StatusCode: resp.StatusCode, ReceivedAt: time.Now().UTC(), Header: resp.Header, Direct: true}, nil
@@ -119,7 +140,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 
 // Preserve only documented rejection identifiers. An error body may contain
 // private upstream details, so neither arbitrary fields nor messages escape.
-func readStationFailureMetadata(resp *http.Response, failure *RequestError) {
+func readStationFailureMetadata(resp *http.Response, failure *RequestError, usageStats bool) {
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch {
 	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
@@ -147,13 +168,26 @@ func readStationFailureMetadata(resp *http.Response, failure *RequestError) {
 	var reason, code, message string
 	_ = json.Unmarshal(body.Reason, &reason)
 	_ = json.Unmarshal(body.Code, &code)
+	_ = json.Unmarshal(body.Message, &message)
+	if usageStats {
+		// These are fixed SUB ordinary-user usage filters' rejection
+		// reasons, not arbitrary upstream error messages.
+		if resp.StatusCode == http.StatusNotFound &&
+			(reason == "API_KEY_NOT_FOUND" || code == "API_KEY_NOT_FOUND" || message == "api key not found") {
+			failure.RemoteReason = "API_KEY_NOT_FOUND"
+			return
+		}
+		if resp.StatusCode == http.StatusForbidden && message == "Not authorized to access this API key's usage records" {
+			failure.RemoteReason = "API_KEY_USAGE_FORBIDDEN"
+			return
+		}
+	}
 	for _, value := range []string{reason, code} {
 		if knownStationRemoteReason(value) {
 			failure.RemoteReason = value
 			return
 		}
 	}
-	_ = json.Unmarshal(body.Message, &message)
 	if message == "Backend mode is active. User self-service is disabled." {
 		failure.RemoteReason = "BACKEND_MODE_ACTIVE"
 	}

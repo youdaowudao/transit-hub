@@ -64,7 +64,7 @@ run_connection_health_gate() {
     bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/ai_call ./internal/modules/upstream -run 'TestAI' -count=1"
 
   run_step "frontend AI permission and upstream price setting behavior" \
-    bash -c "cd '$ROOT_DIR/frontend' && npm run test -- ai-call.behavior.test.ts ai-price-settings.behavior.test.ts"
+    bash -c "cd '$ROOT_DIR/frontend' && npm run test -- ai-call.behavior.test.ts ai-main-query.behavior.test.ts ai-price-settings.behavior.test.ts"
 
   run_step "backend connection_health, upstream and notifications tests" \
     bash -c "cd '$ROOT_DIR/backend' && go test ./internal/modules/connection_health ./internal/modules/upstream ./internal/modules/group_rates ./internal/modules/notifications ./internal/modules/signup_risk ./internal/modules/admin_accounts -count=1"

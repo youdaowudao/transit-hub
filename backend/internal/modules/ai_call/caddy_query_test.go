@@ -718,6 +718,40 @@ func TestAICaddyAccessAuthorizedBusinessFieldsAndCredentialBoundary(t *testing.T
 	}
 }
 
+func TestAICaddyUploadBytesAndConnectionEvidence(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses","remote_ip":"192.0.2.17","remote_port":"12345","proto":"HTTP/2.0","headers":{"Content-Length":["1000"],"Content-Encoding":["gzip"]}},"status":408,"bytes_read":80,"size":120,"duration":30}
+{"ts":1797836701,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses"},"status":499,"bytes_read":0,"size":0,"duration":1}
+{"ts":1797836702,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses"},"status":499,"size":0,"duration":1}
+`)
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"access","view":"access","filters":{`+caddyFixtureWindow+`}}]}`, fixtureIP, false)
+	for _, want := range []string{`"bytes_read":80`, `"bytes_read":0`, `"size":120`, `"remote_port":12345`, `"content-length":[1000]`} {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("Caddy upload evidence missing %s (status %d)", want, w.Code)
+		}
+	}
+	var response struct {
+		Results []caddyQueryResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 1 || len(response.Results[0].Data) != 3 {
+		t.Fatal("Caddy result shape", err)
+	}
+	counts := 0
+	for _, row := range response.Results[0].Data {
+		if _, exists := row["bytes_read"]; exists {
+			counts++
+		}
+	}
+	if counts != 2 {
+		t.Fatal("missing upload count was incorrectly filled")
+	}
+	w = request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"upload","view":"access","filters":{`+caddyFixtureWindow+`,"min_bytes_read":0,"max_bytes_read":0}}]}`, fixtureIP, false)
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results[0].Data) != 1 || response.Results[0].Data[0]["bytes_read"] != float64(0) {
+		t.Fatal("zero upload filter matched missing record", err)
+	}
+}
+
 func TestAICaddyDirectRequestIDWorksWithoutMainPermission(t *testing.T) {
 	service, _, main, mux := mainFixtureService()
 	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/chat/completions","remote_ip":"192.0.2.17"},"resp_headers":{"X-Client-Request-ID":["11111111-1111-4111-8111-111111111111"]},"status":200,"duration":1,"size":1}
@@ -808,5 +842,15 @@ func TestAICaddyRevocationAndRestartDiscardDerivedErrorWindow(t *testing.T) {
 	restarted := caddyRestart(result, caddySnapshotChanged)
 	if restarted.Window != nil || restarted.Association != nil || restarted.Missing != nil {
 		t.Fatal("cursor rejection retained error-derived fields")
+	}
+}
+
+func TestAICaddyReviewQueryLabelsDoNotReflectCredentials(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses"},"status":408}`)
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"sk-synthetic-canary","view":"access","filters":{`+caddyFixtureWindow+`}},{"id":"ordinary","view":"sk-synthetic-other","filters":{}}]}`, fixtureIP, false)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "sk-synthetic-") {
+		t.Fatal("Caddy unsafe label reflected")
 	}
 }

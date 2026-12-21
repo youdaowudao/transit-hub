@@ -3,6 +3,7 @@ package ai_call
 import (
 	"encoding/json"
 	"math"
+	"mime"
 	"net"
 	"net/netip"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"transithub/backend/internal/modules/upstream"
 )
 
 type caddyRecord struct {
@@ -80,7 +83,7 @@ func caddyHost(value any) string {
 
 func caddyID(value any) string {
 	id := caddyString(value)
-	if requestIDPattern.MatchString(id) {
+	if upstream.SafeAIBillingRequestID(id) {
 		return id
 	}
 	return ""
@@ -159,10 +162,12 @@ var caddyVideoTaskPattern = regexp.MustCompile(`^video_[a-f0-9]{32}$`)
 
 var caddyModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$`)
 
-func caddyModel(value string) bool { return caddyModelPattern.MatchString(value) }
+func caddyModel(value string) bool {
+	return caddyModelPattern.MatchString(value) && !upstream.LooksLikeAICredential(value)
+}
 
 func caddyQueryValue(name, value string) bool {
-	if !validReadText(value, 512) {
+	if !validReadText(value, 512) || upstream.LooksLikeAICredential(value) {
 		return false
 	}
 	switch name {
@@ -238,7 +243,7 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 	out := map[string]any{}
 	for name, values := range headers {
 		name = strings.ToLower(name)
-		if !mainHas("host content-type accept accept-encoding content-encoding content-length cache-control range content-range retry-after server user-agent x-request-id x-client-request-id forwarded x-forwarded-for referer location", name) {
+		if !mainHas("host content-type accept accept-encoding content-encoding transfer-encoding content-length cache-control range content-range retry-after server user-agent x-request-id x-client-request-id forwarded x-forwarded-for referer location", name) {
 			continue
 		}
 		list, ok := values.([]any)
@@ -299,10 +304,39 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 						}
 					}
 				}
-			default:
-				// These established protocol headers contain client/server
-				// descriptions and HTTP representation metadata.
-				safe = append(safe, value)
+			case "content-type", "accept":
+				for _, item := range strings.Split(value, ",") {
+					media, _, err := mime.ParseMediaType(strings.TrimSpace(item))
+					if err == nil && caddyMediaType.MatchString(media) && !upstream.LooksLikeAICredential(media) {
+						safe = append(safe, media)
+					}
+				}
+			case "accept-encoding", "content-encoding", "transfer-encoding":
+				for _, item := range strings.Split(value, ",") {
+					token, _, _ := strings.Cut(strings.TrimSpace(item), ";")
+					if mainHas("gzip deflate br zstd identity compress chunked trailers *", token) {
+						safe = append(safe, token)
+					}
+				}
+			case "range", "content-range":
+				if caddyByteRange.MatchString(value) {
+					safe = append(safe, value)
+				}
+			case "cache-control":
+				for _, item := range strings.Split(value, ",") {
+					key, val, hasValue := strings.Cut(strings.TrimSpace(item), "=")
+					if !hasValue && mainHas("no-cache no-store private public must-revalidate proxy-revalidate immutable no-transform", key) {
+						safe = append(safe, key)
+					} else if hasValue && mainHas("max-age s-maxage min-fresh max-stale stale-while-revalidate stale-if-error", key) {
+						if n, err := strconv.ParseInt(val, 10, 64); err == nil && n >= 0 {
+							safe = append(safe, key+"="+strconv.FormatInt(n, 10))
+						}
+					}
+				}
+			case "user-agent", "server":
+				if description := upstream.SafeAIDiagnosticText(value); description != "" {
+					safe = append(safe, description)
+				}
 			}
 		}
 		if len(safe) > 0 {
@@ -311,6 +345,9 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 	}
 	return out
 }
+
+var caddyMediaType = regexp.MustCompile(`^[a-z0-9*.+-]+/[a-z0-9*.+-]+$`)
+var caddyByteRange = regexp.MustCompile(`^bytes(?:=| )[0-9*,-]+(?:/[0-9*]+)?$`)
 
 func caddyHeaderID(headers map[string]any, key string) string {
 	values, _ := headers[key].([]any)
@@ -333,6 +370,17 @@ func projectCaddyRequest(out map[string]any, raw any, grant caddyGrant) {
 	for _, key := range []string{"remote_ip", "client_ip"} {
 		if addr := caddyAddr(mainGet(raw, key)); addr != "" {
 			out[key] = addr
+		}
+	}
+	for _, key := range []string{"remote_port", "client_port"} {
+		port := caddyString(mainGet(raw, key))
+		if port == "" {
+			if n, ok := mainInteger(mainGet(raw, key)); ok {
+				port = n.String()
+			}
+		}
+		if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
+			out[key] = n
 		}
 	}
 	for key, value := range projectCaddyURI(caddyString(mainGet(raw, "uri"))) {
@@ -365,7 +413,7 @@ func projectAccess(source caddySource, grant caddyGrant, raw map[string]any) (ca
 	}
 	out := map[string]any{"source_id": source.ID, "source_name": source.Name, "ts": stamp}
 	projectCaddyRequest(out, request, grant)
-	for _, key := range []string{"status", "size"} {
+	for _, key := range []string{"status", "size", "bytes_read"} {
 		if n, ok := mainInteger(raw[key]); ok && n.Sign() >= 0 && n.IsInt64() {
 			out[key] = n.Int64()
 		}
@@ -398,7 +446,7 @@ func projectAccess(source caddySource, grant caddyGrant, raw map[string]any) (ca
 	if record.ClientRequestID != "" {
 		out["client_request_id"] = record.ClientRequestID
 	}
-	caddyMissingFields(out, "request_id", "client_request_id", "headers", "resp_headers", "client_ip", "remote_ip", "tls", "duration_ms", "size", "status")
+	caddyMissingFields(out, "request_id", "client_request_id", "headers", "resp_headers", "client_ip", "remote_ip", "remote_port", "tls", "duration_ms", "size", "bytes_read", "status")
 	return record, true
 }
 
@@ -479,7 +527,7 @@ func projectRuntime(source caddySource, grant caddyGrant, raw map[string]any) (c
 	if event["request"] != nil {
 		projectCaddyRequest(out, event["request"], grant)
 	}
-	for _, key := range []string{"status", "error_code"} {
+	for _, key := range []string{"status", "error_code", "size", "bytes_read"} {
 		if n, ok := mainInteger(event[key]); ok && n.Sign() >= 0 && n.IsInt64() {
 			out[key] = n.Int64()
 		}

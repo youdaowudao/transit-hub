@@ -135,8 +135,8 @@ func (s *Service) mainQuery(w http.ResponseWriter, r *http.Request) {
 	seen := make(map[string]bool, len(input.Queries))
 	var jobs []int
 	for i, item := range input.Queries {
-		if !requestIDPattern.MatchString(item.ID) || seen[item.ID] {
-			result[i] = mainQueryResult{ID: item.ID, Type: item.Type, View: item.View, Status: "invalid", Error: makeProblem("input", "每项查询应提供唯一的字母、数字、下划线或连字符编号", "not_started", true)}
+		if !requestIDPattern.MatchString(item.ID) || upstream.UnsafeAIQueryText(item.ID) || seen[item.ID] {
+			result[i] = mainQueryResult{Status: "invalid", Error: makeProblem("input", "每项查询应提供唯一的字母、数字、下划线或连字符编号", "not_started", true)}
 			continue
 		}
 		seen[item.ID] = true
@@ -188,6 +188,16 @@ func (s *Service) mainQuery(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			item.Data = kept
+			if len(item.Timeline) > 0 {
+				retained := item.Timeline[:0]
+				for _, row := range item.Timeline {
+					path, _ := row["source"].(string)
+					if !mainDetailPath(path) {
+						retained = append(retained, row)
+					}
+				}
+				item.Timeline = retained
+			}
 			item.Status = "partial"
 			if len(kept) == 0 {
 				item.Status = "unavailable"
@@ -206,9 +216,25 @@ func (s *Service) mainQuery(w http.ResponseWriter, r *http.Request) {
 
 func (b *mainQueryBatch) execute(ctx context.Context, item mainQueryItem) mainQueryResult {
 	result := mainQueryResult{ID: item.ID, Type: item.Type, View: item.View, Status: "ok"}
+	if item.Type == "catalog" && item.View == "capabilities" {
+		if len(item.Filters) != 0 {
+			result.Status = "invalid"
+			result.Error = makeProblem("input", "能力查询不接受筛选参数", "not_started", true)
+			return result
+		}
+		value := mainObject{"views": mainCapabilities(), "detail_granted": b.allowed(ctx, true), "source_authorization": "主站按已配置连接的实际权限返回数据；支持的视图不代表当前源版本或身份必然可读", "caddy": mainObject{"endpoint": "/api/ai/caddy-query", "fields": []string{"duration_ms", "bytes_read", "size", "status", "remote_ip", "remote_port", "client_ip", "protocol", "tls", "request_id", "client_request_id"}}}
+		b.appendResult(&result, value, mainQuerySource{Path: "Hub", Method: "local", Status: "ok", ReceivedAt: time.Now().UTC()}, nil)
+		return result
+	}
 	plan, err := planMainQuery(item)
 	if err != nil {
 		result.Status = "invalid"
+		if upstream.UnsafeAIQueryText(result.Type) || !requestIDPattern.MatchString(result.Type) {
+			result.Type = ""
+		}
+		if upstream.UnsafeAIQueryText(result.View) || !requestIDPattern.MatchString(result.View) {
+			result.View = ""
+		}
 		if errors.Is(err, errMainUnsupported) {
 			result.Status = "unsupported"
 		}
@@ -263,7 +289,7 @@ func (b *mainQueryBatch) execute(ctx context.Context, item mainQueryItem) mainQu
 }
 
 func mainDetailPath(path string) bool {
-	return path == "/api/v1/admin/usage" || (strings.HasPrefix(path, "/api/v1/admin/users/") && strings.HasSuffix(path, "/api-keys"))
+	return path == "/api/v1/admin/usage" || ((strings.HasPrefix(path, "/api/v1/admin/users/") || strings.HasPrefix(path, "/api/v1/admin/groups/")) && strings.HasSuffix(path, "/api-keys"))
 }
 
 var errMainBudget = errors.New("本批安全结果超过 8 MiB，请缩小范围或分页续查")
@@ -535,7 +561,7 @@ func mainSourceWindow(call mainReadCall) map[string]string {
 	}
 	// These legacy dashboard handlers use midnight + 24 hours, unlike the
 	// usage-stats calendar boundary. Only disclose the different actual end.
-	if query.Has("start_date") && query.Get("match_usage_filters") != "true" && mainHas("models groupsUsage usersBreakdown activeUsers", call.Projection) {
+	if query.Has("start_date") && query.Get("match_usage_filters") != "true" && mainHas("models groupsUsage usersBreakdown activeUsers userTrend keyTrend userRanking", call.Projection) {
 		loc, err := time.LoadLocation(query.Get("timezone"))
 		if err == nil {
 			start, e1 := time.ParseInLocation("2006-01-02", query.Get("start_date"), loc)
@@ -555,9 +581,11 @@ func mainSourceWindow(call mainReadCall) map[string]string {
 
 func mainSourceFilters(query url.Values) map[string]string {
 	filters := map[string]string{}
-	for _, key := range []string{"user_id", "api_key_id", "account_id", "group_id", "group", "request_id", "task_id", "page", "page_size", "limit", "platform", "model", "model_source", "display", "kind"} {
-		if value := query.Get(key); value != "" {
-			filters[key] = value
+	for _, key := range []string{"user_id", "api_key_id", "account_id", "group_id", "group", "api_key_group_id", "request_id", "task_id", "page", "page_size", "limit", "top_n", "platform", "model", "model_source", "display", "kind", "sort_by", "sort_order", "include_window_stats", "include_running", "include_avoidance", "include_scheduler_score", "include_upstream_errors", "include_video_pricing_comparison", "include_pricing_anomalies", "status", "status_codes", "phase", "scope", "dimension", "reason", "route_family", "protocol", "metric"} {
+		if value := strings.Join(query[key], ","); value != "" {
+			if !upstream.LooksLikeAICredential(value) {
+				filters[key] = value
+			}
 		}
 	}
 	return filters
@@ -700,6 +728,32 @@ func (b *mainQueryBatch) appendResult(result *mainQueryResult, value any, source
 		return
 	}
 	result.Data = append(result.Data, mainQueryPart{Source: source.Path, SourceIndex: len(result.Sources) - 1, Value: value})
+	if mainHasUnclassified(value) {
+		result.Missing = append(result.Missing, "主站返回了尚未分类或类型待核对的结构字段，详见 unclassified_fields；未返回其值")
+	}
+	if source.Path == mainAdminPath+"/accounts" {
+		if source.Filters["include_window_stats"] == "1" && mainGet(value, "stats_window") == nil {
+			result.Missing = append(result.Missing, "主站未返回要求的统计窗口，请核对连接是否为完整管理员JWT及接口版本")
+		}
+		if source.Filters["include_running"] == "1" && mainGet(value, "running_available") != true {
+			result.Missing = append(result.Missing, "主站未提供可用的运行中请求摘要，可能受连接权限或运行观测状态限制")
+		}
+		if source.Filters["include_avoidance"] == "1" && mainGet(mainGet(value, "avoidance_snapshot"), "available") != true {
+			result.Missing = append(result.Missing, "主站未返回可用的避让快照，请核对完整管理员JWT及观测状态")
+		}
+	}
+	if source.Path == mainAdminPath+"/usage/cache-hit-rate" && mainGet(value, "error_state") != nil && mainGet(value, "error_state") != "available" {
+		result.Missing = append(result.Missing, "此筛选的上游错误事件统计不可用，详见 error_state")
+	}
+	if source.Filters["include_pricing_anomalies"] == "true" && mainGet(value, "pricing_anomalies") == nil {
+		result.Missing = append(result.Missing, "主站未提供要求的今日/昨日定价异常，请核对源版本及权限")
+	}
+	if source.Path == mainAdminPath+"/usage/running" && mainGet(value, "available") != true {
+		result.Missing = append(result.Missing, "当前主站实例未提供可用的运行中请求观测")
+	}
+	if mainGet(mainGet(value, "coverage"), "coverage_complete") == false {
+		result.Missing = append(result.Missing, "主站被动监控历史覆盖尚未完整，请按 coverage 核对")
+	}
 	if source.Window["calendar_end_differs"] == "true" {
 		result.Missing = append(result.Missing, "主站此仪表盘使用结束日加24小时，遇本地夏令时变更日与普通用量日历窗口不同，请按来源实际结束时刻比较")
 	}
@@ -709,6 +763,27 @@ func (b *mainQueryBatch) appendResult(result *mainQueryResult, value any, source
 	case "unavailable":
 		result.Missing = append(result.Missing, "主站错误记录已读取，恢复状态查询失败，请检查主站运维记录后重试")
 	}
+}
+
+func mainHasUnclassified(value any) bool {
+	switch obj := value.(type) {
+	case map[string]any:
+		if _, has := obj["unclassified_fields"]; has {
+			return true
+		}
+		for _, v := range obj {
+			if mainHasUnclassified(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, v := range obj {
+			if mainHasUnclassified(v) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // A timeline follows only the final error records returned by the same exact
@@ -725,12 +800,16 @@ func (b *mainQueryBatch) timeline(ctx context.Context, result *mainQueryResult, 
 	requestID := query.Get("request_id")
 	known := map[string]bool{}
 	var errorIDs []string
+	hasSuccess := false
 	for _, part := range result.Data {
 		if part.Source != "/api/v1/admin/ops/requests" {
 			continue
 		}
 		rows, _ := mainGet(part.Value, "items").([]any)
 		for _, row := range rows {
+			if mainGet(row, "request_id") == requestID && mainGet(row, "kind") == "success" {
+				hasSuccess = true
+			}
 			id, ok := mainInteger(mainGet(row, "error_id"))
 			if !ok || id.Sign() <= 0 || !id.IsInt64() || mainGet(row, "request_id") != requestID {
 				continue
@@ -740,6 +819,20 @@ func (b *mainQueryBatch) timeline(ctx context.Context, result *mainQueryResult, 
 				known[key] = true
 				errorIDs = append(errorIDs, key)
 			}
+		}
+	}
+	if hasSuccess {
+		if !b.allowed(ctx, true) {
+			result.Missing = append(result.Missing, "成功用量的请求观测需要现有主站明细读取许可")
+		} else if query.Has("start_time") && query.Has("end_time") {
+			usageQuery := mainSelected(query, mainIDFilters+" "+mainExactFilters+" request_id model page_size")
+			if _, _, err := mainExactWindow(usageQuery, "minute", time.Now()); err == nil {
+				b.appendCall(ctx, result, mainReadCall{Path: mainAdminPath + "/usage", Query: usageQuery, Projection: "usageDetails", Details: true})
+			} else {
+				result.Missing = append(result.Missing, "成功用量明细只支持整分钟且最长3小时的精确窗口，请按同一请求号另查 usage/details")
+			}
+		} else {
+			result.Missing = append(result.Missing, "当前相对运维窗口无法精确传递给用量明细，请按同一请求号指定用量窗口查询")
 		}
 	}
 	if len(errorIDs) == 0 {
@@ -762,6 +855,9 @@ func (b *mainQueryBatch) timeline(ctx context.Context, result *mainQueryResult, 
 	for _, part := range result.Data {
 		if rows, ok := mainGet(part.Value, "items").([]any); ok {
 			for _, row := range rows {
+				if mainHas(mainAdminPath+"/ops/requests "+mainAdminPath+"/usage "+mainAdminPath+"/ops/system-logs", part.Source) && mainGet(row, "request_id") != requestID {
+					continue
+				}
 				if instant, ok := mainGet(row, "created_at").(string); ok {
 					stamp, _ := time.Parse(time.RFC3339Nano, instant)
 					add(part.Source, row, stamp)

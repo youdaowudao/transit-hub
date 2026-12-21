@@ -61,7 +61,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	refreshAllowed := scope.allowRefresh && req.Method == http.MethodPost && path == "/api/v1/auth/refresh" && req.Body != nil && req.URL.RawQuery == ""
 	routeAllowed := scope.paths[path] && (readAllowed || refreshAllowed)
 	if scope.mainQuery {
-		routeAllowed = (readAllowed && mainReadGETPath(path)) || (req.Method == http.MethodPost && req.Body != nil && req.URL.RawQuery == "" && mainBatchField(path) != "")
+		routeAllowed = (readAllowed && mainReadGETPath(path) && mainReadQueryAllowed(path, req.URL.Query())) || (req.Method == http.MethodPost && req.Body != nil && req.URL.RawQuery == "" && mainBatchField(path) != "")
 	}
 	if !routeAllowed || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || req.URL.Path != scope.base.Path+path {
 		return jsonResponse{}, &aiReadFailure{status: "not_supported", message: "请求地址超出已授权的只读接口范围"}
@@ -119,7 +119,27 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	if scope.mainQuery || scope.billingRead {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
-		decodeErr = decoder.Decode(&payload)
+		if scope.mainQuery && mainRawArrayPath(path) {
+			var value any
+			decodeErr = decoder.Decode(&value)
+			switch data := value.(type) {
+			case []any:
+				payload = map[string]any{"code": json.Number("0"), "data": data}
+			case map[string]any:
+				payload = data
+			default:
+				decodeErr = errors.New("invalid array response")
+			}
+		} else {
+			decodeErr = decoder.Decode(&payload)
+			if decodeErr == nil && scope.mainQuery && mainRawWhitelistPath(path) {
+				if _, wrapped := payload["code"]; !wrapped && payload["success"] != false {
+					if _, valid := payload["applicable"].(bool); valid {
+						payload = map[string]any{"code": json.Number("0"), "data": payload}
+					}
+				}
+			}
+		}
 		var extra any
 		if decodeErr == nil && decoder.Decode(&extra) != io.EOF {
 			decodeErr = errors.New("invalid JSON")

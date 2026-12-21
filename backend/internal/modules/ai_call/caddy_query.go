@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"transithub/backend/internal/modules/chanshui"
+	"transithub/backend/internal/modules/upstream"
 )
 
 type caddyQueryRequest struct {
@@ -40,6 +41,8 @@ type caddyFilters struct {
 	MaxDuration     *float64  `json:"max_duration_ms"`
 	MinSize         *int64    `json:"min_size"`
 	MaxSize         *int64    `json:"max_size"`
+	MinBytesRead    *int64    `json:"min_bytes_read"`
+	MaxBytesRead    *int64    `json:"max_bytes_read"`
 	Protocol        string    `json:"protocol"`
 	RemoteIP        string    `json:"remote_ip"`
 	RequestID       string    `json:"request_id"`
@@ -93,7 +96,7 @@ func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor,
 	allowed := "source_id host request_id client_request_id keyword page_size cursor start_time end_time"
 	switch item.View {
 	case "access", "user", "request":
-		allowed += " method path status min_duration_ms max_duration_ms min_size max_size protocol remote_ip group_by"
+		allowed += " method path status min_duration_ms max_duration_ms min_size max_size min_bytes_read max_bytes_read protocol remote_ip group_by"
 		if item.View == "user" {
 			allowed += " user_id"
 		}
@@ -140,7 +143,7 @@ func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor,
 		if v := item.Filters[key]; v != nil {
 			var value string
 			json.Unmarshal(v, &value)
-			if caddyID(value) == "" {
+			if caddyID(value) == "" || key == "source_id" && !requestIDPattern.MatchString(value) {
 				return f, nil, mainInvalid(key, "填写有效编号")
 			}
 		}
@@ -178,11 +181,14 @@ func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor,
 	if f.MinSize != nil && *f.MinSize < 0 || f.MaxSize != nil && *f.MaxSize < 0 || f.MinSize != nil && f.MaxSize != nil && *f.MinSize > *f.MaxSize {
 		return f, nil, errors.New("响应大小筛选无效，请填写非负且顺序正确的字节数")
 	}
+	if f.MinBytesRead != nil && *f.MinBytesRead < 0 || f.MaxBytesRead != nil && *f.MaxBytesRead < 0 || f.MinBytesRead != nil && f.MaxBytesRead != nil && *f.MinBytesRead > *f.MaxBytesRead {
+		return f, nil, errors.New("上传读取字节筛选无效，请填写非负且顺序正确的字节数")
+	}
 	if f.MinDuration != nil && *f.MinDuration < 0 || f.MaxDuration != nil && *f.MaxDuration < 0 || f.MinDuration != nil && f.MaxDuration != nil && *f.MinDuration > *f.MaxDuration {
 		return f, nil, errors.New("耗时筛选无效，请填写非负且顺序正确的毫秒数")
 	}
 	for _, v := range []string{f.Path, f.Keyword, f.Component} {
-		if v != "" && !validReadText(v, 1024) {
+		if v != "" && (!validReadText(v, 1024) || upstream.UnsafeAIQueryText(v)) {
 			return f, nil, errors.New("路径、关键词或组件名称无效，请填写安全业务文本")
 		}
 	}
@@ -261,10 +267,10 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	var mainBatch *mainQueryBatch
 	mainTried := false
-	remaining := (8 << 20) - 128 - len(owner.WorkspaceID) - len(input.Queries)*1024
+	remaining := (8 << 20) - 512 - len(owner.WorkspaceID) - len(input.Queries)*1024
 	for _, item := range input.Queries {
 		result := caddyQueryResult{ID: item.ID, View: item.View, Status: "invalid", Data: []map[string]any{}}
-		if !requestIDPattern.MatchString(item.ID) || seen[item.ID] {
+		if !requestIDPattern.MatchString(item.ID) || upstream.UnsafeAIQueryText(item.ID) || seen[item.ID] {
 			// Do not reflect arbitrary invalid labels supplied in JSON.
 			result.ID = ""
 			result.View = ""
@@ -273,6 +279,9 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 			seen[item.ID] = true
 			f, cursor, err := caddyParse(item, now)
 			if err != nil {
+				if !mainHas("access user request runtime", result.View) {
+					result.View = ""
+				}
 				if errors.Is(err, errMainUnsupported) {
 					result.Status = "unsupported"
 					result.View = ""
@@ -319,7 +328,7 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, makeProblem("permission", "Caddy 日志读取许可或来源 IP 已变化，未返回查询结果", "not_started", false))
 		return
 	}
-	reply(w, 200, map[string]any{"workspaceId": owner.WorkspaceID, "results": results})
+	reply(w, 200, map[string]any{"workspaceId": owner.WorkspaceID, "results": results, "field_units": map[string]string{"duration_ms": "ms", "bytes_read": "Caddy 读取的请求体字节", "size": "Caddy 记录的响应字节"}})
 }
 
 type caddySelectedSource struct {
@@ -696,6 +705,7 @@ func (scan *caddyAccumulator) aggregate(complete bool) map[string]any {
 	}
 	if scan.view == "access" || scan.view == "user" || scan.view == "request" {
 		out["size_unit"] = "response_body_bytes"
+		out["bytes_read_unit"] = "request_body_bytes_read_by_caddy"
 		out["duration_unit"] = "ms"
 	}
 	return out
@@ -713,6 +723,12 @@ func (scan *caddyAccumulator) matches(record caddyRecord) bool {
 	if f.MinSize != nil || f.MaxSize != nil {
 		n, ok := data["size"].(int64)
 		if !ok || f.MinSize != nil && n < *f.MinSize || f.MaxSize != nil && n > *f.MaxSize {
+			return false
+		}
+	}
+	if f.MinBytesRead != nil || f.MaxBytesRead != nil {
+		n, ok := data["bytes_read"].(int64)
+		if !ok || f.MinBytesRead != nil && n < *f.MinBytesRead || f.MaxBytesRead != nil && n > *f.MaxBytesRead {
 			return false
 		}
 	}

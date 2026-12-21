@@ -102,9 +102,10 @@ func (s *Service) allowedForFeature(w http.ResponseWriter, r *http.Request, work
 	}
 	if feature == "caddy-read" {
 		available := items[:0]
-		reason := s.caddyUnavailableReason()
+		reason := caddyNoSource
 		for _, item := range items {
-			for _, source := range s.caddySources(item.WorkspaceID) {
+			reason = s.caddyUnavailableReason(item.WorkspaceID, item.CaddyConfig, item.CaddyOrigin, item.CaddyLocalAllowed)
+			for _, source := range s.caddySources(item.WorkspaceID, item.CaddyConfig, item.CaddyOrigin, item.CaddyLocalAllowed) {
 				if source.Available {
 					available = append(available, item)
 					break
@@ -162,19 +163,20 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 	owner := chanshui.Owner{UserID: user, WorkspaceID: current}
 	if r.Method == http.MethodPut {
 		var input struct {
-			WorkspaceID            string `json:"workspaceId"`
-			Enabled                *bool  `json:"enabled"`
-			UpstreamReadEnabled    *bool  `json:"upstreamReadEnabled"`
-			MainReadEnabled        *bool  `json:"mainReadEnabled"`
-			MainReadDetailsEnabled *bool  `json:"mainReadDetailsEnabled"`
-			CaddyReadEnabled       *bool  `json:"caddyReadEnabled"`
-			AllowedIP              string `json:"allowedIp"`
-			IPSource               string `json:"ipSource"`
+			WorkspaceID            string            `json:"workspaceId"`
+			Enabled                *bool             `json:"enabled"`
+			UpstreamReadEnabled    *bool             `json:"upstreamReadEnabled"`
+			MainReadEnabled        *bool             `json:"mainReadEnabled"`
+			MainReadDetailsEnabled *bool             `json:"mainReadDetailsEnabled"`
+			CaddyReadEnabled       *bool             `json:"caddyReadEnabled"`
+			CaddyConfig            *localCaddyConfig `json:"caddyConfig"`
+			AllowedIP              string            `json:"allowedIp"`
+			IPSource               string            `json:"ipSource"`
 		}
 		if !readJSON(w, r, &input) {
 			return
 		}
-		if input.WorkspaceID != current || (input.Enabled == nil && input.UpstreamReadEnabled == nil && input.MainReadEnabled == nil && input.MainReadDetailsEnabled == nil && input.CaddyReadEnabled == nil) {
+		if input.WorkspaceID != current || (input.Enabled == nil && input.UpstreamReadEnabled == nil && input.MainReadEnabled == nil && input.MainReadDetailsEnabled == nil && input.CaddyReadEnabled == nil && input.CaddyConfig == nil) {
 			fail(w, 409, makeProblem("workspace", "工作区已变化或缺少开关状态，请刷新设置后重试；原值未保存", "not_started", true))
 			return
 		}
@@ -191,18 +193,30 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, makeProblem("ip", "请选择直接连接或 Cloudflare Tunnel；原值未修改", "not_started", true))
 			return
 		}
-		if input.CaddyReadEnabled != nil && *input.CaddyReadEnabled && !s.caddyAvailable(current) {
-			reason := s.caddyUnavailableReason()
-			for _, source := range s.caddySources(current) {
-				if source.Reason != "" {
-					reason = source.Reason
-					break
-				}
-			}
-			fail(w, 422, makeProblem("configuration", reason+"；原值未保存", "not_started", true))
-			return
-		}
 		main := readPermissionUpdate{Enabled: input.MainReadEnabled, Details: input.MainReadDetailsEnabled, CaddyEnabled: input.CaddyReadEnabled}
+		if input.CaddyConfig != nil {
+			currentSettings, err := s.store.settings(r.Context(), owner)
+			if err != nil {
+				fail(w, 503, makeProblem("storage", "读取当前日志源授权失败；原值未保存", "not_started", true))
+				return
+			}
+			_, editable := s.localCaddySettings(current, "", "", currentSettings.CaddyLocalAllowed)
+			if !editable {
+				fail(w, 422, makeProblem("configuration", "当前工作区使用服务端指定的 Caddy 日志源，请在原配置中调整；原值未保存", "not_started", false))
+				return
+			}
+			input.CaddyConfig.AccessFile = strings.TrimSpace(input.CaddyConfig.AccessFile)
+			for i, host := range input.CaddyConfig.Hosts {
+				input.CaddyConfig.Hosts[i] = strings.ToLower(strings.TrimSpace(host))
+			}
+			if _, valid := input.CaddyConfig.source(current); !valid {
+				fail(w, 422, makeProblem("configuration", "请填写 /var/log/caddy/ 下的 .log 文件和至少一个有效的主站域名（不含协议或路径）；原值未保存", "not_started", true))
+				return
+			}
+			encoded, _ := json.Marshal(input.CaddyConfig)
+			raw := string(encoded)
+			main.CaddyConfig = &raw
+		}
 		if main.Details != nil && *main.Details {
 			if !s.mainReadAvailable() {
 				fail(w, 422, makeProblem("configuration", "当前服务无法读取主站明细，请检查服务配置；原值未修改", "not_started", false))
@@ -247,7 +261,8 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 		detailsEnabled = err == nil && exists && session.Platform == upstream.PlatformSub2API && settings.MainDetailsOrigin != "" && settings.MainDetailsOrigin == session.BaseURL
 	}
 	ips := sourceIP(r)
-	caddySources := s.caddySources(current)
+	caddySources := s.caddySources(current, settings.CaddyConfig, settings.CaddyOrigin, settings.CaddyLocalAllowed)
+	caddyConfig, caddyConfigEditable := s.localCaddySettings(current, settings.CaddyConfig, settings.CaddyOrigin, settings.CaddyLocalAllowed)
 	caddyAvailable := false
 	for _, source := range caddySources {
 		if source.Available {
@@ -257,9 +272,9 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 	}
 	caddyReason := ""
 	if len(caddySources) == 0 {
-		caddyReason = s.caddyUnavailableReason()
+		caddyReason = s.caddyUnavailableReason(current, settings.CaddyConfig, settings.CaddyOrigin, settings.CaddyLocalAllowed)
 	}
-	reply(w, 200, map[string]any{"mainReadEnabled": settings.MainReadEnabled, "mainReadDetailsEnabled": detailsEnabled, "mainReadAvailable": s.mainReadAvailable(), "caddyReadEnabled": settings.CaddyReadEnabled, "caddyReadAvailable": caddyAvailable, "caddySources": caddySources, "caddyReadReason": caddyReason, "workspaceId": current, "enabled": settings.Enabled, "upstreamReadEnabled": settings.UpstreamReadEnabled, "upstreamReadAvailable": s.upstreamRead != nil, "allowedIp": settings.IP, "ipSource": settings.Mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
+	reply(w, 200, map[string]any{"mainReadEnabled": settings.MainReadEnabled, "mainReadDetailsEnabled": detailsEnabled, "mainReadAvailable": s.mainReadAvailable(), "caddyReadEnabled": settings.CaddyReadEnabled, "caddyReadAvailable": caddyAvailable, "caddySources": caddySources, "caddyReadReason": caddyReason, "caddyConfig": caddyConfig, "caddyConfigEditable": caddyConfigEditable, "workspaceId": current, "enabled": settings.Enabled, "upstreamReadEnabled": settings.UpstreamReadEnabled, "upstreamReadAvailable": s.upstreamRead != nil, "allowedIp": settings.IP, "ipSource": settings.Mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
 }
 
 func (s *Service) create(w http.ResponseWriter, r *http.Request) {

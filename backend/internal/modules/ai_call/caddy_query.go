@@ -249,10 +249,12 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	ips := sourceIP(r)
-	reader := s.caddy
+	configured := s.caddy
+	workspace := workspaces[0]
+	reader := s.caddyReader(owner.WorkspaceID, workspace.CaddyConfig, workspace.CaddyOrigin, workspace.CaddyLocalAllowed)
 	allowed := func(checkCtx context.Context) bool {
 		list, err := s.store.caddyWorkspaces(checkCtx, ips, owner.WorkspaceID)
-		return err == nil && len(list) == 1 && list[0].Owner == owner && s.caddy == reader
+		return err == nil && len(list) == 1 && list[0].Owner == owner && s.caddy == configured && list[0].CaddyConfig == workspace.CaddyConfig && list[0].CaddyOrigin == workspace.CaddyOrigin && list[0].CaddyLocalAllowed == workspace.CaddyLocalAllowed
 	}
 	now := time.Now().UTC()
 	results := make([]caddyQueryResult, 0, len(input.Queries))
@@ -359,7 +361,13 @@ func (service *caddyService) execute(ctx context.Context, workspace string, item
 		}
 	}
 	result.Window = map[string]time.Time{"start_time": f.Start, "end_time": f.End}
-	current := caddyCursor{Query: caddyFilterHash(workspace, item.View, f), Start: f.Start, End: f.End, Files: map[string][]caddyFileBoundary{}, Journal: map[string]string{}, Main: result.Association.digest()}
+	scope := make([]caddySourceConfig, 0, len(sources))
+	for _, selected := range sources {
+		config := selected.source.caddySourceConfig
+		config.Grants = []caddyGrant{selected.grant}
+		scope = append(scope, config)
+	}
+	current := caddyCursor{Query: caddyHash([]any{caddyFilterHash(workspace, item.View, f), scope}), Start: f.Start, End: f.End, Files: map[string][]caddyFileBoundary{}, Journal: map[string]string{}, Main: result.Association.digest()}
 	if prior != nil {
 		if prior.Main != current.Main {
 			return caddyRestart(result, "主站关联记录已变化，请按原条件重新查询第一页")

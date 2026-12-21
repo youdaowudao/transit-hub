@@ -5,8 +5,9 @@ import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { requestJson } from '../api/adminRequest'
 import { t } from '@/locales'
 
-type CaddySource = { id: string; name: string; hosts: string[]; runtime: boolean; available: boolean; reason?: string }
-type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean; mainReadEnabled?: boolean; mainReadDetailsEnabled?: boolean; mainReadAvailable?: boolean; caddyReadEnabled?: boolean; caddyReadAvailable?: boolean; caddyReadReason?: string; caddySources?: CaddySource[] | null }
+type CaddySource = { id: string; name: string; hosts: string[]; runtime: boolean; available: boolean; accessAvailable?: boolean; runtimeEntryAvailable?: boolean; reason?: string }
+type CaddyConfig = { accessFile: string; hosts: string[]; runtime: boolean }
+type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean; mainReadEnabled?: boolean; mainReadDetailsEnabled?: boolean; mainReadAvailable?: boolean; caddyReadEnabled?: boolean; caddyReadAvailable?: boolean; caddyReadReason?: string; caddySources?: CaddySource[] | null; caddyConfig?: CaddyConfig; caddyConfigEditable?: boolean }
 const { currentAccount, isSwitching, isCurrentAccountSession } = useAdminAccounts()
 const workspaceId = computed(() => currentAccount.value?.id ?? '')
 const config = ref<AICallSettings | null>(null)
@@ -16,11 +17,23 @@ const error = ref('')
 const saved = ref(false)
 const allowedIp = ref('')
 const ipSource = ref<'direct' | 'cloudflare'>('direct')
+const caddyFile = ref('')
+const caddyHosts = ref('')
+const caddyRuntime = ref(false)
+const caddyAccessAvailable = computed(() => config.value?.caddySources?.some(source => source.accessAvailable ?? source.available) ?? false)
 const currentIP = computed(() => ipSource.value === 'cloudflare' ? config.value?.cloudflareIp : config.value?.directIp)
 let generation = 0
 const ready = computed(() => !!workspaceId.value && isCurrentAccountSession(workspaceId.value) && !isSwitching.value)
 const canChange = computed(() => ready.value && currentAccount.value?.platform === 'sub2api' && config.value?.workspaceId === workspaceId.value && !loading.value && !saving.value)
 const message = (err: unknown) => err instanceof Error ? t(err.message) : '操作失败，请刷新页面后重试。'
+const applySettings = (result: AICallSettings) => {
+  config.value = result
+  allowedIp.value = result.allowedIp
+  ipSource.value = result.ipSource
+  caddyFile.value = result.caddyConfig?.accessFile ?? ''
+  caddyHosts.value = result.caddyConfig?.hosts.join('\n') ?? ''
+  caddyRuntime.value = result.caddyConfig?.runtime ?? false
+}
 
 const load = async () => {
   const current = ++generation
@@ -29,24 +42,32 @@ const load = async () => {
   loading.value = true
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call')
-    if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource }
+    if (current === generation && ready.value && result.workspaceId === workspaceId.value) applySettings(result)
   } catch (err) { if (current === generation) error.value = message(err) }
   finally { if (current === generation) loading.value = false }
 }
 watch([workspaceId, ready], load, { immediate: true })
 
-const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false, readField?: "mainReadEnabled" | "mainReadDetailsEnabled" | "caddyReadEnabled") => {
+const persist = async (fields: Record<string, unknown>) => {
   if (!canChange.value || !config.value) return
   const current = generation
   saving.value = true; error.value = ''; saved.value = false
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call', {
-      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...(readField ? { [readField]: enabled } : (upstreamRead ? { upstreamReadEnabled: enabled } : { enabled })), allowedIp: ip.trim(), ipSource: source }),
+      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...fields }),
     })
-    if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource; saved.value = true }
+    if (current === generation && ready.value && result.workspaceId === workspaceId.value) { applySettings(result); saved.value = true }
   } catch (err) { if (current === generation) error.value = message(err) }
   finally { if (current === generation) saving.value = false }
 }
+const save = (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false, readField?: "mainReadEnabled" | "mainReadDetailsEnabled" | "caddyReadEnabled") => persist({
+  [readField ?? (upstreamRead ? 'upstreamReadEnabled' : 'enabled')]: enabled,
+  allowedIp: ip.trim(),
+  ipSource: source,
+})
+const saveCaddyConfig = () => persist({ caddyConfig: {
+  accessFile: caddyFile.value.trim(), hosts: caddyHosts.value.split(/[\s,，]+/).filter(Boolean), runtime: caddyRuntime.value,
+} })
 </script>
 
 <template>
@@ -116,7 +137,7 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
       <div class="mt-5 border-t border-border pt-5">
         <div class="flex items-center gap-3">
           <h2 class="font-medium">Caddy 日志读取</h2>
-          <button type="button" role="switch" aria-label="AI Caddy 日志读取权限" :aria-checked="config?.caddyReadEnabled ?? false" :disabled="!canChange || (!config?.caddyReadAvailable && !config?.caddyReadEnabled)" data-testid="ai-caddy-read-switch"
+          <button type="button" role="switch" aria-label="AI Caddy 日志读取权限" :aria-checked="config?.caddyReadEnabled ?? false" :disabled="!canChange" data-testid="ai-caddy-read-switch"
             class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             :class="config?.caddyReadEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
             @click="config && save(!config.caddyReadEnabled, config.caddyReadEnabled ? config.allowedIp : allowedIp, config.caddyReadEnabled ? config.ipSource : ipSource, false, 'caddyReadEnabled')">
@@ -125,15 +146,21 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
         </div>
         <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询已授权的 Caddy 访问和运行日志，按用户或请求编号排查故障。查询只读取日志，不修改主站或服务器。</p>
         <p class="mt-1 text-sm text-muted-foreground">查询入口 <code>/api/ai/caddy-query</code></p>
-        <p v-if="config && !config.caddyReadAvailable" class="mt-1 text-sm text-muted-foreground">当前工作区没有可用的 Caddy 日志源，请联系运维确认日志所在服务器及读取配置。</p>
+        <div v-if="config?.caddyConfigEditable" class="mt-3 max-w-2xl space-y-3 text-sm">
+          <label class="block space-y-1"><span>本机访问日志文件</span><input v-model="caddyFile" :disabled="!canChange" class="block w-full rounded-md border border-border bg-background px-3 py-2" aria-label="Caddy 日志文件" /></label>
+          <label class="block space-y-1"><span>主站对外域名（每行一个）</span><textarea v-model="caddyHosts" :disabled="!canChange" rows="2" class="block w-full rounded-md border border-border bg-background px-3 py-2" aria-label="Caddy 主站域名" /></label>
+          <label class="flex items-center gap-2"><input v-model="caddyRuntime" :disabled="!canChange" type="checkbox" />允许读取本机 Caddy 服务运行日志</label>
+          <button type="button" :disabled="!canChange" class="rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50" @click="saveCaddyConfig">保存日志配置</button>
+        </div>
+        <p v-if="config && !config.caddyReadAvailable && !config.caddyReadReason" class="mt-1 text-sm text-muted-foreground">当前工作区没有可用的 Caddy 日志源，请检查日志文件及读取权限。</p>
         <p v-if="config?.caddyReadReason" class="mt-1 text-sm text-muted-foreground">{{ config.caddyReadReason }}</p>
         <ul v-if="config?.caddySources?.length" class="mt-2 space-y-1 text-sm text-muted-foreground">
           <li v-for="source in config.caddySources" :key="source.id">
-            {{ source.name }}（{{ source.hosts.join('、') }}{{ source.runtime ? '，可查询运行日志' : '' }}）{{ source.available ? '可查询' : '不可用' + (source.reason ? '，' + source.reason : '') }}
+            {{ source.name }}（{{ source.hosts.join('、') }}）{{ (source.accessAvailable ?? source.available) ? '访问日志可读' : '访问日志暂不可读' }}{{ source.runtime ? (source.runtimeEntryAvailable ?? source.available) ? '，运行日志入口已配置，读取权限以查询结果为准' : '，运行日志入口不可用' : '' }}{{ source.reason ? '，' + source.reason : '' }}
           </li>
         </ul>
         <p v-if="config && (!config.mainReadEnabled || !config.mainReadAvailable)" class="mt-1 text-sm text-muted-foreground">可直接查 Caddy 日志；按用户编号自动关联需要当前工作区的主站读取权限及可用连接。</p>
-        <p v-if="config" class="mt-1 text-sm" :class="config.caddyReadEnabled && config.caddyReadAvailable ? 'text-green-600' : 'text-muted-foreground'">{{ config.caddyReadEnabled ? 'AI Caddy 日志读取已开放' : 'AI Caddy 日志读取已关闭' }}</p>
+        <p v-if="config" class="mt-1 text-sm" :class="config.caddyReadEnabled && caddyAccessAvailable && config.allowedIp ? 'text-green-600' : 'text-muted-foreground'">{{ !config.caddyReadEnabled ? 'AI Caddy 日志读取已关闭' : !config.caddyReadAvailable ? 'AI Caddy 日志读取已开启，日志源暂不可用' : !config.allowedIp ? 'AI Caddy 日志读取已开启，请设置允许访问的 AI IP' : !caddyAccessAvailable ? 'AI Caddy 日志读取已开启，访问日志暂不可读，可尝试查询运行日志' : 'AI Caddy 日志读取已开放' }}</p>
       </div>
       <p v-if="loading || saving" class="mt-4 text-sm text-muted-foreground" role="status">{{ saving ? '正在保存权限…' : '正在读取权限…' }}</p>
       <p v-else-if="saved" class="mt-4 flex items-center gap-1 text-sm text-green-600" role="status"><Check class="size-4" />权限已保存</p>

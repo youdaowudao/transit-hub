@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,12 +38,14 @@ type caddySourceConfig struct {
 }
 
 type caddySourceInfo struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Hosts     []string `json:"hosts"`
-	Runtime   bool     `json:"runtime"`
-	Available bool     `json:"available"`
-	Reason    string   `json:"reason,omitempty"`
+	ID                    string   `json:"id"`
+	Name                  string   `json:"name"`
+	Hosts                 []string `json:"hosts"`
+	Runtime               bool     `json:"runtime"`
+	Available             bool     `json:"available"`
+	AccessAvailable       bool     `json:"accessAvailable"`
+	RuntimeEntryAvailable bool     `json:"runtimeEntryAvailable"`
+	Reason                string   `json:"reason,omitempty"`
 }
 
 type caddySource struct {
@@ -53,16 +57,18 @@ type caddyService struct {
 	sources     []caddySource
 	reason      string
 	runtimeSlot chan struct{}
+	localSlot   chan struct{}
 	// Tests can provide a private synthetic journal stream. Production uses the fixed unit below.
 	journalReader func(context.Context, time.Time, time.Time) (io.ReadCloser, func() error, error)
 }
 
 const caddyNoSource = "当前 Hub 没有配置此 Caddy 日志源，请由运维确认日志所在服务器及可用的只读入口。"
+const defaultCaddyAccessFile = "/var/log/caddy/api-access.log"
 const caddySnapshotChanged = "日志已轮转或历史页无法继续，请按原时间重新查询第一页"
 const caddyScanInterrupted = "日志扫描时间已到或被取消，已读取的计数为下限；请缩小时间范围重新查询"
 
 func (s *Service) SetCaddySources(config string) {
-	reader := &caddyService{runtimeSlot: make(chan struct{}, 1), journalReader: openCaddyJournal}
+	reader := &caddyService{runtimeSlot: make(chan struct{}, 1), localSlot: make(chan struct{}, 1), journalReader: openCaddyJournal}
 	s.caddy = reader
 	if strings.TrimSpace(config) == "" {
 		reader.reason = caddyNoSource
@@ -101,7 +107,11 @@ func (s *Service) SetCaddySources(config string) {
 			}
 			runtimeWorkspaces[grant.WorkspaceID] = true
 		}
-		reader.sources = append(reader.sources, caddySource{source, make(chan struct{}, 1)})
+		slot := make(chan struct{}, 1)
+		if filepath.Dir(source.AccessFile) == filepath.Dir(defaultCaddyAccessFile) {
+			slot = reader.localSlot
+		}
+		reader.sources = append(reader.sources, caddySource{source, slot})
 	}
 }
 
@@ -177,7 +187,7 @@ func (source caddySource) info(grant caddyGrant) caddySourceInfo {
 	file, _, err := openCaddyFile(source.AccessFile)
 	if err == nil {
 		file.Close()
-		info.Available = true
+		info.AccessAvailable = true
 	} else if source.RotationGlob != "" {
 		// A rotation can briefly leave no active file while old files are
 		// still available. Preserve the authorized historical query path.
@@ -186,28 +196,105 @@ func (source caddySource) info(grant caddyGrant) caddySourceInfo {
 			file, _, err = openCaddyFile(path)
 			if err == nil {
 				file.Close()
-				info.Available = true
+				info.AccessAvailable = true
 				break
 			}
 		}
 	}
-	if !info.Available && grant.Runtime {
-		// The runtime source is independent of access log file availability.
+	if grant.Runtime {
+		// Finding journalctl establishes an entry point. Only the actual
+		// runtime query can establish access to its journal records.
 		_, err := exec.LookPath("journalctl")
-		info.Available = err == nil
+		info.RuntimeEntryAvailable = err == nil
 	}
-	if !info.Available {
-		info.Reason = "无法打开已配置的 Caddy 访问日志，请由运维检查日志文件、服务权限和运行日志入口"
+	info.Available = info.AccessAvailable || info.RuntimeEntryAvailable
+	if !info.AccessAvailable {
+		info.Reason = "无法打开已配置的 Caddy 访问日志，请检查日志文件及服务读取权限"
+	}
+	if grant.Runtime && !info.RuntimeEntryAvailable {
+		if info.Reason != "" {
+			info.Reason += "；"
+		}
+		info.Reason += "当前 Hub 没有可用的 journalctl 运行日志入口"
 	}
 	return info
 }
 
-func (s *Service) caddySources(workspace string) []caddySourceInfo {
-	if s.caddy == nil {
+// Local settings can select an access log in the standard Caddy directory.
+// The AI query itself cannot choose a filesystem path or change host grants.
+type localCaddyConfig struct {
+	AccessFile string   `json:"accessFile"`
+	Hosts      []string `json:"hosts"`
+	Runtime    bool     `json:"runtime"`
+}
+
+func defaultLocalCaddyConfig(origin string) localCaddyConfig {
+	config := localCaddyConfig{AccessFile: defaultCaddyAccessFile, Hosts: []string{}}
+	if parsed, err := url.Parse(origin); err == nil {
+		host := strings.ToLower(parsed.Hostname())
+		if validCaddyHost(host) && net.ParseIP(host) == nil && host != "localhost" {
+			config.Hosts = []string{host}
+		}
+	}
+	return config
+}
+
+func (config localCaddyConfig) source(workspace string) (caddySourceConfig, bool) {
+	path := config.AccessFile
+	if filepath.Dir(path) != filepath.Dir(defaultCaddyAccessFile) || filepath.Ext(path) != ".log" {
+		return caddySourceConfig{}, false
+	}
+	source := caddySourceConfig{ID: "local-caddy", Name: "本机 Caddy", AccessFile: path,
+		RotationGlob: strings.TrimSuffix(path, ".log") + "-*.log*",
+		Grants:       []caddyGrant{{WorkspaceID: workspace, Hosts: config.Hosts, Runtime: config.Runtime}}}
+	return source, validCaddySource(source)
+}
+
+func (s *Service) localCaddySettings(workspace, raw, origin string, localAllowed bool) (localCaddyConfig, bool) {
+	config := defaultLocalCaddyConfig(origin)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &config); err != nil {
+			config = localCaddyConfig{AccessFile: defaultCaddyAccessFile, Hosts: []string{}}
+		}
+	}
+	if s.caddy == nil || !localAllowed {
+		return config, false
+	}
+	for _, source := range s.caddy.sources {
+		if _, ok := source.grant(workspace); ok {
+			return config, false
+		}
+	}
+	return config, true
+}
+
+func (s *Service) caddyReader(workspace, raw, origin string, localAllowed bool) *caddyService {
+	config, editable := s.localCaddySettings(workspace, raw, origin, localAllowed)
+	if !editable {
+		return s.caddy
+	}
+	if raw == "" && s.caddy.reason != "" && s.caddy.reason != caddyNoSource {
+		return s.caddy
+	}
+	source, valid := config.source(workspace)
+	reader := *s.caddy
+	reader.sources = nil
+	if !valid {
+		reader.reason = "请在本页填写 Caddy 日志文件和主站对外域名，再保存日志配置。"
+		return &reader
+	}
+	reader.sources = []caddySource{{source, reader.localSlot}}
+	reader.reason = ""
+	return &reader
+}
+
+func (s *Service) caddySources(workspace, raw, origin string, localAllowed bool) []caddySourceInfo {
+	reader := s.caddyReader(workspace, raw, origin, localAllowed)
+	if reader == nil {
 		return nil
 	}
 	var infos []caddySourceInfo
-	for _, source := range s.caddy.sources {
+	for _, source := range reader.sources {
 		if grant, ok := source.grant(workspace); ok {
 			infos = append(infos, source.info(grant))
 		}
@@ -215,23 +302,10 @@ func (s *Service) caddySources(workspace string) []caddySourceInfo {
 	return infos
 }
 
-func (s *Service) caddyAvailable(workspace string) bool {
-	if s.caddy == nil {
-		return false
-	}
-	for _, source := range s.caddy.sources {
-		for _, grant := range source.Grants {
-			if (workspace == "" || workspace == grant.WorkspaceID) && source.info(grant).Available {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (s *Service) caddyUnavailableReason() string {
-	if s.caddy != nil && s.caddy.reason != "" {
-		return s.caddy.reason
+func (s *Service) caddyUnavailableReason(workspace, raw, origin string, localAllowed bool) string {
+	reader := s.caddyReader(workspace, raw, origin, localAllowed)
+	if reader != nil && reader.reason != "" {
+		return reader.reason
 	}
 	return caddyNoSource
 }

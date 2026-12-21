@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"sort"
@@ -44,6 +45,9 @@ type StationPerformance struct {
 	MonitorID                string                    `json:"monitorId,omitempty"`
 	MonitorName              string                    `json:"monitorName,omitempty"`
 	MonitorProvider          string                    `json:"monitorProvider,omitempty"`
+	CategoryName             string                    `json:"categoryName,omitempty"`
+	MonitoredModels          []string                  `json:"monitoredModels,omitempty"`
+	Featured                 bool                      `json:"featured,omitempty"`
 	ModelRole                string                    `json:"modelRole,omitempty"`
 	SiteID                   string                    `json:"siteId"`
 	UpstreamGroupID          string                    `json:"upstreamGroupId,omitempty"`
@@ -607,9 +611,7 @@ func projectSubV2Errors(out *StationPerformance, payload map[string]any) {
 	for _, value := range items {
 		row := stationObject(value)
 		category := stationString(row, "category")
-		switch category {
-		case "content_policy", "authentication", "context_limit", "invalid_request", "model_unsupported", "group_access", "quota_or_balance", "account_pool_unavailable", "rate_or_capacity", "timeout", "transport_or_stream", "upstream_forbidden", "not_found", "client_cancelled", "upstream_5xx", "internal", "other":
-		default:
+		if !stationKnownErrorCategory(category) {
 			continue
 		}
 		item := StationErrorCategory{Category: category, Rate: stationMetric(row["rate"], "ratio", false), Count: stationV2HiddenMetric(row["count"], "requests")}
@@ -618,6 +620,14 @@ func projectSubV2Errors(out *StationPerformance, payload map[string]any) {
 		}
 		out.ErrorBreakdown = append(out.ErrorBreakdown, item)
 	}
+}
+
+func stationKnownErrorCategory(category string) bool {
+	switch category {
+	case "content_policy", "authentication", "context_limit", "invalid_request", "model_unsupported", "group_access", "quota_or_balance", "account_pool_unavailable", "rate_or_capacity", "timeout", "transport_or_stream", "upstream_forbidden", "not_found", "client_cancelled", "upstream_5xx", "internal", "other":
+		return true
+	}
+	return false
 }
 
 func selectSubV1Monitor(payload map[string]any, group, model string) (string, map[string]any) {
@@ -724,10 +734,7 @@ func projectSubV1Directory(out *StationPerformance, payload map[string]any) []St
 	var rows []StationPerformance
 	for _, value := range items {
 		monitor := stationObject(value)
-		id, ok := stationPositiveID(monitor["id"])
-		if !ok {
-			continue
-		}
+		id, _ := stationPositiveID(monitor["id"])
 		part := stationRow(*out)
 		part.Scope, part.MonitorID, part.MonitorName, part.MonitorProvider = "monitor_model", id, stationString(monitor, "name"), stationString(monitor, "provider")
 		part.GroupName = stationString(monitor, "group_name")
@@ -766,7 +773,11 @@ func projectSubV1Directory(out *StationPerformance, payload map[string]any) []St
 		}
 	}
 	if len(rows) == 0 {
-		out.Status, out.Reason = "no_data", "站方未返回可读的监控模型"
+		if len(items) == 0 {
+			out.Status, out.Reason = "no_data", "站方监控目录为空（0个项目）"
+		} else {
+			out.Status, out.Reason = "shape_changed", fmt.Sprintf("站方返回%d个监控项目，但缺少可识别的主模型或附模型名称", len(items))
+		}
 		return []StationPerformance{*out}
 	}
 	return rows

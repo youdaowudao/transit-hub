@@ -20,17 +20,21 @@ import (
 	"transithub/backend/internal/shared/businesstime"
 )
 
+type billingSelector struct {
+	SiteID       string `json:"siteId"`
+	SiteName     string `json:"siteName"`
+	ConnectionID string `json:"connectionId"`
+	AccountID    string `json:"accountId"`
+	AccountName  string `json:"accountName"`
+	KeyID        string `json:"keyId"`
+	GroupID      string `json:"groupId"`
+	GroupName    string `json:"groupName"`
+}
+
 type billingTarget struct {
-	SiteID            string          `json:"siteId"`
-	SiteName          string          `json:"siteName"`
-	ConnectionID      string          `json:"connectionId"`
-	AccountID         string          `json:"accountId"`
-	AccountName       string          `json:"accountName"`
-	KeyID             string          `json:"keyId"`
+	billingSelector
 	KeyName           string          `json:"keyName"`
 	Group             string          `json:"group"`
-	GroupID           string          `json:"groupId"`
-	GroupName         string          `json:"groupName"`
 	Model             string          `json:"model"`
 	ModelContains     string          `json:"modelContains"`
 	Types             []string        `json:"types"`
@@ -74,7 +78,7 @@ type billingBinding struct {
 
 type billingDirectory interface {
 	billingSites(context.Context, chanshui.Owner, string, bool) ([]billingSite, error)
-	billingBindings(context.Context, chanshui.Owner, billingTarget) ([]billingBinding, error)
+	billingBindings(context.Context, chanshui.Owner, billingSelector) ([]billingBinding, error)
 }
 
 type billingRecordReader interface {
@@ -111,7 +115,7 @@ func (r priceBindingRepository) billingSites(ctx context.Context, owner chanshui
 	return out, rows.Err()
 }
 
-func (r priceBindingRepository) billingBindings(ctx context.Context, owner chanshui.Owner, target billingTarget) ([]billingBinding, error) {
+func (r priceBindingRepository) billingBindings(ctx context.Context, owner chanshui.Owner, target billingSelector) ([]billingBinding, error) {
 	rows, err := r.db.Query(ctx, `SELECT id,upstream_site_id,upstream_group_id,upstream_group_name,upstream_key_id
 		FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2
 		AND ($3='' OR upstream_site_id=$3) AND ($4='' OR id=$4)
@@ -227,7 +231,7 @@ func (s *Service) upstreamBilling(w http.ResponseWriter, r *http.Request) {
 
 // Every target is explicit. An unresolved or conflicting selector never
 // widens the query to all sites or keys.
-func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner chanshui.Owner, target *billingTarget, mode string) (billingBinding, bool, error) {
+func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner chanshui.Owner, target *billingSelector, mode string) (billingBinding, bool, error) {
 	for _, value := range []string{target.SiteID, target.ConnectionID, target.AccountID} {
 		if value != "" && !upstream.SafeAIBusinessID(value) {
 			return billingBinding{}, false, errors.New("请使用已登记站点、账号、连接或 Key 业务编号")
@@ -307,6 +311,12 @@ func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner ch
 	return billingBinding{}, len(rows) > 0, nil
 }
 
+type billingResolvedSelector struct {
+	selector billingSelector
+	binding  billingBinding
+	knownKey bool
+}
+
 type billingJob struct {
 	target           billingTarget
 	binding          billingBinding
@@ -338,6 +348,7 @@ func billingTypes(mode string, types []string) ([]string, bool) {
 func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui.Owner, input billingInput, allowed func(context.Context) bool) []billingResult {
 	byIndex := make([][]billingResult, len(input.Targets))
 	jobsByKey := map[string]*billingJob{}
+	resolved := map[billingSelector]billingResolvedSelector{}
 	siteJobs := map[string][]*billingJob{}
 	now := time.Now().UTC()
 	for index, target := range input.Targets {
@@ -373,11 +384,20 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			continue
 		}
 		accountSelection := target.ConnectionID != "" || target.AccountID != "" || target.AccountName != ""
-		binding, knownKey, err := u.resolveBillingTarget(ctx, owner, &target, input.Mode)
-		if err != nil {
-			set(billingProblem("not_mapped", err.Error(), false))
-			continue
+		selector := target.billingSelector
+		identity, exists := resolved[selector]
+		if !exists {
+			binding, knownKey, err := u.resolveBillingTarget(ctx, owner, &target.billingSelector, input.Mode)
+			if err != nil {
+				set(billingProblem("not_mapped", err.Error(), false))
+				continue
+			}
+			identity = billingResolvedSelector{target.billingSelector, binding, knownKey}
+			resolved[selector] = identity
 		}
+		target.billingSelector = identity.selector
+		binding, knownKey := identity.binding, identity.knownKey
+		var err error
 		if !upstream.SafeAIBusinessID(target.SiteID) {
 			set(billingProblem("invalid_input", "请使用已登记站点编号", false))
 			continue

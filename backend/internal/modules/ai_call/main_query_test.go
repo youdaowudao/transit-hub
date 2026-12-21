@@ -20,10 +20,12 @@ type mainFixtureCall struct {
 }
 type mainFixture struct {
 	*priceFixture
-	mu          sync.Mutex
-	calls       []mainFixtureCall
-	origin      string
-	rosterReads int
+	mu           sync.Mutex
+	calls        []mainFixtureCall
+	origin       string
+	rosterReads  int
+	groupReads   int
+	groupRosters map[string][]upstream.AdminGroupAccountInfo
 }
 
 func (f *mainFixture) StoredSession(ctx context.Context, user, workspace string) (upstream.Session, bool, error) {
@@ -34,10 +36,20 @@ func (f *mainFixture) StoredSession(ctx context.Context, user, workspace string)
 	return session, exists, err
 }
 
+func (f *mainFixture) FetchAdminAllGroupsContext(ctx context.Context, session upstream.Session) ([]upstream.AdminGroupInfo, error) {
+	f.mu.Lock()
+	f.groupReads++
+	f.mu.Unlock()
+	return f.priceFixture.FetchAdminAllGroupsContext(ctx, session)
+}
+
 func (f *mainFixture) ListAdminGroupAccountsContext(ctx context.Context, session upstream.Session, group upstream.AdminGroupInfo) ([]upstream.AdminGroupAccountInfo, error) {
 	f.mu.Lock()
 	f.rosterReads++
 	f.mu.Unlock()
+	if f.groupRosters != nil {
+		return f.groupRosters[group.ID], nil
+	}
 	return f.priceFixture.ListAdminGroupAccountsContext(ctx, session, group)
 }
 
@@ -269,14 +281,59 @@ func TestAIMainQueryCatalogueCandidatesAndDuplicateReads(t *testing.T) {
 		t.Fatal("direct match lost")
 	}
 	_, _, f, mux := mainFixtureService()
-	f.groups = []upstream.AdminGroupInfo{{ID: "61", Name: "fixture"}}
-	f.accounts = []upstream.AdminGroupAccountInfo{{ID: "1", GroupIDs: []string{"61"}}, {ID: "2", GroupIDs: []string{"61"}}}
-	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
-	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"target1","type":"catalog","view":"targets","filters":{"group_id":61,"model":"fixture-model"}},{"id":"target2","type":"catalog","view":"targets","filters":{"group_id":61,"model":"fixture-model"}},{"id":"supply1","type":"catalog","view":"supply","filters":{"group_id":61,"model":"fixture-model"}},{"id":"supply2","type":"catalog","view":"supply","filters":{"group_id":61,"model":"fixture-model"}}]}`, fixtureIP, false)
-	if w.Code != 200 || f.rosterReads != 2 || len(f.calls) != 1 {
-		t.Fatalf("duplicate directory read %d roster %d source %d", w.Code, f.rosterReads, len(f.calls))
+	f.priceFixture = newPriceFixture(upstream.PlatformSub2API)
+	schedulable := true
+	f.accounts = []upstream.AdminGroupAccountInfo{
+		{ID: "1", Name: "first", GroupIDs: []string{"61"}, Status: "active", Schedulable: &schedulable, ModelMappingKnown: true, ModelMapping: map[string]string{"fixture-model": "actual-first"}},
+		{ID: "2", Name: "second", GroupIDs: []string{"61"}, Status: "active", Schedulable: &schedulable, ModelMappingKnown: true, ModelMapping: map[string]string{"other-model": "actual-second"}},
 	}
-	if strings.Count(w.Body.String(), `"accountCount":2`) != 2 {
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"target1","type":"catalog","view":"targets","filters":{"group_id":61,"model":"fixture-model"}},{"id":"target2","type":"catalog","view":"targets","filters":{"group_id":61,"model":"other-model"}},{"id":"supply1","type":"catalog","view":"supply","filters":{"group_id":61,"model":"fixture-model"}},{"id":"supply2","type":"catalog","view":"supply","filters":{"group_id":61,"model":"other-model"}}]}`, fixtureIP, false)
+	if w.Code != 200 || f.rosterReads != 1 || f.groupReads != 1 || len(f.calls) != 1 {
+		t.Fatalf("duplicate directory read %d roster %d groups %d source %d", w.Code, f.rosterReads, f.groupReads, len(f.calls))
+	}
+	if strings.Count(w.Body.String(), `"accountCount":2`) != 2 || strings.Count(w.Body.String(), `"configuredCandidates":1`) != 2 ||
+		!strings.Contains(w.Body.String(), `"mappedModel":"actual-first"`) || !strings.Contains(w.Body.String(), `"mappedModel":"actual-second"`) ||
+		!strings.Contains(w.Body.String(), `"upstreamModel":"actual-first"`) || !strings.Contains(w.Body.String(), `"upstreamModel":"actual-second"`) {
 		t.Fatalf("missing supply result %s", w.Body)
+	}
+}
+
+func TestAIMainCatalogLargeRosterDoesNotAccumulateBatchMemory(t *testing.T) {
+	s, _, f, _ := mainFixtureService()
+	schedulable := true
+	f.accounts = []upstream.AdminGroupAccountInfo{{ID: "1", Name: "fixture", GroupIDs: []string{"61"}, Status: "active", Schedulable: &schedulable, ModelMappingKnown: true, ModelMapping: map[string]string{"other-model": strings.Repeat("x", 9<<20)}}}
+	session, ok, err := f.StoredSession(t.Context(), fixtureOwner.UserID, fixtureOwner.WorkspaceID)
+	if err != nil || !ok {
+		t.Fatal("fixture session unavailable")
+	}
+	batch := &mainQueryBatch{service: s, owner: fixtureOwner, session: session, allowed: func(context.Context, bool) bool { return true }, platform: f, cached: make(map[string]*mainQueryCached)}
+	group := map[string]any{"status": "active", "model_allowlist": map[string]any{"enabled": false}}
+	for i := 0; i < 2; i++ {
+		value, err := batch.supply(t.Context(), "61", []string{"fixture-model"}, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := value.(map[string]any)["models"].([]map[string]any)[0]
+		if result["configuredCandidates"] != 0 {
+			t.Fatal("large unrelated mapping changed the configured candidate count")
+		}
+	}
+	if f.rosterReads != 2 || batch.cached["catalog-group-roster:61"] != nil {
+		t.Fatalf("over-budget roster was retained, source calls=%d", f.rosterReads)
+	}
+	// Two individually affordable groups must share the total budget.
+	f.groupRosters = map[string][]upstream.AdminGroupAccountInfo{}
+	for _, id := range []string{"61", "62"} {
+		f.groupRosters[id] = []upstream.AdminGroupAccountInfo{{ID: id, ModelMapping: map[string]string{"other-model": strings.Repeat(id, 5<<19)}}}
+	}
+	for _, id := range []string{"61", "62", "61", "62"} {
+		roster, err := batch.catalogRoster(t.Context(), id)
+		if err != nil || len(roster) != 1 || roster[0].ID != id {
+			t.Fatal("cache budget altered the roster")
+		}
+	}
+	if f.rosterReads != 5 || batch.cached["catalog-group-roster:61"] == nil || batch.cached["catalog-group-roster:62"] != nil {
+		t.Fatalf("combined roster budget not enforced, source calls=%d", f.rosterReads)
 	}
 }

@@ -190,19 +190,23 @@ func (u *upstreamReadService) groups(ctx context.Context, owner chanshui.Owner, 
 	if err != nil || !exists || session.Platform != upstream.PlatformSub2API {
 		return nil, session, errors.New("当前主站没有可用登录，请进入当前工作区重新登录主站")
 	}
+	groups, err := u.mainGroups(ctx, session, allowed)
+	return groups, session, err
+}
+
+func (u *upstreamReadService) mainGroups(ctx context.Context, session upstream.Session, allowed func(context.Context) bool) ([]upstream.AdminGroupInfo, error) {
 	scope, err := upstream.WithAIRead(ctx, session.BaseURL, true, allowed, u.slots)
 	if err != nil {
-		return nil, session, err
+		return nil, err
 	}
 	groups, err := u.platform.FetchAdminAllGroupsContext(scope, session)
 	if err != nil {
-		return nil, session, errors.New("主站分组读取失败：" + safeReadReason(err))
+		return nil, errors.New("主站分组读取失败：" + safeReadReason(err))
 	}
-	return groups, session, nil
+	return groups, nil
 }
 
 func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner, groupID string, models, siteIDs []string, allowed func(context.Context) bool, station ...bool) ([]readTarget, map[string]selectedSite, error) {
-	stationRead := len(station) > 0 && station[0]
 	groups, session, err := u.groups(ctx, owner, allowed)
 	if err != nil {
 		return nil, nil, err
@@ -225,6 +229,12 @@ func (u *upstreamReadService) targets(ctx context.Context, owner chanshui.Owner,
 	if err != nil {
 		return nil, nil, errors.New("主站选定分组的账号读取失败：" + safeReadReason(err))
 	}
+	return u.targetsFromRoster(ctx, owner, groupID, models, siteIDs, roster, len(station) > 0 && station[0])
+}
+
+// Project the selected models and their local bindings from the authorized
+// group roster. Main-query can reuse the same roster for other views.
+func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chanshui.Owner, groupID string, models, siteIDs []string, roster []upstream.AdminGroupAccountInfo, stationRead bool) ([]readTarget, map[string]selectedSite, error) {
 	ids := make([]string, 0, len(roster))
 	for _, a := range roster {
 		if len(a.GroupIDs) == 0 || slices.Contains(a.GroupIDs, groupID) {

@@ -210,7 +210,7 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			}
 			session, exists, err := s.upstreamRead.sessions.StoredSession(r.Context(), owner.UserID, owner.WorkspaceID)
 			if err != nil || !exists || session.Platform != upstream.PlatformSub2API || session.BaseURL == "" {
-				fail(w, 422, makeProblem("main", "请先配置当前工作区主站连接，并确认管理员用量与用户 Key 列表已经屏蔽完整 Key；原值未修改", "not_started", true))
+				fail(w, 422, makeProblem("main", "请先配置当前工作区主站连接；原值未修改", "not_started", true))
 				return
 			}
 			if _, err := upstream.WithAIRead(r.Context(), session.BaseURL, true, nil, nil); err != nil {
@@ -221,7 +221,7 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.store.updatePermissions(r.Context(), owner, input.Enabled, input.UpstreamReadEnabled, ip, mode, main); err != nil {
 			if errors.Is(err, errInvalidMainDetails) {
-				fail(w, 422, makeProblem("permission", "请先开启主站运营读取，再确认主站已屏蔽 Key 后开启明细；原值未修改", "not_started", true))
+				fail(w, 422, makeProblem("permission", "请先开启主站运营读取，再开启明细读取；原值未修改", "not_started", true))
 				return
 			}
 			if errors.Is(err, errInvalidPermissionIP) {

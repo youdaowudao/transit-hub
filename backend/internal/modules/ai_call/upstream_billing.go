@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
+	"math/big"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,8 +77,8 @@ type billingDirectory interface {
 	billingBindings(context.Context, chanshui.Owner, billingTarget) ([]billingBinding, error)
 }
 
-type billingSummaryReader interface {
-	ReadAIBillingSummary(context.Context, string, string, upstream.AIBillingSummaryQuery, func(context.Context) bool, chan struct{}) upstream.AIBillingSummary
+type billingRecordReader interface {
+	ReadAIBillingRecords(context.Context, string, string, upstream.AIBillingRecordQuery, func(context.Context) bool, chan struct{}) upstream.AIBillingRecords
 }
 
 type groupRateHistoryReader interface {
@@ -138,13 +141,19 @@ type billingResult struct {
 	History     []group_rates.AIHistoryRow `json:"history,omitempty"`
 	Pagination  *billingPagination         `json:"pagination,omitempty"`
 	HistoryNote string                     `json:"historyNote,omitempty"`
+	Records     *[]map[string]any          `json:"records,omitempty"`
+	PageTotals  map[string]any             `json:"pageTotals,omitempty"`
 }
 
 type billingPagination struct {
-	Page     int  `json:"page"`
-	PageSize int  `json:"pageSize"`
-	HasMore  bool `json:"hasMore"`
-	NextPage *int `json:"nextPage"`
+	Page        int   `json:"page"`
+	PageSize    int   `json:"pageSize"`
+	HasMore     bool  `json:"hasMore"`
+	NextPage    *int  `json:"nextPage"`
+	SourceTotal *int  `json:"sourceTotal,omitempty"`
+	PagesRead   int   `json:"pagesRead,omitempty"`
+	Scanned     int   `json:"scanned,omitempty"`
+	Complete    *bool `json:"complete,omitempty"`
 }
 
 func billingProblem(status, reason string, retryable bool) billingResult {
@@ -200,8 +209,14 @@ func (s *Service) upstreamBilling(w http.ResponseWriter, r *http.Request) {
 			if !supported {
 				site.Platform = ""
 			}
-			items = append(items, catalogItem{billingSite: site, SummaryAvailable: supported,
-				CapabilityNote: "本地已保存站点状态；当前登录及实际站方接口需在查询时确认。逐笔记录暂无已确认安全来源"})
+			note := "本站协议的账单能力未确认"
+			switch site.Platform {
+			case upstream.PlatformNewAPI:
+				note = "支持消费、错误、退款列表及按请求号读取；实际筛选和登录权限以站方为准"
+			case upstream.PlatformSub2API:
+				note = "支持消费明细、错误记录及消费请求号分页匹配；错误查看权限和退款能力以站方为准"
+			}
+			items = append(items, catalogItem{billingSite: site, SummaryAvailable: supported, DetailAvailable: supported, CapabilityNote: note})
 		}
 		readReply(w, r, allowed, map[string]any{"workspaceId": owner.WorkspaceID, "sites": items})
 		return
@@ -262,10 +277,10 @@ func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner ch
 		if target.SiteID != "" && target.SiteID != binding.SiteID {
 			return billingBinding{}, false, errors.New("已登记账号与指定站点不一致")
 		}
-		if mode == "summary" && binding.KeyID == "" {
+		if mode != "rate_history" && binding.KeyID == "" {
 			return billingBinding{}, false, errors.New("所选账号没有可确认的上游 Key 业务编号，无法精确查询该账号的用量")
 		}
-		if mode == "summary" && binding.GroupID == "" && binding.GroupName == "" {
+		if mode != "rate_history" && binding.GroupID == "" && binding.GroupName == "" {
 			return billingBinding{}, false, errors.New("所选账号没有可确认的上游分组，请核对绑定后查询账号用量")
 		}
 		if mode == "rate_history" && (target.GroupID != "" && target.GroupID != binding.GroupID ||
@@ -305,7 +320,7 @@ type billingJob struct {
 func billingTypes(mode string, types []string) ([]string, bool) {
 	if len(types) == 0 {
 		if mode == "request" {
-			return []string{"consumption", "error"}, true
+			return []string{"consumption", "error", "refund"}, true
 		}
 		return []string{"consumption"}, true
 	}
@@ -345,19 +360,8 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			}
 			target.Types = types
 		}
-		if input.Mode == "records" || input.Mode == "record" || input.Mode == "request" {
-			// No unsafe source is queried even for counting or probing it.
-			for _, kind := range target.Types {
-				result := billingProblem("unsafe_source", "当前上游原生明细接口可能传递凭据或未经完整脱敏的错误正文，尚无已确认安全来源，本次未请求上游；可查询账户汇总", false)
-				result.Type = kind
-				byIndex[index] = append(byIndex[index], result)
-			}
-			continue
-		}
-		if input.Mode == "summary" && (target.RequestID != "" || target.UpstreamRequestID != "" || target.RecordID != "" ||
-			target.ModelContains != "" || target.StatusCode != nil || target.ErrorCategory != "" || len(target.Keyword) != 0 ||
-			target.BoundedTimeFilter || target.Page != 0 || target.PageSize != 0 || target.MaxPages != 0 || target.GroupID != "" || target.GroupName != "") {
-			set(billingProblem("not_supported", "原生账户汇总无法按这些条件筛选，请使用明确时间、组、模型和已登记 Key 条件；未扩大查询范围", false))
+		if input.Mode != "rate_history" && len(target.Keyword) != 0 {
+			set(billingProblem("not_supported", "账单查询支持明确业务条件；本站不提供正文关键词搜索", false))
 			continue
 		}
 		if input.Mode == "rate_history" && (len(target.Types) != 0 || target.KeyID != "" || target.KeyName != "" ||
@@ -404,10 +408,14 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 				target.StartDate, target.EndDate = businesstime.DateAt(now.AddDate(0, 0, -6)), businesstime.DateAt(now)
 			}
 		}
-		window, err := upstream.ParseAIQueryWindow(target.From, target.To, target.StartDate, target.EndDate, target.Timezone, now)
-		if err != nil {
-			set(billingProblem("invalid_input", err.Error(), false))
-			continue
+		var window upstream.AIQueryWindow
+		hasWindow := target.From != "" || target.To != "" || target.StartDate != "" || target.EndDate != ""
+		if hasWindow || input.Mode == "summary" || input.Mode == "rate_history" || target.BoundedTimeFilter || target.Timezone != "" && target.Timezone != businesstime.Timezone {
+			window, err = upstream.ParseAIQueryWindow(target.From, target.To, target.StartDate, target.EndDate, target.Timezone, now)
+			if err != nil {
+				set(billingProblem("invalid_input", err.Error(), false))
+				continue
+			}
 		}
 		if input.Mode == "rate_history" && window.To.After(now) {
 			window.To = now
@@ -433,13 +441,24 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 	}
 	close(work)
 	var workers sync.WaitGroup
+	var budgetMu sync.Mutex
+	remaining := 8 << 20
 	for range min(4, len(siteJobs)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for jobs := range work {
 				for _, job := range jobs {
-					results := u.runBillingJob(ctx, owner, input.Mode, job, allowed)
+					reserve := func(size int) bool {
+						budgetMu.Lock()
+						defer budgetMu.Unlock()
+						if remaining <= 0 || size > remaining/len(job.indices) {
+							return false
+						}
+						remaining -= size * len(job.indices)
+						return true
+					}
+					results := u.runBillingJob(ctx, owner, input.Mode, job, allowed, reserve)
 					for _, index := range job.indices {
 						byIndex[index] = results
 					}
@@ -458,7 +477,7 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 	return result
 }
 
-func (u *upstreamReadService) runBillingJob(ctx context.Context, owner chanshui.Owner, mode string, job *billingJob, allowed func(context.Context) bool) []billingResult {
+func (u *upstreamReadService) runBillingJob(ctx context.Context, owner chanshui.Owner, mode string, job *billingJob, allowed func(context.Context) bool, reserve func(int) bool) []billingResult {
 	if ctx.Err() != nil {
 		return []billingResult{billingProblem("partial", "本次查询时间已到，该目标尚未读取，请减少目标后重试", true)}
 	}
@@ -471,21 +490,9 @@ func (u *upstreamReadService) runBillingJob(ctx context.Context, owner chanshui.
 	target := job.target
 	results := make([]billingResult, 0, len(target.Types))
 	for _, kind := range target.Types {
-		if kind != "consumption" {
-			result := billingProblem("not_supported", "本站没有已确认安全的错误或退款汇总接口，本次未读取明细或通过列表计数", false)
-			result.Type = kind
-			results = append(results, result)
-			continue
-		}
-		reader, ok := u.sites.(billingSummaryReader)
-		if !ok {
-			result := billingProblem("not_supported", "当前实例未提供上游账户汇总读取能力", false)
-			result.Type = kind
-			results = append(results, result)
-			continue
-		}
 		query := upstream.AIBillingSummaryQuery{
 			SiteID: target.SiteID, Group: target.Group, Model: target.Model, KeyID: target.KeyID,
+			GroupID: target.GroupID, GroupName: target.GroupName,
 			KeyName: target.KeyName, BindingID: job.binding.ID, KnownKey: job.knownKey,
 			Stream: target.Stream, RequestType: target.RequestType, BillingMode: target.BillingMode,
 			BillingType: target.BillingType, Window: job.window, AsOf: job.asOf,
@@ -493,10 +500,116 @@ func (u *upstreamReadService) runBillingJob(ctx context.Context, owner chanshui.
 		if job.accountSelection {
 			query.BindingGroupID, query.BindingGroupName = job.binding.GroupID, job.binding.GroupName
 		}
-		summary := reader.ReadAIBillingSummary(ctx, owner.UserID, owner.WorkspaceID, query, allowed, u.slots)
-		results = append(results, billingResult{Type: kind, AIBillingSummary: summary})
+		preferNative := mode == "summary" && kind == "consumption" && target.RequestID == "" && target.UpstreamRequestID == "" && target.RecordID == "" &&
+			target.ModelContains == "" && target.StatusCode == nil && target.ErrorCategory == "" && !target.BoundedTimeFilter &&
+			target.Page == 0 && target.PageSize == 0 && target.MaxPages == 0
+		reader, ok := u.sites.(billingRecordReader)
+		if !ok {
+			result := billingProblem("not_supported", "当前实例未提供上游账单明细读取能力", false)
+			result.Type = kind
+			results = append(results, result)
+			continue
+		}
+		records := reader.ReadAIBillingRecords(ctx, owner.UserID, owner.WorkspaceID, upstream.AIBillingRecordQuery{
+			AIBillingSummaryQuery: query, Mode: mode, Kind: kind,
+			ModelContains: target.ModelContains,
+			RequestID:     target.RequestID, UpstreamRequestID: target.UpstreamRequestID, RecordID: target.RecordID,
+			StatusCode: target.StatusCode, ErrorCategory: target.ErrorCategory,
+			Page: target.Page, PageSize: target.PageSize, MaxPages: target.MaxPages,
+			PreferNative: preferNative, ReservePage: reserve,
+		}, allowed, u.slots)
+		result := projectBillingRecords(mode, kind, records)
+		if job.accountSelection && result.SiteID != "" {
+			if result.KeyIdentityNote != "" {
+				result.KeyIdentityNote += "。"
+			}
+			result.KeyIdentityNote += "按已登记的上游站、Key 和组查询；多个主站账号共享同一 Key/组时，账单总额不能归属其中单个账号"
+		}
+		results = append(results, result)
 	}
 	return results
+}
+
+func projectBillingRecords(mode, kind string, source upstream.AIBillingRecords) billingResult {
+	result := billingResult{Type: kind, AIBillingSummary: source.AIBillingSummary}
+	if p := source.Pagination; p != nil {
+		result.Pagination = &billingPagination{Page: p.Page, PageSize: p.PageSize, HasMore: p.HasMore, NextPage: p.NextPage,
+			SourceTotal: p.SourceTotal, PagesRead: p.PagesRead, Scanned: p.Scanned, Complete: &p.Complete}
+	}
+	if source.Records == nil || source.Pagination == nil || source.Pagination.PagesRead == 0 {
+		return result
+	}
+	rows := source.Records
+	if mode != "summary" {
+		result.Records = &rows
+	}
+	result.PageTotals = map[string]any{"matched_records": len(rows)}
+	if len(rows) == 0 {
+		return result
+	}
+	fields := strings.Fields("quota actual_cost total_cost prompt_tokens completion_tokens input_tokens output_tokens cache_tokens cache_creation_tokens cache_read_tokens")
+	for _, field := range fields {
+		sum := new(big.Rat)
+		complete := true
+		for _, row := range rows {
+			amount, ok := mainDecimal(row[field])
+			if !ok {
+				complete = false
+				break
+			}
+			sum.Add(sum, amount)
+		}
+		if complete {
+			result.PageTotals[field] = json.Number(mainExactDecimal(sum))
+		}
+	}
+	if basis := result.AmountBasis; basis != nil {
+		field := "actual_cost"
+		if basis.RawUnit == "quota" {
+			field = "quota"
+		}
+		// A single verified conversion basis applies to every returned row and
+		// its covered amount; raw original amounts remain exact separately.
+		convert := func(value any) *float64 {
+			amount, ok := mainDecimal(value)
+			if !ok {
+				return nil
+			}
+			v, _ := amount.Float64()
+			if basis.RawUnit == "quota" {
+				if basis.QuotaPerUnit == nil || *basis.QuotaPerUnit <= 0 {
+					return nil
+				}
+				v /= *basis.QuotaPerUnit
+			}
+			if math.IsInf(v, 0) || math.IsNaN(v) {
+				return nil
+			}
+			return &v
+		}
+		basis.StationAmount = convert(result.PageTotals[field])
+		if basis.StationAmount != nil && basis.DisplayRate != nil {
+			v := *basis.StationAmount * *basis.DisplayRate
+			if !math.IsInf(v, 0) && !math.IsNaN(v) {
+				basis.DisplayAmount = &v
+			}
+		}
+		if basis.CurrentRechargeRate != nil {
+			basis.AccountingReference = upstream.AIReadAccountingAmount(basis.StationAmount, *basis.CurrentRechargeRate)
+		}
+		if mode != "summary" {
+			for _, row := range rows {
+				if amount := convert(row[field]); amount != nil {
+					row["station_amount"] = *amount
+					if basis.CurrentRechargeRate != nil {
+						row["accounting_reference"] = upstream.AIReadAccountingAmount(amount, *basis.CurrentRechargeRate)
+					}
+				}
+			}
+		}
+		basis.ConversionNote += "。金额合计仅对应本次已读取的匹配记录"
+	}
+	return result
 }
 
 func (u *upstreamReadService) readBillingHistory(ctx context.Context, owner chanshui.Owner, job *billingJob) billingResult {

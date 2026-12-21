@@ -6,6 +6,8 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+
+	"transithub/backend/internal/modules/upstream"
 )
 
 type mainObject = map[string]any
@@ -28,6 +30,11 @@ func mainFields(value any, numbers, stringsAllowed, bools string) mainObject {
 	}
 	for _, key := range strings.Fields(stringsAllowed) {
 		if v, exists := in[key]; exists {
+			if key == "upstream_request_id" {
+				if id, ok := v.(string); ok && id != "" && !upstream.SafeAIBillingRequestID(id) {
+					continue
+				}
+			}
 			if _, ok := v.(string); ok || v == nil {
 				out[key] = v
 			}
@@ -410,6 +417,9 @@ func mainUser(value any, balance bool) mainObject {
 
 func mainKey(value any) mainObject {
 	out := mainFields(value, "id user_id group_id quota quota_used current_concurrency rate_limit_5h rate_limit_1d rate_limit_7d usage_5h usage_1d usage_7d", "name status last_used_at expires_at created_at updated_at window_5h_start window_1d_start window_7d_start reset_5h_at reset_1d_at reset_7d_at", "deleted")
+	if masked := upstream.MaskAIKey(mainGet(value, "key")); masked != "" {
+		out["masked_key"] = masked
+	}
 	return out
 }
 

@@ -87,7 +87,7 @@ type mainQueryCached struct {
 	err    error
 }
 
-var errMainDetailsDisabled = errors.New("当前工作区未确认主站已经屏蔽管理员明细中的完整 Key")
+var errMainDetailsDisabled = errors.New("当前工作区未授权读取所连接主站的明细")
 
 func (s *Service) mainQuery(w http.ResponseWriter, r *http.Request) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -344,7 +344,7 @@ func mainQueryReason(err error) string {
 		return errMainBudget.Error()
 	}
 	if errors.Is(err, errMainDetailsDisabled) {
-		return "当前工作区尚未确认主站已屏蔽完整 Key，请确认后开启主站明细读取"
+		return "当前工作区尚未授权读取此主站的明细，请在 AI 调用设置中开启主站明细读取"
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return "主站查询时间已到或被取消，请缩小查询范围再试"

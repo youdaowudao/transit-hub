@@ -63,3 +63,49 @@ it('上游读取许可单独开启，检测状态延续服务返回', async () =
   expect(wrapper.get('[data-testid="ai-detection-switch"]').attributes('aria-checked')).toBe('false')
   wrapper.unmount()
 })
+
+it('Caddy 日志读取按实际来源单独授权并保留其他权限', async () => {
+  const configured = {
+    ...initial,
+    upstreamReadEnabled: true,
+    upstreamReadAvailable: true,
+    mainReadEnabled: true,
+    mainReadAvailable: true,
+    caddyReadEnabled: false,
+    caddyReadAvailable: true,
+    caddySources: [{ id: 'edge', name: 'Fixture Caddy', hosts: ['api.example.test'], runtime: true, available: true }],
+  }
+  const enabled = { ...configured, caddyReadEnabled: true, allowedIp: '192.0.2.10' }
+  request.mockReset().mockResolvedValueOnce(configured)
+    .mockResolvedValueOnce(enabled)
+    .mockRejectedValueOnce(new Error('权限保存失败，请重试'))
+    .mockResolvedValueOnce({ ...enabled, caddyReadAvailable: false, caddySources: [] })
+    .mockResolvedValueOnce({ ...enabled, caddyReadAvailable: false, caddySources: [], caddyReadEnabled: false })
+  const wrapper = mount(AICallView)
+  await flushPromises()
+  expect(wrapper.text()).toContain('Fixture Caddy')
+  expect(wrapper.text()).toContain('api.example.test')
+  expect(wrapper.text()).toContain('/api/ai/caddy-query')
+  const toggle = wrapper.get('[data-testid="ai-caddy-read-switch"]')
+  await wrapper.get('input[aria-label="允许访问的 AI IP"]').setValue('192.0.2.10')
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(request).toHaveBeenCalledWith('/settings/ai-call', { method: 'PUT', body: JSON.stringify({ workspaceId: initial.workspaceId, caddyReadEnabled: true, allowedIp: '192.0.2.10', ipSource: 'direct' }) })
+  expect(toggle.attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-main-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-upstream-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-detection-switch"]').attributes('aria-checked')).toBe('false')
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('权限保存失败')
+  expect(toggle.attributes('aria-checked')).toBe('true')
+  await wrapper.get('[role="alert"] button').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('当前工作区没有可用的 Caddy 日志源')
+  expect(toggle.attributes('disabled')).toBeUndefined()
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(toggle.attributes('aria-checked')).toBe('false')
+  expect(toggle.attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})

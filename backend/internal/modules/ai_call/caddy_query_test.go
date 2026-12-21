@@ -1,0 +1,545 @@
+package ai_call
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"transithub/backend/internal/modules/upstream"
+)
+
+const caddyFixtureWindow = `"start_time":"2026-12-21T07:00:00Z","end_time":"2026-12-21T07:30:00Z"`
+
+type caddyTestPage struct {
+	Cursor  string `json:"next_cursor"`
+	HasMore bool   `json:"has_more"`
+}
+
+type caddyTestAggregate struct {
+	Total  int            `json:"total"`
+	Status map[string]int `json:"status_counts"`
+	P50    float64        `json:"p50_ms"`
+	P95    float64        `json:"p95_ms"`
+}
+
+func caddyAggregate(t *testing.T, payload []byte) caddyTestAggregate {
+	t.Helper()
+	var response struct {
+		Results []struct {
+			Aggregate caddyTestAggregate `json:"aggregate"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(payload, &response); err != nil || len(response.Results) != 1 {
+		t.Fatalf("aggregate missing: %v %s", err, payload)
+	}
+	return response.Results[0].Aggregate
+}
+
+func caddyPage(t *testing.T, payload []byte) caddyTestPage {
+	t.Helper()
+	var response struct {
+		Results []struct {
+			Page caddyTestPage `json:"page"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(payload, &response); err != nil || len(response.Results) != 1 || !response.Results[0].Page.HasMore || response.Results[0].Page.Cursor == "" {
+		t.Fatalf("pagination missing: %v %s", err, payload)
+	}
+	return response.Results[0].Page
+}
+
+func configureCaddyFixture(t *testing.T, service *Service, rows string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "api-access.log")
+	if err := os.WriteFile(path, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := json.Marshal([]any{map[string]any{
+		"id": "edge", "name": "Fixture edge", "accessFile": path,
+		"grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{"api.example.test"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Call the public configuration entry when the feature is present, so the
+	// same test shows the missing business behavior on the pre-feature baseline.
+	service.SetCaddySources(string(config))
+	return path
+}
+
+func TestAICaddyRotationPaginationAndPermissionIndependence(t *testing.T) {
+	service, store, _, mux := mainFixtureService()
+	path := configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/messages","remote_ip":"192.0.2.30"},"status":200,"duration":2,"size":10}
+`)
+	archived, err := os.Create(filepath.Join(filepath.Dir(path), "api-access-previous.log.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(archived)
+	if _, err := gz.Write([]byte(`{"ts":1797836600,"request":{"host":"api.example.test","method":"GET","uri":"/v1/models","remote_ip":"192.0.2.31"},"status":404,"duration":0.5,"size":12}
+`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := archived.Close(); err != nil {
+		t.Fatal(err)
+	}
+	config, _ := json.Marshal([]any{map[string]any{
+		"id": "edge", "name": "Fixture edge", "accessFile": path, "rotationGlob": "api-access-*.log.gz",
+		"grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{"api.example.test"}}},
+	}})
+	service.SetCaddySources(string(config))
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	if store.mainAllowed || store.allowed || store.readAllowed {
+		t.Fatal("Caddy log permission enabled a different feature")
+	}
+	body := func(cursor string) string {
+		token := ""
+		if cursor != "" {
+			x, _ := json.Marshal(cursor)
+			token = ",\"cursor\":" + string(x)
+		}
+		return `{"queries":[{"id":"access","view":"access","filters":{` + caddyFixtureWindow + `,"page_size":1` + token + `}}]}`
+	}
+	w := request(mux, "POST", "/api/ai/caddy-query", body(""), fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "/v1/messages") || strings.Contains(w.Body.String(), "192.0.2.31") {
+		t.Fatalf("first page: %d %s", w.Code, w.Body)
+	}
+	cursor := caddyPage(t, w.Body.Bytes()).Cursor
+	w = request(mux, "POST", "/api/ai/caddy-query", body(cursor), fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "/v1/models") || strings.Contains(w.Body.String(), "192.0.2.30") {
+		t.Fatalf("rotation second page: %d %s", w.Code, w.Body)
+	}
+	if err := os.Rename(path, filepath.Join(filepath.Dir(path), "api-access-rotated.log")); err != nil {
+		t.Fatal(err)
+	}
+	w = request(mux, "POST", "/api/ai/caddy-query", body(""), fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "/v1/models") || !strings.Contains(w.Body.String(), `"status":"partial"`) {
+		t.Fatalf("history should remain queryable while active file is absent: %d %s", w.Code, w.Body)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w = request(mux, "POST", "/api/ai/caddy-query", body(cursor), fixtureIP, false)
+	if strings.Contains(w.Body.String(), "192.0.2.31") || !strings.Contains(w.Body.String(), "第一页") {
+		t.Fatalf("rotation did not invalidate pagination: %d %s", w.Code, w.Body)
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":false,"allowedIp":"192.0.2.10"}`)
+	if w := request(mux, "POST", "/api/ai/caddy-query", body(""), fixtureIP, false); w.Code != 403 {
+		t.Fatalf("revoked Caddy permission: %d", w.Code)
+	}
+}
+
+func TestAICaddySourceConfigurationPreventsDuplicateCounting(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	path := configureCaddyFixture(t, service, "")
+	other := filepath.Join(filepath.Dir(path), "another-access.log")
+	if err := os.WriteFile(other, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := func(id, file string, runtime bool) map[string]any {
+		return map[string]any{"id": id, "name": "Fixture edge", "accessFile": file,
+			"grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{"api.example.test"}, "runtime": runtime}}}
+	}
+	for _, sources := range [][]any{{source("edge", path, false), source("alias", path, false)}, {source("edge", path, true), source("other", other, true)}} {
+		config, _ := json.Marshal(sources)
+		service.SetCaddySources(string(config))
+		w := request(mux, "GET", "/api/settings/ai-call", "", fixtureIP, true)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"caddyReadAvailable":false`) || strings.Contains(w.Body.String(), path) {
+			t.Fatalf("duplicate source config should fail safely: %d %s", w.Code, w.Body)
+		}
+	}
+}
+
+func TestAICaddyRotationDuringSnapshotCaptureIsPartial(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api-access.log")
+	if err := os.WriteFile(path, []byte("old log\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := caddySource{caddySourceConfig: caddySourceConfig{
+		ID: "edge", AccessFile: path, RotationGlob: filepath.Join(dir, "api-access-*.log.gz"),
+	}}
+	plan, err := captureCaddySnapshotPlan(source)
+	if err != nil || len(plan.rotations) != 0 {
+		t.Fatalf("initial snapshot plan: %v", err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "api-access-rotated.log.gz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("new log\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	coverage := caddyCoverage{Complete: true}
+	files, err := openCaddySnapshot(source, plan, nil, &coverage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeCaddyFiles(files)
+	if coverage.Complete || len(coverage.Reasons) == 0 || !strings.Contains(strings.Join(coverage.Reasons, " "), "轮转") {
+		t.Fatal("initial rotation left an incomplete snapshot marked complete")
+	}
+}
+
+func TestAICaddyRuntimePositionsAndSafeErrors(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	path := configureCaddyFixture(t, service, "")
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	body := func(cursor string) string {
+		next := ""
+		if cursor != "" {
+			data, _ := json.Marshal(cursor)
+			next = ",\"cursor\":" + string(data)
+		}
+		return `{"queries":[{"id":"runtime","view":"runtime","filters":{` + caddyFixtureWindow + `,"page_size":1` + next + `}}]}`
+	}
+	w := request(mux, "POST", "/api/ai/caddy-query", body(""), fixtureIP, false)
+	if w.Code == 200 && strings.Contains(w.Body.String(), `"status":"ok"`) {
+		t.Fatalf("global runtime must be separately granted: %s", w.Body)
+	}
+	config, _ := json.Marshal([]any{map[string]any{
+		"id": "edge", "name": "Fixture edge", "accessFile": path,
+		"grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{"api.example.test"}, "runtime": true}},
+	}})
+	service.SetCaddySources(string(config))
+	journalLine := func(cursor, stamp, msg string) string {
+		event, _ := json.Marshal(map[string]any{"level": "error", "logger": "http.log.error", "msg": msg})
+		raw, _ := json.Marshal(map[string]any{"__CURSOR": cursor, "__REALTIME_TIMESTAMP": stamp, "MESSAGE": string(event)})
+		return string(raw) + "\n"
+	}
+	journal := journalLine("s=earlier", "1797836600000000", "context canceled") +
+		journalLine("s=later", "1797836700000000", "dial tcp 127.0.0.1:8080: connection refused; token=synthetic-secret-runtime")
+	service.caddy.journalReader = func(context.Context, time.Time, time.Time) (io.ReadCloser, func() error, error) {
+		return io.NopCloser(strings.NewReader(journal)), func() error { return nil }, nil
+	}
+	w = request(mux, "POST", "/api/ai/caddy-query", body(""), fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "connection refused") || !strings.Contains(w.Body.String(), "127.0.0.1:8080") || strings.Contains(w.Body.String(), "synthetic-secret-runtime") {
+		t.Fatalf("runtime projection: %d %s", w.Code, w.Body)
+	}
+	cursor := caddyPage(t, w.Body.Bytes()).Cursor
+	w = request(mux, "POST", "/api/ai/caddy-query", body(cursor), fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "context canceled") {
+		t.Fatalf("runtime page: %d %s", w.Code, w.Body)
+	}
+	journal += journalLine("s=new", "1797836650000000", "i/o timeout")
+	w = request(mux, "POST", "/api/ai/caddy-query", body(cursor), fixtureIP, false)
+	if !strings.Contains(w.Body.String(), "第一页") || strings.Contains(w.Body.String(), "context canceled") {
+		t.Fatalf("journal coverage changed: %d %s", w.Code, w.Body)
+	}
+}
+
+type caddyEvidenceFixture struct {
+	*mainFixture
+	usageRead   bool
+	errorRead   bool
+	addLateUser bool
+	afterRead   func()
+}
+
+func (f *caddyEvidenceFixture) AIMainRead(_ context.Context, _ upstream.Session, path string, query url.Values, _ []int64) (map[string]any, error) {
+	if f.afterRead != nil {
+		defer f.afterRead()
+	}
+	items := []any{}
+	switch path {
+	case "/api/v1/admin/usage":
+		f.usageRead = true
+		user := query.Get("user_id")
+		if user == "1273" {
+			for i := 0; i < 21; i++ {
+				items = append(items, map[string]any{
+					"id": i + 1, "user_id": 1273, "request_id": fmt.Sprintf("no-edge-%d", i),
+					"created_at": time.Unix(1797836660+int64(i), 0).UTC().Format(time.RFC3339),
+					"ip_address": "192.0.2.100", "inbound_endpoint": "/v1/chat/completions",
+				})
+			}
+			break
+		}
+		if user != "18" {
+			return nil, fmt.Errorf("usage lookup not scoped")
+		}
+		for i := 0; i < 222; i++ {
+			items = append(items, map[string]any{
+				"id": i + 1, "user_id": 18, "request_id": fmt.Sprintf("main-%d", i),
+				"created_at": time.Unix(1797836660+int64(i), 0).UTC().Format(time.RFC3339),
+				"ip_address": "192.0.2.17", "inbound_endpoint": "/v1/chat/completions",
+				"duration_ms": 6925, "api_key": map[string]any{"key": "synthetic-secret-main"},
+			})
+		}
+		if f.addLateUser {
+			items = append(items, map[string]any{
+				"id": 223, "user_id": 18, "request_id": "late-usage",
+				"created_at": "2026-12-21T07:08:00Z", "ip_address": "192.0.2.19", "inbound_endpoint": "/v1/chat/completions",
+			})
+		}
+	case "/api/v1/admin/ops/error-records":
+		f.errorRead = true
+		if query.Get("user_id") == "1273" && query.Get("display") == "raw" {
+			break
+		}
+		if query.Get("user_id") != "18" || query.Get("display") != "raw" {
+			return nil, fmt.Errorf("error lookup not scoped")
+		}
+		items = append(items, map[string]any{
+			"id": 332068, "user_id": 18, "request_id": "main-long", "client_request_id": "client-long",
+			"created_at": "2026-12-21T07:05:06.218Z", "client_ip": "192.0.2.17",
+			"request_path": "/v1/chat/completions", "status_code": 499, "upstream_status_code": 524,
+		})
+	case "/api/v1/admin/ops/errors/332068":
+		return map[string]any{"code": 0, "data": map[string]any{
+			"id": 332068, "user_id": 18, "request_id": "main-long", "created_at": "2026-12-21T07:05:06.218Z",
+			"client_ip": "192.0.2.17", "request_path": "/v1/chat/completions", "status_code": 499,
+		}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected Caddy association request")
+	}
+	total := len(items)
+	page, _ := strconv.Atoi(query.Get("page"))
+	size, _ := strconv.Atoi(query.Get("page_size"))
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 100
+	}
+	start := min(total, (page-1)*size)
+	end := min(total, start+size)
+	return map[string]any{"code": 0, "data": map[string]any{"items": items[start:end], "total": total, "page": page, "page_size": size}}, nil
+}
+
+func TestAICaddyUserSearchUsesExistingPermissionAndCandidateEvidence(t *testing.T) {
+	service, _, original, mux := mainFixtureService()
+	fixture := &caddyEvidenceFixture{mainFixture: original}
+	service.upstreamRead.platform = fixture
+	var logs strings.Builder
+	// Replay the incident counts with synthetic addresses and times. Other
+	// visitors in the same window must stay out of the user's candidates.
+	appendLog := func(ip string, ts float64, status int, duration float64) {
+		row := map[string]any{"ts": ts, "request": map[string]any{"host": "api.example.test", "method": "POST", "uri": "/v1/chat/completions", "remote_ip": ip}, "status": status, "duration": duration, "size": 0}
+		b, _ := json.Marshal(row)
+		logs.Write(b)
+		logs.WriteByte('\n')
+	}
+	for i := 0; i < 222; i++ {
+		duration := 7.08501
+		if i < 110 {
+			duration = 5
+		} else if i >= 211 {
+			duration = 22.29126
+		}
+		appendLog("192.0.2.17", 1797836660+float64(i), 200, duration)
+	}
+	appendLog("192.0.2.17", 1797836700.987, 0, 119.91784)
+	for i := 0; i < 345; i++ {
+		appendLog("192.0.2.19", 1797836660+float64(i), 200, 1)
+	}
+	for status, count := range map[int]int{401: 7, 0: 5, 404: 2, 403: 1} {
+		for i := 0; i < count; i++ {
+			appendLog("192.0.2.19", 1797836660+float64(i), status, 1)
+		}
+	}
+	// Match the real handoff window's 11,707 allowed-host entries and
+	// one other host. These non-generation records must not inflate the
+	// five-route generation counts or identify the subject user.
+	for i := 0; i < 11125; i++ {
+		host := "api.example.test"
+		if i == 11124 {
+			host = "other.example.test"
+		}
+		row := map[string]any{"ts": 1797836660 + float64(i%900), "request": map[string]any{
+			"host": host, "method": "GET", "uri": "/v1/models", "remote_ip": "192.0.2.20"}, "status": 200, "duration": 0.002, "size": 128}
+		b, _ := json.Marshal(row)
+		logs.Write(b)
+		logs.WriteByte('\n')
+	}
+	configureCaddyFixture(t, service, logs.String())
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	all := `{"queries":[{"id":"all","view":"access","filters":{` + caddyFixtureWindow + `,"method":"POST","path":"/v1/chat/completions","page_size":1}}]}`
+	started := time.Now()
+	w := request(mux, "POST", "/api/ai/caddy-query", all, fixtureIP, false)
+	aggregate := caddyAggregate(t, w.Body.Bytes())
+	if w.Code != 200 || aggregate.Total != 583 || aggregate.Status["200"] != 567 || aggregate.Status["401"] != 7 || aggregate.Status["0"] != 6 || aggregate.Status["404"] != 2 || aggregate.Status["403"] != 1 {
+		t.Fatalf("incident status counts: %+v", aggregate)
+	}
+	t.Logf("synthetic incident scan: 11708 lines, %d input bytes, %d response bytes, %s, 583 matching records", logs.Len(), w.Body.Len(), time.Since(started))
+	if fixture.errorRead || fixture.usageRead {
+		t.Fatal("direct Caddy query unexpectedly called the main site")
+	}
+	body := `{"queries":[{"id":"user","view":"user","filters":{` + caddyFixtureWindow + `,"user_id":18,"status":0}}]}`
+	w = request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	if w.Code != 200 || !fixture.errorRead || fixture.usageRead {
+		t.Fatalf("unconfirmed usage must not be called: %d %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "332068") || !strings.Contains(w.Body.String(), "119917") || strings.Contains(w.Body.String(), "192.0.2.19") {
+		t.Fatalf("long request candidate missing or wrong address: %s", w.Body)
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadDetailsEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w = request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	if w.Code != 200 || !fixture.usageRead || strings.Contains(w.Body.String(), "synthetic-secret-main") || strings.Contains(w.Body.String(), "192.0.2.19") {
+		t.Fatalf("authorized association: %d %s", w.Code, w.Body)
+	}
+	noMatch := `{"queries":[{"id":"no-edge","view":"user","filters":{` + caddyFixtureWindow + `,"user_id":1273}}]}`
+	w = request(mux, "POST", "/api/ai/caddy-query", noMatch, fixtureIP, false)
+	if w.Code != 200 || caddyAggregate(t, w.Body.Bytes()).Total != 0 || !strings.Contains(w.Body.String(), `"address_candidate_count":0`) || !strings.Contains(w.Body.String(), "no-edge-20") {
+		t.Fatalf("21 known main requests without a Caddy source-address candidate: %d %s", w.Code, w.Body)
+	}
+	body = `{"queries":[{"id":"user","view":"user","filters":{` + caddyFixtureWindow + `,"user_id":18,"page_size":1}}]}`
+	w = request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	if w.Code != 200 {
+		t.Fatalf("candidate first page: %d %s", w.Code, w.Body)
+	}
+	aggregate = caddyAggregate(t, w.Body.Bytes())
+	if aggregate.Total != 223 || aggregate.Status["200"] != 222 || aggregate.Status["0"] != 1 ||
+		aggregate.P50 < 7085 || aggregate.P50 > 7085.02 || aggregate.P95 < 22291.25 || aggregate.P95 > 22291.27 {
+		t.Fatalf("user candidate stats: %+v", aggregate)
+	}
+	cursor := caddyPage(t, w.Body.Bytes()).Cursor
+	cursorJSON, _ := json.Marshal(cursor)
+	next := `{"queries":[{"id":"user","view":"user","filters":{` + caddyFixtureWindow + `,"user_id":18,"page_size":1,"cursor":` + string(cursorJSON) + `}}]}`
+	fixture.addLateUser = true
+	w = request(mux, "POST", "/api/ai/caddy-query", next, fixtureIP, false)
+	if !strings.Contains(w.Body.String(), "第一页") {
+		t.Fatalf("late usage evidence must invalidate continuation: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestAICaddyAccessAuthorizedBusinessFieldsAndCredentialBoundary(t *testing.T) {
+	service, _, _, mux := mainFixtureService()
+	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/chat/completions?alt=sse&key=synthetic-secret-query&stream=true","proto":"HTTP/2.0","remote_ip":"192.0.2.17","headers":{"Content-Type":["application/json"],"Authorization":["synthetic-secret-auth"],"Cookie":["synthetic-secret-cookie"]}},"resp_headers":{"Retry-After":["10"],"Set-Cookie":["synthetic-secret-cookie"]},"status":0,"duration":119.91784,"size":0,"extra":"synthetic-secret-extra"}
+{"ts":1797836701,"request":{"host":"other.example.test","method":"POST","uri":"/v1/messages","remote_ip":"192.0.2.18"},"status":200,"duration":1,"size":1}
+`)
+	body := `{"queries":[{"id":"incident","view":"access","filters":{` + caddyFixtureWindow + `,"status":0,"remote_ip":"192.0.2.17"}}]}`
+	if w := request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false); w.Code != http.StatusForbidden {
+		t.Fatalf("ungranted Caddy read: got %d", w.Code)
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10","ipSource":"direct"}`)
+	if w := request(mux, "PUT", "/api/settings/ai-call", `{"workspaceId":"fixture-workspace","enabled":false,"allowedIp":""}`, fixtureIP, true); w.Code != 422 {
+		t.Fatalf("legacy save cleared the IP needed by a Caddy-only grant: %d", w.Code)
+	}
+	if w := request(mux, "GET", "/api/ai/workspaces?feature=caddy-read", "", fixtureIP, false); w.Code != 200 || !strings.Contains(w.Body.String(), fixtureOwner.WorkspaceID) {
+		t.Fatalf("Caddy workspaces discovery: %d %s", w.Code, w.Body)
+	}
+	if w := request(mux, "POST", "/api/ai/caddy-query", body, wrongIP, false); w.Code != http.StatusForbidden {
+		t.Fatalf("wrong source IP: got %d", w.Code)
+	}
+	w := request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	if w.Code != http.StatusOK {
+		t.Fatalf("authorized read: got %d %s", w.Code, w.Body)
+	}
+	response := w.Body.String()
+	for _, value := range []string{"/v1/chat/completions", "sse", "stream", "192.0.2.17", "application/json", "119917", "10"} {
+		if !strings.Contains(response, value) {
+			t.Errorf("missing diagnostic value %q: %s", value, response)
+		}
+	}
+	for _, value := range []string{"synthetic-secret", "other.example.test", "192.0.2.18", "api-access.log"} {
+		if strings.Contains(response, value) {
+			t.Errorf("forbidden value %q in response", value)
+		}
+	}
+}
+
+func TestAICaddyDirectRequestIDWorksWithoutMainPermission(t *testing.T) {
+	service, _, main, mux := mainFixtureService()
+	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/chat/completions","remote_ip":"192.0.2.17"},"resp_headers":{"X-Client-Request-ID":["11111111-1111-4111-8111-111111111111"]},"status":200,"duration":1,"size":1}
+{"ts":1797836701,"request":{"host":"api.example.test","method":"POST","uri":"/v1/messages","remote_ip":"192.0.2.17"},"resp_headers":{"X-Client-Request-ID":["22222222-2222-4222-8222-222222222222"]},"status":500,"duration":2,"size":2}
+{"ts":1797836702,"request":{"host":"api.example.test","method":"POST","uri":"/v1/messages","remote_ip":"192.0.2.17"},"resp_headers":{"X-Request-ID":["provider-request"]},"status":502,"duration":3,"size":3}
+`)
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	body := `{"queries":[{"id":"req","view":"request","filters":{` + caddyFixtureWindow + `,"client_request_id":"11111111-1111-4111-8111-111111111111"}}]}`
+	w := request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	aggregate := caddyAggregate(t, w.Body.Bytes())
+	if w.Code != 200 || aggregate.Total != 1 || !strings.Contains(w.Body.String(), "exact_id") || strings.Contains(w.Body.String(), "22222222-2222-4222-8222-222222222222") {
+		t.Fatalf("direct client request ID: %d %s", w.Code, w.Body)
+	}
+	if len(main.calls) != 0 {
+		t.Fatal("lookup without a main-site grant contacted the main site")
+	}
+	body = `{"queries":[{"id":"req","view":"request","filters":{` + caddyFixtureWindow + `,"request_id":"provider-request"}}]}`
+	w = request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	aggregate = caddyAggregate(t, w.Body.Bytes())
+	if w.Code != 200 || aggregate.Total != 1 || !strings.Contains(w.Body.String(), `"recorded_id_match":true`) || strings.Contains(w.Body.String(), `"kind":"exact_id"`) {
+		t.Fatalf("upstream-overwritable response ID must remain searchable without a false main join: %d %s", w.Code, w.Body)
+	}
+	user := `{"queries":[{"id":"user","view":"user","filters":{` + caddyFixtureWindow + `,"user_id":18}}]}`
+	w = request(mux, "POST", "/api/ai/caddy-query", user, fixtureIP, false)
+	if !strings.Contains(w.Body.String(), `"status":"unavailable"`) || strings.Contains(w.Body.String(), "192.0.2.17") {
+		t.Fatalf("user-only lookup without evidence: %d %s", w.Code, w.Body)
+	}
+	for _, filter := range []string{`"file":"/var/log/caddy/other.log"`, `"command":"journalctl"`, `"host":"other.example.test"`} {
+		w = request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"invalid","view":"access","filters":{`+caddyFixtureWindow+","+filter+`}}]}`, fixtureIP, false)
+		if strings.Contains(w.Body.String(), `"status":"ok"`) || strings.Contains(w.Body.String(), "192.0.2.17") {
+			t.Fatalf("unauthorized filter: %s %d %s", filter, w.Code, w.Body)
+		}
+	}
+}
+
+func TestAICaddyRevocationRemovesDerivedEvidenceAndPreservesDirectRead(t *testing.T) {
+	for _, revokeAll := range []bool{false, true} {
+		service, store, original, mux := mainFixtureService()
+		fixture := &caddyEvidenceFixture{mainFixture: original, afterRead: func() {
+			if revokeAll {
+				store.caddyAllowed = false
+			} else {
+				store.mainAllowed = false
+			}
+		}}
+		service.upstreamRead.platform = fixture
+		configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/chat/completions","remote_ip":"192.0.2.17"},"status":0,"duration":119.91784,"size":0}
+`)
+		mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+		body := `{"queries":[{"id":"user","view":"user","filters":{` + caddyFixtureWindow + `,"user_id":18}},{"id":"direct","view":"access","filters":{` + caddyFixtureWindow + `,"status":0}}]}`
+		w := request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+		if revokeAll {
+			if w.Code != 403 || strings.Contains(w.Body.String(), "192.0.2.17") || strings.Contains(w.Body.String(), "332068") {
+				t.Fatalf("revoked Caddy permission exposed data: %d %s", w.Code, w.Body)
+			}
+			continue
+		}
+		var response struct {
+			Results []struct {
+				Status      string          `json:"status"`
+				Data        json.RawMessage `json:"data"`
+				Association json.RawMessage `json:"association"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != 200 || len(response.Results) != 2 {
+			t.Fatalf("mixed query: %d %v %s", w.Code, err, w.Body)
+		}
+		if response.Results[0].Status != "unavailable" || len(response.Results[0].Association) != 0 || string(response.Results[0].Data) != "[]" ||
+			!strings.Contains(string(response.Results[1].Data), "192.0.2.17") || strings.Contains(w.Body.String(), "332068") {
+			t.Fatalf("main revoke leaked association or blocked independent access: %s", w.Body)
+		}
+	}
+}
+
+func TestAICaddyRevocationAndRestartDiscardDerivedErrorWindow(t *testing.T) {
+	service, store, original, mux := mainFixtureService()
+	fixture := &caddyEvidenceFixture{mainFixture: original, afterRead: func() { store.mainAllowed = false }}
+	service.upstreamRead.platform = fixture
+	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/chat/completions","remote_ip":"192.0.2.17"},"status":0,"duration":119.91784,"size":0}
+`)
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyReadEnabled":true,"mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"error","view":"request","filters":{"error_id":332068}}]}`, fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"unavailable"`) || strings.Contains(w.Body.String(), `"window"`) ||
+		strings.Contains(w.Body.String(), "07:05:06") || strings.Contains(w.Body.String(), "192.0.2.17") {
+		t.Fatalf("revoked error lookup retained derived window/evidence: %d %s", w.Code, w.Body)
+	}
+	result := caddyQueryResult{Window: map[string]time.Time{"start_time": time.Unix(1797836700, 0)}, Association: &caddyAssociation{}, Missing: []string{"derived"}}
+	restarted := caddyRestart(result, caddySnapshotChanged)
+	if restarted.Window != nil || restarted.Association != nil || restarted.Missing != nil {
+		t.Fatal("cursor rejection retained error-derived fields")
+	}
+}

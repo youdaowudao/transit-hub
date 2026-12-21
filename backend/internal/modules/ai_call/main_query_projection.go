@@ -621,7 +621,7 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 	// A successful zero-row result must remain distinguishable from a changed schema.
 	collection := ""
 	switch call.Projection {
-	case "errorRecords", "errorList", "requests", "systemLogs", "usageDetails", "keys", "catalogGroups", "catalogAccounts", "channels", "tasks", "performance":
+	case "caddyErrorRecords", "caddyRequests", "caddySystemLogs", "caddyUsage", "errorRecords", "errorList", "requests", "systemLogs", "usageDetails", "keys", "catalogGroups", "catalogAccounts", "channels", "tasks", "performance":
 		collection = "items"
 	case "models", "candidates":
 		collection = "models"
@@ -680,6 +680,12 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 			return row
 		})
 		return out, nil
+	case "caddyErrorRecords":
+		return mainPage(value, func(v any) mainObject { return mainCaddyEvidence(v, "error") }), nil
+	case "caddyErrorDetail":
+		return mainCaddyEvidence(value, "detail"), nil
+	case "caddyRequests", "caddySystemLogs", "caddyUsage":
+		return mainPage(value, func(v any) mainObject { return mainCaddyEvidence(v, call.Projection) }), nil
 	case "errorRecords":
 		out := mainPage(value, mainErrorRecord)
 		mainMapRows(out, value, "recovery", true, mainRecovery)

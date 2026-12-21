@@ -728,6 +728,65 @@ func safeUpstreamMessage(value string, secrets ...string) string {
 	return string(runes)
 }
 
+// AI diagnostics are sourced from specific business text fields only. Reuse
+// the established credential and URL redaction without the short UI error
+// message truncation. Opaque words and structured payloads are not evidence.
+var aiOpaqueDiagnosticWord = regexp.MustCompile(`[A-Za-z0-9_./+%=-]{16,}`)
+var aiShortOpaqueDiagnosticWord = regexp.MustCompile(`[A-Za-z0-9]{8,}`)
+
+func maskShortOpaqueDiagnosticWord(word string) string {
+	var lower, upper, digit bool
+	transitions := 0
+	previousDigit := unicode.IsDigit(rune(word[0]))
+	for _, r := range word {
+		lower = lower || unicode.IsLower(r)
+		upper = upper || unicode.IsUpper(r)
+		isDigit := unicode.IsDigit(r)
+		digit = digit || isDigit
+		if isDigit != previousDigit {
+			transitions++
+			previousDigit = isDigit
+		}
+	}
+	if digit && (lower && upper || transitions >= 3) {
+		return "[已遮盖]"
+	}
+	return word
+}
+
+func SafeAIDiagnosticText(value string) string {
+	value = strings.TrimSpace(stripInvisible(value))
+	if value == "" || strings.ContainsAny(value, "{}[]<>\\`") {
+		return ""
+	}
+	value = maskCredentials(value, nil)
+	// A URL path can itself carry an authentication token. Keep the host only.
+	value = messageURL.ReplaceAllStringFunc(value, func(raw string) string {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return "[地址已遮盖]"
+		}
+		return parsed.Scheme + "://" + parsed.Hostname()
+	})
+	value = messageQuery.ReplaceAllString(value, "[查询已遮盖]")
+	if match := aiCredentialShape.FindStringIndex(value); match != nil {
+		value = strings.TrimSpace(value[:match[0]]) + " " + maskedCredential
+	}
+	value = longMessageToken.ReplaceAllString(value, "[已遮盖]")
+	value = aiShortOpaqueDiagnosticWord.ReplaceAllStringFunc(value, maskShortOpaqueDiagnosticWord)
+	value = aiOpaqueDiagnosticWord.ReplaceAllStringFunc(value, func(word string) string {
+		if looksLikePlainWord(word) {
+			return word
+		}
+		return "[已遮盖]"
+	})
+	value = strings.TrimSpace(value)
+	if value == "[已遮盖]" || value == maskedCredential {
+		return ""
+	}
+	return value
+}
+
 func safeHost(value string) string {
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {

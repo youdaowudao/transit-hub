@@ -57,3 +57,80 @@ func TestAIMainReadFixedMethodOriginAndBatchBody(t *testing.T) {
 		t.Fatalf("permission or scope bypass: %d", calls)
 	}
 }
+
+func TestAIMainReadExpandedRoutesAndPassiveGuard(t *testing.T) {
+	var paths []string
+	client := &http.Client{Transport: aiReadTransport(func(req *http.Request) (*http.Response, error) {
+		paths = append(paths, req.URL.Path)
+		body := `{"code":0,"data":{"items":[]}}`
+		if strings.HasSuffix(req.URL.Path, "/whitelist-test-run") {
+			body = `{"plan":null,"result":null,"applicable":false,"supports_draft_models":true}`
+		}
+		if strings.HasSuffix(req.URL.Path, "/scheduled-test-plans") {
+			body = `[{"id":9007199254740993,"account_id":637}]`
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}
+	s := NewPlatformService(NewHTTPClient(client))
+	session := Session{BaseURL: "https://fixture.example.test", Platform: PlatformSub2API, AdminAPIKey: "synthetic-admin"}
+	ctx, err := WithAIMainRead(t.Context(), session.BaseURL, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/admin/users", "/api/v1/admin/groups/61/api-keys", "/api/v1/admin/subscriptions/33/progress", "/api/v1/admin/accounts/637/scheduled-test-plans", "/api/v1/admin/accounts/637/whitelist-test-run", "/api/v1/admin/ops/ingress-rejections/health", "/api/v1/admin/dashboard/ws-ingress-runtime", "/api/v1/admin/audit-logs/42"} {
+		result, err := s.AIMainRead(ctx, session, path, nil, nil)
+		if err != nil {
+			t.Fatal("approved route failed", path, err)
+		}
+		if strings.HasSuffix(path, "/whitelist-test-run") {
+			if data, ok := result["data"].(map[string]any); !ok || data["supports_draft_models"] != true {
+				t.Fatal("raw whitelist object unavailable")
+			}
+		}
+		if strings.HasSuffix(path, "/scheduled-test-plans") && result["data"].([]any)[0].(map[string]any)["id"] != json.Number("9007199254740993") {
+			t.Fatal("raw array numeric ID lost")
+		}
+	}
+	if _, err = s.AIMainRead(ctx, session, "/api/v1/admin/accounts/637/usage", url.Values{"source": {"passive"}}, nil); err != nil {
+		t.Fatal("passive source failed", err)
+	}
+	for _, q := range []url.Values{nil, {"source": {"active"}}, {"source": {"passive"}, "force": {"true"}}} {
+		if _, err = s.AIMainRead(ctx, session, "/api/v1/admin/accounts/637/usage", q, nil); err == nil {
+			t.Fatal("active account query escaped")
+		}
+	}
+	for _, path := range []string{"/api/v1/admin/system/version", "/api/v1/admin/accounts/637/models", "/api/v1/admin/groups/61/test-models", "/api/v1/admin/proxies/data", "/api/v1/admin/settings/admin-api-key", "/api/v1/admin/video-tasks/1/check-upstream-charge"} {
+		if _, err = s.AIMainRead(ctx, session, path, nil, nil); err == nil {
+			t.Fatal("active or credential route escaped")
+		}
+	}
+	if len(paths) != 9 {
+		t.Fatalf("unexpected requests %d", len(paths))
+	}
+}
+
+func TestAIMainDiagnosticTextRetainsSafeBusinessContext(t *testing.T) {
+	message := "Timed out reading request body after 30 seconds"
+	if got := SafeAIDiagnosticText(message); got != message {
+		t.Fatalf("safe business context lost: %q", got)
+	}
+	for _, raw := range []string{
+		"Timed out reading request body Authorization: Bearer synthetic-short-secret",
+		"Timed out reading request body sk-synthetic-short-secret",
+		"Timed out reading request body https://user:synthetic-short-secret@example.test/path?credential=synthetic-short-secret",
+		"Timed out reading request body synthetic-short-secret",
+	} {
+		got := SafeAIDiagnosticText(raw)
+		if !strings.Contains(got, "Timed out reading request body") || strings.Contains(got, "synthetic-short-secret") {
+			t.Fatal("unsafe or lost business context")
+		}
+	}
+}
+
+func TestAIMainReviewShortOpaqueDiagnostic(t *testing.T) {
+	for _, synthetic := range []string{"aB3c4D5e6F7g", "a1b2c3d4e5f6"} {
+		if got := SafeAIDiagnosticText("Failed reading request body " + synthetic); strings.Contains(got, synthetic) || !strings.Contains(got, "Failed reading request body") {
+			t.Fatal("unmarked opaque diagnostic leaked or lost safe context")
+		}
+	}
+}

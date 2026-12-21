@@ -26,6 +26,7 @@ type mainFixture struct {
 	rosterReads  int
 	groupReads   int
 	groupRosters map[string][]upstream.AdminGroupAccountInfo
+	responses    map[string]any
 }
 
 func (f *mainFixture) StoredSession(ctx context.Context, user, workspace string) (upstream.Session, bool, error) {
@@ -58,6 +59,9 @@ func (f *mainFixture) AIMainRead(_ context.Context, _ upstream.Session, path str
 	f.calls = append(f.calls, mainFixtureCall{path, query, ids})
 	f.mu.Unlock()
 	var data any
+	if data, ok := f.responses[path]; ok {
+		return map[string]any{"code": json.Number("0"), "data": data}, nil
+	}
 	switch path {
 	case "/api/v1/admin/ops/dashboard/snapshot-v2":
 		data = map[string]any{"overview": map[string]any{"success_count": json.Number("1605"), "error_count_total": json.Number("33"), "ttft": map[string]any{"p95_ms": json.Number("230")}}, "throughput_trend": map[string]any{"points": []any{map[string]any{"switch_count": json.Number("2")}}}}
@@ -78,7 +82,7 @@ func (f *mainFixture) AIMainRead(_ context.Context, _ upstream.Session, path str
 	case "/api/v1/admin/dashboard/user-breakdown":
 		data = map[string]any{"users": []any{map[string]any{"user_id": json.Number("123"), "email": "fixture@example.test", "requests": json.Number("303"), "actual_cost": json.Number("8.91074214")}}, "start_date": "2026-12-21", "end_date": "2026-12-21"}
 	case "/api/v1/admin/usage":
-		data = map[string]any{"items": []any{map[string]any{"id": json.Number("9007199254740993"), "user_id": json.Number("123"), "api_key_id": json.Number("456"), "account_id": json.Number("637"), "request_id": "main-fixture-request", "upstream_request_id": "fixture-request", "model": "fixture-model", "actual_cost": json.Number("2.34"), "api_key": map[string]any{"id": json.Number("456"), "name": "customer-key", "key": "synthetic-real-key"}, "user_agent": "synthetic-private-text", "session_id": "synthetic-private-session", "error_body": "synthetic-private-body"}}, "total": json.Number("1"), "page": json.Number("1"), "page_size": json.Number("20")}
+		data = map[string]any{"items": []any{map[string]any{"id": json.Number("9007199254740993"), "user_id": json.Number("123"), "api_key_id": json.Number("456"), "account_id": json.Number("637"), "request_id": "main-fixture-request", "upstream_request_id": "fixture-request", "model": "fixture-model", "actual_cost": json.Number("2.34"), "api_key": map[string]any{"id": json.Number("456"), "name": "customer-key", "key": "synthetic-real-key"}, "user_agent": "synthetic-private-text", "session_id": "sk-synthetic-private-session", "error_body": "synthetic-private-body"}}, "total": json.Number("1"), "page": json.Number("1"), "page_size": json.Number("20")}
 	case "/api/v1/admin/ops/requests":
 		data = map[string]any{"items": []any{map[string]any{"request_id": "fixture-request", "error_id": json.Number("42"), "created_at": "2026-12-21T06:00:00Z", "kind": "error"}, map[string]any{"request_id": "unrelated", "error_id": json.Number("43")}}, "total": json.Number("2")}
 	case "/api/v1/admin/ops/system-logs":
@@ -95,6 +99,165 @@ func (f *mainFixture) AIMainRead(_ context.Context, _ upstream.Session, path str
 		data = map[string]any{}
 	}
 	return map[string]any{"code": json.Number("0"), "data": data}, nil
+}
+
+func TestAIMainQueryUploadEvidence(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{
+		"/api/v1/admin/usage": mainObject{"items": []any{mainObject{
+			"id": 17, "request_id": "request-17", "api_key_id": 456, "session_id": "conversation-17", "ip_address": "192.0.2.17", "user_agent": "Codex CLI/1.2", "actual_cost": json.Number("0.12345678"),
+			"request_observation": mainObject{"client_transport": "http", "body_bytes": 1000, "input_items": 3, "input_images": 0, "has_previous_response": false, "send_attempts": 2, "attempted_body_bytes": 2000, "upstream_retries": 1, "account_switches": 0, "secret_blob": "synthetic-private-body"},
+		}}, "total": 1, "page": 1, "page_size": 20},
+		"/api/v1/admin/ops/errors/42":   mainObject{"id": 42, "request_id": "request-17", "client_ip": "192.0.2.17", "user_agent": "Codex CLI/1.2", "message": "Timed out reading request body", "duration_ms": 30001, "request_observation": mainObject{"failure_stage": "read_body", "failure_kind": "timeout", "declared_bytes": 1000, "bytes_read": 0, "memory_budget": mainObject{"requested_bytes": 0, "total_used": 1024, "total_limit": 4096, "connection_exceeded": false}}, "error_body": "synthetic-private-body"},
+		"/api/v1/admin/ops/system-logs": mainObject{"items": []any{mainObject{"request_id": "request-17", "message": "request body read failed", "extra": mainObject{"error_kind": "timeout", "status": 408, "protocol": "HTTP/2.0", "content_encoding": "identity", "content_length": 1000, "chunked": false, "bytes_read": 0, "read_ms": 30000, "authorization": "synthetic-private-body"}}}, "total": 1},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"mainReadDetailsEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"usage","type":"usage","view":"details","filters":{"api_key_id":456,"session_id":"conversation-17","start_date":"2026-12-21","end_date":"2026-12-21","timezone":"Asia/Singapore"}},{"id":"error","type":"errors","view":"detail","filters":{"error_id":42}},{"id":"logs","type":"logs","view":"system","filters":{"request_id":"request-17","q":"read body"}}]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.calls) != 3 {
+		t.Fatalf("upload evidence requests: %d %d", w.Code, len(f.calls))
+	}
+	for _, want := range []string{`"session_id":"conversation-17"`, `"input_images":0`, `"has_previous_response":false`, `"attempted_body_bytes":2000`, `"bytes_read":0`, `"declared_bytes":1000`, `"total_used":1024`, `"connection_exceeded":false`, `"read_ms":30000`, `"client_ip":"192.0.2.17"`, `"user_agent":"Codex CLI/1.2"`, `Timed out reading request body`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing upload evidence %s", want)
+		}
+	}
+	if strings.Contains(w.Body.String(), "synthetic-private-body") {
+		t.Fatal("unsafe upload response")
+	}
+	for _, call := range f.calls {
+		if strings.HasSuffix(call.path, "/usage") && (call.query.Get("session_id") != "conversation-17" || call.query.Get("api_key_id") != "456") {
+			t.Fatal("session lookup lost source constraints")
+		}
+	}
+}
+
+func TestAIMainQueryExpandedNativeOperations(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{
+		"/api/v1/admin/accounts":                   mainObject{"items": []any{mainObject{"id": 637, "proxy_id": 12, "name": "fixture account", "rate_multiplier": 0.5, "window_stats": mainObject{"requests": 3, "cost": 0.25, "user_cost": 1.2, "cache_hit_rate": 75}, "current_concurrency": 2, "credentials": mainObject{"model_mapping": mainObject{"public-model": "provider-model"}, "api_key": "synthetic-private-body"}, "extra": mainObject{"codex_request_compression": true, "upstream_request_id_header": "X-Request-ID", "upstream_request_id_detection": mainObject{"checked": true, "generation": "synthetic-private-body"}}}}, "total": 1, "page": 2, "page_size": 10, "stats_window": mainObject{"group_id": 61, "window_start": "2026-12-21T00:00:00+08:00", "window_end": "2026-12-22T00:00:00+08:00"}},
+		"/api/v1/admin/users":                      mainObject{"items": []any{mainObject{"id": 123, "email": "fixture@example.test", "current_concurrency": 4, "balance": 10, "api_keys": []any{mainObject{"key": "synthetic-private-body"}}}}, "total": 1},
+		"/api/v1/admin/groups/61/rate-multipliers": []any{mainObject{"user_id": 123, "rate_multiplier": 0.2, "rpm_override": 100}},
+		"/api/v1/admin/subscriptions":              mainObject{"items": []any{mainObject{"id": 33, "group_id": 61, "user_id": 123, "daily_usage_usd": 1.2, "status": "active"}}, "total": 1},
+		"/api/v1/admin/dashboard/users-ranking":    mainObject{"ranking": []any{mainObject{"user_id": 123, "actual_cost": 1.2, "requests": 3}}, "total_users": 1, "total_actual_cost": 1.2},
+		"/api/v1/admin/ops/ingress-rejections":     mainObject{"items": []any{mainObject{"id": 1, "client_ip": "192.0.2.17", "reject_reason": "ip_restricted", "request_count": 3}}, "total": 1},
+		"/api/v1/admin/video-tasks":                mainObject{"items": []any{mainObject{"task_id": "video_0123456789abcdef0123456789abcdef", "upstream_task_id": "provider-task-17", "upstream_status_ids": mainObject{"id": mainObject{"first": "provider-task-17", "latest": "provider-task-18"}}, "billing_state": "refunded", "billing": mainObject{"refunded_amount": "0.12345678", "charged_amount": "0.00000000"}, "storage_size": 0, "storage_attempts": 2, "upstream_diagnostic": mainObject{"body": "synthetic-private-body"}}}, "total": 1},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[
+	{"id":"account","type":"catalog","view":"accounts","filters":{"group_id":61,"sort_by":"today_user_cost","sort_order":"desc","include_window_stats":true,"start_date":"2026-12-21","end_date":"2026-12-21","timezone":"Asia/Singapore","page":2,"page_size":10}},
+	{"id":"users","type":"users","view":"list","filters":{"api_key_group_id":61,"sort_by":"usage_today","sort_order":"desc"}},
+	{"id":"rates","type":"catalog","view":"rateMultipliers","filters":{"group_id":61}},
+	{"id":"subscriptions","type":"users","view":"subscriptions","filters":{"group_id":61,"status":"active"}},
+	{"id":"ranking","type":"usage","view":"userRanking","filters":{"start_date":"2026-12-21","end_date":"2026-12-21","timezone":"Asia/Singapore","limit":10}},
+	{"id":"ingress","type":"ops","view":"ingressRejections","filters":{"client_ip":"192.0.2.17","reason":"ip_restricted"}},
+	{"id":"video","type":"tasks","view":"detail","filters":{"task_id":"video_0123456789abcdef0123456789abcdef"}},
+	{"id":"caps","type":"catalog","view":"capabilities"}
+	]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.calls) != 7 {
+		t.Fatalf("expanded native source count: %d %d", w.Code, len(f.calls))
+	}
+	for _, want := range []string{`"window_stats"`, `"cache_hit_rate":75`, `"proxy_id":12`, `"codex_request_compression":true`, `"upstream_request_id_header":"X-Request-ID"`, `"current_concurrency":4`, `"rpm_override":100`, `"daily_usage_usd":1.2`, `"total_actual_cost":1.2`, `"request_count":3`, `"storage_size":0`, `"refunded_amount":"0.12345678"`, `"latest":"provider-task-18"`, `"capabilities"`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing expanded business evidence %s", want)
+		}
+	}
+	if strings.Contains(w.Body.String(), "synthetic-private-body") {
+		t.Fatal("expanded response disclosed unsafe fields")
+	}
+	for _, call := range f.calls {
+		switch call.path {
+		case "/api/v1/admin/accounts":
+			if call.query.Get("group") != "61" || call.query.Get("include_window_stats") != "1" || call.query.Get("sort_by") != "today_user_cost" || call.query.Get("page") != "2" {
+				t.Fatal("account native window filters lost")
+			}
+		case "/api/v1/admin/users":
+			if call.query.Get("api_key_group_id") != "61" || call.query.Get("sort_by") != "usage_today" {
+				t.Fatal("user list native filters lost")
+			}
+		}
+	}
+}
+
+func TestAIMainAccountInspectionKeepsModelAndErrorPopulation(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{
+		"/api/v1/admin/usage/cache-hit-rate": mainObject{"items": []any{
+			mainObject{"id": 1, "name": "fixture-current", "requests": 127, "input_tokens": 837, "cache_creation_tokens": 0, "cache_read_tokens": 9163, "cache_hit_rate": 91.63, "average_duration_ms": 8620, "upstream_error_count": 0, "rate_limit_count": 0, "schedulable": true, "account_exists": true},
+			mainObject{"id": 2, "name": "fixture-errors-only", "requests": 0, "input_tokens": 0, "cache_creation_tokens": 0, "cache_read_tokens": 0, "cache_hit_rate": nil, "average_duration_ms": nil, "upstream_error_count": 9, "rate_limit_count": 3, "schedulable": true, "account_exists": true},
+		}, "error_state": "available", "window_start": "2026-12-21T22:08:00+08:00", "window_end": "2026-12-21T23:08:00+08:00", "generated_at": "2026-12-21T23:08:01+08:00"},
+		"/api/v1/admin/dashboard/models": mainObject{"models": []any{mainObject{"model": "gpt-6.2-sol", "requests": 12, "actual_cost": 1.2}}},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[
+	{"id":"performance","type":"usage","view":"performance","filters":{"group_id":61,"model":"Luna","model_source":"requested","account_ids":[1,2,2],"start_time":"2026-12-21T22:08:00+08:00","end_time":"2026-12-21T23:08:00+08:00"}},
+	{"id":"repeat","type":"usage","view":"performance","filters":{"group_id":61,"model":"Luna","account_ids":[1,2],"start_time":"2026-12-21T22:08:00+08:00","end_time":"2026-12-21T23:08:00+08:00"}},
+	{"id":"upstream","type":"usage","view":"models","filters":{"group_id":61,"account_id":1,"model_source":"upstream","start_date":"2026-12-21","end_date":"2026-12-21","timezone":"Asia/Singapore"}},
+	{"id":"unsupported","type":"usage","view":"performance","filters":{"group_id":61,"model_source":"upstream","model":"gpt-6.2-sol"}}
+	]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.calls) != 2 {
+		t.Fatalf("unexpected inspection fanout %d %d", w.Code, len(f.calls))
+	}
+	for _, call := range f.calls {
+		if strings.HasSuffix(call.path, "cache-hit-rate") && (call.query.Get("group_id") != "61" || call.query.Get("model") != "Luna" || call.query.Get("account_ids") != "1,2" || call.query.Get("include_performance") != "1") {
+			t.Fatal("performance scope was broadened or duplicate IDs forwarded")
+		}
+		if strings.HasSuffix(call.path, "/models") && call.query.Get("model_source") != "upstream" {
+			t.Fatal("lost upstream model dimension")
+		}
+	}
+	var response struct {
+		Results []mainQueryResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 4 {
+		t.Fatal("inspection response", err)
+	}
+	rows := mainGet(response.Results[0].Data[0].Value, "items").([]any)
+	if mainGet(rows[1], "requests") != float64(0) || mainGet(rows[1], "upstream_error_count") != float64(9) || mainGet(rows[1], "cache_hit_rate") != nil || mainGet(rows[1], "schedulable") != true || response.Results[3].Status != "unsupported" {
+		t.Fatal("error-only account was misclassified")
+	}
+	if strings.Contains(w.Body.String(), `"success_rate":`) {
+		t.Fatal("invented success rate from error events")
+	}
+}
+
+func TestAIMainOpsHealthAndUnsupportedSourceConditions(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{
+		"/api/v1/admin/ops/auth-cache-invalidation/health": mainObject{"outbox": mainObject{"running": true, "processed": 12, "pending": 0, "healthy_sla": 100000000}, "subscriber": mainObject{"connected": true, "failures": 0}, "lookup": mainObject{"total": 25, "rejected": 0}, "invalid_abuse": mainObject{"enabled": true, "tracked": 0}},
+		"/api/v1/admin/dashboard/ws-ingress-runtime":       mainObject{"budget_total_bytes": 10000, "budget_used_bytes": 0, "enabled": true, "retry_metrics": mainObject{"retry_attempts_total": 0}},
+		"/api/v1/admin/accounts":                           mainObject{"items": []any{mainObject{"id": 637, "schedulable": true}}, "total": 1, "avoidance_snapshot": mainObject{"scope": "instance", "reason": "not_authorized", "available": false}},
+		"/api/v1/admin/channel-monitor-v2/matrix":          mainObject{"group_by": "platform_group_model", "coverage": mainObject{"coverage_complete": false, "data_through": "2026-12-21T23:00:00Z"}, "items": []any{mainObject{"group_id": 61, "model": "fixture-model", "metrics": mainObject{"success_requests": 10, "error_requests": 1, "upstream_attempt_count": 4, "ttft": mainObject{"p95_ms": 100, "sample_count": 10}}}}},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[
+	{"id":"auth","type":"ops","view":"authCacheHealth"},
+	{"id":"ws","type":"ops","view":"wsRuntime"},
+	{"id":"account","type":"catalog","view":"accounts","filters":{"include_window_stats":true,"sort_by":"today_user_cost","include_avoidance":true}},
+	{"id":"matrix","type":"ops","view":"passiveMonitorMatrix","filters":{"group_ids":[61,61],"models":["fixture-model"],"range":"24h","group_by":"platform_group_model"}},
+	{"id":"send","type":"tasks","view":"list","filters":{"send_state":"pending"}}
+	]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.calls) != 4 {
+		t.Fatalf("ops source requests %d %d", w.Code, len(f.calls))
+	}
+	var response struct {
+		Results []mainQueryResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 5 {
+		t.Fatal("ops response", err)
+	}
+	if response.Results[2].Status != "partial" || len(response.Results[2].Missing) < 2 || response.Results[3].Status != "partial" || response.Results[4].Status != "unsupported" {
+		t.Fatal("source condition reported as successful")
+	}
+	for _, want := range []string{`"pending":0`, `"budget_used_bytes":0`, `"retry_attempts_total":0`, `"upstream_attempt_count":4`, `"p95_ms":100`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	for _, call := range f.calls {
+		if strings.HasSuffix(call.path, "/matrix") && (call.query.Get("group_id") != "61" || call.query.Get("model") != "fixture-model" || call.query.Get("group_by") != "platform_group_model") {
+			t.Fatal("native matrix filter lost")
+		}
+	}
 }
 
 func mainFixtureService() (*Service, *memoryStore, *mainFixture, *http.ServeMux) {
@@ -335,5 +498,67 @@ func TestAIMainCatalogLargeRosterDoesNotAccumulateBatchMemory(t *testing.T) {
 	}
 	if f.rosterReads != 5 || batch.cached["catalog-group-roster:61"] == nil || batch.cached["catalog-group-roster:62"] != nil {
 		t.Fatalf("combined roster budget not enforced, source calls=%d", f.rosterReads)
+	}
+}
+
+func TestAIMainReviewNativeContracts(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{
+		"/api/v1/admin/channel-monitor-v2/matrix":     mainObject{"group_by": "platform_group_model", "items": []any{mainObject{"platform": "openai", "model": "fixture-model", "future_item_field": 12, "metrics": mainObject{"request_count": 1, "ttft": mainObject{"sample_count": 1, "future_latency_field": 17}}}}},
+		"/api/v1/admin/users/1/balance-history":       mainObject{"items": []any{mainObject{"id": 1, "type": "subscription", "validity_days": 30, "code": "synthetic-private-text"}}, "total": 1},
+		"/api/v1/admin/accounts/1/whitelist-test-run": mainObject{"plan": nil, "result": nil, "applicable": false, "supports_draft_models": true},
+		"/api/v1/admin/accounts":                      mainObject{"items": []any{}, "total": 0},
+		"/api/v1/admin/ops/errors/42":                 mainObject{"id": 42, "upstream_errors": `[{"kind":"retry"},{"kind":"stream_error"},{"kind":"first_output_timeout"},{"kind":"retry_exhausted_failover"}]`},
+		"/api/v1/admin/video-tasks":                   mainObject{"items": []any{mainObject{"task_id": "video_0123456789abcdef0123456789abcdef", "billing_check": mainObject{"settlement": mainObject{"net_cost": "0.00000000", "micro": mainObject{"net_cost": "+", "actual_profit": "-", "secret": "synthetic-private-text"}}}}}, "total": 1},
+		"/api/v1/admin/prompt-audit/runtime":          mainObject{"process_status": "running", "guard_metrics": mainObject{"total": 4, "latency_p95_ms": 87, "future_metric": 42}, "endpoints": mainObject{"endpoint-1": mainObject{"ok": true, "latency_ms": 12, "token_applied": true}}, "future_field": "synthetic-private-text"},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"mainReadDetailsEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[
+ {"id":"search","type":"users","view":"keys","filters":{"q":"sk-synthetic-canary"}},
+ {"id":"masked","type":"users","view":"list","filters":{"search":"abcd****wxyz"}},
+ {"id":"rates","type":"catalog","view":"accountBillingRates","filters":{"account_ids":[1,2],"page_size":1,"page":2}},
+ {"id":"group","type":"catalog","view":"accounts","filters":{"group":"ungrouped"}},
+ {"id":"attempt","type":"errors","view":"detail","filters":{"error_id":42}},
+ {"id":"video","type":"tasks","view":"detail","filters":{"task_id":"video_0123456789abcdef0123456789abcdef"}},
+ {"id":"runtime","type":"ops","view":"promptAuditRuntime"},
+ {"id":"whitelist","type":"catalog","view":"whitelistRun","filters":{"account_id":1}},
+ {"id":"basic","type":"users","view":"list","filters":{"search":"Basic Zml4dHVyZTpwYXNz"}},
+ {"id":"monitor","type":"ops","view":"passiveMonitorMatrix","filters":{"range":"24h","group_by":"platform_group_model"}},
+ {"id":"balance","type":"users","view":"balanceHistory","filters":{"user_id":1}}
+ ]}`, fixtureIP, false)
+	if w.Code != 200 {
+		t.Fatal("review contract batch failed", w.Code)
+	}
+	var response struct {
+		Results []mainQueryResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 11 {
+		t.Fatal("review results", err)
+	}
+	for _, index := range []int{0, 1, 2, 8} {
+		if response.Results[index].Status != "invalid" {
+			t.Errorf("invalid selector %s accepted", response.Results[index].ID)
+		}
+	}
+	if len(f.calls) != 7 {
+		t.Errorf("source read count %d, want 7", len(f.calls))
+	}
+	for _, call := range f.calls {
+		if strings.HasSuffix(call.path, "/accounts") && call.query.Get("group") != "ungrouped" {
+			t.Error("ungrouped scope lost")
+		}
+	}
+	for _, want := range []string{`"kind":"retry"`, `"kind":"stream_error"`, `"kind":"first_output_timeout"`, `"kind":"retry_exhausted_failover"`, `"net_cost":"+"`, `"actual_profit":"-"`, `"latency_p95_ms":87`, `"latency_ms":12`, `"future_metric"`, `"future_field"`, `"supports_draft_models":true`, `"future_item_field"`, `"future_latency_field"`, `"validity_days":30`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing review evidence %s", want)
+		}
+	}
+	for _, unsafe := range []string{"sk-synthetic-canary", "abcd****wxyz", "synthetic-private-text", "token_applied", "Zml4dHVyZTpwYXNz"} {
+		if strings.Contains(w.Body.String(), unsafe) {
+			t.Errorf("unsafe review response %s", unsafe)
+		}
+	}
+	if response.Results[6].Status != "partial" {
+		t.Error("new structured fields were not flagged")
 	}
 }

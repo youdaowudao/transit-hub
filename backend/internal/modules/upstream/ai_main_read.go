@@ -48,29 +48,67 @@ func mainReadGETPath(path string) bool {
 		"groups/capacity-summary", "ops/account-availability", "ops/concurrency", "ops/user-concurrency", "ops/realtime-traffic",
 		"ops/error-records", "ops/requests", "ops/request-errors", "ops/upstream-errors", "ops/system-logs",
 		"usage/stats", "usage/cache-hit-rate", "usage", "usage/search-users", "usage/search-api-keys",
-		"groups", "accounts", "channels", "channels/model-pricing", "video-tasks":
+		"groups", "accounts", "channels", "channels/model-pricing", "video-tasks",
+		"users", "subscriptions", "groups/usage-summary", "proxies", "accounts/upstream-billing-rates", "channels/pricing/sync-models", "video-models", "video-models/repair-accounts", "video-success",
+		"dashboard/users-trend", "dashboard/api-keys-trend", "dashboard/users-ranking", "usage/cleanup-tasks", "usage/running",
+		"ops/ingress-rejections", "ops/ingress-rejections/health", "ops/auth-cache-invalidation/health", "ops/system-logs/health", "dashboard/ws-ingress-runtime",
+		"ops/alert-rules", "ops/alert-events", "ops/dashboard/openai-token-stats", "audit-logs", "audit-logs/ip-related-users", "settings", "ops/runtime/logging", "ops/advanced-settings", "ops/runtime/alert", "ops/settings/metric-thresholds",
+		"settings/overload-cooldown", "settings/rate-limit-429-cooldown", "settings/openai-images-oauth-unavailable-cooldown", "settings/stream-timeout", "settings/panel-rate-limit", "settings/global-access-ip-blacklist":
+		return true
+	case "settings/rectifier", "settings/beta-policy", "settings/user-account-blocks", "accounts/upstream-billing-probe/settings", "accounts/ollama-cloud-usage/settings", "accounts/opencode-go-usage/settings", "channel-monitors", "channel-monitor-v2/config", "channel-monitor-v2/dimensions", "channel-monitor-v2/snapshot", "channel-monitor-v2/models", "channel-monitor-v2/matrix", "channel-monitor-v2/errors", "channel-monitor-v2/users", "risk-control/logs", "risk-control/status", "affiliates/users", "affiliates/invites", "affiliates/rebates", "affiliates/transfers", "prompt-audit/config", "prompt-audit/runtime", "prompt-audit/events":
 		return true
 	}
 	parts := strings.Split(relative, "/")
 	if len(parts) >= 2 && mainNumericID(parts[1]) {
 		if len(parts) == 2 {
 			switch parts[0] {
-			case "users", "groups", "accounts", "channels":
+			case "users", "groups", "accounts", "channels", "subscriptions", "proxies", "audit-logs", "channel-monitors":
 				return true
 			}
 		}
 		if len(parts) == 3 {
 			switch parts[0] + "/" + parts[2] {
-			case "users/api-keys", "users/rpm-status", "users/platform-quotas", "groups/model-allowlist-candidates":
+			case "users/api-keys", "users/inviter", "users/rpm-status", "users/platform-quotas", "users/balance-history", "groups/model-allowlist-candidates", "groups/rate-multipliers", "groups/api-keys", "groups/composite-routes", "groups/subscriptions", "subscriptions/progress", "proxies/accounts", "accounts/stats", "accounts/today-stats", "accounts/usage", "accounts/ollama-cloud-usage", "accounts/opencode-go-usage", "accounts/scheduled-test-plans", "scheduled-test-plans/results", "accounts/whitelist-test-run", "accounts/temp-unschedulable", "accounts/grok-media-eligibility", "channel-monitors/history":
 				return true
 			}
 		}
 	}
+	if len(parts) == 4 && parts[0] == "affiliates" && parts[1] == "users" && mainNumericID(parts[2]) && parts[3] == "overview" {
+		return true
+	}
 	if len(parts) >= 3 && parts[0] == "ops" && mainNumericID(parts[2]) {
-		return (len(parts) == 3 && parts[1] == "errors") ||
+		return (len(parts) == 3 && (parts[1] == "errors" || parts[1] == "alert-events")) ||
 			(len(parts) == 4 && ((parts[1] == "error-records" && parts[3] == "members") || (parts[1] == "request-errors" && parts[3] == "upstream-errors")))
 	}
 	return false
+}
+
+func mainRawArrayPath(path string) bool {
+	parts := strings.Split(strings.TrimPrefix(path, mainAdminPrefix), "/")
+	return len(parts) == 3 && mainNumericID(parts[1]) && ((parts[0] == "accounts" && parts[2] == "scheduled-test-plans") || (parts[0] == "scheduled-test-plans" && parts[2] == "results"))
+}
+
+// Whitelist test results are saved records returned as a raw DTO.
+func mainRawWhitelistPath(path string) bool {
+	parts := strings.Split(strings.TrimPrefix(path, mainAdminPrefix), "/")
+	return len(parts) == 3 && parts[0] == "accounts" && mainNumericID(parts[1]) && parts[2] == "whitelist-test-run"
+}
+
+// The account usage GET defaults to an active provider query. Only its
+// explicitly passive, stored-data form belongs to the main-read scope.
+func mainReadQueryAllowed(path string, query url.Values) bool {
+	for _, values := range query {
+		for _, value := range values {
+			if UnsafeAIQueryText(value) {
+				return false
+			}
+		}
+	}
+	parts := strings.Split(strings.TrimPrefix(path, mainAdminPrefix), "/")
+	if len(parts) == 3 && parts[0] == "accounts" && mainNumericID(parts[1]) && parts[2] == "usage" {
+		return len(query) == 1 && len(query["source"]) == 1 && query.Get("source") == "passive"
+	}
+	return !query.Has("force") && !query.Has("nocache") && !query.Has("include_detail") && !query.Has("include_upstream_diagnostic")
 }
 
 func mainNumericID(value string) bool {
@@ -97,7 +135,7 @@ func (s *PlatformService) AIMainRead(ctx context.Context, session Session, path 
 		}
 		options.Method = http.MethodPost
 		options.Body = map[string][]int64{field: ids}
-	} else if !mainReadGETPath(path) || len(ids) != 0 {
+	} else if !mainReadGETPath(path) || !mainReadQueryAllowed(path, query) || len(ids) != 0 {
 		return nil, errors.New("请求超出已授权的主站只读接口范围")
 	}
 	endpoint := strings.TrimRight(session.BaseURL, "/") + path

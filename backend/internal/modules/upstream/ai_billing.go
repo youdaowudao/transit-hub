@@ -55,14 +55,26 @@ func ParseAIQueryWindow(from, to, startDate, endDate, timezone string, now time.
 var aiBusinessIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 var aiCredentialShape = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:sk[-_]|eyJ[a-z0-9_-]{12,}|bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|cookie|authorization)\s*[:=])`)
 
+func LooksLikeAICredential(value string) bool {
+	return aiCredentialShape.MatchString(value) || len(credentialMarkers(value)) != 0
+}
+
+// UnsafeAIQueryText rejects recognizable credential and masked-Key selectors on
+// business query inputs without comparing against any stored secret.
+var aiMaskedCredentialShape = regexp.MustCompile(`[^\s*•●]{0,4}[*•●]{3,}[^\s*•●]{0,4}`)
+
+func UnsafeAIQueryText(value string) bool {
+	return LooksLikeAICredential(value) || aiMaskedCredentialShape.MatchString(value)
+}
+
 func SafeAIBusinessID(value string) bool {
-	return aiBusinessIDPattern.MatchString(value) && !aiCredentialShape.MatchString(value)
+	return aiBusinessIDPattern.MatchString(value) && !LooksLikeAICredential(value)
 }
 
 func SafeAIBusinessLabel(value string) bool {
 	return value != "" && len(value) <= 256 && strings.TrimSpace(value) == value &&
 		!strings.ContainsFunc(value, unicode.IsControl) && !strings.ContainsAny(value, "@?=\\\"'`") &&
-		!strings.Contains(strings.ToLower(value), "://") && !aiCredentialShape.MatchString(value) &&
+		!strings.Contains(strings.ToLower(value), "://") && !LooksLikeAICredential(value) &&
 		safeUpstreamMessage(value) == value
 }
 

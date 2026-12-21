@@ -85,6 +85,13 @@ func mainCaddyEvidence(value any, kind string) mainObject {
 			out[key] = path
 		}
 	}
+	mainNested(out, value, "request_observation", mainRequestObservation)
+	mainText(out, value, "user_agent")
+	if kind == "caddySystemLogs" {
+		mainNested(out, value, "extra", func(v any) mainObject {
+			return mainFields(v, "status content_length bytes_read read_ms", "error_kind protocol content_encoding", "chunked")
+		})
+	}
 	// The raw error-record endpoint can contain a representative object.
 	if kind == "error" && mainGet(value, "representative") != nil {
 		out["representative"] = mainCaddyEvidence(mainGet(value, "representative"), "detail")
@@ -469,6 +476,13 @@ func caddyCandidateEvidence(record caddyRecord, evidence []caddyEvidence) []map[
 			continue
 		}
 		row := mainFields(event.Data, "id error_id user_id status_code client_status_code upstream_status_code duration_ms", "request_id client_request_id created_at", "")
+		// These fields were already projected by mainCaddyEvidence before the
+		// association index was built.
+		for _, key := range []string{"request_observation", "extra", "user_agent"} {
+			if val, exists := event.Data[key]; exists {
+				row[key] = val
+			}
+		}
 		row["kind"] = event.Kind
 		row["same_path"] = path != "" && path == event.Path
 		row["time_difference_ms"] = float64(record.Time.Sub(event.Time)) / float64(time.Millisecond)

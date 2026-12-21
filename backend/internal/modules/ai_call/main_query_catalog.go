@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"transithub/backend/internal/modules/upstream"
 )
 
 type mainQueryItem struct {
@@ -89,7 +91,7 @@ func mainSelected(values url.Values, keys string) url.Values {
 func mainString(raw json.RawMessage) (string, bool) {
 	var s string
 	err := json.Unmarshal(raw, &s)
-	return s, err == nil && s != "" && strings.TrimSpace(s) == s && !strings.ContainsAny(s, "\x00\r\n")
+	return s, err == nil && s != "" && strings.TrimSpace(s) == s && !strings.ContainsAny(s, "\x00\r\n") && !upstream.UnsafeAIQueryText(s)
 }
 
 func mainInt(raw json.RawMessage, min, max int64) (int64, bool) {
@@ -103,12 +105,18 @@ func mainIDs(raw json.RawMessage) ([]int64, bool) {
 	if json.Unmarshal(raw, &values) != nil || len(values) == 0 {
 		return nil, false
 	}
+	seen := make(map[int64]bool, len(values))
+	unique := values[:0]
 	for _, id := range values {
 		if id <= 0 {
 			return nil, false
 		}
+		if !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
 	}
-	return values, true
+	return unique, true
 }
 
 func mainStrings(raw json.RawMessage) ([]string, bool) {
@@ -117,7 +125,7 @@ func mainStrings(raw json.RawMessage) ([]string, bool) {
 		return nil, false
 	}
 	for _, value := range values {
-		if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n") {
+		if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n") || upstream.UnsafeAIQueryText(value) {
 			return nil, false
 		}
 	}
@@ -142,19 +150,23 @@ func mainFilterValues(item mainQueryItem, allowed string, pageMax int) (url.Valu
 		}
 		var value string
 		switch {
-		case mainHas(mainIDFilters+" representative_id error_id channel_id", key):
+		case mainHas(mainIDFilters+" representative_id error_id channel_id api_key_group_id subscription_id proxy_id plan_id alert_id audit_id actor_user_id before_id monitor_id", key):
 			id, ok := mainInt(raw, 1, 1<<63-1)
 			if !ok {
 				return nil, mainInvalid(key, "填写正整数编号")
 			}
 			value = strconv.FormatInt(id, 10)
-		case mainHas("page page_size limit min_duration_ms max_duration_ms billing_type rolling_hours", key):
+		case mainHas("page page_size limit top_n days min_duration_ms max_duration_ms billing_type rolling_hours", key):
 			min, max := int64(1), int64(1<<31-1)
 			switch key {
 			case "page_size":
 				max = int64(pageMax)
 			case "limit":
 				max = 200
+			case "top_n":
+				max = 100
+			case "days":
+				max = 90
 			case "min_duration_ms", "max_duration_ms":
 				min = 0
 			case "billing_type":
@@ -167,13 +179,20 @@ func mainFilterValues(item mainQueryItem, allowed string, pageMax int) (url.Valu
 				return nil, mainInvalid(key, "检查允许的整数范围")
 			}
 			value = strconv.FormatInt(n, 10)
-		case mainHas("stream native_compaction_v2 upstream_model_mismatch resolved status_codes_other risk_only is_exclusive exact_total include_balance include_deleted include_performance", key):
+		case mainHas("stream native_compaction_v2 upstream_model_mismatch resolved status_codes_other risk_only is_exclusive exact_total include_balance include_deleted include_performance include_subscriptions include_window_stats include_scheduler_score include_running include_upstream_errors include_avoidance include_video_pricing_comparison include_pricing_anomalies include_trend_breakdown include_stats stats_match email_sent success enabled", key):
 			var b bool
 			if json.Unmarshal(raw, &b) != nil || strings.TrimSpace(string(raw)) == "null" {
 				return nil, mainInvalid(key, "填写 true 或 false")
 			}
 			value = strconv.FormatBool(b)
-		case mainHas("account_ids user_ids api_key_ids", key):
+			if mainHas("include_window_stats include_running include_upstream_errors include_avoidance stats_match", key) {
+				if b {
+					value = "1"
+				} else {
+					value = "0"
+				}
+			}
+		case mainHas("account_ids user_ids api_key_ids group_ids", key):
 			ids, ok := mainIDs(raw)
 			if !ok || len(ids) > 1000 {
 				return nil, mainInvalid(key, "填写非空正整数编号数组（最多1000项）")
@@ -218,7 +237,7 @@ func mainFilterValues(item mainQueryItem, allowed string, pageMax int) (url.Valu
 				"category":       "auth rate_limit quota invalid_request service_unavailable upstream internal cyber",
 				"recovery_state": "high_risk observing recovered",
 				"sort_order":     "asc desc",
-				"kind":           "success error",
+				"kind":           "success error all",
 				"sort":           "created_at_desc duration_desc ttft_desc",
 				"granularity":    "minute hour day",
 				"billing_mode":   "token image per_request",
@@ -260,6 +279,21 @@ func mainExactWindow(values url.Values, kind string, now time.Time) (time.Time, 
 	case "minute":
 		if start.Second() != 0 || end.Second() != 0 || start.Nanosecond() != 0 || end.Nanosecond() != 0 || end.Sub(start) > 3*time.Hour {
 			return start, end, fmt.Errorf("%w。主站普通用量精确时段必须整分钟且最长3小时；请选择支持的日期或时间窗口。", errMainUnsupported)
+		}
+	case "ranking":
+		if start.Second() != 0 || end.Second() != 0 || start.Nanosecond() != 0 || end.Nanosecond() != 0 {
+			return start, end, mainInvalid("start_time/end_time", "填写整分钟的时段")
+		}
+		if end.Sub(start) > 3*time.Hour {
+			if !values.Has("timezone") {
+				return start, end, mainInvalid("timezone", "长排名窗口需明确时区")
+			}
+			loc, _ := time.LoadLocation(values.Get("timezone"))
+			localNow := now.In(loc)
+			day := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+			if (!start.Equal(day) && !start.Equal(day.AddDate(0, 0, -1))) || end.After(now) || end.After(start.In(loc).AddDate(0, 0, 1)) {
+				return start, end, fmt.Errorf("%w。排名精确时段最长3小时，或今日/昨日当地零点至该日时刻。", errMainUnsupported)
+			}
 		}
 	case "performance":
 		localNow := now
@@ -357,7 +391,7 @@ func mainWindow(values url.Values, kind, fallback string, now time.Time) (map[st
 
 func (p *mainQueryPlan) add(path, projection string, values url.Values) {
 	call := mainReadCall{Path: mainAdminPath + path, Projection: projection, Query: mainCopyValues(values)}
-	call.Details = path == "/usage" || strings.HasPrefix(path, "/users/") && strings.HasSuffix(path, "/api-keys")
+	call.Details = mainDetailPath(call.Path)
 	p.Calls = append(p.Calls, call)
 }
 
@@ -378,6 +412,9 @@ func mainSnapshot(values url.Values, trend, models, groups, stats bool) url.Valu
 }
 
 func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
+	if native, ok := mainNativeViews[item.Type+"/"+item.View]; ok {
+		return planMainNative(item, native)
+	}
 	p := mainQueryPlan{}
 	now := time.Now()
 	parse := func(keys string, max int) (url.Values, error) { return mainFilterValues(item, keys, max) }
@@ -554,13 +591,17 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 			p.add("/dashboard/groups", "groupsUsage", v)
 		}
 	case "usage/performance":
-		v, err := parse(mainUsageFilters+" "+mainUsageWindow+" dimension account_ids platform include_performance", 0)
+		v, err := parse(mainUsageFilters+" "+mainUsageWindow+" dimension account_ids platform include_performance model_source", 0)
 		if err != nil {
 			return p, err
 		}
 		if !v.Has("dimension") {
 			v.Set("dimension", "account")
 		}
+		if v.Has("model_source") && v.Get("model_source") != "requested" {
+			return p, fmt.Errorf("%w。账号性能按请求模型筛选；上游模型构成请使用 usage/models 的 upstream 视角。", errMainUnsupported)
+		}
+		v.Del("model_source")
 		if v.Get("dimension") != "account" && (v.Has("account_ids") || v.Has("platform")) {
 			return p, mainInvalid("dimension", "账号列表和平台筛选仅用于账号性能")
 		}
@@ -627,7 +668,7 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 			}
 		}
 	case "usage/details", "billing/evidence":
-		v, err := parse(mainUsageFilters+" "+mainUsageWindow+" "+mainPageFilters+" request_id request_ids exact_total sort_by sort_order", 1000)
+		v, err := parse(mainUsageFilters+" "+mainUsageWindow+" "+mainPageFilters+" request_id request_ids session_id exact_total sort_by sort_order", 1000)
 		if err != nil {
 			return p, err
 		}
@@ -639,6 +680,9 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 		}
 		if err := window(v, "minute", "all_recorded"); err != nil {
 			return p, err
+		}
+		if v.Has("session_id") && (!mainSessionID(v.Get("session_id")) || !v.Has("api_key_id") || !v.Has("start_time") && !v.Has("start_date")) {
+			return p, mainInvalid("session_id", "填写业务会话编号、Key 数字编号及完整时段")
 		}
 		if item.Type == "billing" {
 			p.Missing = append(p.Missing, "普通用量记录不提供独立余额/订阅交易实际扣款与退款证据。")
@@ -734,21 +778,18 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 	case "catalog/groups", "catalog/accounts":
 		idKey := "group_id"
 		path, projection := "/groups", "catalogGroups"
-		keys := "group_id platform status search is_exclusive " + mainPageFilters
+		keys := "group_id platform status search is_exclusive sort_by sort_order " + mainPageFilters
 		if item.View == "accounts" {
 			idKey = "account_id"
 			path, projection = "/accounts", "catalogAccounts"
-			keys = "account_id group_id platform status search type " + mainPageFilters
+			keys = "account_id group_id group platform status search type privacy_mode sort_by sort_order include_window_stats include_scheduler_score include_running include_upstream_errors include_avoidance include_video_pricing_comparison " + mainUsageWindow + " " + mainPageFilters
 		}
 		v, err := parse(keys, 1000)
 		if err != nil {
 			return p, err
 		}
 		p.Window = map[string]any{"kind": "current"}
-		if v.Has(idKey) {
-			if len(v) != 1 {
-				return p, mainInvalid(idKey, "直接编号详情不与列表筛选或分页混用")
-			}
+		if v.Has(idKey) && len(v) == 1 {
 			if item.View == "groups" {
 				projection = "group"
 			} else {
@@ -756,9 +797,16 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 			}
 			p.add(path+"/"+v.Get(idKey), projection, nil)
 		} else {
-			if item.View == "accounts" && v.Has("group_id") {
-				v.Set("group", v.Get("group_id"))
-				v.Del("group_id")
+			if item.View == "groups" && v.Has(idKey) {
+				return p, mainInvalid(idKey, "直接编号详情不与列表筛选或分页混用")
+			}
+			if item.View == "groups" && v.Has("sort_by") && !mainHas("sort_order name platform billing_type subscription_type rate_multiplier is_exclusive status created_at id account_count", v.Get("sort_by")) {
+				return p, mainInvalid("sort_by", "选择主站支持的分组排序")
+			}
+			if item.View == "accounts" {
+				if err := planMainAccountList(&p, v, now); err != nil {
+					return p, err
+				}
 			}
 			p.add(path, projection, v)
 		}
@@ -818,7 +866,7 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 		}
 		p.Missing = append(p.Missing, "当前默认及配置价格不能确定历史单次请求的有效价格或个人优惠。")
 	case "tasks/list", "tasks/detail", "billing/video":
-		v, err := parse(mainTaskFilters, 200)
+		v, err := parse(mainTaskFilters+" send_state", 200)
 		if err != nil {
 			return p, err
 		}
@@ -835,6 +883,9 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 		}
 		if v.Has("status") && !mainHas("processing confirmation completed failed", v.Get("status")) {
 			return p, mainInvalid("status", "选择有效任务状态")
+		}
+		if v.Has("send_state") {
+			return p, fmt.Errorf("%w。主站只在特定 VideoFull 限定Key身份应用 send_state；当前连接无法确认此筛选生效。", errMainUnsupported)
 		}
 		if err := window(v, "video", "all_recorded"); err != nil {
 			return p, err

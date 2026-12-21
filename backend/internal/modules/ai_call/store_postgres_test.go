@@ -48,15 +48,38 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if err := migrations.Run(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE TABLE admin_accounts (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,platform TEXT NOT NULL, display_name TEXT NOT NULL); INSERT INTO admin_accounts VALUES ('fixture-workspace','fixture-user','sub2api','fixture'),('other','other-user','sub2api','other')`); err != nil {
+	// Reapply the upgrade to a row from the first Caddy release inside the
+	// isolated schema, then verify both the upgraded permission and new rows.
+	if _, err := pool.Exec(ctx, `INSERT INTO ai_call_permissions(user_id,workspace_id,caddy_read_enabled) VALUES ('other-user','other',false); DELETE FROM schema_migrations WHERE version='000059_ai_caddy_defaults'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.Run(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var upgraded bool
+	if err := pool.QueryRow(ctx, `SELECT caddy_read_enabled FROM ai_call_permissions WHERE workspace_id='other'`).Scan(&upgraded); err != nil || !upgraded {
+		t.Fatal("existing Caddy permission not enabled on upgrade", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE admin_accounts (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,platform TEXT NOT NULL, display_name TEXT NOT NULL,base_url TEXT NOT NULL); INSERT INTO admin_accounts VALUES ('fixture-workspace','fixture-user','sub2api','fixture','https://fixture.example.test'),('other','other-user','sub2api','other','http://127.0.0.1:8080')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users(id,email) VALUES ('fixture-user','fixture@example.test')`); err != nil {
 		t.Fatal(err)
 	}
 	r := repository{pool}
+	otherOwner := chanshui.Owner{UserID: "other-user", WorkspaceID: "other"}
+	otherConfig := `{"accessFile":"/var/log/caddy/other.log","hosts":["other.example.test"],"runtime":false}`
+	if err := r.updatePermissions(ctx, otherOwner, nil, nil, "", directSource, readPermissionUpdate{CaddyConfig: &otherConfig}); err != nil {
+		t.Fatal("default-on source should be configurable before IP authorization", err)
+	}
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, "other"); err != nil || len(list) != 0 {
+		t.Fatal("default-on Caddy has no access without a configured IP", err)
+	}
 	if enabled, err := r.enabled(ctx, fixtureOwner); err != nil || enabled {
 		t.Fatal(enabled, err)
 	}
-	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.UpstreamReadEnabled || current.Enabled {
-		t.Fatal("new permission must default off")
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.UpstreamReadEnabled || current.Enabled || !current.CaddyReadEnabled || !current.CaddyLocalAllowed {
+		t.Fatal("new Caddy permission must default on independently")
 	}
 	readEnabled := true
 	if err := r.updatePermissions(ctx, fixtureOwner, nil, &readEnabled, fixtureIP, directSource); err != nil {
@@ -89,14 +112,40 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.MainReadEnabled || current.MainReadDetailsEnabled || current.MainDetailsOrigin != "" || !current.UpstreamReadEnabled {
 		t.Fatal("revoking main must revoke details only", err)
 	}
-	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.CaddyReadEnabled {
-		t.Fatal("Caddy log permission must default off", err)
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || !current.CaddyReadEnabled {
+		t.Fatal("Caddy log permission must default on", err)
 	}
-	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{CaddyEnabled: &mainOn}); err != nil {
+	localConfig := `{"accessFile":"/var/log/caddy/api-access.log","hosts":["fixture.example.test"],"runtime":true}`
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{CaddyConfig: &localConfig}); err != nil {
 		t.Fatal(err)
 	}
-	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 1 || list[0].Owner != fixtureOwner {
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 1 || list[0].Owner != fixtureOwner || list[0].CaddyConfig != localConfig || list[0].CaddyOrigin != origin || !list[0].CaddyLocalAllowed {
 		t.Fatal("independent Caddy grant", err)
+	}
+	// A stale log configuration tab must not restore a previously authorized IP.
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, &readEnabled, wrongIP, cloudflareSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{CaddyConfig: &localConfig}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 0 {
+		t.Fatal("stale config save restored a revoked source IP", err)
+	}
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Cloudflare: wrongIP}, ""); err != nil || len(list) != 1 {
+		t.Fatal("configuration save discarded actual source IP", err)
+	}
+	if list, err := r.workspaces(ctx, sourceIPs{Cloudflare: wrongIP}, "", true); err != nil || len(list) != 1 {
+		t.Fatal("Caddy configuration save changed the upstream caller's permission", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, &readEnabled, fixtureIP, directSource); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users(id,email) VALUES ('other-user','other@example.test')`); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 1 || list[0].CaddyLocalAllowed {
+		t.Fatal("multiple Hub users require operator-provided Caddy grants", err)
 	}
 	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: wrongIP}, ""); err != nil || len(list) != 0 {
 		t.Fatal("Caddy grant accepted wrong IP", err)

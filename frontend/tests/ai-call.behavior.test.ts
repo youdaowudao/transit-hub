@@ -106,6 +106,38 @@ it('Caddy 日志读取按实际来源单独授权并保留其他权限', async (
   await toggle.trigger('click')
   await flushPromises()
   expect(toggle.attributes('aria-checked')).toBe('false')
-  expect(toggle.attributes('disabled')).toBeDefined()
+  expect(toggle.attributes('disabled')).toBeUndefined()
+  wrapper.unmount()
+})
+
+it('默认开启并显示默认日志路径，可保存日志配置而无需再点击开关', async () => {
+  const configured = { ...initial, allowedIp: '192.0.2.10', caddyReadEnabled: true, caddyReadAvailable: false,
+    caddyConfigEditable: true, caddyConfig: { accessFile: '/var/log/caddy/api-access.log', hosts: [], runtime: false } }
+  const caddyConfig = { accessFile: '/var/log/caddy/custom.log', hosts: ['api.example.test', 'alias.example.test'], runtime: true }
+  request.mockReset().mockResolvedValueOnce(configured).mockResolvedValueOnce({ ...configured, caddyReadAvailable: true, caddyConfig, caddySources: [{ id: 'local', name: '本机 Caddy', hosts: caddyConfig.hosts, runtime: true, available: true, accessAvailable: true, runtimeEntryAvailable: true }] })
+  const wrapper = mount(AICallView)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ai-caddy-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('input[aria-label="Caddy 日志文件"]').element.value).toBe('/var/log/caddy/api-access.log')
+  expect(wrapper.text()).toContain('AI Caddy 日志读取已开启，日志源暂不可用')
+  await wrapper.get('input[aria-label="Caddy 日志文件"]').setValue(caddyConfig.accessFile)
+  await wrapper.get('textarea[aria-label="Caddy 主站域名"]').setValue(caddyConfig.hosts.join('\n'))
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  await wrapper.findAll('button').find(b => b.text() === '保存日志配置')!.trigger('click')
+  await flushPromises()
+  expect(request).toHaveBeenCalledWith('/settings/ai-call', { method: 'PUT', body: JSON.stringify({ workspaceId: initial.workspaceId, caddyConfig }) })
+  expect(wrapper.get('[data-testid="ai-caddy-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.text()).toContain('AI Caddy 日志读取已开放')
+  wrapper.unmount()
+})
+
+it('运行日志工具存在而访问文件不可读时不声称日志已经可读', async () => {
+  request.mockReset().mockResolvedValueOnce({ ...initial, allowedIp: '192.0.2.10', caddyReadEnabled: true, caddyReadAvailable: true,
+    caddySources: [{ id: 'edge', name: '本机 Caddy', hosts: ['api.example.test'], runtime: true, available: true, accessAvailable: false, runtimeEntryAvailable: true }] })
+  const wrapper = mount(AICallView)
+  await flushPromises()
+  expect(wrapper.text()).toContain('运行日志入口已配置，读取权限以查询结果为准')
+  expect(wrapper.text()).toContain('AI Caddy 日志读取已开启，访问日志暂不可读，可尝试查询运行日志')
+  expect(wrapper.text()).not.toContain('AI Caddy 日志读取已开放')
   wrapper.unmount()
 })

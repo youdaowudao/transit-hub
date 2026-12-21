@@ -163,6 +163,59 @@ func TestAICaddySourceConfigurationPreventsDuplicateCounting(t *testing.T) {
 	}
 }
 
+func TestAICaddyLocalConfigurationUsesExistingPermission(t *testing.T) {
+	service, store, _, mux := mainFixtureService()
+	service.SetCaddySources("")
+	store.caddyAllowed = true
+	store.caddyLocalAllowed = true
+	store.caddyOrigin = "http://127.0.0.1:8080"
+	store.ip = fixtureIP
+	w := request(mux, "GET", "/api/settings/ai-call", "", fixtureIP, true)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"caddyReadEnabled":true`) || !strings.Contains(w.Body.String(), `"accessFile":"/var/log/caddy/api-access.log"`) || !strings.Contains(w.Body.String(), `"caddyConfigEditable":true`) {
+		t.Fatalf("default local configuration: %d %s", w.Code, w.Body)
+	}
+	if config := defaultLocalCaddyConfig("https://api.example.test:443"); len(config.Hosts) != 1 || config.Hosts[0] != "api.example.test" {
+		t.Fatal("main public domain should be supplied by default")
+	}
+	for _, file := range []string{"/etc/passwd", "/var/log/caddy/../other.log", "/var/log/caddy/*.log"} {
+		body := fmt.Sprintf(`{"workspaceId":"fixture-workspace","allowedIp":"192.0.2.10","caddyConfig":{"accessFile":%q,"hosts":["api.example.test"],"runtime":true}}`, file)
+		if w := request(mux, "PUT", "/api/settings/ai-call", body, fixtureIP, true); w.Code != 422 || store.caddyConfig != "" {
+			t.Fatalf("invalid path accepted: %d", w.Code)
+		}
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyConfig":{"accessFile":"/var/log/caddy/custom.log","hosts":["api.example.test"],"runtime":true}}`)
+	if !store.caddyAllowed || store.mainAllowed || store.readAllowed || store.allowed {
+		t.Fatal("saving log configuration changed permissions")
+	}
+	service.caddy.journalReader = func(context.Context, time.Time, time.Time) (io.ReadCloser, func() error, error) {
+		return io.NopCloser(strings.NewReader(`{"__CURSOR":"s=earlier","__REALTIME_TIMESTAMP":"1797836600000000","MESSAGE":"{\"level\":\"error\",\"msg\":\"i/o timeout\"}"}` + "\n" + `{"__CURSOR":"s=fixture","__REALTIME_TIMESTAMP":"1797836700000000","MESSAGE":"{\"level\":\"error\",\"msg\":\"context canceled\"}"}` + "\n")), func() error { return nil }, nil
+	}
+	body := `{"queries":[{"id":"runtime","view":"runtime","filters":{` + caddyFixtureWindow + `,"page_size":1}}]}`
+	w = request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false)
+	if w.Code != 200 || caddyAggregate(t, w.Body.Bytes()).Total != 2 || !strings.Contains(w.Body.String(), "context canceled") || !strings.Contains(w.Body.String(), `"accessAvailable":false`) || !strings.Contains(w.Body.String(), `"runtimeEntryAvailable":true`) {
+		t.Fatalf("saved source not used by query: %d %s", w.Code, w.Body)
+	}
+	cursor := caddyPage(t, w.Body.Bytes()).Cursor
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","caddyConfig":{"accessFile":"/var/log/caddy/custom.log","hosts":["alias.example.test"],"runtime":true}}`)
+	next, _ := json.Marshal(cursor)
+	w = request(mux, "POST", "/api/ai/caddy-query", strings.Replace(body, `"page_size":1`, `"page_size":1,"cursor":`+string(next), 1), fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"invalid"`) || !strings.Contains(w.Body.String(), "第一页") || strings.Contains(w.Body.String(), "i/o timeout") {
+		t.Fatalf("source grant change did not invalidate cursor: %d %s", w.Code, w.Body)
+	}
+	if w := request(mux, "POST", "/api/ai/caddy-query", body, wrongIP, false); w.Code != 403 {
+		t.Fatal("configured source bypassed IP authorization")
+	}
+	store.caddyLocalAllowed = false
+	if w := request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false); w.Code != 503 {
+		t.Fatal("workspace source remained accessible without instance-owner authorization")
+	}
+	store.caddyLocalAllowed = true
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","allowedIp":"192.0.2.10","caddyReadEnabled":false}`)
+	if w := request(mux, "POST", "/api/ai/caddy-query", body, fixtureIP, false); w.Code != 403 {
+		t.Fatal("configured source bypassed revocation")
+	}
+}
+
 func TestAICaddyRotationDuringSnapshotCaptureIsPartial(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "api-access.log")

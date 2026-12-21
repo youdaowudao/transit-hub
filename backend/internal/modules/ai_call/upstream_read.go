@@ -68,14 +68,15 @@ func (r priceBindingRepository) siteVersion(ctx context.Context, owner chanshui.
 }
 
 type upstreamReadService struct {
-	sessions storedSessions
-	platform scopedPlatform
-	sites    scopedSites
-	bindings bindingReader
-	slots    chan struct{}
-	mu       sync.Mutex
-	inflight map[chanshui.Owner]bool
-	cache    priceCache
+	sessions    storedSessions
+	platform    scopedPlatform
+	sites       scopedSites
+	bindings    bindingReader
+	rateHistory groupRateHistoryReader
+	slots       chan struct{}
+	mu          sync.Mutex
+	inflight    map[chanshui.Owner]bool
+	cache       priceCache
 }
 
 func (s *Service) SetUpstreamRead(db *pgxpool.Pool, sessions storedSessions, platform scopedPlatform, sites scopedSites) {

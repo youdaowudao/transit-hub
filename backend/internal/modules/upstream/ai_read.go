@@ -88,7 +88,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		}
 		failure := &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
 		if scope.stationDiagnostics && readAllowed {
-			readStationFailureMetadata(resp, failure)
+			readStationFailureMetadata(resp, failure, path == "/api/v1/usage/stats")
 		}
 		return jsonResponse{}, failure
 	}
@@ -112,6 +112,9 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		return jsonResponse{}, &aiReadFailure{status: "shape_changed", message: "上游没有返回有效 JSON，请核对接口版本", httpStatus: resp.StatusCode}
 	}
 	if payload["success"] == false || businessFailureCode(payload["code"]) {
+		if path == "/api/log/self/stat" || path == "/api/v1/usage/stats" {
+			return jsonResponse{}, billingStatFailure(payload, resp.StatusCode)
+		}
 		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "上游拒绝读取（业务状态失败），请在本站核对登录及读取权限", httpStatus: resp.StatusCode}
 	}
 	return jsonResponse{Payload: payload, StatusCode: resp.StatusCode, ReceivedAt: time.Now().UTC(), Header: resp.Header, Direct: true}, nil
@@ -119,7 +122,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 
 // Preserve only documented rejection identifiers. An error body may contain
 // private upstream details, so neither arbitrary fields nor messages escape.
-func readStationFailureMetadata(resp *http.Response, failure *RequestError) {
+func readStationFailureMetadata(resp *http.Response, failure *RequestError, usageStats bool) {
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch {
 	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
@@ -147,13 +150,26 @@ func readStationFailureMetadata(resp *http.Response, failure *RequestError) {
 	var reason, code, message string
 	_ = json.Unmarshal(body.Reason, &reason)
 	_ = json.Unmarshal(body.Code, &code)
+	_ = json.Unmarshal(body.Message, &message)
+	if usageStats {
+		// These are fixed SUB ordinary-user usage filters' rejection
+		// reasons, not arbitrary upstream error messages.
+		if resp.StatusCode == http.StatusNotFound &&
+			(reason == "API_KEY_NOT_FOUND" || code == "API_KEY_NOT_FOUND" || message == "api key not found") {
+			failure.RemoteReason = "API_KEY_NOT_FOUND"
+			return
+		}
+		if resp.StatusCode == http.StatusForbidden && message == "Not authorized to access this API key's usage records" {
+			failure.RemoteReason = "API_KEY_USAGE_FORBIDDEN"
+			return
+		}
+	}
 	for _, value := range []string{reason, code} {
 		if knownStationRemoteReason(value) {
 			failure.RemoteReason = value
 			return
 		}
 	}
-	_ = json.Unmarshal(body.Message, &message)
 	if message == "Backend mode is active. User self-service is disabled." {
 		failure.RemoteReason = "BACKEND_MODE_ACTIVE"
 	}

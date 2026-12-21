@@ -266,8 +266,8 @@ func TestAIStationPerformanceSUBV1QuotaGuard(t *testing.T) {
 			})
 			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
 			if enabled {
-				if called.Load() != 7 || out.Status != "not_supported" {
-					t.Fatal("expected V2 fallback without quota-bearing directory")
+				if called.Load() != 1 || out.Status != "not_supported" {
+					t.Fatal("known V1 quota-bearing directory must not be queried or fall back to another version")
 				}
 			} else if called.Load() != 3 || out.Status != "ok" {
 				t.Fatal("V1 reads failed")
@@ -686,5 +686,134 @@ func TestAIStationPerformancePreseedEmptyModelRow(t *testing.T) {
 	projectSubV2StationPerformance(&out, stationFixtureJSON(t, `{"data":{"group_by":"platform_group_model","items":[{"platform":"openai","group_id":15,"group_name":"real group","model":"","metrics":{"request_count":0,"success_rate":0},"buckets":[]}]}}`))
 	if out.Status != "no_data" || out.UpstreamGroupID != "15" || out.Platform != "openai" || out.Metrics["success_rate"].Reported == nil || out.Metrics["success_rate"].Value != nil {
 		t.Fatal("valid preseeded group/model identity was discarded")
+	}
+}
+
+func TestAIStationPerformanceSUBV3Status(t *testing.T) {
+	session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+	var paths []string
+	svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+		paths = append(paths, r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer synthetic-secret" {
+			t.Error("ordinary user session was not used")
+		}
+		switch r.URL.Path {
+		case "/api/v1/settings/public":
+			return 200, stationFixtureJSON(t, `{"data":{"channel_monitor_enabled":true,"channel_monitor_mode":"v3"}}`)
+		case "/api/v1/channel-monitor-v3/status":
+			if r.URL.RawQuery != "" {
+				t.Error("V3 latest status does not accept the V2 model or range filters")
+			}
+			return 200, stationFixtureJSON(t, `{"data":{"window":{"start":"2026-12-20T00:00:00Z","end":"2026-12-21T00:00:00Z","latest":true},"generated_at":"2026-12-20T23:50:00Z","data_through":"2026-12-20T23:45:00Z","availability_range":"30d","availability_since":"2026-11-20T00:00:00Z","interval_minutes":5,"min_requests":2,"featured":{"id":1,"name":"featured line","availability":99.75,"requests":20,"status":"operational","cells":[]},"categories":[{"id":2,"name":"OpenAI","availability":97.5,"components":[{"id":3,"name":"premium line","availability":0,"status":"down","description":"synthetic-secret","cells":[{"start":"2026-12-20T23:30:00Z","status":"down","requests":20,"errors":20,"ignored_errors":0,"success_rate":0,"ttft_p50_ms":100,"top_error":"synthetic-secret"},{"start":"2026-12-20T23:35:00Z","status":"operational","requests":0,"success_rate":0,"probed":true,"probes":1,"probe_latency_ms":250,"top_error":"wrong_answer"},{"start":"2026-12-20T23:40:00Z","status":"insufficient","requests":0,"success_rate":0}]}]}],"access_token":"synthetic-secret"}}`)
+		default:
+			t.Error("unexpected endpoint")
+			return 404, nil
+		}
+	})
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+	if len(paths) != 2 || paths[1] != "/api/v1/channel-monitor-v3/status" || out.Status != "ok" {
+		t.Fatalf("known V3 must go directly to status, got %v / %s", paths, out.Status)
+	}
+	featured := stationFind(t, out, func(r StationPerformance) bool { return r.Featured })
+	if featured.Scope != "status_component" || featured.Metrics["availability"].Value == nil || *featured.Metrics["availability"].Value != 99.75 || featured.Window["availabilitySince"] == nil || featured.Window["actualTo"] != time.Date(2026, 12, 20, 23, 50, 0, 0, time.UTC) || featured.Window["timelineEnd"] != time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC) || featured.Window["availabilityTo"] != featured.Window["generatedAt"] {
+		t.Fatal("V3 reported availability or actual window lost")
+	}
+	category := stationFind(t, out, func(r StationPerformance) bool { return r.Scope == "status_category" })
+	if category.MonitorName != "OpenAI" || !strings.Contains(category.Metrics["availability"].Reason, "等权平均") {
+		t.Fatal("category label missing")
+	}
+	component := stationFind(t, out, func(r StationPerformance) bool { return r.MonitorName == "premium line" })
+	if component.Model != "" || component.GroupName != "" || component.MonitorName != "premium line" || len(component.Series) != 3 || component.Metrics["availability"].Value == nil || *component.Metrics["availability"].Value != 0 {
+		t.Fatal("V3 components or original zero availability lost")
+	}
+	if rate := component.Series[0].Metrics["success_rate"]; rate.Value == nil || *rate.Value != 0 {
+		t.Fatal("actual failed requests lost")
+	}
+	if rate := component.Series[1].Metrics["success_rate"]; rate.Value != nil || component.Series[1].Metrics["probe_success_rate"].Value == nil || component.Series[1].Health["probed"] != true || component.Series[1].Health["topError"] != "wrong_answer" {
+		t.Fatal("idle probe attributed to actual traffic")
+	}
+	if rate := component.Series[2].Metrics["success_rate"]; rate.Value != nil || rate.Reported == nil {
+		t.Fatal("empty bucket represented as actual traffic")
+	}
+	if !strings.Contains(component.Series[0].Metrics["ttft_p50_ms"].Reason, "直方图") || !strings.Contains(component.Series[1].Metrics["probe_latency_ms"].Reason, "加权中位数") {
+		t.Fatal("TTFT and probe latency definitions conflated")
+	}
+	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceV1DirectoryReason(t *testing.T) {
+	for _, sample := range []struct {
+		body, status, reason string
+	}{
+		{`{"data":{"items":[]}}`, "no_data", "0"},
+		{`{"data":{"items":[{"id":5,"name":"line"}]}}`, "shape_changed", "1"},
+		{`{"data":{"items":[{"id":"not-numeric","name":"line","primary_model":"gpt-example","primary_status":"operational","availability_7d":99.5}]}}`, "ok", ""},
+	} {
+		out := stationPerformanceResult(stationFixtureTarget())
+		rows := projectSubV1Directory(&out, stationFixtureJSON(t, sample.body))
+		if len(rows) != 1 || rows[0].Status != sample.status || !strings.Contains(rows[0].Reason, sample.reason) {
+			t.Fatalf("wrong directory diagnostic for %s: %s %s", sample.status, rows[0].Status, rows[0].Reason)
+		}
+	}
+}
+
+func TestAIStationPerformanceSUBV3HiddenCountsAndFeatured(t *testing.T) {
+	out := stationPerformanceResult(stationFixtureTarget())
+	out.Adapter = "sub_v3"
+	rows := projectSubV3Status(&out, stationFixtureJSON(t, `{"data":{"window":{"start":"2026-12-20T00:00:00Z","end":"2026-12-21T00:00:00Z"},"availability_range":"7d","featured":{"id":7,"name":"included"},"categories":[{"id":2,"name":"Claude","availability":72,"components":[{"id":7,"name":"included","model":"a","models":["a","b"],"availability":72,"cells":[null,{"start":"2026-12-20T00:05:00Z","status":"insufficient","success_rate":0},{"start":"2026-12-20T00:10:00Z","status":"operational","probed":true,"success_rate":1,"probe_latency_ms":100,"top_error":"synthetic-secret"}]}]}]}}`))
+	if len(rows) != 2 || rows[1].Scope != "status_component" || !rows[1].Featured || rows[1].CategoryName != "Claude" || rows[1].Model != "" || len(rows[1].MonitoredModels) != 2 {
+		t.Fatal("featured component duplicated or multi-model aggregate misidentified")
+	}
+	part := rows[1]
+	if len(part.Series) != 2 || part.Series[0].Status != "insufficient" || part.Series[0].Metrics["requests"].Value != nil {
+		t.Fatal("null bucket or hidden volume handled incorrectly")
+	}
+	if rate := part.Series[0].Metrics["success_rate"]; rate.Value == nil || *rate.Value != 0 {
+		t.Fatal("real zero with hidden count lost")
+	}
+	if rate := part.Series[1].Metrics["probe_success_rate"]; rate.Value == nil || *rate.Value != 1 {
+		t.Fatal("probe success rate lost")
+	}
+	stationNoSecret(t, rows)
+}
+
+func TestAIStationPerformanceUnknownModeFallbackToV3(t *testing.T) {
+	for _, scenario := range []string{"legacy", "known-v1", "denied"} {
+		t.Run(scenario, func(t *testing.T) {
+			session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+			var paths []string
+			svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+				paths = append(paths, r.URL.Path)
+				switch r.URL.Path {
+				case "/api/v1/settings/public":
+					mode := "unknown"
+					if scenario == "known-v1" {
+						mode = "v1"
+					}
+					return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": mode}}
+				case "/api/v1/channel-monitors":
+					if scenario == "denied" {
+						return 401, map[string]any{"message": "synthetic-secret"}
+					}
+					return 200, stationFixtureJSON(t, `{"data":{"items":[]}}`)
+				case "/api/v1/channel-monitor-v2/matrix":
+					return 403, map[string]any{"reason": "CHANNEL_MONITOR_MODE_MISMATCH"}
+				case "/api/v1/channel-monitor-v3/status":
+					return 200, stationFixtureJSON(t, `{"data":{"window":{"start":"2026-12-20T00:00:00Z","end":"2026-12-21T00:00:00Z"},"featured":{"id":5,"name":"line","availability":95},"categories":[]}}`)
+				default:
+					t.Error("unexpected endpoint")
+					return 404, nil
+				}
+			})
+			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+			if scenario == "legacy" {
+				if len(paths) != 4 || paths[3] != "/api/v1/channel-monitor-v3/status" || out.Status != "ok" {
+					t.Fatalf("unknown mode fallback failed: %v / %s", paths, out.Status)
+				}
+			} else if len(paths) != 2 || out.Status == "ok" {
+				t.Fatalf("known empty directory or denied access should stop: %v / %s", paths, out.Status)
+			}
+			stationNoSecret(t, out)
+		})
 	}
 }

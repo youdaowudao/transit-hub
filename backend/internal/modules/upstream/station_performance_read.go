@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"slices"
 	"time"
 )
 
@@ -134,6 +133,7 @@ func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Con
 		scope.paths["/api/v1/channel-monitor-v2/matrix"] = true
 		scope.paths["/api/v1/channel-monitor-v2/models"] = true
 		scope.paths["/api/v1/channel-monitor-v2/errors"] = true
+		scope.paths["/api/v1/channel-monitor-v3/status"] = true
 		scope.paths["/api/v1/channel-monitors"] = true
 		scope.paths["/api/v1/auth/refresh"] = true
 		scope.allowRefresh = true
@@ -272,14 +272,22 @@ func (s *Service) readNewStationPerformance(ctx context.Context, site *Site, tar
 	return rows
 }
 
-func stationHasData(rows []StationPerformance) bool {
-	return slices.ContainsFunc(rows, func(row StationPerformance) bool { return row.Status == "ok" })
-}
-
-func stationUnsupported(rows []StationPerformance) bool {
-	return len(rows) > 0 && !slices.ContainsFunc(rows, func(row StationPerformance) bool {
-		return row.Status != "not_supported" && row.Status != "shape_changed"
-	})
+func stationCanTryAnotherVersion(rows []StationPerformance, unknownMode bool) bool {
+	if len(rows) == 0 {
+		return false
+	}
+	for _, row := range rows {
+		switch row.Status {
+		case "not_supported", "shape_changed":
+		case "no_data":
+			if !unknownMode {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) readSubStationPerformance(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance) []StationPerformance {
@@ -292,27 +300,50 @@ func (s *Service) readSubStationPerformance(ctx context.Context, site *Site, tar
 		settings.Status, settings.Reason = "disabled", "站方没有开启监控"
 		return []StationPerformance{settings}
 	}
-	if err != nil && !stationUnsupported([]StationPerformance{settings}) {
+	if err != nil && !stationCanTryAnotherVersion([]StationPerformance{settings}, false) {
 		return []StationPerformance{settings}
 	}
 	mode := stationString(config, "channel_monitor_mode")
-	if !enabledKnown {
-		mode = ""
-	}
 	quotaVisible, _ := config["channel_monitor_show_quota"].(bool)
-	if mode == "v2" {
-		rows := s.readSubV2(ctx, site, target, base)
-		if stationUnsupported(rows) && target.MonitorID == "" {
-			rows = append(rows, s.readSubV1(ctx, site, target, base, quotaVisible)...)
-		}
-		return rows
+	switch mode {
+	case "v1":
+		return s.readSubV1(ctx, site, target, base, quotaVisible)
+	case "v2":
+		return s.readSubV2(ctx, site, target, base)
+	case "v3":
+		return s.readSubV3(ctx, site, target, base)
 	}
-	// An unknown or legacy mode starts with the existing V1 directory.
-	rows := s.readSubV1(ctx, site, target, base, quotaVisible)
-	if (mode == "v1" && stationUnsupported(rows)) || (mode != "v1" && !stationHasData(rows)) {
-		rows = append(rows, s.readSubV2(ctx, site, target, base)...)
+	var rows []StationPerformance
+	for _, version := range []string{"v1", "v2", "v3"} {
+		var result []StationPerformance
+		switch version {
+		case "v1":
+			result = s.readSubV1(ctx, site, target, base, quotaVisible)
+		case "v2":
+			result = s.readSubV2(ctx, site, target, base)
+		case "v3":
+			result = s.readSubV3(ctx, site, target, base)
+		}
+		rows = append(rows, result...)
+		if target.MonitorID != "" || !stationCanTryAnotherVersion(result, true) {
+			break
+		}
 	}
 	return rows
+}
+
+func (s *Service) readSubV3(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance) []StationPerformance {
+	part := stationRow(base)
+	part.Adapter, part.Step, part.Shape = "sub_v3", "status", "status_page"
+	if target.MonitorID != "" {
+		part.Status, part.Reason = "not_supported", "V3 不提供 V1 监控编号详情"
+		return []StationPerformance{part}
+	}
+	payload, err := s.stationGET(ctx, site, &part, "/api/v1/channel-monitor-v3/status", nil, true)
+	if err != nil {
+		return []StationPerformance{part}
+	}
+	return projectSubV3Status(&part, payload)
 }
 
 func (s *Service) readSubV2(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance) []StationPerformance {
@@ -352,6 +383,9 @@ func (s *Service) readSubV2(ctx context.Context, site *Site, target StationPerfo
 			entry.project(&part, payload)
 		}
 		rows = append(rows, stationParts(part)...)
+		if part.RemoteReason == "CHANNEL_MONITOR_MODE_MISMATCH" {
+			return rows
+		}
 	}
 	if target.IncludeErrorBreakdown {
 		part := stationRow(base)

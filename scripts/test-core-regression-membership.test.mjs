@@ -10,6 +10,7 @@ test('connection-health core gate keeps every question-answer regression member'
   const script = await readFile(path.join(rootDir, 'scripts/test-core-regression.sh'), 'utf8')
   for (const member of [
     'ai-call.behavior.test.ts',
+    'ai-main-query.behavior.test.ts',
     'ai-price-settings.behavior.test.ts',
     './internal/modules/ai_call',
     'TestAI',

@@ -5,7 +5,7 @@ import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { requestJson } from '../api/adminRequest'
 import { t } from '@/locales'
 
-type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean }
+type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean; mainReadEnabled?: boolean; mainReadDetailsEnabled?: boolean; mainReadAvailable?: boolean }
 const { currentAccount, isSwitching, isCurrentAccountSession } = useAdminAccounts()
 const workspaceId = computed(() => currentAccount.value?.id ?? '')
 const config = ref<AICallSettings | null>(null)
@@ -34,13 +34,13 @@ const load = async () => {
 }
 watch([workspaceId, ready], load, { immediate: true })
 
-const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false) => {
+const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false, mainField?: "mainReadEnabled" | "mainReadDetailsEnabled") => {
   if (!canChange.value || !config.value) return
   const current = generation
   saving.value = true; error.value = ''; saved.value = false
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call', {
-      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...(upstreamRead ? { upstreamReadEnabled: enabled } : { enabled }), allowedIp: ip.trim(), ipSource: source }),
+      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...(mainField ? { [mainField]: enabled } : (upstreamRead ? { upstreamReadEnabled: enabled } : { enabled })), allowedIp: ip.trim(), ipSource: source }),
     })
     if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource; saved.value = true }
   } catch (err) { if (current === generation) error.value = message(err) }
@@ -80,10 +80,37 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
             <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.upstreamReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
           </button>
         </div>
-        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定站点的站方性能统计，以及指定分组的模型价格、我方账户用量汇总和已记录的分组倍率变化。仅使用已有授权读取，不改主站调度，不发送模型请求。逐笔账单和错误记录需要上游提供安全接口，当前无法安全读取时会提示原因。两个开关共用来源 IP。</p>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定站点的站方性能统计，以及指定分组的模型价格、我方账户用量汇总和已记录的分组倍率变化。仅使用已有授权读取，不改主站调度，不发送模型请求。逐笔账单和错误记录需要上游提供安全接口，当前无法安全读取时会提示原因。各功能共用来源 IP。</p>
         <p class="mt-1 text-sm text-muted-foreground">账户用量与倍率历史查询入口 <code>/api/ai/upstream-billing</code></p>
         <p v-if="config && !config.upstreamReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供上游数据读取，请检查服务版本。</p>
         <p v-if="config?.upstreamReadEnabled" class="mt-1 text-sm text-green-600">AI 上游数据读取已开放</p>
+      </div>
+      <div class="mt-5 border-t border-border pt-5">
+        <div class="flex items-center gap-3">
+          <h2 class="font-medium">主站运营读取</h2>
+          <button type="button" role="switch" aria-label="AI 主站运营读取权限" :aria-checked="config?.mainReadEnabled ?? false" :disabled="!canChange || !config?.mainReadAvailable" data-testid="ai-main-read-switch"
+            class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+            :class="config?.mainReadEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
+            @click="config && save(!config.mainReadEnabled, config.mainReadEnabled ? config.allowedIp : allowedIp, config.mainReadEnabled ? config.ipSource : ipSource, false, 'mainReadEnabled')">
+            <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.mainReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
+          </button>
+        </div>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区主站的运营统计、用户资料、错误、账号配置、视频任务及可用账单记录，不修改主站或发起模型请求。关闭后停止后续读取。</p>
+        <p class="mt-1 text-sm text-muted-foreground">主站查询入口 <code>/api/ai/main-query</code></p>
+        <p v-if="config && !config.mainReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供主站运营读取，请检查服务版本。</p>
+        <p v-if="config?.mainReadEnabled" class="mt-1 text-sm text-green-600">AI 主站运营读取已开放</p>
+        <div v-if="config?.mainReadEnabled" class="mt-3 pl-3 border-l border-border">
+          <div class="flex items-center gap-3">
+            <h3 class="text-sm font-medium">明细读取（主站已屏蔽 Key 原值）</h3>
+            <button type="button" role="switch" aria-label="AI 主站明细读取权限" :aria-checked="config?.mainReadDetailsEnabled ?? false" :disabled="!canChange || !config?.mainReadAvailable" data-testid="ai-main-details-switch"
+              class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+              :class="config?.mainReadDetailsEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
+              @click="config && save(!config.mainReadDetailsEnabled, config.allowedIp, config.ipSource, false, 'mainReadDetailsEnabled')">
+              <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.mainReadDetailsEnabled ? 'translate-x-5' : 'translate-x-0'" />
+            </button>
+          </div>
+          <p class="mt-1 text-sm text-muted-foreground">确认当前主站管理员用量明细和用户 Key 列表已经屏蔽完整 Key 后开启。未开启时其他运营统计照常查询。主站回滚或更换连接前请关闭并复核。</p>
+        </div>
       </div>
       <p v-if="loading || saving" class="mt-4 text-sm text-muted-foreground" role="status">{{ saving ? '正在保存权限…' : '正在读取权限…' }}</p>
       <p v-else-if="saved" class="mt-4 flex items-center gap-1 text-sm text-green-600" role="status"><Check class="size-4" />权限已保存</p>

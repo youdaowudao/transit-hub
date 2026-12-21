@@ -28,8 +28,9 @@ type detector interface {
 type taskStore interface {
 	enabled(context.Context, chanshui.Owner) (bool, error)
 	settings(context.Context, chanshui.Owner) (permissionSettings, error)
-	updatePermissions(context.Context, chanshui.Owner, *bool, *bool, string, string) error
+	updatePermissions(context.Context, chanshui.Owner, *bool, *bool, string, string, ...mainPermissionUpdate) error
 	workspaces(context.Context, sourceIPs, string, ...bool) ([]authorizedWorkspace, error)
+	mainWorkspaces(context.Context, sourceIPs, string) ([]authorizedWorkspace, error)
 	enqueue(context.Context, task, sourceIPs) (task, error)
 	get(context.Context, chanshui.Owner, string) (task, error)
 	recover(context.Context) error

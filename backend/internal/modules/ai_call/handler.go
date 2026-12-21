@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"transithub/backend/internal/modules/chanshui"
+	"transithub/backend/internal/modules/upstream"
 	"transithub/backend/internal/shared/authctx"
 )
 
@@ -29,6 +30,7 @@ func RegisterRoutes(mux *http.ServeMux, s *Service) {
 	mux.HandleFunc("GET /api/ai/upstream-model-prices", s.upstreamModelPrices)
 	mux.HandleFunc("GET /api/ai/upstream-performance", s.upstreamPerformance)
 	mux.HandleFunc("POST /api/ai/upstream-billing", s.upstreamBilling)
+	mux.HandleFunc("POST /api/ai/main-query", s.mainQuery)
 	mux.HandleFunc("POST /api/ai/detections", s.create)
 	mux.HandleFunc("GET /api/ai/detections/{requestId}", s.get)
 	mux.HandleFunc("GET /api/ai/reports", s.history)
@@ -57,8 +59,15 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 func (s *Service) allowedWorkspaces(w http.ResponseWriter, r *http.Request, workspace string, read ...bool) ([]authorizedWorkspace, bool) {
-	upstreamRead := len(read) > 0 && read[0]
-	if (!upstreamRead && !s.available) || (upstreamRead && s.upstreamRead == nil) {
+	feature := ""
+	if len(read) > 0 && read[0] {
+		feature = "upstream-read"
+	}
+	return s.allowedForFeature(w, r, workspace, feature)
+}
+
+func (s *Service) allowedForFeature(w http.ResponseWriter, r *http.Request, workspace, feature string) ([]authorizedWorkspace, bool) {
+	if (feature == "" && !s.available) || (feature == "upstream-read" && s.upstreamRead == nil) || (feature == "main-read" && !s.mainReadAvailable()) {
 		fail(w, 503, makeProblem("configuration", "当前实例无法提供所选 AI 功能，请检查调度站服务配置", "not_started", false))
 		return nil, false
 	}
@@ -72,7 +81,13 @@ func (s *Service) allowedWorkspaces(w http.ResponseWriter, r *http.Request, work
 		fail(w, 422, makeProblem("workspace", "工作区编号过长，请查询可用工作区后重试", "not_started", true))
 		return nil, false
 	}
-	items, err := s.store.workspaces(r.Context(), ips, workspace, upstreamRead)
+	var items []authorizedWorkspace
+	var err error
+	if feature == "main-read" {
+		items, err = s.store.mainWorkspaces(r.Context(), ips, workspace)
+	} else {
+		items, err = s.store.workspaces(r.Context(), ips, workspace, feature == "upstream-read")
+	}
 	if err != nil {
 		fail(w, 503, makeProblem("permission", "读取 AI 调用权限失败，请检查调度站数据库后重试；未执行操作", "not_started", true))
 		return nil, false
@@ -98,11 +113,11 @@ func (s *Service) owner(w http.ResponseWriter, r *http.Request, workspace string
 
 func (s *Service) workspaces(w http.ResponseWriter, r *http.Request) {
 	feature := r.URL.Query().Get("feature")
-	if feature != "" && feature != "upstream-read" {
-		fail(w, 422, makeProblem("feature", "未知功能，请查询模型检测或 upstream-read 工作区", "not_started", true))
+	if feature != "" && feature != "upstream-read" && feature != "main-read" {
+		fail(w, 422, makeProblem("feature", "未知功能，请查询模型检测、upstream-read 或 main-read 工作区", "not_started", true))
 		return
 	}
-	items, ok := s.allowedWorkspaces(w, r, "", feature == "upstream-read")
+	items, ok := s.allowedForFeature(w, r, "", feature)
 	if !ok {
 		return
 	}
@@ -123,16 +138,18 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 	owner := chanshui.Owner{UserID: user, WorkspaceID: current}
 	if r.Method == http.MethodPut {
 		var input struct {
-			WorkspaceID         string `json:"workspaceId"`
-			Enabled             *bool  `json:"enabled"`
-			UpstreamReadEnabled *bool  `json:"upstreamReadEnabled"`
-			AllowedIP           string `json:"allowedIp"`
-			IPSource            string `json:"ipSource"`
+			WorkspaceID            string `json:"workspaceId"`
+			Enabled                *bool  `json:"enabled"`
+			UpstreamReadEnabled    *bool  `json:"upstreamReadEnabled"`
+			MainReadEnabled        *bool  `json:"mainReadEnabled"`
+			MainReadDetailsEnabled *bool  `json:"mainReadDetailsEnabled"`
+			AllowedIP              string `json:"allowedIp"`
+			IPSource               string `json:"ipSource"`
 		}
 		if !readJSON(w, r, &input) {
 			return
 		}
-		if input.WorkspaceID != current || (input.Enabled == nil && input.UpstreamReadEnabled == nil) {
+		if input.WorkspaceID != current || (input.Enabled == nil && input.UpstreamReadEnabled == nil && input.MainReadEnabled == nil && input.MainReadDetailsEnabled == nil) {
 			fail(w, 409, makeProblem("workspace", "工作区已变化或缺少开关状态，请刷新设置后重试；原值未保存", "not_started", true))
 			return
 		}
@@ -149,7 +166,28 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, makeProblem("ip", "请选择直接连接或 Cloudflare Tunnel；原值未修改", "not_started", true))
 			return
 		}
-		if err := s.store.updatePermissions(r.Context(), owner, input.Enabled, input.UpstreamReadEnabled, ip, mode); err != nil {
+		main := mainPermissionUpdate{Enabled: input.MainReadEnabled, Details: input.MainReadDetailsEnabled}
+		if main.Details != nil && *main.Details {
+			if !s.mainReadAvailable() {
+				fail(w, 422, makeProblem("configuration", "当前服务无法读取主站明细，请检查服务配置；原值未修改", "not_started", false))
+				return
+			}
+			session, exists, err := s.upstreamRead.sessions.StoredSession(r.Context(), owner.UserID, owner.WorkspaceID)
+			if err != nil || !exists || session.Platform != upstream.PlatformSub2API || session.BaseURL == "" {
+				fail(w, 422, makeProblem("main", "请先配置当前工作区主站连接，并确认管理员用量与用户 Key 列表已经屏蔽完整 Key；原值未修改", "not_started", true))
+				return
+			}
+			if _, err := upstream.WithAIRead(r.Context(), session.BaseURL, true, nil, nil); err != nil {
+				fail(w, 422, makeProblem("main", "主站地址格式无效，请先检查工作区主站连接；原值未修改", "not_started", true))
+				return
+			}
+			main.Origin = session.BaseURL
+		}
+		if err := s.store.updatePermissions(r.Context(), owner, input.Enabled, input.UpstreamReadEnabled, ip, mode, main); err != nil {
+			if errors.Is(err, errInvalidMainDetails) {
+				fail(w, 422, makeProblem("permission", "请先开启主站运营读取，再确认主站已屏蔽 Key 后开启明细；原值未修改", "not_started", true))
+				return
+			}
 			if errors.Is(err, errInvalidPermissionIP) {
 				fail(w, 422, makeProblem("ip", "启用 AI 功能必须设置有效来源 IP；原值未修改", "not_started", true))
 				return
@@ -167,8 +205,13 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, makeProblem("storage", "读取 AI 调用设置失败，请检查调度站数据库后刷新", "not_started", true))
 		return
 	}
+	detailsEnabled := false
+	if settings.MainReadEnabled && settings.MainReadDetailsEnabled && s.mainReadAvailable() {
+		session, exists, err := s.upstreamRead.sessions.StoredSession(r.Context(), owner.UserID, owner.WorkspaceID)
+		detailsEnabled = err == nil && exists && session.Platform == upstream.PlatformSub2API && settings.MainDetailsOrigin != "" && settings.MainDetailsOrigin == session.BaseURL
+	}
 	ips := sourceIP(r)
-	reply(w, 200, map[string]any{"workspaceId": current, "enabled": settings.Enabled, "upstreamReadEnabled": settings.UpstreamReadEnabled, "upstreamReadAvailable": s.upstreamRead != nil, "allowedIp": settings.IP, "ipSource": settings.Mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
+	reply(w, 200, map[string]any{"mainReadEnabled": settings.MainReadEnabled, "mainReadDetailsEnabled": detailsEnabled, "mainReadAvailable": s.mainReadAvailable(), "workspaceId": current, "enabled": settings.Enabled, "upstreamReadEnabled": settings.UpstreamReadEnabled, "upstreamReadAvailable": s.upstreamRead != nil, "allowedIp": settings.IP, "ipSource": settings.Mode, "directIp": ips.Direct, "cloudflareIp": ips.Cloudflare, "available": s.available})
 }
 
 func (s *Service) create(w http.ResponseWriter, r *http.Request) {

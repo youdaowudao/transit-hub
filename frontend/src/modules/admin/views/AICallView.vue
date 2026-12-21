@@ -5,7 +5,8 @@ import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { requestJson } from '../api/adminRequest'
 import { t } from '@/locales'
 
-type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean; mainReadEnabled?: boolean; mainReadDetailsEnabled?: boolean; mainReadAvailable?: boolean }
+type CaddySource = { id: string; name: string; hosts: string[]; runtime: boolean; available: boolean; reason?: string }
+type AICallSettings = { workspaceId: string; enabled: boolean; allowedIp: string; ipSource: "direct" | "cloudflare"; directIp: string; cloudflareIp: string; available: boolean; upstreamReadEnabled?: boolean; upstreamReadAvailable?: boolean; mainReadEnabled?: boolean; mainReadDetailsEnabled?: boolean; mainReadAvailable?: boolean; caddyReadEnabled?: boolean; caddyReadAvailable?: boolean; caddyReadReason?: string; caddySources?: CaddySource[] | null }
 const { currentAccount, isSwitching, isCurrentAccountSession } = useAdminAccounts()
 const workspaceId = computed(() => currentAccount.value?.id ?? '')
 const config = ref<AICallSettings | null>(null)
@@ -34,13 +35,13 @@ const load = async () => {
 }
 watch([workspaceId, ready], load, { immediate: true })
 
-const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false, mainField?: "mainReadEnabled" | "mainReadDetailsEnabled") => {
+const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.value, upstreamRead = false, readField?: "mainReadEnabled" | "mainReadDetailsEnabled" | "caddyReadEnabled") => {
   if (!canChange.value || !config.value) return
   const current = generation
   saving.value = true; error.value = ''; saved.value = false
   try {
     const result = await requestJson<AICallSettings>('/settings/ai-call', {
-      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...(mainField ? { [mainField]: enabled } : (upstreamRead ? { upstreamReadEnabled: enabled } : { enabled })), allowedIp: ip.trim(), ipSource: source }),
+      method: 'PUT', body: JSON.stringify({ workspaceId: workspaceId.value, ...(readField ? { [readField]: enabled } : (upstreamRead ? { upstreamReadEnabled: enabled } : { enabled })), allowedIp: ip.trim(), ipSource: source }),
     })
     if (current === generation && ready.value && result.workspaceId === workspaceId.value) { config.value = result; allowedIp.value = result.allowedIp; ipSource.value = result.ipSource; saved.value = true }
   } catch (err) { if (current === generation) error.value = message(err) }
@@ -80,8 +81,8 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
             <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.upstreamReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
           </button>
         </div>
-        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定站点的站方性能统计，以及指定分组的模型价格、我方账户用量汇总和已记录的分组倍率变化。仅使用已有授权读取，不改主站调度，不发送模型请求。逐笔账单和错误记录需要上游提供安全接口，当前无法安全读取时会提示原因。各功能共用来源 IP。</p>
-        <p class="mt-1 text-sm text-muted-foreground">账户用量与倍率历史查询入口 <code>/api/ai/upstream-billing</code></p>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询当前工作区指定上游站点的性能、模型价格、用量汇总、消费、错误、退款账单和分组倍率历史。账单支持按条件分页、单笔和请求号查询，具体记录以站方提供为准。Key 仅显示脱敏值。仅查询现有记录，不修改主站或发送模型请求。各功能共用来源 IP。</p>
+        <p class="mt-1 text-sm text-muted-foreground">账单与倍率历史查询入口 <code>/api/ai/upstream-billing</code></p>
         <p v-if="config && !config.upstreamReadAvailable" class="mt-1 text-sm text-muted-foreground">当前服务未提供上游数据读取，请检查服务版本。</p>
         <p v-if="config?.upstreamReadEnabled" class="mt-1 text-sm text-green-600">AI 上游数据读取已开放</p>
       </div>
@@ -101,7 +102,7 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
         <p v-if="config?.mainReadEnabled" class="mt-1 text-sm text-green-600">AI 主站运营读取已开放</p>
         <div v-if="config?.mainReadEnabled" class="mt-3 pl-3 border-l border-border">
           <div class="flex items-center gap-3">
-            <h3 class="text-sm font-medium">明细读取（主站已屏蔽 Key 原值）</h3>
+            <h3 class="text-sm font-medium">主站明细读取</h3>
             <button type="button" role="switch" aria-label="AI 主站明细读取权限" :aria-checked="config?.mainReadDetailsEnabled ?? false" :disabled="!canChange || !config?.mainReadAvailable" data-testid="ai-main-details-switch"
               class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
               :class="config?.mainReadDetailsEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
@@ -109,8 +110,30 @@ const save = async (enabled: boolean, ip = allowedIp.value, source = ipSource.va
               <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.mainReadDetailsEnabled ? 'translate-x-5' : 'translate-x-0'" />
             </button>
           </div>
-          <p class="mt-1 text-sm text-muted-foreground">确认当前主站管理员用量明细和用户 Key 列表已经屏蔽完整 Key 后开启。未开启时其他运营统计照常查询。主站回滚或更换连接前请关闭并复核。</p>
+          <p class="mt-1 text-sm text-muted-foreground">允许读取当前主站的管理员用量明细和用户 Key 业务信息，Hub 仅提供脱敏后的 Key 显示值。未开启时其他运营统计照常查询；更换主站连接后需重新授权。</p>
         </div>
+      </div>
+      <div class="mt-5 border-t border-border pt-5">
+        <div class="flex items-center gap-3">
+          <h2 class="font-medium">Caddy 日志读取</h2>
+          <button type="button" role="switch" aria-label="AI Caddy 日志读取权限" :aria-checked="config?.caddyReadEnabled ?? false" :disabled="!canChange || (!config?.caddyReadAvailable && !config?.caddyReadEnabled)" data-testid="ai-caddy-read-switch"
+            class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+            :class="config?.caddyReadEnabled ? 'bg-primary' : 'bg-muted-foreground/40'"
+            @click="config && save(!config.caddyReadEnabled, config.caddyReadEnabled ? config.allowedIp : allowedIp, config.caddyReadEnabled ? config.ipSource : ipSource, false, 'caddyReadEnabled')">
+            <span class="absolute left-0.5 size-5 rounded-full bg-white shadow transition-transform" :class="config?.caddyReadEnabled ? 'translate-x-5' : 'translate-x-0'" />
+          </button>
+        </div>
+        <p class="mt-1 text-sm text-muted-foreground">允许此 IP 查询已授权的 Caddy 访问和运行日志，按用户或请求编号排查故障。查询只读取日志，不修改主站或服务器。</p>
+        <p class="mt-1 text-sm text-muted-foreground">查询入口 <code>/api/ai/caddy-query</code></p>
+        <p v-if="config && !config.caddyReadAvailable" class="mt-1 text-sm text-muted-foreground">当前工作区没有可用的 Caddy 日志源，请联系运维确认日志所在服务器及读取配置。</p>
+        <p v-if="config?.caddyReadReason" class="mt-1 text-sm text-muted-foreground">{{ config.caddyReadReason }}</p>
+        <ul v-if="config?.caddySources?.length" class="mt-2 space-y-1 text-sm text-muted-foreground">
+          <li v-for="source in config.caddySources" :key="source.id">
+            {{ source.name }}（{{ source.hosts.join('、') }}{{ source.runtime ? '，可查询运行日志' : '' }}）{{ source.available ? '可查询' : '不可用' + (source.reason ? '，' + source.reason : '') }}
+          </li>
+        </ul>
+        <p v-if="config && (!config.mainReadEnabled || !config.mainReadAvailable)" class="mt-1 text-sm text-muted-foreground">可直接查 Caddy 日志；按用户编号自动关联需要当前工作区的主站读取权限及可用连接。</p>
+        <p v-if="config" class="mt-1 text-sm" :class="config.caddyReadEnabled && config.caddyReadAvailable ? 'text-green-600' : 'text-muted-foreground'">{{ config.caddyReadEnabled ? 'AI Caddy 日志读取已开放' : 'AI Caddy 日志读取已关闭' }}</p>
       </div>
       <p v-if="loading || saving" class="mt-4 text-sm text-muted-foreground" role="status">{{ saving ? '正在保存权限…' : '正在读取权限…' }}</p>
       <p v-else-if="saved" class="mt-4 flex items-center gap-1 text-sm text-green-600" role="status"><Check class="size-4" />权限已保存</p>

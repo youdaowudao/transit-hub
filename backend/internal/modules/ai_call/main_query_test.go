@@ -66,7 +66,7 @@ func (f *mainFixture) AIMainRead(_ context.Context, _ upstream.Session, path str
 	case "/api/v1/admin/dashboard/user-breakdown":
 		data = map[string]any{"users": []any{map[string]any{"user_id": json.Number("123"), "email": "fixture@example.test", "requests": json.Number("303"), "actual_cost": json.Number("8.91074214")}}, "start_date": "2026-12-21", "end_date": "2026-12-21"}
 	case "/api/v1/admin/usage":
-		data = map[string]any{"items": []any{map[string]any{"id": json.Number("9007199254740993"), "user_id": json.Number("123"), "api_key_id": json.Number("456"), "model": "fixture-model", "actual_cost": json.Number("2.34"), "api_key": map[string]any{"id": json.Number("456"), "name": "customer-key", "key": "synthetic-real-key"}, "user_agent": "synthetic-private-text", "session_id": "synthetic-private-session", "error_body": "synthetic-private-body"}}, "total": json.Number("1"), "page": json.Number("1"), "page_size": json.Number("20")}
+		data = map[string]any{"items": []any{map[string]any{"id": json.Number("9007199254740993"), "user_id": json.Number("123"), "api_key_id": json.Number("456"), "account_id": json.Number("637"), "request_id": "main-fixture-request", "upstream_request_id": "fixture-request", "model": "fixture-model", "actual_cost": json.Number("2.34"), "api_key": map[string]any{"id": json.Number("456"), "name": "customer-key", "key": "synthetic-real-key"}, "user_agent": "synthetic-private-text", "session_id": "synthetic-private-session", "error_body": "synthetic-private-body"}}, "total": json.Number("1"), "page": json.Number("1"), "page_size": json.Number("20")}
 	case "/api/v1/admin/ops/requests":
 		data = map[string]any{"items": []any{map[string]any{"request_id": "fixture-request", "error_id": json.Number("42"), "created_at": "2026-12-21T06:00:00Z", "kind": "error"}, map[string]any{"request_id": "unrelated", "error_id": json.Number("43")}}, "total": json.Number("2")}
 	case "/api/v1/admin/ops/system-logs":
@@ -141,7 +141,7 @@ func TestAIMainQueryDetailsRequireConfirmedSourceAndNeverExposeCredentials(t *te
 	}
 	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadDetailsEnabled":true,"allowedIp":"192.0.2.10"}`)
 	w = request(mux, "POST", "/api/ai/main-query", body, fixtureIP, false)
-	if w.Code != 200 || len(f.calls) != 2 || !strings.Contains(w.Body.String(), "9007199254740993") || !strings.Contains(w.Body.String(), "customer-key") {
+	if w.Code != 200 || len(f.calls) != 2 || !strings.Contains(w.Body.String(), "9007199254740993") || !strings.Contains(w.Body.String(), "customer-key") || !strings.Contains(w.Body.String(), `"masked_key":"synt********-key"`) {
 		t.Fatalf("missing safe detail %d %s", w.Code, w.Body)
 	}
 	for _, forbidden := range []string{"synthetic-real-key", "synthetic-private-text", "synthetic-private-session", "synthetic-private-body"} {

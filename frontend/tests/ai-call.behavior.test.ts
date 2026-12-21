@@ -55,11 +55,57 @@ it('上游读取许可单独开启，检测状态延续服务返回', async () =
   await flushPromises()
   expect(request).toHaveBeenCalledWith('/settings/ai-call', { method: 'PUT', body: JSON.stringify({ workspaceId: initial.workspaceId, upstreamReadEnabled: true, allowedIp: '192.0.2.10', ipSource: 'direct' }) })
   expect(wrapper.get('[data-testid="ai-upstream-read-switch"]').attributes('aria-checked')).toBe('true')
-  expect(wrapper.text()).toContain('指定站点的站方性能统计，以及指定分组的模型价格')
-  expect(wrapper.text()).toContain('我方账户用量汇总和已记录的分组倍率变化')
-  expect(wrapper.text()).toContain('逐笔账单和错误记录需要上游提供安全接口')
+  expect(wrapper.text()).toContain('性能、模型价格、用量汇总、消费、错误、退款账单和分组倍率历史')
+  expect(wrapper.text()).toContain('按条件分页、单笔和请求号查询')
+  expect(wrapper.text()).toContain('Key 仅显示脱敏值')
   expect(wrapper.text()).toContain('/api/ai/upstream-billing')
   expect(wrapper.text()).toContain('AI 上游数据读取已开放')
   expect(wrapper.get('[data-testid="ai-detection-switch"]').attributes('aria-checked')).toBe('false')
+  wrapper.unmount()
+})
+
+it('Caddy 日志读取按实际来源单独授权并保留其他权限', async () => {
+  const configured = {
+    ...initial,
+    upstreamReadEnabled: true,
+    upstreamReadAvailable: true,
+    mainReadEnabled: true,
+    mainReadAvailable: true,
+    caddyReadEnabled: false,
+    caddyReadAvailable: true,
+    caddySources: [{ id: 'edge', name: 'Fixture Caddy', hosts: ['api.example.test'], runtime: true, available: true }],
+  }
+  const enabled = { ...configured, caddyReadEnabled: true, allowedIp: '192.0.2.10' }
+  request.mockReset().mockResolvedValueOnce(configured)
+    .mockResolvedValueOnce(enabled)
+    .mockRejectedValueOnce(new Error('权限保存失败，请重试'))
+    .mockResolvedValueOnce({ ...enabled, caddyReadAvailable: false, caddySources: [] })
+    .mockResolvedValueOnce({ ...enabled, caddyReadAvailable: false, caddySources: [], caddyReadEnabled: false })
+  const wrapper = mount(AICallView)
+  await flushPromises()
+  expect(wrapper.text()).toContain('Fixture Caddy')
+  expect(wrapper.text()).toContain('api.example.test')
+  expect(wrapper.text()).toContain('/api/ai/caddy-query')
+  const toggle = wrapper.get('[data-testid="ai-caddy-read-switch"]')
+  await wrapper.get('input[aria-label="允许访问的 AI IP"]').setValue('192.0.2.10')
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(request).toHaveBeenCalledWith('/settings/ai-call', { method: 'PUT', body: JSON.stringify({ workspaceId: initial.workspaceId, caddyReadEnabled: true, allowedIp: '192.0.2.10', ipSource: 'direct' }) })
+  expect(toggle.attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-main-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-upstream-read-switch"]').attributes('aria-checked')).toBe('true')
+  expect(wrapper.get('[data-testid="ai-detection-switch"]').attributes('aria-checked')).toBe('false')
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('权限保存失败')
+  expect(toggle.attributes('aria-checked')).toBe('true')
+  await wrapper.get('[role="alert"] button').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('当前工作区没有可用的 Caddy 日志源')
+  expect(toggle.attributes('disabled')).toBeUndefined()
+  await toggle.trigger('click')
+  await flushPromises()
+  expect(toggle.attributes('aria-checked')).toBe('false')
+  expect(toggle.attributes('disabled')).toBeDefined()
   wrapper.unmount()
 })

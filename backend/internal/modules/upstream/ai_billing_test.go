@@ -51,7 +51,7 @@ func TestAIBillingNewAPINativeSummaryAndRegisteredKey(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})}
 	svc := NewService(NewPlatformService(NewHTTPClient(client)), nil, nil, cache)
-	query := AIBillingSummaryQuery{SiteID: site.ID, Group: "vip", Model: "claude-opus", KeyID: "10123", Window: billingTestWindow(t)}
+	query := AIBillingSummaryQuery{SiteID: site.ID, Group: "vip", Model: "claude-opus", KeyName: "billing-fixture", Window: billingTestWindow(t)}
 	allowed := func(context.Context) bool { return true }
 	result := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, make(chan struct{}, 4))
 	if result.Status != "ok" || calls != 2 || result.Metrics["quota"] != 1475588 ||
@@ -64,6 +64,10 @@ func TestAIBillingNewAPINativeSummaryAndRegisteredKey(t *testing.T) {
 	}}}
 	if got := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, make(chan struct{}, 4)); got.Status != "not_mapped" || calls != 2 {
 		t.Fatal("merged name was used as an exact Key")
+	}
+	query.KeyID = "10123"
+	if got := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, make(chan struct{}, 4)); got.Status != "not_supported" || calls != 2 {
+		t.Fatal("native summary must not imply exact numeric Key identity")
 	}
 }
 
@@ -86,7 +90,7 @@ func TestAIBillingSUBSafeSummaryAndRefusesUnsafeConditions(t *testing.T) {
 	})}
 	svc := NewService(NewPlatformService(NewHTTPClient(client)), nil, nil, cache)
 	stream := false
-	q := AIBillingSummaryQuery{SiteID: site.ID, Group: "125", KeyID: "22", KnownKey: true, Stream: &stream, Window: billingTestWindow(t)}
+	q := AIBillingSummaryQuery{SiteID: site.ID, Group: "125", KeyID: "22", Stream: &stream, Window: billingTestWindow(t)}
 	read := func() AIBillingSummary {
 		return svc.ReadAIBillingSummary(t.Context(), "user", "workspace", q, func(context.Context) bool { return true }, make(chan struct{}, 4))
 	}
@@ -109,8 +113,8 @@ func TestAIBillingSUBSafeSummaryAndRefusesUnsafeConditions(t *testing.T) {
 	body = `{"code":0,"data":{"total_requests":1,"api_key":{"key":"synthetic-secret-canary"}}}`
 	got = read()
 	encoded, _ := json.Marshal(got)
-	if got.Status != "unsafe_source" || len(got.Metrics) != 0 || strings.Contains(string(encoded), "synthetic-secret-canary") {
-		t.Fatal("unexpected sensitive source contract was adopted")
+	if got.Status != "partial" || got.Metrics["total_requests"] != 1 || strings.Contains(string(encoded), "synthetic-secret-canary") {
+		t.Fatal("safe aggregate should survive an unrelated credential field without returning that field")
 	}
 	site.BaseURL, site.Session.BaseURL = "http://fixture.example.test", "http://fixture.example.test"
 	cache.add(site)

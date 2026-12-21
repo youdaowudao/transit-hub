@@ -28,9 +28,10 @@ type detector interface {
 type taskStore interface {
 	enabled(context.Context, chanshui.Owner) (bool, error)
 	settings(context.Context, chanshui.Owner) (permissionSettings, error)
-	updatePermissions(context.Context, chanshui.Owner, *bool, *bool, string, string, ...mainPermissionUpdate) error
+	updatePermissions(context.Context, chanshui.Owner, *bool, *bool, string, string, ...readPermissionUpdate) error
 	workspaces(context.Context, sourceIPs, string, ...bool) ([]authorizedWorkspace, error)
 	mainWorkspaces(context.Context, sourceIPs, string) ([]authorizedWorkspace, error)
+	caddyWorkspaces(context.Context, sourceIPs, string) ([]authorizedWorkspace, error)
 	enqueue(context.Context, task, sourceIPs) (task, error)
 	get(context.Context, chanshui.Owner, string) (task, error)
 	recover(context.Context) error
@@ -44,6 +45,7 @@ type Service struct {
 	detector     detector
 	available    bool
 	upstreamRead *upstreamReadService
+	caddy        *caddyService
 	wake         chan struct{}
 	cancel       context.CancelFunc
 	worker       sync.WaitGroup

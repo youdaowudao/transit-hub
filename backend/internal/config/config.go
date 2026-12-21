@@ -14,7 +14,7 @@ const (
 	defaultPublicDir = "/app/public"
 	// 升级、回滚脚本的 read_app_version 和新版本检查都按行首读这一行；
 	// 不要改这一行的格式，否则已部署的旧版本收不到新版本提示。
-	defaultAppVersion = "V3.3.8"
+	defaultAppVersion = "V3.3.10"
 )
 
 type Config struct {
@@ -27,6 +27,8 @@ type Config struct {
 	// APIOnly 仅复用已经初始化的存储，禁止本实例执行启动初始化或后台任务。
 	// 必须显式设置 TRANSITHUB_API_ONLY=1；正常运行默认关闭。
 	APIOnly bool
+	// Optional deployment-owned Caddy log sources and workspace grants.
+	CaddySourcesJSON string
 
 	// 初始化管理员
 	AdminEmail    string
@@ -77,10 +79,11 @@ func Load() Config {
 		DatabaseURL: os.Getenv("DATABASE_URL"),
 		// 仪表盘 admin 会话与令牌刷新调度依赖 Redis。未显式配置时回退到本地默认地址，
 		// 便于开发环境直接通过 docker-compose 中的 redis 服务连通。
-		RedisURL:    envOrDefault("REDIS_URL", defaultRedisURL),
-		CORSOrigins: splitOrigins(os.Getenv("CORS_ORIGINS")),
-		PublicDir:   envOrDefault("PUBLIC_DIR", defaultPublicDir),
-		APIOnly:     os.Getenv("TRANSITHUB_API_ONLY") == "1",
+		RedisURL:         envOrDefault("REDIS_URL", defaultRedisURL),
+		CORSOrigins:      splitOrigins(os.Getenv("CORS_ORIGINS")),
+		PublicDir:        envOrDefault("PUBLIC_DIR", defaultPublicDir),
+		APIOnly:          os.Getenv("TRANSITHUB_API_ONLY") == "1",
+		CaddySourcesJSON: os.Getenv("TRANSITHUB_CADDY_SOURCES_JSON"),
 
 		AdminEmail:    os.Getenv("ADMIN_EMAIL"),
 		AdminPassword: os.Getenv("ADMIN_PASSWORD"),

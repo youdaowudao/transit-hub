@@ -26,6 +26,7 @@ type aiReadScope struct {
 	allowRefresh       bool
 	stationDiagnostics bool
 	mainQuery          bool
+	billingRead        bool
 }
 
 func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
@@ -94,7 +95,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		}
 		failure := &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
 		if scope.stationDiagnostics && readAllowed {
-			readStationFailureMetadata(resp, failure, path == "/api/v1/usage/stats")
+			readStationFailureMetadata(resp, failure, path == "/api/v1/usage/stats" || scope.billingRead)
 		}
 		return jsonResponse{}, failure
 	}
@@ -115,7 +116,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	}
 	var payload map[string]any
 	var decodeErr error
-	if scope.mainQuery {
+	if scope.mainQuery || scope.billingRead {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
 		decodeErr = decoder.Decode(&payload)
@@ -130,7 +131,7 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		return jsonResponse{}, &aiReadFailure{status: "shape_changed", message: "上游没有返回有效 JSON，请核对接口版本", httpStatus: resp.StatusCode}
 	}
 	if payload["success"] == false || businessFailureCode(payload["code"]) {
-		if path == "/api/log/self/stat" || path == "/api/v1/usage/stats" {
+		if scope.billingRead {
 			return jsonResponse{}, billingStatFailure(payload, resp.StatusCode)
 		}
 		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "上游拒绝读取（业务状态失败），请在本站核对登录及读取权限", httpStatus: resp.StatusCode}
@@ -170,6 +171,10 @@ func readStationFailureMetadata(resp *http.Response, failure *RequestError, usag
 	_ = json.Unmarshal(body.Code, &code)
 	_ = json.Unmarshal(body.Message, &message)
 	if usageStats {
+		if resp.StatusCode == http.StatusForbidden && message == "Error requests view is disabled" {
+			failure.RemoteReason = "USER_ERROR_VIEW_DISABLED"
+			return
+		}
 		// These are fixed SUB ordinary-user usage filters' rejection
 		// reasons, not arbitrary upstream error messages.
 		if resp.StatusCode == http.StatusNotFound &&

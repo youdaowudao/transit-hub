@@ -82,6 +82,7 @@ func SafeAIKeyBusinessName(value, bindingID string) bool {
 
 type AIBillingSummaryQuery struct {
 	SiteID, Group, Model, KeyID, KeyName, BindingID string
+	GroupID, GroupName                              string
 	BindingGroupID, BindingGroupName                string
 	KnownKey                                        bool
 	Stream                                          *bool
@@ -136,7 +137,7 @@ func billingFailure(result *AIBillingSummary, status, reason string, retry bool)
 
 func billingNetworkFailure(result *AIBillingSummary, err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		billingFailure(result, "partial", "上游汇总未在本次查询时间内完成，请减少查询目标后重试", true)
+		billingFailure(result, "partial", "上游账单查询未在本次时间内完成，请继续未读取页或减少查询目标后重试", true)
 		return
 	}
 	var diagnostic StationPerformance
@@ -149,6 +150,9 @@ func billingNetworkFailure(result *AIBillingSummary, err error) {
 		return
 	}
 	switch remote.RemoteReason {
+	case "USER_ERROR_VIEW_DISABLED":
+		result.RemoteReason = "USER_ERROR_VIEW_DISABLED"
+		billingFailure(result, "not_supported", "站方未开放普通用户错误记录查看", false)
 	case "API_KEY_NOT_FOUND":
 		result.RemoteReason = "API_KEY_NOT_FOUND"
 		billingFailure(result, "not_mapped", "站方报告已登记 Key 编号不存在，请核对本站原 Key 及调度站的账号绑定", false)
@@ -194,16 +198,18 @@ func billingStatFailure(payload map[string]any, status int) *aiReadFailure {
 	if message == "Failed to query statistics" {
 		return &aiReadFailure{status: "partial", message: "站方报告用量统计查询失败，请检查站方统计服务后重试", httpStatus: status}
 	}
+	if message == "Failed to query logs" {
+		return &aiReadFailure{status: "partial", message: "站方报告账单列表查询失败，请稍后重试", httpStatus: status}
+	}
 	if message == "Failed to query rpm/tpm" {
 		return &aiReadFailure{status: "partial", message: "站方报告请求速率统计查询失败，本次未返回账户汇总，请稍后重试", httpStatus: status}
 	}
-	return &aiReadFailure{status: "partial", message: "站方拒绝账户用量统计，具体原因无法安全确认；请检查站方接口及设置后重试", httpStatus: status}
+	return &aiReadFailure{status: "partial", message: "站方拒绝账单查询，具体原因无法安全确认；请检查站方接口及设置后重试", httpStatus: status}
 }
 
-// Billing requests have their own narrow scope. In particular, the public
-// ordinary-user usage and error/detail APIs cannot be called here: their
-// current response contracts do not guarantee source credential safety.
-func withAIBillingRead(ctx context.Context, site *Site, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
+// A billing query permits only its selected native GET endpoint and, for
+// NewAPI, the existing public amount conversion settings endpoint.
+func withAIBillingRead(ctx context.Context, site *Site, allowed func(context.Context) bool, slots chan struct{}, recordPath ...string) (context.Context, error) {
 	ctx, err := WithAIRead(ctx, site.BaseURL, false, allowed, slots)
 	if err != nil {
 		return ctx, err
@@ -213,6 +219,7 @@ func withAIBillingRead(ctx context.Context, site *Site, allowed func(context.Con
 		return ctx, errors.New("本站 API 地址需要使用 HTTPS 才能安全查询账户用量")
 	}
 	scope.stationDiagnostics = true
+	scope.billingRead = true
 	switch site.Platform {
 	case PlatformNewAPI:
 		scope.paths = map[string]bool{"/api/log/self/stat": true, "/api/status": true}
@@ -220,6 +227,15 @@ func withAIBillingRead(ctx context.Context, site *Site, allowed func(context.Con
 		scope.paths = map[string]bool{"/api/v1/usage/stats": true}
 	default:
 		return ctx, errors.New("本站平台协议尚未确认安全的账户汇总接口")
+	}
+	if len(recordPath) > 0 {
+		if !billingRecordPathAllowed(site.Platform, recordPath[0]) {
+			return ctx, errors.New("本站账单请求路径超出已授权的只读接口范围")
+		}
+		scope.paths = map[string]bool{recordPath[0]: true}
+		if site.Platform == PlatformNewAPI {
+			scope.paths["/api/status"] = true
+		}
 	}
 	return context.WithValue(ctx, aiReadContextKey{}, scope), nil
 }
@@ -236,15 +252,14 @@ func (s *Service) resolveBillingKey(ctx context.Context, site *Site, q AIBilling
 		return "", "", nil, nil
 	}
 	if q.KeyID != "" {
-		id, ok := strictNumericID(q.KeyID, false)
-		if !ok || id != q.KeyID {
+		if billingPositiveID(q.KeyID) != q.KeyID {
 			return "", "", nil, errors.New("请使用已登记的数字 Key 编号")
 		}
 	}
 	if q.KeyName != "" && !SafeAIKeyBusinessName(q.KeyName, q.BindingID) {
 		return "", "", nil, errors.New("Key 名称无法确认为安全的业务名称，请使用已登记业务编号")
 	}
-	if site.Platform == PlatformSub2API && q.KnownKey && q.KeyID != "" && q.KeyName == "" {
+	if site.Platform == PlatformSub2API && q.KeyID != "" && q.KeyName == "" {
 		return q.KeyID, "", nil, nil
 	}
 	store := s.keyUsageStore()
@@ -273,7 +288,7 @@ func (s *Service) resolveBillingKey(ctx context.Context, site *Site, q AIBilling
 	}
 	item := matches[0]
 	keyID = billingKeyIDs(item)[0]
-	if normalized, ok := strictNumericID(keyID, false); !ok || normalized != keyID {
+	if billingPositiveID(keyID) != keyID {
 		return "", "", nil, errors.New("本站 Key 业务编号无效，请重新核对站点记录")
 	}
 	if site.Platform == PlatformNewAPI {
@@ -346,7 +361,7 @@ func billingSummaryParams(site *Site, q AIBillingSummaryQuery, now time.Time) (s
 			window.StartDate, window.EndDate = startDate, endDate
 		}
 		if q.Group != "" {
-			if id, ok := strictNumericID(q.Group, false); !ok || id != q.Group {
+			if billingPositiveID(q.Group) != q.Group {
 				return "", nil, window, errors.New("SUB 分组筛选需要实际数字分组编号")
 			}
 			params.Set("group_id", q.Group)
@@ -389,16 +404,15 @@ func billingSummaryParams(site *Site, q AIBillingSummaryQuery, now time.Time) (s
 	}
 }
 
-func (s *Service) ReadAIBillingSummary(ctx context.Context, user, workspace string, q AIBillingSummaryQuery, allowed func(context.Context) bool, slots chan struct{}) AIBillingSummary {
-	result := AIBillingSummary{Status: "not_mapped", RequestedWindow: &q.Window}
+func (s *Service) billingSite(ctx context.Context, user, workspace, siteID string, allowed func(context.Context) bool, result *AIBillingSummary) *Site {
 	if !allowed(ctx) {
-		billingFailure(&result, "not_authorized", "当前工作区的读取许可无法确认", false)
-		return result
+		billingFailure(result, "not_authorized", "当前工作区的读取许可无法确认", false)
+		return nil
 	}
-	site, err := s.GetAIReadSite(ctx, user, workspace, q.SiteID)
+	site, err := s.GetAIReadSite(ctx, user, workspace, siteID)
 	if err != nil || site == nil {
 		result.Reason = "当前工作区内没有可读取的所选站点，请查询站点目录后重试"
-		return result
+		return nil
 	}
 	result.SiteID = site.ID
 	if site.Platform == PlatformNewAPI || site.Platform == PlatformSub2API {
@@ -408,11 +422,44 @@ func (s *Service) ReadAIBillingSummary(ctx context.Context, user, workspace stri
 		result.SiteName = site.Name
 	}
 	if !site.IsEnabled() {
-		billingFailure(&result, "disabled", "站点已停用，本次没有读取上游", false)
-		return result
+		billingFailure(result, "disabled", "站点已停用，本次没有读取上游", false)
+		return nil
 	}
 	if !AIReadUserSession(site) {
-		billingFailure(&result, "not_authorized", "本站没有可用的普通用户登录，请在站点设置中重新登录", false)
+		billingFailure(result, "not_authorized", "本站没有可用的普通用户登录，请在站点设置中重新登录", false)
+		return nil
+	}
+	return site
+}
+
+func (s *Service) ReadAIBillingSummary(ctx context.Context, user, workspace string, q AIBillingSummaryQuery, allowed func(context.Context) bool, slots chan struct{}) AIBillingSummary {
+	result := AIBillingSummary{Status: "not_mapped", RequestedWindow: &q.Window}
+	site := s.billingSite(ctx, user, workspace, q.SiteID, allowed, &result)
+	if site == nil {
+		return result
+	}
+	return s.readAIBillingSummaryForSite(ctx, user, workspace, site, q, allowed, slots, result)
+}
+
+func (s *Service) readAIBillingSummaryForSite(ctx context.Context, user, workspace string, site *Site, q AIBillingSummaryQuery, allowed func(context.Context) bool, slots chan struct{}, result AIBillingSummary) AIBillingSummary {
+	if site.Platform == PlatformNewAPI && q.KeyID != "" {
+		billingFailure(&result, "not_supported", "NewAPI 按数字 Key 编号的完整历史汇总须从精确匹配的账单明细统计", false)
+		return result
+	}
+	selectedGroup, otherGroup := q.GroupID, q.GroupName
+	if site.Platform == PlatformNewAPI {
+		selectedGroup, otherGroup = q.GroupName, q.GroupID
+	}
+	if selectedGroup != "" {
+		if q.Group != "" && q.Group != selectedGroup {
+			billingFailure(&result, "not_mapped", "指定分组条件不一致", false)
+			return result
+		}
+		q.Group = selectedGroup
+	}
+	if otherGroup != "" && (site.Platform == PlatformNewAPI && otherGroup != q.BindingGroupID ||
+		site.Platform == PlatformSub2API && otherGroup != q.BindingGroupName) {
+		billingFailure(&result, "not_supported", "请使用本站原生分组筛选（NewAPI 分组名称、Sub2API 数字编号）", false)
 		return result
 	}
 	if q.BindingGroupID != "" || q.BindingGroupName != "" {
@@ -476,14 +523,18 @@ func (s *Service) ReadAIBillingSummary(ctx context.Context, user, workspace stri
 	at := time.Now().UTC()
 	result.ObservedAt = &at
 	result.HTTPStatus = 200
-	if billingContainsCredentialField(raw) {
-		billingFailure(&result, "unsafe_source", "站方汇总响应含未获准传输的凭据字段，结果已舍弃；请核对本站安全接口", false)
-		return result
-	}
 	if !s.projectBillingSummary(ctx, site, raw, &result) {
 		billingFailure(&result, "shape_changed", "站方没有返回可确认的账户消费汇总，请核对本站接口版本", true)
 		return result
 	}
+	if !s.billingSiteUnchanged(ctx, user, workspace, site) {
+		result.Metrics, result.AmountBasis = nil, nil
+		billingFailure(&result, "partial", "查询期间本站登录或配置发生变化，结果未采用，请重新查询", true)
+	}
+	return result
+}
+
+func (s *Service) billingSiteUnchanged(ctx context.Context, user, workspace string, site *Site) bool {
 	checkCtx := ctx
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		var cancel context.CancelFunc
@@ -491,37 +542,8 @@ func (s *Service) ReadAIBillingSummary(ctx context.Context, user, workspace stri
 		defer cancel()
 	}
 	current, currentErr := s.GetAIReadSite(checkCtx, user, workspace, site.ID)
-	if currentErr != nil || current == nil || current.BaseURL != site.BaseURL || current.Platform != site.Platform ||
-		s.validateSiteReadResult(checkCtx, *site, *site.Session) != nil {
-		result.Metrics, result.AmountBasis = nil, nil
-		billingFailure(&result, "partial", "查询期间本站登录或配置发生变化，结果未采用，请重新查询", true)
-	}
-	return result
-}
-
-// Only inspect field names when an adapter violates its reviewed safe response
-// contract. Do not return, compare, or derive anything from credential values.
-func billingContainsCredentialField(value any) bool {
-	switch item := value.(type) {
-	case map[string]any:
-		for key, field := range item {
-			switch strings.ToLower(strings.ReplaceAll(key, "-", "_")) {
-			case "key", "api_key", "api_key_prefix", "key_prefix", "key_suffix", "access_token", "refresh_token",
-				"admin_api_key", "password", "cookie", "authorization", "secret", "credentials", "token":
-				return true
-			}
-			if billingContainsCredentialField(field) {
-				return true
-			}
-		}
-	case []any:
-		for _, field := range item {
-			if billingContainsCredentialField(field) {
-				return true
-			}
-		}
-	}
-	return false
+	return currentErr == nil && current != nil && current.BaseURL == site.BaseURL && current.Platform == site.Platform &&
+		s.validateSiteReadResult(checkCtx, *site, *site.Session) == nil
 }
 
 func (s *Service) projectBillingSummary(ctx context.Context, site *Site, raw map[string]any, result *AIBillingSummary) bool {
@@ -626,7 +648,7 @@ func (s *Service) billingQuotaBasis(ctx context.Context, site *Site, quota float
 		value := site.Session.QuotaPerUnit
 		unit = &value
 		at = time.UnixMilli(display.VerifiedAt).UTC()
-	} else if raw, err := s.platformService.AIReadGET(ctx, site, "/api/status", nil, false); err == nil && raw["success"] == true && !billingContainsCredentialField(raw) {
+	} else if raw, err := s.platformService.AIReadGET(ctx, site, "/api/status", nil, false); err == nil && raw["success"] == true {
 		d, _ := raw["data"].(map[string]any)
 		if value := readNumber(d["quota_per_unit"]); value != nil && *value > 0 && isFinite(*value) {
 			unit = value

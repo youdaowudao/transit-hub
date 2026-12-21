@@ -14,27 +14,55 @@ import (
 	"transithub/backend/internal/modules/upstream"
 )
 
-func TestAIUpstreamBillingRejectsUnsafeSourceAndRequiresPermission(t *testing.T) {
-	fixture := newPriceFixture(upstream.PlatformSub2API)
-	_, _, mux := fixturePriceService(fixture)
+func TestAIUpstreamBillingRecordsUseExistingPermission(t *testing.T) {
+	fixture := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformSub2API)}
+	s, _, mux := fixturePriceService(fixture.priceFixture)
+	s.upstreamRead.bindings, s.upstreamRead.sites = fixture, fixture
 	const path = "/api/ai/upstream-billing"
-	const body = `{"mode":"records","targets":[{"siteId":"site","startDate":"2026-12-20","endDate":"2026-12-20"}]}`
+	const body = `{"mode":"request","targets":[{"accountId":"637","requestId":"fixture-request","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption"],"page":2}]}`
 	if w := request(mux, http.MethodPost, path, body, fixtureIP, false); w.Code != http.StatusForbidden {
 		t.Fatalf("未授权的上游账单查询应拒绝，HTTP %d", w.Code)
 	}
 	priceEnable(t, mux)
-	if w := request(mux, http.MethodPost, path, body, fixtureIP, false); w.Code != http.StatusOK || len(fixture.calls) != 0 {
-		t.Fatalf("不安全的账单来源不得触发读取，HTTP %d, calls %d", w.Code, len(fixture.calls))
-	} else if !strings.Contains(w.Body.String(), "unsafe_source") {
-		t.Fatal("不安全来源未说明失败原因")
+	w := request(mux, http.MethodPost, path, body, fixtureIP, false)
+	if w.Code != http.StatusOK || len(fixture.recordQueries) != 1 || !strings.Contains(w.Body.String(), `"actual_cost":0.125`) ||
+		!strings.Contains(w.Body.String(), `"nextPage":3`) || !strings.Contains(w.Body.String(), `"matched_records":1`) || !strings.Contains(w.Body.String(), "共享同一 Key/组") {
+		t.Fatalf("已授权账单查询未返回安全记录或续页：%d %s", w.Code, w.Body.String())
+	}
+	q := fixture.recordQueries[0]
+	if q.SiteID != "site" || q.KeyID != "22" || q.BindingGroupID != "125" || q.RequestID != "fixture-request" || q.Page != 2 {
+		t.Fatal("主站账号关联的站点/Key/分组或请求号丢失")
+	}
+	bad := request(mux, http.MethodPost, path, `{"mode":"records","targets":[{"siteId":"site","keyword":{"field":"key","value":"synthetic-secret"}}]}`, fixtureIP, false)
+	if bad.Code != 200 || len(fixture.recordQueries) != 1 || strings.Contains(bad.Body.String(), "synthetic-secret") {
+		t.Fatal("正文凭据搜索被转发")
 	}
 }
 
 type billingFixture struct {
 	*priceFixture
-	reads   atomic.Int32
-	queries []group_rates.AIHistoryQuery
-	revoke  func()
+	reads           atomic.Int32
+	queries         []group_rates.AIHistoryQuery
+	recordQueries   []upstream.AIBillingRecordQuery
+	revoke          func()
+	summaryUnmapped bool
+}
+
+func (f *billingFixture) ReadAIBillingRecords(ctx context.Context, user, workspace string, q upstream.AIBillingRecordQuery, allowed func(context.Context) bool, slots chan struct{}) upstream.AIBillingRecords {
+	if q.PreferNative {
+		result := f.ReadAIBillingSummary(ctx, user, workspace, q.AIBillingSummaryQuery, allowed, slots)
+		if !f.summaryUnmapped {
+			return upstream.AIBillingRecords{AIBillingSummary: result}
+		}
+	}
+	f.recordQueries = append(f.recordQueries, q)
+	if q.Kind != "consumption" {
+		return upstream.AIBillingRecords{AIBillingSummary: upstream.AIBillingSummary{Status: "not_supported"}}
+	}
+	next := q.Page + 1
+	return upstream.AIBillingRecords{AIBillingSummary: upstream.AIBillingSummary{Status: "partial", SiteID: q.SiteID, Platform: upstream.PlatformSub2API},
+		Records:    []map[string]any{{"record_id": "9007199254740993", "actual_cost": json.Number("0.125"), "request_id": "client:fixture-request"}},
+		Pagination: &upstream.AIBillingPagination{Page: q.Page, PageSize: 50, PagesRead: 1, Scanned: 50, NextPage: &next, HasMore: true}}
 }
 
 func (f *billingFixture) billingSites(_ context.Context, owner chanshui.Owner, name string, _ bool) ([]billingSite, error) {
@@ -65,10 +93,24 @@ func (f *billingFixture) ReadAIBillingSummary(ctx context.Context, user, workspa
 	if f.revoke != nil {
 		f.revoke()
 	}
+	if f.summaryUnmapped {
+		return upstream.AIBillingSummary{Status: "not_mapped", Platform: upstream.PlatformNewAPI}
+	}
 	if user != fixtureOwner.UserID || workspace != fixtureOwner.WorkspaceID || q.SiteID != "site" || q.Model != "test-model" {
 		return upstream.AIBillingSummary{Status: "not_authorized"}
 	}
 	return upstream.AIBillingSummary{Status: "ok", SiteID: "site", Source: "own_upstream_usage", Metrics: map[string]float64{"total_requests": 2}, Window: &q.Window}
+}
+
+func TestAIBillingSummaryFallbackKeepsExactKeyID(t *testing.T) {
+	f := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformNewAPI), summaryUnmapped: true}
+	s, _, mux := fixturePriceService(f.priceFixture)
+	s.upstreamRead.bindings, s.upstreamRead.sites = f, f
+	priceEnable(t, mux)
+	w := request(mux, "POST", "/api/ai/upstream-billing", `{"mode":"summary","targets":[{"siteId":"site","keyId":"22","group":"vip","startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	if w.Code != 200 || f.reads.Load() != 1 || len(f.recordQueries) != 1 || f.recordQueries[0].KeyID != "22" || f.recordQueries[0].Group != "vip" || f.recordQueries[0].Mode != "summary" {
+		t.Fatal("fallback summary broadened the explicit Key/Group selector")
+	}
 }
 
 func (f *billingFixture) AIHistory(_ context.Context, user, workspace string, q group_rates.AIHistoryQuery) (group_rates.AIHistoryPage, error) {
@@ -114,5 +156,33 @@ func TestAIUpstreamBillingBatchCatalogAndHistory(t *testing.T) {
 	w = request(mux, "POST", path, summary, fixtureIP, false)
 	if w.Code != 403 || strings.Contains(w.Body.String(), "total_requests") {
 		t.Fatal("revoked result was returned")
+	}
+}
+
+func TestAIBillingMainRequestToUpstream(t *testing.T) {
+	s, _, _, mux := mainFixtureService()
+	f := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformSub2API)}
+	s.upstreamRead.sites, s.upstreamRead.bindings = f, f
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"mainReadDetailsEnabled":true,"upstreamReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"usage","type":"usage","view":"details","filters":{"request_id":"main-fixture-request"}}]}`, fixtureIP, false)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"upstream_request_id":"fixture-request"`) || !strings.Contains(w.Body.String(), `"account_id":637`) {
+		t.Fatal("fixed main contract did not expose the direct upstream ID and account")
+	}
+	w = request(mux, "POST", "/api/ai/upstream-billing", `{"mode":"request","targets":[{"accountId":"637","requestId":"fixture-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.recordQueries) != 1 || f.recordQueries[0].SiteID != "site" ||
+		f.recordQueries[0].KeyID != "22" || !strings.Contains(w.Body.String(), `"request_id":"client:fixture-request"`) {
+		t.Fatal("main request was not passed through the existing upstream binding")
+	}
+}
+
+func TestAIBillingCoveredAmountsRemainExact(t *testing.T) {
+	result := projectBillingRecords("summary", "refund", upstream.AIBillingRecords{
+		AIBillingSummary: upstream.AIBillingSummary{Status: "partial"},
+		Pagination:       &upstream.AIBillingPagination{Page: 1, PageSize: 2, PagesRead: 1, HasMore: true},
+		Records:          []map[string]any{{"quota": json.Number("9007199254740993")}, {"quota": json.Number("2")}},
+	})
+	if result.PageTotals["quota"] != json.Number("9007199254740995") || result.Pagination.Complete == nil || *result.Pagination.Complete ||
+		result.Records != nil || len(result.Metrics) != 0 {
+		t.Fatal("partial exact page totals were rounded or misrepresented as a complete summary")
 	}
 }

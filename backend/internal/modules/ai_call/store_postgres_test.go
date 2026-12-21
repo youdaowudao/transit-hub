@@ -74,24 +74,51 @@ func TestAIQueuePersistencePostgres(t *testing.T) {
 	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.MainReadEnabled || current.MainReadDetailsEnabled {
 		t.Fatal("main permission must default off", err)
 	}
-	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, mainPermissionUpdate{Details: &mainOn, Origin: origin}); err != errInvalidMainDetails {
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{Details: &mainOn, Origin: origin}); err != errInvalidMainDetails {
 		t.Fatal("details require main grant", err)
 	}
-	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, mainPermissionUpdate{Enabled: &mainOn, Details: &mainOn, Origin: origin}); err != nil {
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{Enabled: &mainOn, Details: &mainOn, Origin: origin}); err != nil {
 		t.Fatal(err)
 	}
 	if list, err := r.mainWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 1 || list[0].MainDetailsOrigin != origin {
 		t.Fatal("main details grant", err)
 	}
-	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, mainPermissionUpdate{Enabled: &mainOff}); err != nil {
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{Enabled: &mainOff}); err != nil {
 		t.Fatal(err)
 	}
 	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.MainReadEnabled || current.MainReadDetailsEnabled || current.MainDetailsOrigin != "" || !current.UpstreamReadEnabled {
 		t.Fatal("revoking main must revoke details only", err)
 	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.CaddyReadEnabled {
+		t.Fatal("Caddy log permission must default off", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{CaddyEnabled: &mainOn}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: fixtureIP}, ""); err != nil || len(list) != 1 || list[0].Owner != fixtureOwner {
+		t.Fatal("independent Caddy grant", err)
+	}
+	if list, err := r.caddyWorkspaces(ctx, sourceIPs{Direct: wrongIP}, ""); err != nil || len(list) != 0 {
+		t.Fatal("Caddy grant accepted wrong IP", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, "", directSource); err != errInvalidPermissionIP {
+		t.Fatal("Caddy grant requires retained source IP", err)
+	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || !current.CaddyReadEnabled || !current.UpstreamReadEnabled || current.MainReadEnabled || current.Enabled {
+		t.Fatal("Caddy grant changed old permissions", err)
+	}
 
 	if err := r.setEnabled(ctx, fixtureOwner, true, fixtureIP, directSource); err != nil {
 		t.Fatal(err)
+	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || !current.CaddyReadEnabled {
+		t.Fatal("old writer cleared Caddy grant", err)
+	}
+	if err := r.updatePermissions(ctx, fixtureOwner, nil, nil, fixtureIP, directSource, readPermissionUpdate{CaddyEnabled: &mainOff}); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := r.settings(ctx, fixtureOwner); err != nil || current.CaddyReadEnabled || !current.Enabled || !current.UpstreamReadEnabled {
+		t.Fatal("Caddy revoke changed old permissions", err)
 	}
 	create := func(id, account string) task {
 		return task{Owner: fixtureOwner, RequestID: id, AIDetectionInput: chanshui.AIDetectionInput{AccountID: account, GroupID: "61", Model: "model-a", Preset: "deep"}}

@@ -270,6 +270,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	chanshui.RegisterRoutes(server.mux, server.chanshuiService)
 	server.aiCallService = ai_call.New(db, adminAccountsService, server.chanshuiService, cfg.ChanshuiEnabled && !cfg.APIOnly)
 	server.aiCallService.SetUpstreamRead(db, mySitesService, platformService, upstreamService)
+	server.aiCallService.SetCaddySources(cfg.CaddySourcesJSON)
 	server.aiCallService.SetGroupRateHistory(groupRatesService)
 	ai_call.RegisterRoutes(server.mux, server.aiCallService)
 

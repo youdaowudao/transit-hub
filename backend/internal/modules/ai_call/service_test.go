@@ -30,6 +30,7 @@ type memoryStore struct {
 	allowed           bool
 	readAllowed       bool
 	mainAllowed       bool
+	caddyAllowed      bool
 	mainDetailsOrigin string
 	ip                string
 	mode              string
@@ -47,7 +48,7 @@ func (m *memoryStore) settings(_ context.Context, o chanshui.Owner) (permissionS
 	if mode == "" {
 		mode = directSource
 	}
-	return permissionSettings{Enabled: m.allowed, UpstreamReadEnabled: m.readAllowed, MainReadEnabled: m.mainAllowed, MainReadDetailsEnabled: m.mainDetailsOrigin != "", MainDetailsOrigin: m.mainDetailsOrigin, IP: m.ip, Mode: mode}, nil
+	return permissionSettings{Enabled: m.allowed, UpstreamReadEnabled: m.readAllowed, MainReadEnabled: m.mainAllowed, MainReadDetailsEnabled: m.mainDetailsOrigin != "", MainDetailsOrigin: m.mainDetailsOrigin, CaddyReadEnabled: m.caddyAllowed, IP: m.ip, Mode: mode}, nil
 }
 func (m *memoryStore) workspaces(_ context.Context, ips sourceIPs, workspace string, read ...bool) ([]authorizedWorkspace, error) {
 	ip := ips.Direct
@@ -73,7 +74,17 @@ func (m *memoryStore) mainWorkspaces(_ context.Context, ips sourceIPs, workspace
 	}
 	return nil, nil
 }
-func (m *memoryStore) updatePermissions(_ context.Context, o chanshui.Owner, enabled, read *bool, ip, mode string, main ...mainPermissionUpdate) error {
+func (m *memoryStore) caddyWorkspaces(_ context.Context, ips sourceIPs, workspace string) ([]authorizedWorkspace, error) {
+	ip := ips.Direct
+	if m.mode == cloudflareSource {
+		ip = ips.Cloudflare
+	}
+	if m.caddyAllowed && ip != "" && ip == m.ip && (workspace == "" || workspace == fixtureOwner.WorkspaceID) {
+		return []authorizedWorkspace{{Owner: fixtureOwner, WorkspaceID: fixtureOwner.WorkspaceID, Name: "fixture"}}, nil
+	}
+	return nil, nil
+}
+func (m *memoryStore) updatePermissions(_ context.Context, o chanshui.Owner, enabled, read *bool, ip, mode string, main ...readPermissionUpdate) error {
 	if o != fixtureOwner {
 		return errDisabled
 	}
@@ -84,7 +95,7 @@ func (m *memoryStore) updatePermissions(_ context.Context, o chanshui.Owner, ena
 	if read != nil {
 		reading = *read
 	}
-	mainAllowed, origin := m.mainAllowed, m.mainDetailsOrigin
+	mainAllowed, origin, caddy := m.mainAllowed, m.mainDetailsOrigin, m.caddyAllowed
 	if len(main) > 0 {
 		u := main[0]
 		if u.Enabled != nil {
@@ -100,15 +111,19 @@ func (m *memoryStore) updatePermissions(_ context.Context, o chanshui.Owner, ena
 				origin = ""
 			}
 		}
+		if u.CaddyEnabled != nil {
+			caddy = *u.CaddyEnabled
+		}
 	}
 	if !mainAllowed {
 		origin = ""
 	}
-	if (detection || reading || mainAllowed) && ip == "" {
+	if (detection || reading || mainAllowed || caddy) && ip == "" {
 		return errInvalidPermissionIP
 	}
 	m.allowed, m.readAllowed, m.ip, m.mode = detection, reading, ip, mode
 	m.mainAllowed, m.mainDetailsOrigin = mainAllowed, origin
+	m.caddyAllowed = caddy
 	return nil
 }
 func (m *memoryStore) enqueue(_ context.Context, t task, ips sourceIPs) (task, error) {

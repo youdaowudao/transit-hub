@@ -44,8 +44,8 @@ type PlatformClient interface {
 	FetchAdminAllGroups(session upstream.Session) ([]upstream.AdminGroupInfo, error)
 	// FetchAdminAllGroupsContext 与 FetchAdminAllGroups 相同，但随请求取消；分组利润和利润率对比用它。
 	FetchAdminAllGroupsContext(ctx context.Context, session upstream.Session) ([]upstream.AdminGroupInfo, error)
-	// FetchSub2APIAccountGroupStats 读取主站某个账号在指定日期范围内各分组的实收和标准价（只读）。
-	FetchSub2APIAccountGroupStats(ctx context.Context, session upstream.Session, accountID, startDate, endDate string) ([]upstream.AccountGroupStat, error)
+	// FetchSub2APIAccountGroupMatrix 读取主站全站账号与分组的用量矩阵。
+	FetchSub2APIAccountGroupMatrix(ctx context.Context, session upstream.Session, startDate, endDate string) ([]upstream.AccountGroupUsage, error)
 	// FetchSub2APIGroupStatsRange 读取主站全站在指定日期范围内各分组的实收和标准价（只读，不带 account_id）。
 	FetchSub2APIGroupStatsRange(ctx context.Context, session upstream.Session, startDate, endDate string) ([]upstream.AccountGroupStat, error)
 	ListAdminGroupAccounts(session upstream.Session, group upstream.AdminGroupInfo) ([]upstream.AdminGroupAccountInfo, error)

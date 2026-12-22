@@ -53,7 +53,7 @@ func TestAIBillingNewAPINativeSummaryAndRegisteredKey(t *testing.T) {
 	svc := NewService(NewPlatformService(NewHTTPClient(client)), nil, nil, cache)
 	query := AIBillingSummaryQuery{SiteID: site.ID, Group: "vip", Model: "claude-opus", KeyName: "billing-fixture", Window: billingTestWindow(t)}
 	allowed := func(context.Context) bool { return true }
-	result := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, make(chan struct{}, 4))
+	result := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, NewAIReadSlots())
 	if result.Status != "ok" || calls != 2 || result.Metrics["quota"] != 1475588 ||
 		result.AmountBasis == nil || result.AmountBasis.StationAmount == nil || *result.AmountBasis.StationAmount != 2.951176 ||
 		result.AmountBasis.AccountingReference == nil || *result.AmountBasis.AccountingReference != 5.902352 || result.KeyIdentityNote == "" {
@@ -62,11 +62,11 @@ func TestAIBillingNewAPINativeSummaryAndRegisteredKey(t *testing.T) {
 	cache.snapshots[site.ID] = KeyUsageSnapshot{Complete: true, Items: []KeyUsageTodayStat{{
 		KeyID: "10123", KeyIDs: []string{"10123", "10124"}, KeyName: "billing-fixture", GroupName: "vip", Merged: true,
 	}}}
-	if got := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, make(chan struct{}, 4)); got.Status != "not_mapped" || calls != 2 {
+	if got := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, NewAIReadSlots()); got.Status != "not_mapped" || calls != 2 {
 		t.Fatal("merged name was used as an exact Key")
 	}
 	query.KeyID = "10123"
-	if got := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, make(chan struct{}, 4)); got.Status != "not_supported" || calls != 2 {
+	if got := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, allowed, NewAIReadSlots()); got.Status != "not_supported" || calls != 2 {
 		t.Fatal("native summary must not imply exact numeric Key identity")
 	}
 }
@@ -92,7 +92,7 @@ func TestAIBillingSUBSafeSummaryAndRefusesUnsafeConditions(t *testing.T) {
 	stream := false
 	q := AIBillingSummaryQuery{SiteID: site.ID, Group: "125", KeyID: "22", Stream: &stream, Window: billingTestWindow(t)}
 	read := func() AIBillingSummary {
-		return svc.ReadAIBillingSummary(t.Context(), "user", "workspace", q, func(context.Context) bool { return true }, make(chan struct{}, 4))
+		return svc.ReadAIBillingSummary(t.Context(), "user", "workspace", q, func(context.Context) bool { return true }, NewAIReadSlots())
 	}
 	got := read()
 	if got.Status != "ok" || calls != 1 || got.AmountBasis.StationAmount == nil || *got.AmountBasis.StationAmount != 0 ||
@@ -176,7 +176,7 @@ func TestAIBillingKnownRemoteFailureReasonsAreSafe(t *testing.T) {
 		if tc.key {
 			query.KeyID, query.KnownKey = "22", true
 		}
-		result := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, func(context.Context) bool { return true }, make(chan struct{}, 4))
+		result := svc.ReadAIBillingSummary(t.Context(), "user", "workspace", query, func(context.Context) bool { return true }, NewAIReadSlots())
 		encoded, _ := json.Marshal(result)
 		if result.Status != tc.status || !strings.Contains(result.Reason, tc.reason) || result.HTTPStatus != tc.code ||
 			calls != 1 || strings.Contains(string(encoded), "synthetic-secret-canary") {

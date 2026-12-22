@@ -140,8 +140,16 @@ func TestGroupProfitTodayPerGroupAmountsAndIdentity(t *testing.T) {
 	if !r.Checkable || r.Matched == nil || !*r.Matched || !approx(*r.Discount, -5) || !approx(*r.OtherCost, -5) || !approx(*r.UngroupedRevenue, 10) || !approx(*r.UnassignedCost, 0) || !approx(*r.Total, 40) || !approx(*r.NetProfit, 40) {
 		t.Fatalf("核对不对：%+v", r)
 	}
-	if got := f.platform.siteGroupStatsRanges; len(got) != 1 || got[0] != f.date+".."+f.date {
+	if got := f.platform.matrixRanges; len(got) != 1 || got[0] != f.date+".."+f.date {
 		t.Fatalf("全站分组营收的读取范围 %v", got)
+	}
+}
+
+func TestAIGroupProfitReadsUsageOnceForFortyTwoAccounts(t *testing.T) {
+	f := manyAccountFixture(42, 0)
+	response := f.run(t)
+	if len(f.platform.matrixRanges) != 1 || len(f.platform.siteGroupStatsRanges) != 0 || !approx(profitGroup(t, response, "1").Cost, 42) {
+		t.Fatalf("expected a single matrix read and cost 42; matrix reads=%d, group reads=%d", len(f.platform.matrixRanges), len(f.platform.siteGroupStatsRanges))
 	}
 }
 
@@ -203,71 +211,37 @@ func TestGroupProfitTodayUnlistedGroupUngroupedAndZeroCostKey(t *testing.T) {
 		{GroupID: "1", ActualCost: 60, StandardCost: 60}, {GroupID: "0", ActualCost: 20, StandardCost: 20}, {GroupID: "99", GroupName: "没在清单里", ActualCost: 10, StandardCost: 20},
 	}}
 	response := f.run(t)
-	if calls := f.platform.accountGroupCalls; len(calls) != 1 || calls[0] != "10" {
-		t.Fatalf("成本为 0 的 Key 不应让账号 20 被读取：%v", calls)
+	if len(f.platform.matrixRanges) != 1 {
+		t.Fatal("expected one matrix")
 	}
 	g1, g0, g99 := profitGroup(t, response, "1"), profitGroup(t, response, "0"), profitGroup(t, response, "99")
-	if !approx(g1.Cost, 60) || !approx(g0.Cost, 20) || !approx(g99.Cost, 20) || g99.Revenue != 0 || g0.GroupName != "未分组" || g99.GroupName != "没在清单里" {
+	if !approx(g1.Cost, 60) || !approx(g0.Cost, 20) || !approx(g99.Cost, 20) || g99.Revenue != 10 || g0.GroupName != "未分组" || g99.GroupName != "没在清单里" {
 		t.Fatalf("g1=%+v g0=%+v g99=%+v", g1, g0, g99)
 	}
 	// 只在账号读取里出现的分组：营收按 0，账号营收 10，所以“其他账号”是 -10（带符号的差额）。
-	if !approx(g99.Profit, -20) || !approx(g99.OtherRevenue, -10) {
+	if !approx(g99.Profit, -10) || !approx(g99.OtherRevenue, 0) {
 		t.Fatalf("g99=%+v", g99)
 	}
-	if !approx(response.AttributedRevenue, 80) || !approx(response.AttributedCost, 100) {
+	if !approx(response.AttributedRevenue, 90) || !approx(response.AttributedCost, 100) {
 		t.Fatalf("A=%v C=%v", response.AttributedRevenue, response.AttributedCost)
 	}
 }
 
 // 单个账号读取失败：该账号所在池的成本不分摊，提醒 T14，其他池照常；合计仍然一致。
-func TestGroupProfitTodayFailedAccountIsReportedAndExcluded(t *testing.T) {
-	f := newProfitFixture(
-		[]profitSite{
-			{ID: "s1", Cost: 100, Items: []upstream.KeyUsageTodayItem{{KeyID: "a", KeyName: "甲", TodayAmount: 100}}},
-			{ID: "s2", Cost: 50, Items: []upstream.KeyUsageTodayItem{{KeyID: "b", KeyName: "乙", TodayAmount: 50}}},
-		},
-		[]my_sites.RealConnection{profitConn("s1", "a", "10", "账号十"), profitConn("s2", "b", "20", "账号二十")},
-	)
-	f.platform.adminGroups = []upstream.AdminGroupInfo{{ID: "1", Name: "分组一"}}
-	f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 200}}
-	f.platform.accountGroupStats = map[string][]upstream.AccountGroupStat{"10": {{GroupID: "1", ActualCost: 120, StandardCost: 120}}}
-	f.platform.accountGroupErr = map[string]error{"20": &upstream.RequestError{MessageKey: upstream.ErrorAuth, UpstreamMessage: "token expired"}}
-	// R=200，U=150，O=150，D=0 → N=50；分组利润 200-100=100，未分到分组的成本 -(150-100)=-50。
-	f.liveRow(200, 150, 150, 0, 50, "exact")
-
-	response := f.run(t)
-	g1 := profitGroup(t, response, "1")
-	if !approx(g1.Cost, 100) || !approx(g1.Profit, 100) {
-		t.Fatalf("g1=%+v", g1)
-	}
-	failed := profitIssues(response, issueAccountReadFailed)
-	if len(failed) != 1 || failed[0].AccountName != "账号二十" || !approx(failed[0].Amount, 50) || !strings.Contains(failed[0].Reason, "token expired") {
-		t.Fatalf("T14 提醒不对：%+v", response.Issues)
-	}
-	r := response.Reconciliation
-	if !r.Checkable || !approx(*r.UnassignedCost, -50) || r.Matched == nil || !*r.Matched {
-		t.Fatalf("核对不对：%+v", r)
-	}
-}
-
 func TestGroupProfitTodayRequestEvidenceOnEstimatedSharedCost(t *testing.T) {
 	zero, positive := int64(0), int64(5)
 	zeroRows := []upstream.AccountGroupStat{{GroupID: "1", Requests: &zero}, {GroupID: "2", Requests: &zero}}
 	positiveRows := []upstream.AccountGroupStat{{GroupID: "1", Requests: &positive}}
-	unknownRows := []upstream.AccountGroupStat{{GroupID: "1"}}
 	cases := []struct {
 		name         string
 		first        []upstream.AccountGroupStat
 		second       []upstream.AccountGroupStat
-		secondErr    error
 		wantEvidence string
 		attributed   float64
 	}{
 		{name: "explicit empty and zero", first: []upstream.AccountGroupStat{}, second: zeroRows, wantEvidence: "no_requests"},
 		{name: "all rows zero", first: zeroRows, second: zeroRows, wantEvidence: "no_requests"},
-		{name: "positive overrides unknown", first: unknownRows, second: positiveRows, wantEvidence: "has_requests"},
-		{name: "old row prevents zero claim", first: zeroRows, second: unknownRows},
-		{name: "failed account takes priority", first: positiveRows, secondErr: &upstream.RequestError{MessageKey: upstream.ErrorRequest, UpstreamMessage: "合成读取失败"}},
+		{name: "positive request evidence", first: zeroRows, second: positiveRows, wantEvidence: "has_requests"},
 		{name: "zero revenue and positive standard price still allocate", first: []upstream.AccountGroupStat{{GroupID: "1", StandardCost: 3, Requests: &positive}}, second: zeroRows, attributed: 2},
 	}
 	for _, tc := range cases {
@@ -286,7 +260,6 @@ func TestGroupProfitTodayRequestEvidenceOnEstimatedSharedCost(t *testing.T) {
 			f.platform.adminGroups = []upstream.AdminGroupInfo{{ID: "1", Name: "分组一"}, {ID: "2", Name: "分组二"}}
 			f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 10}}
 			f.platform.accountGroupStats = map[string][]upstream.AccountGroupStat{"10": tc.first, "20": tc.second}
-			f.platform.accountGroupErr = map[string]error{"20": tc.secondErr}
 			f.liveRow(10, 8, 8, 0, 2, "exact")
 			response := f.run(t)
 			if response.AttributedCost != tc.attributed || response.Reconciliation.UnassignedCost == nil ||
@@ -294,9 +267,8 @@ func TestGroupProfitTodayRequestEvidenceOnEstimatedSharedCost(t *testing.T) {
 				response.Reconciliation.Matched == nil || !*response.Reconciliation.Matched {
 				t.Fatalf("cost=%v reconciliation=%+v", response.AttributedCost, response.Reconciliation)
 			}
-			calls := f.platform.accountGroupCalls
-			if len(calls) != 2 || calls[0] == calls[1] || (calls[0] != "10" && calls[1] != "10") || (calls[0] != "20" && calls[1] != "20") {
-				t.Fatalf("account requests = %v", calls)
+			if len(f.platform.matrixRanges) != 1 {
+				t.Fatal("expected one matrix")
 			}
 			estimated := profitIssues(response, issueShareEstimated)
 			unlinked := profitIssues(response, issueUnlinkedKeyCost)
@@ -305,22 +277,16 @@ func TestGroupProfitTodayRequestEvidenceOnEstimatedSharedCost(t *testing.T) {
 			}
 
 			cost := profitIssues(response, issueCostWithoutUsage)
-			failed := profitIssues(response, issueAccountReadFailed)
 			switch {
-			case tc.secondErr != nil:
-				if len(cost) != 0 || len(failed) != 1 || failed[0].RequestEvidence != "" ||
-					failed[0].AccountName != "账号二十" || failed[0].Amount != 2 || !strings.Contains(failed[0].Reason, "合成读取失败") {
-					t.Fatalf("failure and cost issues = %+v", response.Issues)
-				}
 			case tc.attributed > 0:
 				group := profitGroup(t, response, "1")
-				if len(cost) != 0 || len(failed) != 0 || group.Cost != 2 ||
+				if len(cost) != 0 || group.Cost != 2 ||
 					len(group.Accounts) != 1 || group.Accounts[0].Revenue != 0 || group.Accounts[0].Cost != 2 {
 					t.Fatalf("allocated groups=%+v issues=%+v", response.Groups, response.Issues)
 				}
 			default:
 				if len(cost) != 1 || cost[0].Amount != 2 || cost[0].RequestEvidence != tc.wantEvidence ||
-					len(cost[0].Accounts) != 2 || len(cost[0].Keys) != 1 || cost[0].Keys[0] != "站点s / 甲" || len(failed) != 0 {
+					len(cost[0].Accounts) != 2 || len(cost[0].Keys) != 1 || cost[0].Keys[0] != "站点s / 甲" {
 					t.Fatalf("expected request evidence %q on one shared cost: %+v", tc.wantEvidence, response.Issues)
 				}
 				encoded, err := json.Marshal(cost[0])
@@ -349,8 +315,8 @@ func TestGroupProfitTodayNoConnectionsStillReconciles(t *testing.T) {
 	f.liveRow(100, 80, 80, 0, 20, "exact")
 	response := f.run(t)
 	g1 := profitGroup(t, response, "1")
-	if g1.Cost != 0 || g1.Profit != 100 || len(f.platform.accountGroupCalls) != 0 {
-		t.Fatalf("g1=%+v calls=%v", g1, f.platform.accountGroupCalls)
+	if g1.Cost != 0 || g1.Profit != 100 || len(f.platform.matrixRanges) != 1 {
+		t.Fatalf("g1=%+v calls=%v", g1, f.platform.matrixRanges)
 	}
 	if issues := profitIssues(response, issueUnlinkedKeyCost); len(issues) != 1 || !approx(issues[0].Amount, 80) {
 		t.Fatalf("issues=%+v", response.Issues)
@@ -388,10 +354,10 @@ func TestGroupProfitTodayFailsWhenMainSiteReadsFail(t *testing.T) {
 		step      string
 		wantCause string
 	}{
-		{"分组清单失败", func(f *profitFixture) { f.platform.adminGroupsErr = errors.New("boom") }, "读取主站分组清单", "本站读取数据时出错"},
+		{"矩阵读取失败", func(f *profitFixture) { f.platform.matrixErr = errors.New("boom") }, "读取主站今日账号与分组用量", "本站读取数据时出错"},
 		{"全站分组营收失败", func(f *profitFixture) {
 			f.platform.siteGroupStatsErr = &upstream.RequestError{MessageKey: upstream.ErrorInvalidResponse}
-		}, "读取主站各分组今日营收", "格式不正确"},
+		}, "读取主站今日账号与分组用量", "格式不正确"},
 		{"站点列表失败", func(f *profitFixture) {
 			f.upstreams.fakeUpstreamLister.listSitesErr = errors.New("列表坏了")
 		}, "读取上游站点", "本站读取数据时出错"},
@@ -566,8 +532,8 @@ func TestGroupProfitTodayExcludedPoolIsNotRead(t *testing.T) {
 	f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 50}}
 	f.platform.accountGroupStats = map[string][]upstream.AccountGroupStat{"10": {{GroupID: "1", ActualCost: 10, StandardCost: 10}}, "30": {{GroupID: "1", ActualCost: 5, StandardCost: 5}}}
 	response := f.run(t)
-	if calls := f.platform.accountGroupCalls; len(calls) != 1 || calls[0] != "30" {
-		t.Fatalf("被排除的池不应读取：%v", calls)
+	if len(f.platform.matrixRanges) != 1 {
+		t.Fatal("expected one matrix")
 	}
 	g1 := profitGroup(t, response, "1")
 	if !approx(g1.Cost, 10) {
@@ -581,66 +547,29 @@ func TestGroupProfitTodayExcludedPoolIsNotRead(t *testing.T) {
 func manyAccountFixture(n int, delay time.Duration) *profitFixture {
 	items := make([]upstream.KeyUsageTodayItem, 0, n)
 	var connections []my_sites.RealConnection
-	delays := map[string]time.Duration{}
 	stats := map[string][]upstream.AccountGroupStat{}
 	for i := 1; i <= n; i++ {
 		id := fmt.Sprint(i)
 		items = append(items, upstream.KeyUsageTodayItem{KeyID: "k" + id, KeyName: "Key" + id, TodayAmount: 1})
 		connections = append(connections, profitConn("s", "k"+id, id, "账号"+id))
-		delays[id] = delay
 		stats[id] = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 1, StandardCost: 1}}
 	}
 	f := newProfitFixture([]profitSite{{ID: "s", Cost: float64(n), Items: items}}, connections)
 	f.platform.adminGroups = []upstream.AdminGroupInfo{{ID: "1", Name: "分组一"}}
 	f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: float64(n)}}
-	f.platform.accountGroupDelay = delays
+	f.platform.matrixDelay = delay
 	f.platform.accountGroupStats = stats
 	return f
 }
 
 // 慢读：时限整体缩小 10 倍（总 2.5 秒 / 阶段 1.5 秒 / 单次 0.5 秒），42 个账号并发 8。
-func TestGroupProfitTodaySlowAccountReads(t *testing.T) {
-	timeouts := groupProfitTimeouts{total: 2500 * time.Millisecond, stage: 1500 * time.Millisecond, request: 500 * time.Millisecond}
-	t.Run("每个账号 0.1 秒：全部读完", func(t *testing.T) {
+func TestGroupProfitTodaySlowMatrix(t *testing.T) {
+	t.Run("one complete matrix", func(t *testing.T) {
 		f := manyAccountFixture(42, 100*time.Millisecond)
-		f.service.groupProfitTimeouts = timeouts
+		f.service.groupProfitTimeouts = groupProfitTimeouts{total: 2500 * time.Millisecond}
 		response := f.run(t)
-		if len(profitIssues(response, issueAccountReadFailed)) != 0 || !approx(profitGroup(t, response, "1").Cost, 42) || len(f.platform.accountGroupCalls) != 42 {
-			t.Fatalf("issues=%+v calls=%d", response.Issues, len(f.platform.accountGroupCalls))
-		}
-	})
-	t.Run("每个账号 0.4 秒：阶段上限生效，剩下的账号出现 T14", func(t *testing.T) {
-		f := manyAccountFixture(42, 400*time.Millisecond)
-		f.service.groupProfitTimeouts = timeouts
-		started := time.Now()
-		response := f.run(t)
-		elapsed := time.Since(started)
-		failed := profitIssues(response, issueAccountReadFailed)
-		g1 := profitGroup(t, response, "1")
-		done := int(g1.Cost + 0.5)
-		if len(failed) == 0 || len(failed) == 42 || done < 16 || done+len(failed) != 42 {
-			t.Fatalf("完成 %d 个，失败 %d 个", done, len(failed))
-		}
-		if elapsed > 2200*time.Millisecond {
-			t.Fatalf("阶段上限没有生效，耗时 %v", elapsed)
-		}
-		for _, issue := range failed {
-			if !approx(issue.Amount, 1) || !strings.Contains(issue.Reason, "超过允许的时间") {
-				t.Fatalf("T14=%+v", issue)
-			}
-		}
-		// 已读完的照常分摊，失败的进入“没分到分组的上游成本”，C 与分组成本一致。
-		if !approx(response.AttributedCost, g1.Cost) {
-			t.Fatalf("C=%v g1=%+v", response.AttributedCost, g1)
-		}
-	})
-	t.Run("单个账号读完才发现超过单次时限：这个账号不参与分摊", func(t *testing.T) {
-		f := manyAccountFixture(1, 120*time.Millisecond)
-		f.service.groupProfitTimeouts = groupProfitTimeouts{total: 2 * time.Second, stage: time.Second, request: 50 * time.Millisecond}
-		f.platform.accountGroupIgnoreCtx = true
-		response := f.run(t)
-		if len(profitIssues(response, issueAccountReadFailed)) != 1 || !approx(profitGroup(t, response, "1").Cost, 0) {
-			t.Fatalf("超时的账号应报 T14 且不分摊：issues=%+v groups=%+v", response.Issues, response.Groups)
+		if !approx(profitGroup(t, response, "1").Cost, 42) || len(f.platform.matrixRanges) != 1 {
+			t.Fatal("matrix was not allocated in full")
 		}
 	})
 	t.Run("最后一次检查之后才超时：同样整次失败", func(t *testing.T) {
@@ -671,7 +600,7 @@ func TestGroupProfitTodaySlowAccountReads(t *testing.T) {
 	t.Run("主站分组营收慢过总时限：整次失败", func(t *testing.T) {
 		f := manyAccountFixture(2, 0)
 		f.service.groupProfitTimeouts = groupProfitTimeouts{total: 150 * time.Millisecond}
-		f.platform.groupsDelay = 3 * time.Second
+		f.platform.matrixDelay = 3 * time.Second
 		started := time.Now()
 		_, err := f.service.GroupProfitToday(context.Background(), "user-1")
 		var readErr *groupProfitError
@@ -697,9 +626,9 @@ func TestGroupProfitTodayCancelStopsReading(t *testing.T) {
 	}
 	time.Sleep(150 * time.Millisecond)
 	f.platform.accountGroupMu.Lock()
-	calls := len(f.platform.accountGroupCalls)
+	calls := len(f.platform.matrixRanges)
 	f.platform.accountGroupMu.Unlock()
-	if calls > groupProfitAccountWorkers {
+	if calls != 1 {
 		t.Fatalf("取消后仍在发起读取：%d 次", calls)
 	}
 }
@@ -757,32 +686,6 @@ func TestGroupProfitCauseText(t *testing.T) {
 }
 
 // 同名账号同时读取失败：提醒里加上编号，用户才分得清是哪两个账号；不重名的账号照旧只写名称。
-func TestGroupProfitTodayFailedSameNameAccountsAreLabelledByID(t *testing.T) {
-	f := newProfitFixture(
-		[]profitSite{
-			{ID: "s", Cost: 100, Items: []upstream.KeyUsageTodayItem{{KeyID: "k1", KeyName: "甲", TodayAmount: 100}}},
-			{ID: "t", Cost: 30, Items: []upstream.KeyUsageTodayItem{{KeyID: "k2", KeyName: "乙", TodayAmount: 30}}},
-		},
-		[]my_sites.RealConnection{
-			profitConn("s", "k1", "141", "Claude"), profitConn("s", "k1", "524", "Claude"), profitConn("t", "k2", "30", "独一个"),
-		},
-	)
-	f.platform.adminGroups = []upstream.AdminGroupInfo{{ID: "1", Name: "分组一"}}
-	f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 200}}
-	timeout := &upstream.RequestError{MessageKey: upstream.ErrorAuth, UpstreamMessage: "timeout"}
-	f.platform.accountGroupErr = map[string]error{"141": timeout, "524": timeout, "30": timeout}
-	response := f.run(t)
-	names := map[string]int{}
-	for _, issue := range profitIssues(response, issueAccountReadFailed) {
-		names[issue.AccountName]++
-	}
-	if len(names) != 3 || names["Claude（编号 141）"] != 1 || names["Claude（编号 524）"] != 1 || names["独一个"] != 1 {
-		t.Fatalf("同名账号应带编号、不重名的不带：%+v", names)
-	}
-}
-
-// 全站统计里明确返回了有用量、但营收为 0 且没分到成本的分组：照样列出（营收、成本、利润都是 0）；
-// 没有任何用量的分组（只在分组清单里）不列。
 func TestGroupProfitTodayListsZeroRevenueGroupThatHasUsage(t *testing.T) {
 	f := newProfitFixture(
 		[]profitSite{{ID: "s", Cost: 0, Items: nil}},
@@ -825,5 +728,44 @@ func TestGroupProfitCauseTextForbiddenWithUpstreamMessageHasNoPermissionAdvice(t
 	got := groupProfitCauseText(err)
 	if strings.Contains(got, "管理员权限") || !strings.Contains(got, "分组统计正在维护") {
 		t.Fatalf("403 带主站原因时不应出现权限指引：%q", got)
+	}
+}
+
+type profitScopedUpstreams struct {
+	*stageASnapshotUpstreams
+	workspaceReads []string
+}
+
+func (f *profitScopedUpstreams) ListSitesForWorkspace(ctx context.Context, user, workspace string) ([]upstream.Response, error) {
+	f.workspaceReads = append(f.workspaceReads, workspace)
+	return f.stageASnapshotUpstreams.ListSitesForWorkspace(ctx, user, workspace)
+}
+func (f *profitScopedUpstreams) CachedKeyUsageForDate(ctx context.Context, user, workspace, date string) (upstream.KeyUsageForDateResult, error) {
+	f.workspaceReads = append(f.workspaceReads, workspace)
+	return f.stageASnapshotUpstreams.CachedKeyUsageForDate(ctx, user, workspace, date)
+}
+
+type profitScopedConnections struct {
+	workspace string
+}
+
+func (f *profitScopedConnections) ListRealConnectionsForWorkspace(context.Context, string, string) ([]my_sites.RealConnection, error) {
+	return nil, errors.New("profit must not query credentials")
+}
+func (f *profitScopedConnections) ListRealConnectionMetadataForWorkspace(_ context.Context, _, workspace string) ([]my_sites.RealConnection, error) {
+	f.workspace = workspace
+	return nil, nil
+}
+
+func TestAIGroupProfitUsesRequestedWorkspace(t *testing.T) {
+	f := newProfitFixture(nil, nil)
+	scoped := &profitScopedUpstreams{stageASnapshotUpstreams: f.upstreams}
+	connections := &profitScopedConnections{}
+	f.service.upstreams = scoped
+	f.service.realConnections = connections
+	f.platform.siteGroupStats = []upstream.AccountGroupStat{{GroupID: "1", ActualCost: 40, StandardCost: 80}}
+	profit, err := f.service.AIGroupProfitToday(t.Context(), "user-1", "account-2", authenticatedSession())
+	if err != nil || profit.WorkspaceAdminAccountID != "account-2" || connections.workspace != "account-2" || len(scoped.workspaceReads) != 2 || scoped.workspaceReads[0] != "account-2" || scoped.workspaceReads[1] != "account-2" || len(f.platform.matrixRanges) != 1 || profit.AttributedRevenue != 40 {
+		t.Fatal("AI profit did not use the selected workspace for the single matrix and local costs")
 	}
 }

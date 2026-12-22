@@ -55,7 +55,6 @@ const ISSUE_ORDER: GroupProfitIssueKind[] = [
   'duplicate_connection',
   'duplicate_connection_same_group',
   'cost_without_usage',
-  'account_read_failed',
   'site_unsplittable',
   'site_cost_missing',
   'merged_key_unsplittable',

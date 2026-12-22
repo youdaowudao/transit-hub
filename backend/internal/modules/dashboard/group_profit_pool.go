@@ -35,7 +35,6 @@ const (
 	issueShareEstimated     = "share_estimated"                 // T13
 	issueSiteUnsplittable   = "site_unsplittable"               // T13b
 	issueSiteCostMissing    = "site_cost_missing"               // T13c
-	issueAccountReadFailed  = "account_read_failed"             // T14
 	issueMergedUnsplittable = "merged_key_unsplittable"         // T16
 	issueMultiKeyPool       = "multi_key_pool"                  // T17a
 )

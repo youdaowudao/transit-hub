@@ -36,7 +36,7 @@ type safeBinding struct {
 }
 type bindingReader interface {
 	scopedBindings(context.Context, chanshui.Owner, []string) ([]safeBinding, error)
-	siteVersion(context.Context, chanshui.Owner, string) (time.Time, error)
+	siteReadConfig(context.Context, chanshui.Owner, string) (priceSiteConfig, error)
 }
 type priceBindingRepository struct{ db *pgxpool.Pool }
 
@@ -61,10 +61,22 @@ func (r priceBindingRepository) scopedBindings(ctx context.Context, owner chansh
 	return result, rows.Err()
 }
 
-func (r priceBindingRepository) siteVersion(ctx context.Context, owner chanshui.Owner, id string) (time.Time, error) {
-	var version time.Time
-	err := r.db.QueryRow(ctx, `SELECT updated_at FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2 AND id=$3`, owner.UserID, owner.WorkspaceID, id).Scan(&version)
-	return version, err
+type priceSiteConfig struct {
+	BaseURL      string
+	Platform     upstream.Platform
+	Enabled      bool
+	PriceAdapter string
+	RechargeRate float64
+}
+
+func priceConfig(site *upstream.Site) priceSiteConfig {
+	return priceSiteConfig{site.BaseURL, site.Platform, site.IsEnabled(), site.Settings.PriceAdapter, site.RechargeRate}
+}
+
+func (r priceBindingRepository) siteReadConfig(ctx context.Context, owner chanshui.Owner, id string) (priceSiteConfig, error) {
+	var config priceSiteConfig
+	err := r.db.QueryRow(ctx, `SELECT base_url,platform,COALESCE(enabled,true),COALESCE(settings->>'priceAdapter',''),recharge_rate FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2 AND id=$3`, owner.UserID, owner.WorkspaceID, id).Scan(&config.BaseURL, &config.Platform, &config.Enabled, &config.PriceAdapter, &config.RechargeRate)
+	return config, err
 }
 
 type upstreamReadService struct {
@@ -73,29 +85,36 @@ type upstreamReadService struct {
 	sites       scopedSites
 	bindings    bindingReader
 	rateHistory groupRateHistoryReader
-	slots       chan struct{}
+	profit      upstreamProfitReader
+	slots       *upstream.AIReadSlots
 	mu          sync.Mutex
-	inflight    map[chanshui.Owner]bool
+	inflight    map[readAdmission]bool
 	cache       priceCache
 }
 
 func (s *Service) SetUpstreamRead(db *pgxpool.Pool, sessions storedSessions, platform scopedPlatform, sites scopedSites) {
-	s.upstreamRead = &upstreamReadService{sessions: sessions, platform: platform, sites: sites, bindings: priceBindingRepository{db}, slots: make(chan struct{}, 4), inflight: make(map[chanshui.Owner]bool)}
+	s.upstreamRead = &upstreamReadService{sessions: sessions, platform: platform, sites: sites, bindings: priceBindingRepository{db}, slots: upstream.NewAIReadSlots(), inflight: make(map[readAdmission]bool)}
 }
 
-func (u *upstreamReadService) begin(owner chanshui.Owner) bool {
+type readAdmission struct {
+	owner    chanshui.Owner
+	category string
+}
+
+func (u *upstreamReadService) begin(owner chanshui.Owner, category string) bool {
+	key := readAdmission{owner, category}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.inflight[owner] {
+	if u.inflight[key] {
 		return false
 	}
-	u.inflight[owner] = true
+	u.inflight[key] = true
 	return true
 }
-func (u *upstreamReadService) end(owner chanshui.Owner) {
+func (u *upstreamReadService) end(owner chanshui.Owner, category string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	delete(u.inflight, owner)
+	delete(u.inflight, readAdmission{owner, category})
 }
 
 type cacheEntry struct {
@@ -152,12 +171,6 @@ func (c *priceCache) put(key string, value any, ttl time.Duration) {
 	}
 }
 
-type readGroup struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Platform         string `json:"platform"`
-	SubscriptionType string `json:"subscriptionType,omitempty"`
-}
 type readTarget struct {
 	AccountID         string            `json:"accountId"`
 	AccountName       string            `json:"accountName"`
@@ -181,8 +194,7 @@ type readTarget struct {
 	Retryable         bool              `json:"retryable"`
 }
 type selectedSite struct {
-	site    *upstream.Site
-	version time.Time
+	site *upstream.Site
 }
 
 func (u *upstreamReadService) groups(ctx context.Context, owner chanshui.Owner, allowed func(context.Context) bool) ([]upstream.AdminGroupInfo, upstream.Session, error) {
@@ -274,13 +286,9 @@ func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chans
 			}
 			item, exists := sites[b.SiteID]
 			if !exists {
-				version, e := u.bindings.siteVersion(ctx, owner, b.SiteID)
-				if e == nil {
-					site, e := u.sites.GetAIReadSite(ctx, owner.UserID, owner.WorkspaceID, b.SiteID)
-					currentVersion, versionErr := u.bindings.siteVersion(ctx, owner, b.SiteID)
-					if e == nil && versionErr == nil && currentVersion.Equal(version) && site != nil && site.UserID == owner.UserID && site.AdminAccountID == owner.WorkspaceID {
-						item = selectedSite{site, version}
-					}
+				site, e := u.sites.GetAIReadSite(ctx, owner.UserID, owner.WorkspaceID, b.SiteID)
+				if e == nil && site != nil && site.UserID == owner.UserID && site.AdminAccountID == owner.WorkspaceID {
+					item = selectedSite{site: site}
 				}
 				sites[b.SiteID] = item
 			}
@@ -328,6 +336,12 @@ func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chans
 					}
 				}
 			}
+		}
+		if len(siteIDs) > 0 && !slices.Contains(siteIDs, t.SiteID) {
+			continue
+		}
+		if len(targets) > maxPriceTargets-max(1, len(models)) {
+			return nil, nil, errors.New("所选主站组及站点的报价目标超出本次结果容量，请缩小范围")
 		}
 		if len(models) == 0 {
 			targets = append(targets, t)
@@ -379,7 +393,7 @@ func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chans
 var errReadGroup = errors.New("当前工作区没有所选主站分组，请先查询上游分组目录")
 
 func validReadText(value string, max int) bool {
-	return len(value) <= max && modelcatalog.ValidText(value)
+	return len(value) <= max && modelcatalog.ValidText(value) && upstream.SafeAIBusinessLabel(value) && !upstream.UnsafeAIQueryText(value)
 }
 func knownPricePlatform(value string) string {
 	switch value {
@@ -396,74 +410,6 @@ func (s *Service) readAuthorization(r *http.Request, owner chanshui.Owner) func(
 		list, err := s.store.workspaces(ctx, ips, owner.WorkspaceID, true)
 		return err == nil && len(list) == 1 && list[0].Owner == owner
 	}
-}
-
-func (s *Service) readContext(w http.ResponseWriter, r *http.Request) (chanshui.Owner, context.Context, func(context.Context) bool, func(), bool) {
-	owner, ok := s.owner(w, r, r.URL.Query().Get("workspaceId"), true)
-	if !ok {
-		return owner, nil, nil, nil, false
-	}
-	if !s.upstreamRead.begin(owner) {
-		fail(w, 429, makeProblem("read", "当前工作区已有上游读取，请等待这次查询结束后重试", "not_started", true))
-		return owner, nil, nil, nil, false
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	done := func() { cancel(); s.upstreamRead.end(owner) }
-	return owner, ctx, s.readAuthorization(r, owner), done, true
-}
-
-func readReply(w http.ResponseWriter, r *http.Request, allowed func(context.Context) bool, result any) {
-	if !allowed(r.Context()) {
-		fail(w, 403, makeProblem("permission", "上游数据读取许可或 IP 已变化，请检查 AI 调用设置后重试；未返回查询结果", "not_started", false))
-		return
-	}
-	reply(w, 200, result)
-}
-
-func readFailure(w http.ResponseWriter, err error) {
-	status := 503
-	if errors.Is(err, errReadGroup) {
-		status = 422
-	}
-	// Internal scope errors are deliberately user-facing constants.
-	fail(w, status, makeProblem("upstream", err.Error(), "not_started", true))
-}
-
-func (s *Service) upstreamGroups(w http.ResponseWriter, r *http.Request) {
-	owner, ctx, allowed, done, ok := s.readContext(w, r)
-	if !ok {
-		return
-	}
-	defer done()
-	groups, _, err := s.upstreamRead.groups(ctx, owner, allowed)
-	if err != nil {
-		readFailure(w, err)
-		return
-	}
-	out := make([]readGroup, 0, len(groups))
-	for _, g := range groups {
-		out = append(out, readGroup{g.ID, g.Name, g.Platform, g.SubscriptionType})
-	}
-	readReply(w, r, allowed, map[string]any{"workspaceId": owner.WorkspaceID, "groups": out})
-}
-
-func (s *Service) upstreamTargets(w http.ResponseWriter, r *http.Request) {
-	group := r.URL.Query().Get("groupId")
-	if !validReadText(group, 128) {
-		fail(w, 422, makeProblem("group", "请指定有效的主站分组编号", "not_started", true))
-		return
-	}
-	owner, ctx, allowed, done, ok := s.readContext(w, r)
-	if !ok {
-		return
-	}
-	defer done()
-	targets, _, err := s.upstreamRead.targets(ctx, owner, group, nil, nil, allowed)
-	if err != nil {
-		readFailure(w, err)
-		return
-	}
-	readReply(w, r, allowed, map[string]any{"workspaceId": owner.WorkspaceID, "groupId": group, "targets": targets})
 }
 
 type historyWindow struct {
@@ -510,54 +456,21 @@ func uniqueReadList(values []string) []string {
 	return result
 }
 
-func (s *Service) upstreamModelPrices(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	models, sites := uniqueReadList(q["model"]), uniqueReadList(q["siteId"])
-	group := q.Get("groupId")
-	now := time.Now().UTC()
-	window, err := parsePriceWindow(q, now)
-	if err != nil || !validReadText(group, 128) || len(models) == 0 || !validReadList(models, 20) || !validReadList(sites, 0) {
-		fail(w, 422, makeProblem("input", "请选择主站分组、1至20个不同模型和合法的最近30日历史范围；未读取上游", "not_started", true))
-		return
-	}
-	owner, ctx, allowed, done, ok := s.readContext(w, r)
-	if !ok {
-		return
-	}
-	defer done()
-	targets, selected, err := s.upstreamRead.targets(ctx, owner, group, models, sites, allowed)
-	if err != nil {
-		readFailure(w, err)
-		return
-	}
-	for _, id := range sites {
-		found := false
-		for _, target := range targets {
-			if target.SiteID == id {
-				found = true
-				break
-			}
-		}
-		if !found {
-			fail(w, 422, makeProblem("site", "所选站点未绑定当前主站分组的账号，请先查询该组上游目标目录", "not_started", true))
-			return
-		}
-	}
-
-	prices := s.upstreamRead.prices(ctx, owner, targets, selected, window, allowed)
-	readReply(w, r, allowed, map[string]any{"workspaceId": owner.WorkspaceID, "groupId": group, "requestedModels": models, "requestedSiteIds": sites, "queriedAt": now, "targets": targets, "prices": prices})
-}
-
 func priceKey(parts ...string) string {
 	raw, _ := json.Marshal(parts)
 	return string(raw)
 }
 func sitePriceKey(owner chanshui.Owner, item selectedSite) string {
-	return priceKey(owner.UserID, owner.WorkspaceID, item.site.ID, item.version.UTC().Format(time.RFC3339Nano), item.site.BaseURL, string(item.site.Platform), item.site.Settings.PriceAdapter)
+	return priceKey(owner.UserID, owner.WorkspaceID, item.site.ID, item.site.BaseURL, string(item.site.Platform), item.site.Settings.PriceAdapter)
 }
 
 // A definite station rejection must not be reported as a transient network error.
 func readErrorStatus(err error) (string, bool) {
+	var restricted interface{ AIReadStatus() string }
+	if errors.As(err, &restricted) {
+		status := restricted.AIReadStatus()
+		return status, status != "not_authorized" && status != "not_supported"
+	}
 	var response *upstream.RequestError
 	if errors.As(err, &response) {
 		switch response.StatusCode {
@@ -593,6 +506,8 @@ func safeReadReason(err error) string {
 		}
 		return "站方接口返回错误，请核对本站服务状态后重试"
 	}
-	// The restricted reader produces fixed local messages only.
-	return strings.TrimSpace(err.Error())
+	if reason := upstream.SafeAIDiagnosticText(err.Error()); reason != "" {
+		return reason
+	}
+	return "站方读取失败，请核对站点配置和服务状态"
 }

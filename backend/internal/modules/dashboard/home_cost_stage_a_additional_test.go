@@ -289,7 +289,7 @@ func TestHomeCostStageAGroupProfitReadsSnapshotsAndCannotSplitMergedKeys(t *test
 		// 同名合并项只登记了一个成员：无法确定属于哪个账号。
 		{ID: "three", Status: "active", UpstreamSiteID: "fast", UpstreamKeyID: "merged", AdminAccountID: "3", OwnGroupIDs: []string{"g3"}},
 	}}
-	response, err := service.realGroupProfitToday(context.Background(), "user", "workspace", upstream.Session{}, date, groupProfitTimeouts{})
+	response, err := service.realGroupProfitToday(context.Background(), "user", "workspace", upstream.Session{}, date)
 	if err != nil || upstreams.keyUsageCalls != 0 {
 		t.Fatalf("group snapshots=%#v err=%v live=%d", response, err, upstreams.keyUsageCalls)
 	}

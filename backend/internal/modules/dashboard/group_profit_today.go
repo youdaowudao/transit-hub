@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"transithub/backend/internal/modules/upstream"
@@ -16,28 +15,19 @@ import (
 )
 
 const (
-	groupProfitTotalTimeout     = 25 * time.Second // 取得会话之后，整次读取的总时限
-	groupProfitAccountStageTime = 15 * time.Second // 按账号读取分组用量这一步的时限
-	groupProfitAccountReadTime  = 5 * time.Second  // 单个账号一次读取的时限
-	groupProfitAccountWorkers   = 8
-	groupProfitHistoryDays      = 7
-	reconcileTolerance          = 0.005
+	groupProfitTotalTimeout = 25 * time.Second // 取得会话之后，整次读取的总时限
+	groupProfitHistoryDays  = 7
+	reconcileTolerance      = 0.005
 )
 
 // groupProfitTimeouts 让测试可以缩短时限；零值使用上面的默认值。
 type groupProfitTimeouts struct {
-	total, stage, request time.Duration
+	total time.Duration
 }
 
 func (t groupProfitTimeouts) resolve() groupProfitTimeouts {
 	if t.total <= 0 {
 		t.total = groupProfitTotalTimeout
-	}
-	if t.stage <= 0 {
-		t.stage = groupProfitAccountStageTime
-	}
-	if t.request <= 0 {
-		t.request = groupProfitAccountReadTime
 	}
 	return t
 }
@@ -119,7 +109,7 @@ func (s *MetricsService) GroupProfitToday(ctx context.Context, userID string) (G
 	timeouts := s.groupProfitTimeouts.resolve()
 	readCtx, cancel := context.WithTimeout(ctx, timeouts.total)
 	defer cancel()
-	response, err := s.realGroupProfitToday(readCtx, userID, adminAccountID, session, businesstime.DateAt(s.currentTime()), timeouts)
+	response, err := s.realGroupProfitToday(readCtx, userID, adminAccountID, session, businesstime.DateAt(s.currentTime()))
 	if err == nil {
 		// 分摊和组装结果也在 25 秒里：最后一次检查之后才超时的，同样整次失败，不返回这一轮的结果。
 		if timeoutErr := readCtx.Err(); timeoutErr != nil {
@@ -197,12 +187,11 @@ func groupProfitStepError(ctx context.Context, step, object string, cause error)
 }
 
 // realGroupProfitToday 按 SPEC 5.1 计算今天各分组的营收、分摊成本和利润，并与首页实时数据核对。
-func (s *MetricsService) realGroupProfitToday(ctx context.Context, userID, adminAccountID string, session upstream.Session, date string, timeouts groupProfitTimeouts) (GroupProfitTodayResponse, error) {
-	timeouts = timeouts.resolve()
+func (s *MetricsService) realGroupProfitToday(ctx context.Context, userID, adminAccountID string, session upstream.Session, date string) (GroupProfitTodayResponse, error) {
 	if s.realConnections == nil || s.upstreams == nil {
 		return GroupProfitTodayResponse{}, groupProfitStepError(ctx, "读取对接记录", "当前工作区", errors.New("本站没有接入对接记录读取"))
 	}
-	connections, err := s.realConnections.ListRealConnectionsForWorkspace(ctx, userID, adminAccountID)
+	connections, err := s.realConnections.ListRealConnectionMetadataForWorkspace(ctx, userID, adminAccountID)
 	if err != nil {
 		return GroupProfitTodayResponse{}, groupProfitStepError(ctx, "读取对接记录", "当前工作区", err)
 	}
@@ -258,52 +247,26 @@ func (s *MetricsService) realGroupProfitToday(ctx context.Context, userID, admin
 	pools, poolIssues := buildCostPools(poolConnections, costs, unknown)
 	issues = append(issues, poolIssues...)
 
-	// 2. 主站分组清单和今天的全站分组营收。
-	groups, err := s.platform.FetchAdminAllGroupsContext(ctx, session)
-	if err != nil {
-		return GroupProfitTodayResponse{}, groupProfitStepError(ctx, "读取主站分组清单", "主站", err)
+	// One source matrix supplies both revenue and the cost allocation weights.
+	matrix, err := s.platform.FetchSub2APIAccountGroupMatrix(ctx, session, date, date)
+	if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return GroupProfitTodayResponse{}, groupProfitStepError(ctx, "读取主站今日账号与分组用量", "主站", err)
 	}
-	siteStats, err := s.platform.FetchSub2APIGroupStatsRange(ctx, session, date, date)
-	if err != nil {
-		return GroupProfitTodayResponse{}, groupProfitStepError(ctx, "读取主站各分组今日营收", "主站", err)
-	}
-
-	// 3. 按账号读取分组用量，只读未排除的池。
 	var accounts []string
-	accountSeen := map[string]struct{}{}
 	for _, pool := range pools {
-		if pool.Excluded {
-			continue
-		}
-		for _, account := range pool.Accounts {
-			if _, ok := accountSeen[account]; !ok {
-				accountSeen[account] = struct{}{}
-				accounts = append(accounts, account)
-			}
+		if !pool.Excluded {
+			accounts = append(accounts, pool.Accounts...)
 		}
 	}
-	sort.Strings(accounts)
-	accountStats, accountErrs := s.readAccountGroupStats(ctx, session, accounts, date, timeouts)
-	if err := ctx.Err(); err != nil {
-		return GroupProfitTodayResponse{}, groupProfitStepError(ctx, "读取主站各账号的分组用量", "主站", err)
-	}
+	siteStats, accountStats := splitAccountGroupMatrix(matrix, accounts)
 
 	// 4. 分摊。
 	var allocated []allocRow
 	for _, pool := range pools {
 		if pool.Excluded {
-			continue
-		}
-		var failed []string
-		for _, account := range pool.Accounts {
-			if _, bad := accountErrs[account]; bad {
-				failed = append(failed, account)
-			}
-		}
-		if len(failed) > 0 {
-			for _, account := range failed {
-				issues = append(issues, GroupProfitIssue{Kind: issueAccountReadFailed, AccountName: pool.AccountOf[account], Amount: pool.Cost, Reason: groupProfitCauseText(accountErrs[account])})
-			}
 			continue
 		}
 		rows, issue := allocatePool(pool, accountStats)
@@ -314,7 +277,7 @@ func (s *MetricsService) realGroupProfitToday(ctx context.Context, userID, admin
 		allocated = append(allocated, rows...)
 	}
 
-	response := s.assembleGroupProfit(adminAccountID, date, groups, siteStats, allocated, pools, issues, poolAccountNames(pools))
+	response := s.assembleGroupProfit(adminAccountID, date, nil, siteStats, allocated, pools, issues, poolAccountNames(pools))
 	response.Reconciliation = reconcileGroupProfit(liveRow, liveErr, response)
 	response.CollectedAt = s.currentTime()
 	return response, nil
@@ -359,57 +322,48 @@ func (s *MetricsService) loadKeyShareHistory(ctx context.Context, userID, adminA
 	return result, nil
 }
 
-// readAccountGroupStats 并发读取每个账号今天各分组的用量：并发 8，单次最多 request，整个步骤最多 stage。
-// 读取失败、超时或没轮到读取的账号放进 errs；外层请求被取消时尽快返回。
-func (s *MetricsService) readAccountGroupStats(ctx context.Context, session upstream.Session, accounts []string, date string, timeouts groupProfitTimeouts) (stats map[string][]upstream.AccountGroupStat, errs map[string]error) {
-	stats = make(map[string][]upstream.AccountGroupStat, len(accounts))
-	errs = make(map[string]error)
-	if len(accounts) == 0 {
-		return stats, errs
+// splitAccountGroupMatrix preserves every group in site revenue and every
+// eligible pool account, including accounts with confirmed zero usage.
+func splitAccountGroupMatrix(matrix []upstream.AccountGroupUsage, poolAccounts []string) ([]upstream.AccountGroupStat, map[string][]upstream.AccountGroupStat) {
+	byAccount := make(map[string][]upstream.AccountGroupStat, len(poolAccounts))
+	for _, id := range poolAccounts {
+		byAccount[id] = []upstream.AccountGroupStat{}
 	}
-	stageCtx, cancel := context.WithTimeout(ctx, timeouts.stage)
+	groups := make(map[string]*upstream.AccountGroupStat)
+	for _, row := range matrix {
+		stat := upstream.AccountGroupStat{GroupID: row.GroupID, GroupName: row.GroupName,
+			ActualCost: row.ActualCost, StandardCost: row.StandardCost, Requests: &row.Requests}
+		if _, exists := byAccount[row.AccountID]; exists {
+			byAccount[row.AccountID] = append(byAccount[row.AccountID], stat)
+		}
+		sum := groups[row.GroupID]
+		if sum == nil {
+			sum = &upstream.AccountGroupStat{GroupID: row.GroupID, GroupName: row.GroupName, Requests: new(int64)}
+			groups[row.GroupID] = sum
+		}
+		sum.ActualCost += row.ActualCost
+		sum.StandardCost += row.StandardCost
+		*sum.Requests += row.Requests
+	}
+	siteStats := make([]upstream.AccountGroupStat, 0, len(groups))
+	for _, group := range groups {
+		siteStats = append(siteStats, *group)
+	}
+	sort.Slice(siteStats, func(i, j int) bool { return siteStats[i].GroupID < siteStats[j].GroupID })
+	return siteStats, byAccount
+}
+
+func (s *MetricsService) AIGroupProfitToday(ctx context.Context, userID, workspaceID string, session upstream.Session) (GroupProfitTodayResponse, error) {
+	readCtx, cancel := context.WithTimeout(ctx, groupProfitTotalTimeout)
 	defer cancel()
-	var mu sync.Mutex
-	jobs := make(chan string)
-	var wg sync.WaitGroup
-	workers := groupProfitAccountWorkers
-	if workers > len(accounts) {
-		workers = len(accounts)
+	response, err := s.realGroupProfitToday(readCtx, userID, workspaceID, session, businesstime.DateAt(s.currentTime()))
+	if err == nil && readCtx.Err() != nil {
+		err = groupProfitStepError(readCtx, "整理分组利润", "本站", readCtx.Err())
 	}
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for account := range jobs {
-				if err := stageCtx.Err(); err != nil {
-					mu.Lock()
-					errs[account] = err
-					mu.Unlock()
-					continue
-				}
-				requestCtx, requestCancel := context.WithTimeout(stageCtx, timeouts.request)
-				result, err := s.platform.FetchSub2APIAccountGroupStats(requestCtx, session, account, date, date)
-				if err == nil {
-					// 读完正文、解析完才超过单次时限：和读取超时一样处理，这个账号的结果不能参与分摊。
-					err = requestCtx.Err()
-				}
-				requestCancel()
-				mu.Lock()
-				if err != nil {
-					errs[account] = err
-				} else {
-					stats[account] = result
-				}
-				mu.Unlock()
-			}
-		}()
+	if err != nil {
+		return GroupProfitTodayResponse{}, err
 	}
-	for _, account := range accounts {
-		jobs <- account
-	}
-	close(jobs)
-	wg.Wait()
-	return stats, errs
+	return response, nil
 }
 
 // assembleGroupProfit 把全站分组营收和分摊结果合成每个分组的行（SPEC 5.1.4、5.1.5）。
@@ -422,7 +376,7 @@ func (s *MetricsService) assembleGroupProfit(adminAccountID, date string, groups
 	// 全站统计里有用量的分组（哪怕营收为 0、也没分到成本）要列出来：主站明确返回了它，不能当成没有这个分组。
 	hasUsage := make(map[string]bool, len(siteStats))
 	for _, stat := range siteStats {
-		if stat.StandardCost != 0 || stat.ActualCost != 0 {
+		if stat.StandardCost != 0 || stat.ActualCost != 0 || stat.Requests != nil && *stat.Requests > 0 {
 			hasUsage[strings.TrimSpace(stat.GroupID)] = true
 		}
 	}

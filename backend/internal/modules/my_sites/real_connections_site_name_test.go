@@ -174,3 +174,20 @@ func (r *siteNameQueryRows) Scan(dest ...any) error {
 	}
 	return nil
 }
+
+func TestAIGroupProfitConnectionMetadataDoesNotSelectCredential(t *testing.T) {
+	rows := &siteNameQueryRows{values: [][]any{{
+		"connection-a", "user-1", "workspace-a", "site-a", "group-a", "fixture-group",
+		"22", "", "10", "fixture-account", []byte(`[]`), []byte(`[]`),
+		"vip", "managed", "active", "sub2api", "sub2api", true, "operation-a", time.Now(), "fixture-site",
+	}}}
+	got, err := listRealConnectionsWithSQL(t.Context(), "user-1", "workspace-a", listRealConnectionMetadataSQL, func(_ context.Context, query string, args ...any) (realConnectionRows, error) {
+		if strings.Contains(query, "connection_row.upstream_key,") || !strings.Contains(query, "connection_row.upstream_key_id, ''::text") || !reflect.DeepEqual(args, []any{"user-1", "workspace-a"}) {
+			t.Fatal("profit query must not select the credential column")
+		}
+		return rows, nil
+	})
+	if err != nil || len(got) != 1 || got[0].UpstreamKey != "" || got[0].UpstreamKeyID != "22" || got[0].AdminAccountID != "10" || got[0].SiteName != "fixture-site" {
+		t.Fatal("credential-free projection lost required business binding fields")
+	}
+}

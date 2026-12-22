@@ -25,11 +25,7 @@ func RegisterRoutes(mux *http.ServeMux, s *Service) {
 	// Each AI endpoint checks the caller IP and the enabled workspace.
 	mux.HandleFunc("GET /api/ai/workspaces", s.workspaces)
 	mux.HandleFunc("GET /api/ai/detection-targets", s.targets)
-	mux.HandleFunc("GET /api/ai/upstream-groups", s.upstreamGroups)
-	mux.HandleFunc("GET /api/ai/upstream-targets", s.upstreamTargets)
-	mux.HandleFunc("GET /api/ai/upstream-model-prices", s.upstreamModelPrices)
-	mux.HandleFunc("GET /api/ai/upstream-performance", s.upstreamPerformance)
-	mux.HandleFunc("POST /api/ai/upstream-billing", s.upstreamBilling)
+	mux.HandleFunc("POST /api/ai/upstream-query", s.upstreamQuery)
 	mux.HandleFunc("POST /api/ai/main-query", s.mainQuery)
 	mux.HandleFunc("POST /api/ai/caddy-query", s.caddyQuery)
 	mux.HandleFunc("POST /api/ai/detections", s.create)

@@ -72,13 +72,13 @@ describe('sortGroupProfitIssues', () => {
   it('orders issues T10, T11, T11b, T12, T14, T13b, T13c, T16, T13, T17a and keeps the original order inside a kind', () => {
     const kinds: GroupProfitIssueKind[] = [
       'multi_key_pool', 'share_estimated', 'merged_key_unsplittable', 'site_cost_missing', 'site_unsplittable',
-      'account_read_failed', 'cost_without_usage', 'duplicate_connection_same_group', 'duplicate_connection', 'unlinked_key_cost',
+      'cost_without_usage', 'duplicate_connection_same_group', 'duplicate_connection', 'unlinked_key_cost',
     ]
     const issues = [...kinds.map(kind => profitIssue({ kind })), profitIssue({ kind: 'unlinked_key_cost', keyName: 'second' })]
     const sorted = sortGroupProfitIssues(issues)
     expect(sorted.map(issue => issue.kind)).toEqual([
       'unlinked_key_cost', 'unlinked_key_cost', 'duplicate_connection', 'duplicate_connection_same_group', 'cost_without_usage',
-      'account_read_failed', 'site_unsplittable', 'site_cost_missing', 'merged_key_unsplittable', 'share_estimated', 'multi_key_pool',
+      'site_unsplittable', 'site_cost_missing', 'merged_key_unsplittable', 'share_estimated', 'multi_key_pool',
     ])
     expect(sorted[1].keyName).toBe('second')
   })

@@ -135,6 +135,9 @@ func stationList(record map[string]any, key string) ([]any, bool) {
 
 func stationString(record map[string]any, key string) string {
 	value, _ := record[key].(string)
+	if !SafeAIBusinessLabel(value) || UnsafeAIQueryText(value) {
+		return ""
+	}
 	return value
 }
 
@@ -781,4 +784,59 @@ func projectSubV1Directory(out *StationPerformance, payload map[string]any) []St
 		return []StationPerformance{*out}
 	}
 	return rows
+}
+
+// addStationQuota copies only defined ordinary-user quota fields.
+func addStationQuota(rows []StationPerformance, payload map[string]any) {
+	for _, value := range stationRows(stationObject(payload["data"])["items"]) {
+		monitor := stationObject(value)
+		id, _ := stationPositiveID(monitor["id"])
+		quota := stationObject(monitor["latest_quota"])
+		if quota == nil || id == "" {
+			continue
+		}
+		safe := map[string]any{}
+		for _, key := range []string{"source", "currency", "plan_level", "fetched_at"} {
+			if v, ok := quota[key].(string); ok && SafeAIBusinessLabel(v) {
+				safe[key] = v
+			}
+		}
+		for _, key := range []string{"success", "balance_low", "credential_invalid"} {
+			if v, ok := quota[key].(bool); ok {
+				safe[key] = v
+			}
+		}
+		if n := readNumber(quota["balance"]); n != nil {
+			safe["balance"] = *n
+		}
+		var tiers []map[string]any
+		for _, raw := range stationRows(quota["tiers"]) {
+			tier := stationObject(raw)
+			projected := map[string]any{}
+			for _, key := range []string{"window", "label", "reset_at"} {
+				if v, ok := tier[key].(string); ok && SafeAIBusinessLabel(v) {
+					projected[key] = v
+				}
+			}
+			for _, key := range []string{"used_percent", "used", "limit"} {
+				if n := readNumber(tier[key]); n != nil {
+					projected[key] = *n
+				}
+			}
+			if len(projected) > 0 {
+				tiers = append(tiers, projected)
+			}
+		}
+		if len(tiers) > 0 {
+			safe["tiers"] = tiers
+		}
+		for i := range rows {
+			if rows[i].MonitorID == id && rows[i].ModelRole == "primary" {
+				if rows[i].Health == nil {
+					rows[i].Health = map[string]any{}
+				}
+				rows[i].Health["quota"] = safe
+			}
+		}
+	}
 }

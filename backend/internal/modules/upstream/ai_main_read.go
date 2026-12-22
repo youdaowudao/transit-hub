@@ -11,7 +11,7 @@ import (
 
 // WithAIMainRead uses the same origin, cancellation, permission and concurrency
 // checks as existing AI reads, with a separate fixed administrator read scope.
-func WithAIMainRead(ctx context.Context, baseURL string, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
+func WithAIMainRead(ctx context.Context, baseURL string, allowed func(context.Context) bool, slots *AIReadSlots) (context.Context, error) {
 	ctx, err := WithAIRead(ctx, baseURL, true, allowed, slots)
 	if err != nil {
 		return ctx, err

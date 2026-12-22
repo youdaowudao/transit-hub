@@ -28,7 +28,7 @@ func TestAIMainReadFixedMethodOriginAndBatchBody(t *testing.T) {
 	service := NewPlatformService(NewHTTPClient(client))
 	session := Session{BaseURL: "https://fixture.example.test", Platform: PlatformSub2API, AdminAPIKey: "synthetic-admin"}
 	allowed := true
-	ctx, err := WithAIMainRead(t.Context(), session.BaseURL, func(context.Context) bool { return allowed }, make(chan struct{}, 4))
+	ctx, err := WithAIMainRead(t.Context(), session.BaseURL, func(context.Context) bool { return allowed }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestAIMainReadExpandedRoutesAndPassiveGuard(t *testing.T) {
 	})}
 	s := NewPlatformService(NewHTTPClient(client))
 	session := Session{BaseURL: "https://fixture.example.test", Platform: PlatformSub2API, AdminAPIKey: "synthetic-admin"}
-	ctx, err := WithAIMainRead(t.Context(), session.BaseURL, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	ctx, err := WithAIMainRead(t.Context(), session.BaseURL, func(context.Context) bool { return true }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}

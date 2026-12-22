@@ -39,17 +39,18 @@ type mainQueryRequest struct {
 }
 
 type mainQueryResult struct {
-	ID        string            `json:"id"`
-	Type      string            `json:"type"`
-	View      string            `json:"view"`
-	Status    string            `json:"status"`
-	Sources   []mainQuerySource `json:"sources,omitempty"`
-	Window    map[string]any    `json:"window,omitempty"`
-	Data      []mainQueryPart   `json:"data,omitempty"`
-	Aggregate map[string]any    `json:"aggregate,omitempty"`
-	Timeline  []map[string]any  `json:"timeline,omitempty"`
-	Missing   []string          `json:"missing,omitempty"`
-	Error     *chanshui.Problem `json:"error,omitempty"`
+	requiresMainRead bool
+	ID               string            `json:"id"`
+	Type             string            `json:"type"`
+	View             string            `json:"view"`
+	Status           string            `json:"status"`
+	Sources          []mainQuerySource `json:"sources,omitempty"`
+	Window           map[string]any    `json:"window,omitempty"`
+	Data             []mainQueryPart   `json:"data,omitempty"`
+	Aggregate        map[string]any    `json:"aggregate,omitempty"`
+	Timeline         []map[string]any  `json:"timeline,omitempty"`
+	Missing          []string          `json:"missing,omitempty"`
+	Error            *chanshui.Problem `json:"error,omitempty"`
 }
 
 type mainQueryPart struct {
@@ -114,11 +115,11 @@ func (s *Service) mainQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := workspaces[0].Owner
-	if !s.upstreamRead.begin(owner) {
+	if !s.upstreamRead.begin(owner, "main") {
 		fail(w, 429, makeProblem("read", "当前工作区已有 AI 数据读取，请等待查询结束后重试", "not_started", true))
 		return
 	}
-	defer s.upstreamRead.end(owner)
+	defer s.upstreamRead.end(owner, "main")
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	session, exists, err := s.upstreamRead.sessions.StoredSession(ctx, owner.UserID, owner.WorkspaceID)

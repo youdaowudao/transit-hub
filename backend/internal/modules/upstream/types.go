@@ -650,3 +650,10 @@ type AccountGroupStat struct {
 	StandardCost float64 // cost：标准价，用于按比例分摊成本
 	Requests     *int64  // 按账号读取的有效请求笔数；nil 表示未确认
 }
+
+// AccountGroupUsage is one non-duplicated account/group row of the main-site matrix.
+type AccountGroupUsage struct {
+	AccountID, GroupID, GroupName string
+	ActualCost, StandardCost      float64
+	Requests                      int64
+}

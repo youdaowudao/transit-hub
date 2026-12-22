@@ -33,132 +33,6 @@ func groupStatsRow(id any, name string, actual, standard any) map[string]any {
 	return row
 }
 
-func TestAccountGroupStatsParsesRowsAndUngrouped(t *testing.T) {
-	var query map[string]string
-	s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
-		query = map[string]string{}
-		for key, values := range req.URL.Query() {
-			query[key] = values[0]
-		}
-		if req.URL.Path != "/api/v1/admin/dashboard/groups" {
-			t.Fatalf("unexpected path %s", req.URL.Path)
-		}
-		return stageAMutationResponse(req, 200, groupStatsPayload("2026-12-06", "2026-12-06",
-			groupStatsRow(json.RawMessage(`7.0`), "分组七", 10.5, 20.25),
-			groupStatsRow(json.RawMessage(`12e0`), "分组十二", 1, 2),
-			groupStatsRow(0, "", 3, 4),
-		))
-	})
-	stats, err := s.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), "141", "2026-12-06", "2026-12-06")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(stats) != 3 || stats[0].GroupID != "7" || stats[0].ActualCost != 10.5 || stats[0].StandardCost != 20.25 ||
-		stats[1].GroupID != "12" || stats[2].GroupID != "0" || stats[2].ActualCost != 3 {
-		t.Fatalf("unexpected stats %+v", stats)
-	}
-	if query["timezone"] != "Asia/Singapore" || query["account_id"] != "141" || query["start_date"] != "2026-12-06" || query["end_date"] != "2026-12-06" {
-		t.Fatalf("unexpected query %v", query)
-	}
-}
-
-func TestAccountGroupStatsOptionalRequests(t *testing.T) {
-	const day = "2026-12-06"
-	zero, positive := int64(0), int64(27)
-	cases := []struct {
-		name string
-		raw  json.RawMessage
-		want *int64
-	}{
-		{name: "explicit zero", raw: json.RawMessage(`0`), want: &zero},
-		{name: "positive", raw: json.RawMessage(`27`), want: &positive},
-		{name: "old response without requests"},
-		{name: "null", raw: json.RawMessage(`null`)},
-		{name: "quoted zero", raw: json.RawMessage(`"0"`)},
-		{name: "false", raw: json.RawMessage(`false`)},
-		{name: "negative", raw: json.RawMessage(`-1`)},
-		{name: "fraction", raw: json.RawMessage(`0.25`)},
-		{name: "fraction rounded to zero by float64", raw: json.RawMessage(`1e-400`)},
-		{name: "integer overflow", raw: json.RawMessage(`9223372036854775808`)},
-		{name: "float overflow", raw: json.RawMessage(`1e400`)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			row := groupStatsRow(7, "分组七", 10.5, 20.25)
-			if tc.raw != nil {
-				row["requests"] = tc.raw
-			}
-			calls := 0
-			service := stageAMutationService(func(req *http.Request) (*http.Response, error) {
-				calls++
-				return stageAMutationResponse(req, 200, groupStatsPayload(day, day, row))
-			})
-			stats, err := service.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), "141", day, day)
-			if err != nil || calls != 1 || len(stats) != 1 || stats[0].ActualCost != 10.5 || stats[0].StandardCost != 20.25 {
-				t.Fatalf("stats=%+v err=%v calls=%d", stats, err, calls)
-			}
-			got := stats[0].Requests
-			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
-				t.Fatalf("requests=%v want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestAccountGroupStatsOnlySelectedRequestFieldsMayOverflow(t *testing.T) {
-	const day = "2026-12-06"
-	const group = `{"group_id":7e0,"actual_cost":3,"cost":5,"requests":1e400}`
-	cases := []struct {
-		name    string
-		body    string
-		wantKey string
-	}{
-		{name: "nested groups", body: `{"data":{"groups":[` + group + `]}}`},
-		{name: "data array", body: `{"data":[` + group + `]}`},
-		{name: "top-level groups", body: `{"groups":[` + group + `]}`},
-		{name: "business failure with optional overflow", body: `{"success":false,"message":"原业务原因","groups":[` + group + `]}`, wantKey: ErrorRequest},
-		{name: "unselected groups", body: `{"groups":[` + group + `],"data":[]}`, wantKey: ErrorInvalidResponse},
-		{name: "top-level requests", body: `{"requests":1e400,"groups":[` + group + `]}`, wantKey: ErrorInvalidResponse},
-		{name: "nested requests outside group row", body: `{"groups":[{"group_id":7,"actual_cost":3,"cost":5,"meta":{"requests":1e400}}]}`, wantKey: ErrorInvalidResponse},
-		{name: "overwritten ordinary number", body: `{"groups":[{"group_id":7,"actual_cost":1e400,"actual_cost":3,"cost":5,"requests":1e400}]}`, wantKey: ErrorInvalidResponse},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			service := stageAMutationService(func(req *http.Request) (*http.Response, error) {
-				return stageAMutationResponse(req, 200, json.RawMessage(tc.body))
-			})
-			stats, err := service.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), "141", day, day)
-			if tc.wantKey == "" {
-				if err != nil || len(stats) != 1 || stats[0].GroupID != "7" ||
-					stats[0].ActualCost != 3 || stats[0].StandardCost != 5 || stats[0].Requests != nil {
-					t.Fatalf("stats=%+v err=%v", stats, err)
-				}
-				return
-			}
-			var failure *RequestError
-			if !errors.As(err, &failure) || failure.MessageKey != tc.wantKey || failure.StatusCode != http.StatusOK {
-				t.Fatalf("want %s and status 200, got %+v", tc.wantKey, err)
-			}
-			if tc.wantKey == ErrorRequest && failure.UpstreamMessage != "原业务原因" {
-				t.Fatalf("business message=%q", failure.UpstreamMessage)
-			}
-		})
-	}
-}
-
-func TestAccountGroupStatsOptionalRequestsUsesLastDuplicateValue(t *testing.T) {
-	const day = "2026-12-06"
-	service := stageAMutationService(func(req *http.Request) (*http.Response, error) {
-		return stageAMutationResponse(req, 200, json.RawMessage(`{
-			"groups": [{"group_id": 7, "actual_cost": 3, "cost": 5, "requests": 1e400, "requests": null}]
-		}`))
-	})
-	stats, err := service.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), "141", day, day)
-	if err != nil || len(stats) != 1 || stats[0].ActualCost != 3 || stats[0].StandardCost != 5 || stats[0].Requests != nil {
-		t.Fatalf("want preserved amounts and unknown request count, got %+v, %v", stats, err)
-	}
-}
-
 func TestGroupStatsRangeOmitsAccountID(t *testing.T) {
 	s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
 		if _, has := req.URL.Query()["account_id"]; has {
@@ -175,55 +49,7 @@ func TestGroupStatsRangeOmitsAccountID(t *testing.T) {
 	}
 }
 
-func TestAccountGroupStatsRejectsInvalidResponses(t *testing.T) {
-	overflow := groupStatsRow(1, "分组一", json.RawMessage(`1e400`), 5)
-	overflow["actualCost"] = 3
-	overflow["requests"] = 0
-	cases := map[string]map[string]any{
-		"缺少 cost":        groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(1, "a", 1, nil)),
-		"缺少 actual_cost": groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(1, "a", nil, 1)),
-		"负数":             groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(1, "a", -1, 1)),
-		"不是数字":           groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(1, "a", "abc", 1)),
-		"首个金额溢出且备用字段有效": groupStatsPayload("2026-12-06", "2026-12-06", overflow),
-		"group_id 重复":   groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(1, "a", 1, 1), groupStatsRow(1, "b", 1, 1)),
-		"group_id 缺失":   groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(nil, "a", 1, 1)),
-		"group_id 为负":   groupStatsPayload("2026-12-06", "2026-12-06", groupStatsRow(-3, "a", 1, 1)),
-		"开始日期不一致":       groupStatsPayload("2026-12-05", "2026-12-06", groupStatsRow(1, "a", 1, 1)),
-		"结束日期不一致":       groupStatsPayload("2026-12-06", "2026-12-07", groupStatsRow(1, "a", 1, 1)),
-		"没有 groups":     {"data": map[string]any{"start_date": "2026-12-06"}},
-	}
-	for name, payload := range cases {
-		t.Run(name, func(t *testing.T) {
-			s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
-				return stageAMutationResponse(req, 200, payload)
-			})
-			_, err := s.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), "141", "2026-12-06", "2026-12-06")
-			var requestErr *RequestError
-			if !errors.As(err, &requestErr) || requestErr.MessageKey != ErrorInvalidResponse {
-				t.Fatalf("want invalid response, got %v", err)
-			}
-		})
-	}
-}
-
-func TestAccountGroupStatsInvalidAccountIDNeverSends(t *testing.T) {
-	for _, id := range []string{"0", "-1", "abc", "", " ", "1.5"} {
-		t.Run("id="+id, func(t *testing.T) {
-			calls := 0
-			s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
-				calls++
-				return nil, errors.New("unexpected transport")
-			})
-			_, err := s.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), id, "2026-12-06", "2026-12-06")
-			var requestErr *RequestError
-			if !errors.As(err, &requestErr) || requestErr.MessageKey != ErrorRequest || calls != 0 {
-				t.Fatalf("calls=%d err=%v", calls, err)
-			}
-		})
-	}
-}
-
-func TestAccountGroupStatsRequiresSub2APISession(t *testing.T) {
+func TestAIAccountGroupMatrixRequiresSub2APISession(t *testing.T) {
 	s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
 		t.Fatal("must not send")
 		return nil, nil
@@ -239,18 +65,18 @@ func TestAccountGroupStatsRequiresSub2APISession(t *testing.T) {
 	}
 }
 
-func TestAccountGroupStatsUnauthorizedResponse(t *testing.T) {
+func TestAIAccountGroupMatrixUnauthorizedResponse(t *testing.T) {
 	s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
 		return stageAMutationResponse(req, 401, map[string]any{"message": "unauthorized"})
 	})
-	_, err := s.FetchSub2APIAccountGroupStats(context.Background(), groupStatsSession(), "141", "2026-12-06", "2026-12-06")
+	_, err := s.FetchSub2APIAccountGroupMatrix(context.Background(), groupStatsSession(), "2026-12-06", "2026-12-06")
 	var requestErr *RequestError
 	if !errors.As(err, &requestErr) || requestErr.MessageKey != ErrorAuth {
 		t.Fatalf("want auth error, got %v", err)
 	}
 }
 
-func TestAccountGroupStatsHonorsCancellation(t *testing.T) {
+func TestAIAccountGroupMatrixHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
 		cancel()
@@ -262,7 +88,7 @@ func TestAccountGroupStatsHonorsCancellation(t *testing.T) {
 			return nil, nil
 		}
 	})
-	_, err := s.FetchSub2APIAccountGroupStats(ctx, groupStatsSession(), "141", "2026-12-06", "2026-12-06")
+	_, err := s.FetchSub2APIAccountGroupMatrix(ctx, groupStatsSession(), "2026-12-06", "2026-12-06")
 	if err == nil {
 		t.Fatal("want error after cancellation")
 	}
@@ -378,13 +204,13 @@ func (b blockingBody) Read([]byte) (int, error) {
 func (blockingBody) Close() error { return nil }
 
 // 响应头已到、读正文时超时：分组用量读取要报“超时”，不能是“数据格式不正确”。
-func TestAccountGroupStatsBodyReadTimeoutReturnsContextError(t *testing.T) {
+func TestAIAccountGroupMatrixBodyReadTimeoutReturnsContextError(t *testing.T) {
 	s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: blockingBody{ctx: req.Context()}, Request: req}, nil
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := s.FetchSub2APIAccountGroupStats(ctx, groupStatsSession(), "141", "2026-12-06", "2026-12-06")
+	_, err := s.FetchSub2APIAccountGroupMatrix(ctx, groupStatsSession(), "2026-12-06", "2026-12-06")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("应当返回超时错误：%v", err)
 	}
@@ -397,12 +223,56 @@ func TestGroupStatsBusinessFailureHidesPasswordInSiteURL(t *testing.T) {
 	})
 	session := groupStatsSession()
 	session.BaseURL = "http://fixture-user:demo-pw72@synthetic.test"
-	_, err := s.FetchSub2APIAccountGroupStats(context.Background(), session, "141", "2026-12-06", "2026-12-06")
+	_, err := s.FetchSub2APIAccountGroupMatrix(context.Background(), session, "2026-12-06", "2026-12-06")
 	var requestErr *RequestError
 	if !errors.As(err, &requestErr) {
 		t.Fatalf("应返回 RequestError：%v", err)
 	}
 	if strings.Contains(requestErr.UpstreamMessage, "demo-pw72") || !strings.Contains(requestErr.UpstreamMessage, "入口认证失败") {
 		t.Fatalf("站点地址里的密码泄露，或标记前的原话丢了：%q", requestErr.UpstreamMessage)
+	}
+}
+
+func TestAIAccountGroupMatrixContract(t *testing.T) {
+	const day = "2026-12-06"
+	row := func(account, group, requests any) map[string]any {
+		return map[string]any{"account_id": account, "group_id": group, "group_name": "分组", "requests": requests, "standard_cost": 2.5, "user_cost": 1.25}
+	}
+	valid := func(items ...any) map[string]any {
+		if items == nil {
+			items = []any{}
+		}
+		return map[string]any{"code": 0, "data": map[string]any{"rows": items, "stats_window": map[string]any{"start_date": day, "end_date": day, "group_id": 0}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+		want    int
+	}{
+		{"empty", valid(), 0},
+		{"ungrouped and distinct", valid(row(1, 0, 3), row(1, 2, 5), row(2, 2, 1)), 3},
+		{"duplicate", valid(row(1, 2, 2), row(1, 2, 3)), -1},
+		{"negative group", valid(row(1, -1, 0)), -1},
+		{"invalid account", valid(row(0, 2, 1)), -1},
+		{"fractional requests", valid(row(1, 2, 1.5)), -1},
+		{"negative requests", valid(row(1, 2, -1)), -1},
+		{"missing window", map[string]any{"data": map[string]any{"rows": []any{}}}, -1},
+		{"wrong date", map[string]any{"data": map[string]any{"rows": []any{}, "stats_window": map[string]any{"start_date": "2026-12-05", "end_date": day, "group_id": 0}}}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			s := stageAMutationService(func(req *http.Request) (*http.Response, error) {
+				calls++
+				q := req.URL.Query()
+				if req.URL.Path != "/api/v1/admin/usage/cache-hit-rate" || q.Get("dimension") != "account_group" || q.Get("include_window_stats") != "1" || q.Has("account_ids") || q.Has("group_id") || q.Get("timezone") != "Asia/Singapore" {
+					t.Fatal("matrix request did not match the source contract")
+				}
+				return stageAMutationResponse(req, 200, tc.payload)
+			})
+			rows, err := s.FetchSub2APIAccountGroupMatrix(t.Context(), groupStatsSession(), day, day)
+			if calls != 1 || (tc.want >= 0 && (err != nil || len(rows) != tc.want)) || (tc.want < 0 && err == nil) {
+				t.Fatalf("calls=%d rows=%v err=%v", calls, rows, err)
+			}
+		})
 	}
 }

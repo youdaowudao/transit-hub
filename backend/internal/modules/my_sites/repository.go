@@ -558,10 +558,12 @@ type realConnectionRows interface {
 
 type realConnectionQuery func(context.Context, string, ...any) (realConnectionRows, error)
 
-const listRealConnectionsSQL = `
+const listRealConnectionsPrefix = `
 	SELECT connection_row.id, connection_row.user_id, connection_row.workspace_admin_account_id,
 	       connection_row.upstream_site_id, connection_row.upstream_group_id, connection_row.upstream_group_name,
-	       connection_row.upstream_key_id, connection_row.upstream_key, connection_row.admin_account_id,
+	       connection_row.upstream_key_id, `
+
+const listRealConnectionsSuffix = `, connection_row.admin_account_id,
 	       connection_row.admin_account_name, connection_row.own_group_ids, connection_row.own_group_names,
 	       connection_row.group_type, connection_row.provisioning_mode, connection_row.status,
 	       connection_row.upstream_platform, connection_row.admin_platform, connection_row.pricing_mapping_enabled,
@@ -574,11 +576,22 @@ const listRealConnectionsSQL = `
 	ORDER BY connection_row.created_at DESC
 `
 
+const listRealConnectionsSQL = listRealConnectionsPrefix + "connection_row.upstream_key" + listRealConnectionsSuffix
+const listRealConnectionMetadataSQL = listRealConnectionsPrefix + "''::text" + listRealConnectionsSuffix
+
 // ListRealConnections 查询指定用户的所有真实对接绑定记录，按创建时间倒序。
 func (r *Repository) ListRealConnections(ctx context.Context, userID string, adminAccountID string) ([]RealConnection, error) {
 	return listRealConnections(ctx, userID, adminAccountID, func(ctx context.Context, query string, args ...any) (realConnectionRows, error) {
 		return r.db.Query(ctx, query, args...)
 	}, r.box)
+}
+
+// ListRealConnectionMetadata reads the same scoped business bindings without
+// selecting or decrypting the upstream credential.
+func (r *Repository) ListRealConnectionMetadata(ctx context.Context, user, workspace string) ([]RealConnection, error) {
+	return listRealConnectionsWithSQL(ctx, user, workspace, listRealConnectionMetadataSQL, func(ctx context.Context, query string, args ...any) (realConnectionRows, error) {
+		return r.db.Query(ctx, query, args...)
+	})
 }
 
 // ReconcileRealConnectionStatuses atomically updates every checkable Sub2API
@@ -628,7 +641,11 @@ func (r *Repository) ReconcileRealConnectionStatuses(ctx context.Context, userID
 }
 
 func listRealConnections(ctx context.Context, userID string, adminAccountID string, query realConnectionQuery, boxes ...*secretbox.Box) ([]RealConnection, error) {
-	rows, err := query(ctx, listRealConnectionsSQL, userID, adminAccountID)
+	return listRealConnectionsWithSQL(ctx, userID, adminAccountID, listRealConnectionsSQL, query, boxes...)
+}
+
+func listRealConnectionsWithSQL(ctx context.Context, userID, adminAccountID, sql string, query realConnectionQuery, boxes ...*secretbox.Box) ([]RealConnection, error) {
+	rows, err := query(ctx, sql, userID, adminAccountID)
 	if err != nil {
 		return nil, err
 	}

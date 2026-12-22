@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"time"
 )
 
@@ -17,13 +18,15 @@ type StationMonitorMatch struct {
 // StationPerformanceTarget contains only the authorized station and optional
 // model/detail selection. The configured origin is never supplied by the AI.
 type StationPerformanceTarget struct {
-	SiteID, Range         string
-	Models                []string
-	MonitorMatches        []StationMonitorMatch
-	MonitorID             string
-	ExpectedBaseURL       string
-	ExpectedSitePlatform  Platform
-	IncludeErrorBreakdown bool
+	SiteID, Range        string
+	Models               []string
+	MonitorMatches       []StationMonitorMatch
+	MonitorID            string
+	ExpectedBaseURL      string
+	ExpectedSitePlatform Platform
+	Views                []string
+	GroupIDs             []string
+	Platforms            []string
 }
 
 func StationSiteOrigin(raw string) string {
@@ -112,7 +115,7 @@ func stationPerformanceFailure(out *StationPerformance, err error) {
 	out.Status, out.Reason = "partial", "站方统计读取未成功，请核对站点登录、网络和接口"
 }
 
-func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
+func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Context) bool, slots *AIReadSlots) (context.Context, error) {
 	ctx, err := WithAIRead(ctx, site.BaseURL, false, allowed, slots)
 	if err != nil {
 		return ctx, err
@@ -135,8 +138,6 @@ func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Con
 		scope.paths["/api/v1/channel-monitor-v2/errors"] = true
 		scope.paths["/api/v1/channel-monitor-v3/status"] = true
 		scope.paths["/api/v1/channel-monitors"] = true
-		scope.paths["/api/v1/auth/refresh"] = true
-		scope.allowRefresh = true
 	default:
 		return ctx, errors.New("未知上游平台")
 	}
@@ -145,7 +146,7 @@ func withAIStationRead(ctx context.Context, site *Site, allowed func(context.Con
 
 // ReadAIStationPerformance reads a station once using its service-managed
 // session. Independent station views retain their own successful or failed rows.
-func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace string, target StationPerformanceTarget, allowed func(context.Context) bool, slots chan struct{}) StationPerformance {
+func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace string, target StationPerformanceTarget, allowed func(context.Context) bool, slots *AIReadSlots) StationPerformance {
 	out := stationPerformanceResult(target)
 	hours := map[string]string{"90m": "2", "24h": "24", "7d": "168", "30d": "720"}[target.Range]
 	if hours == "" || !allowed(ctx) {
@@ -157,7 +158,10 @@ func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace 
 		out.Status, out.Reason = "not_mapped", "当前工作区内的站点不存在或读取失败"
 		return out
 	}
-	out.SiteName, out.SiteOrigin = site.Name, StationSiteOrigin(site.BaseURL)
+	out.SiteOrigin = StationSiteOrigin(site.BaseURL)
+	if SafeAIBusinessLabel(site.Name) {
+		out.SiteName = site.Name
+	}
 	if target.ExpectedBaseURL != "" && (site.BaseURL != target.ExpectedBaseURL || site.Platform != target.ExpectedSitePlatform) {
 		out.Status, out.Reason = "partial", "站点配置已变化，请重新读取目标"
 		return out
@@ -175,20 +179,13 @@ func (s *Service) ReadAIStationPerformance(ctx context.Context, user, workspace 
 		out.Status, out.Reason = "not_supported", err.Error()
 		return out
 	}
-	userSession := AIReadUserSession(site)
 	original := site
-	if site.Platform == PlatformSub2API && site.Session != nil && site.Session.Platform == site.Platform && site.Session.BaseURL == site.BaseURL &&
-		(site.Session.AccessToken != "" || site.Session.RefreshToken != "") {
-		prepared, prepareErr := s.prepareSiteReadSession(ctx, *site, time.Duration(refreshSkewMS)*time.Millisecond, true)
-		if prepareErr != nil {
-			stationPerformanceFailure(&out, prepareErr)
-			return out
-		}
-		copy := *site
-		copy.Session = &prepared.Session
-		site = &copy
-		userSession = AIReadUserSession(site)
+	site, err = s.PrepareAIReadSession(ctx, site, allowed, slots)
+	if err != nil {
+		stationPerformanceFailure(&out, err)
+		return out
 	}
+	userSession := AIReadUserSession(site)
 	out.Visibility = "public"
 	if userSession {
 		out.Visibility = "user"
@@ -248,6 +245,10 @@ func (s *Service) stationGET(ctx context.Context, site *Site, out *StationPerfor
 
 func (s *Service) readNewStationPerformance(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance, hours string, user bool) []StationPerformance {
 	var rows []StationPerformance
+	if len(target.Platforms) > 0 || len(target.GroupIDs) > 0 && len(target.Models) == 0 {
+		base.Status, base.Reason = "not_supported", "NewAPI 性能接口按模型提供分组明细，按平台筛选或无模型的分组汇总暂无已核实接口"
+		return []StationPerformance{base}
+	}
 	if len(target.Models) == 0 {
 		part := stationRow(base)
 		part.Adapter, part.Step = "newapi_perf", "summary"
@@ -267,7 +268,18 @@ func (s *Service) readNewStationPerformance(ctx context.Context, site *Site, tar
 		if err == nil {
 			projectNewAPIStationPerformance(&part, payload)
 		}
-		rows = append(rows, stationParts(part)...)
+		parts := stationParts(part)
+		if len(target.GroupIDs) > 0 && err == nil {
+			parts = slices.DeleteFunc(parts, func(row StationPerformance) bool {
+				return row.Scope != "group_model" || !slices.Contains(target.GroupIDs, row.GroupName)
+			})
+			if len(parts) == 0 {
+				missing := stationRow(base)
+				missing.Model, missing.Status, missing.Reason = model, "no_data", "本站未返回匹配分组的模型统计"
+				parts = []StationPerformance{missing}
+			}
+		}
+		rows = append(rows, parts...)
 	}
 	return rows
 }
@@ -335,13 +347,16 @@ func (s *Service) readSubStationPerformance(ctx context.Context, site *Site, tar
 func (s *Service) readSubV3(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance) []StationPerformance {
 	part := stationRow(base)
 	part.Adapter, part.Step, part.Shape = "sub_v3", "status", "status_page"
-	if target.MonitorID != "" {
-		part.Status, part.Reason = "not_supported", "V3 不提供 V1 监控编号详情"
+	if target.MonitorID != "" || len(target.GroupIDs) > 0 || len(target.Platforms) > 0 {
+		part.Status, part.Reason = "not_supported", "V3 状态页没有可确认的分组、平台或 V1 监控编号筛选"
 		return []StationPerformance{part}
 	}
 	payload, err := s.stationGET(ctx, site, &part, "/api/v1/channel-monitor-v3/status", nil, true)
 	if err != nil {
 		return []StationPerformance{part}
+	}
+	if len(target.Models) > 0 {
+		part.Window["selectionNote"] = "V3 原生状态页按站方配置组件呈现，没有模型查询条件；各组件指标反映其整组监控模型"
 	}
 	return projectSubV3Status(&part, payload)
 }
@@ -356,25 +371,42 @@ func (s *Service) readSubV2(ctx context.Context, site *Site, target StationPerfo
 	var rows []StationPerformance
 	type step struct {
 		path, name, scope string
-		filterModels      bool
 		project           func(*StationPerformance, map[string]any)
 	}
 	steps := []step{
-		{"/api/v1/channel-monitor-v2/matrix", "platform_group", "platform_group", false, projectSubV2StationPerformance},
-		{"/api/v1/channel-monitor-v2/snapshot", "snapshot", "site", true, projectSubV2Snapshot},
-		{"/api/v1/channel-monitor-v2/matrix", "platform_group_model", "platform_group_model", true, projectSubV2StationPerformance},
-		{"/api/v1/channel-monitor-v2/models", "models", "platform_model", true, projectSubV2Models},
-		{"/api/v1/channel-monitor-v2/matrix", "platform", "platform", false, projectSubV2StationPerformance},
-		{"/api/v1/channel-monitor-v2/matrix", "platform_model", "platform_model", true, projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/matrix", "platform_group", "platform_group", projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/snapshot", "snapshot", "site", projectSubV2Snapshot},
+		{"/api/v1/channel-monitor-v2/matrix", "platform_group_model", "platform_group_model", projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/models", "models", "platform_model", projectSubV2Models},
+		{"/api/v1/channel-monitor-v2/matrix", "platform", "platform", projectSubV2StationPerformance},
+		{"/api/v1/channel-monitor-v2/matrix", "platform_model", "platform_model", projectSubV2StationPerformance},
 	}
+	views := target.Views
+	if len(views) == 0 {
+		if len(target.Models) > 0 {
+			views = []string{"group_models"}
+		} else {
+			views = []string{"groups"}
+		}
+	}
+	viewNames := map[string]string{"platform_group": "groups", "snapshot": "overview", "platform_group_model": "group_models", "models": "models", "platform": "platforms", "platform_model": "platform_models"}
 	for _, entry := range steps {
+		if !slices.Contains(views, viewNames[entry.name]) {
+			continue
+		}
 		part := stationRow(base)
 		part.Adapter, part.Step, part.Scope, part.Shape = "sub_v2", entry.name, entry.scope, entry.name
 		query := url.Values{"range": {target.Range}}
+		if len(target.GroupIDs) > 0 {
+			query["group_id"] = target.GroupIDs
+		}
+		if len(target.Platforms) > 0 {
+			query["platform"] = target.Platforms
+		}
 		if entry.path == "/api/v1/channel-monitor-v2/matrix" {
 			query.Set("group_by", entry.name)
 		}
-		if entry.filterModels && len(target.Models) > 0 {
+		if len(target.Models) > 0 {
 			query["model"] = target.Models
 			part.SelectedModels = target.Models
 		}
@@ -387,10 +419,16 @@ func (s *Service) readSubV2(ctx context.Context, site *Site, target StationPerfo
 			return rows
 		}
 	}
-	if target.IncludeErrorBreakdown {
+	if slices.Contains(views, "errors") {
 		part := stationRow(base)
 		part.Adapter, part.Step, part.Shape = "sub_v2", "errors", "error_breakdown"
 		query := url.Values{"range": {target.Range}}
+		if len(target.GroupIDs) > 0 {
+			query["group_id"] = target.GroupIDs
+		}
+		if len(target.Platforms) > 0 {
+			query["platform"] = target.Platforms
+		}
 		if len(target.Models) > 0 {
 			query["model"] = target.Models
 			part.SelectedModels = target.Models
@@ -411,8 +449,8 @@ func (s *Service) readSubV2(ctx context.Context, site *Site, target StationPerfo
 func (s *Service) readSubV1(ctx context.Context, site *Site, target StationPerformanceTarget, base StationPerformance, quotaVisible bool) []StationPerformance {
 	part := stationRow(base)
 	part.Adapter, part.Step = "sub_v1", "monitor_list"
-	if quotaVisible {
-		part.Status, part.Reason = "not_supported", "站方V1目录包含配额展示，未读取该目录"
+	if len(target.GroupIDs) > 0 || len(target.Platforms) > 0 {
+		part.Status, part.Reason = "not_supported", "V1 只提供监控名称和模型，未公开可确认的计费分组编号或平台筛选"
 		return []StationPerformance{part}
 	}
 	list, err := s.stationGET(ctx, site, &part, "/api/v1/channel-monitors", nil, true)
@@ -420,9 +458,17 @@ func (s *Service) readSubV1(ctx context.Context, site *Site, target StationPerfo
 		return []StationPerformance{part}
 	}
 	rows := projectSubV1Directory(&part, list)
+	if quotaVisible {
+		addStationQuota(rows, list)
+	}
 	items, valid := stationList(stationObject(list["data"]), "items")
 	if !valid {
 		return rows
+	}
+	if len(items) > 0 && (target.MonitorID != "" || len(target.MonitorMatches) == 0 && len(target.Models) > 0) {
+		rows = slices.DeleteFunc(rows, func(row StationPerformance) bool {
+			return target.MonitorID != "" && row.MonitorID != target.MonitorID || len(target.Models) > 0 && !slices.Contains(target.Models, row.Model)
+		})
 	}
 	// Retain the previous uniquely matched monitor's richer detail, while
 	// treating its label only as a label. Explicit IDs come from this list.
@@ -442,6 +488,18 @@ func (s *Service) readSubV1(ctx context.Context, site *Site, target StationPerfo
 			rows = append(rows, fail)
 		}
 	} else {
+		if len(target.MonitorMatches) == 0 && len(target.Models) > 0 {
+			selectedIDs := map[string]bool{}
+			for _, row := range rows {
+				selectedIDs[row.MonitorID] = true
+			}
+			for _, value := range items {
+				item := stationObject(value)
+				if id, ok := stationPositiveID(item["id"]); ok && selectedIDs[id] {
+					details[id] = item
+				}
+			}
+		}
 		for _, match := range target.MonitorMatches {
 			if id, row := selectSubV1Monitor(list, match.GroupName, match.Model); id != "" {
 				details[id] = row
@@ -481,7 +539,7 @@ func (s *Service) readSubV1(ctx context.Context, site *Site, target StationPerfo
 		before := len(rows)
 		for _, value := range models {
 			model := stationString(stationObject(value), "model")
-			if model == "" {
+			if model == "" || len(target.MonitorMatches) == 0 && len(target.Models) > 0 && !slices.Contains(target.Models, model) {
 				continue
 			}
 			record := stationRow(detail)
@@ -494,6 +552,9 @@ func (s *Service) readSubV1(ctx context.Context, site *Site, target StationPerfo
 		}
 		if len(rows) == before {
 			detail.Status, detail.Reason = "shape_changed", "站方监控详情缺少有效模型名称"
+			if len(target.Models) > 0 {
+				detail.Status, detail.Reason = "no_data", "所选监控未返回匹配模型的统计"
+			}
 			rows = append(rows, detail)
 		}
 	}

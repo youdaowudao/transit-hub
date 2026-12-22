@@ -126,7 +126,7 @@ func projectSubV3Component(base StationPerformance, component map[string]any, ca
 	part.MonitorID, _ = stationPositiveID(component["id"])
 	part.MonitorName = stationString(component, "name")
 	for _, item := range stationRows(component["models"]) {
-		if model, ok := item.(string); ok && model != "" && !slices.Contains(part.MonitoredModels, model) {
+		if model, ok := item.(string); ok && SafeAIBusinessLabel(model) && !UnsafeAIQueryText(model) && !slices.Contains(part.MonitoredModels, model) {
 			part.MonitoredModels = append(part.MonitoredModels, model)
 		}
 	}

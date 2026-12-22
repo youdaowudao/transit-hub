@@ -16,6 +16,7 @@ func TestAIBillingKeyMask(t *testing.T) {
 		"abcdsyntheticwxyz":  "abcd********wxyz",
 		"abcd****wxyz":       "abcd********wxyz",
 		"12345678":           "********",
+		"ab****cd":           "********",
 		"too-long******wxyz": "********",
 		"\nsynthetic\n":      "********",
 		"":                   "",
@@ -23,6 +24,33 @@ func TestAIBillingKeyMask(t *testing.T) {
 		if got := MaskAIKey(raw); got != want {
 			t.Fatal("Key mask did not preserve the permitted display shape")
 		}
+	}
+}
+
+func TestAIBillingBatchSharesPagesAcrossBindingsAndPageBudgets(t *testing.T) {
+	calls := 0
+	svc := billingRecordFixture(PlatformSub2API, func(r *http.Request) (int, string) {
+		calls++
+		page := r.URL.Query().Get("page")
+		return 200, fmt.Sprintf(`{"code":0,"data":{"page":%s,"page_size":1,"total":3,"items":[{"id":%s,"api_key_id":22,"group_id":125,"model":"fixture-model","actual_cost":1,"created_at":"2026-12-20T02:30:00Z","api_key":{"id":22,"key":"abcdsyntheticwxyz","name":"fixture-12345678901234567890123456"},"synthetic_unknown_field":"synthetic-private"}]}}`, page, page)
+	})
+	q := AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: "site", KeyID: "22", Group: "125"}, Mode: "records", Kind: "consumption", PageSize: 1, MaxPages: 1}
+	first, second := q, q
+	first.BindingID = "12345678901234567890123456"
+	second.BindingID = "98765432109876543210987654"
+	second.MaxPages = 3
+	rows := svc.ReadAIBillingRecordsBatch(t.Context(), "user", "workspace", "site", []AIBillingRecordQuery{first, second}, func(context.Context) bool { return true }, NewAIReadSlots())
+	if len(rows) != 2 || calls != 3 || len(rows[0].Records) != 1 || len(rows[1].Records) != 3 || rows[0].Pagination.Complete || !rows[1].Pagination.Complete {
+		t.Fatalf("page sharing failed: calls=%d", calls)
+	}
+	keyA, _ := rows[0].Records[0]["api_key"].(map[string]any)
+	keyB, _ := rows[1].Records[0]["api_key"].(map[string]any)
+	if keyA["name"] != "fixture-12345678901234567890123456" || keyB["name"] != nil {
+		t.Fatal("shared native page must project the Key name independently for each binding")
+	}
+	raw, _ := json.Marshal(rows)
+	if strings.Contains(string(raw), "abcdsyntheticwxyz") || strings.Contains(string(raw), "synthetic_unknown_field") || strings.Contains(string(raw), "synthetic-private") {
+		t.Fatal("raw or unknown information escaped")
 	}
 }
 
@@ -41,7 +69,7 @@ func billingRecordFixture(platform Platform, handler func(*http.Request) (int, s
 
 func readBillingFixture(t *testing.T, svc *Service, q AIBillingRecordQuery) AIBillingRecords {
 	t.Helper()
-	return svc.ReadAIBillingRecords(t.Context(), "user", "workspace", q, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	return svc.ReadAIBillingRecords(t.Context(), "user", "workspace", q, func(context.Context) bool { return true }, NewAIReadSlots())
 }
 
 func TestAIBillingRecordsSUBRequestPaginationAndStableDetail(t *testing.T) {
@@ -251,5 +279,22 @@ func TestAIBillingSummaryOldGroupNameBinding(t *testing.T) {
 	got := readBillingFixture(t, svc, q)
 	if calls != 1 || got.Status != "ok" || !got.Pagination.Complete || len(got.Records) != 1 || got.Records[0]["actual_cost"] != json.Number("0.125") {
 		t.Fatal("legacy group-name-only account summary must preserve the registered group scope")
+	}
+}
+
+func TestAIUsageBreakdownReadsOnlySelectedNativeViews(t *testing.T) {
+	calls := 0
+	svc := billingRecordFixture(PlatformSub2API, func(r *http.Request) (int, string) {
+		calls++
+		query := r.URL.Query()
+		if r.URL.Path != "/api/v1/usage/dashboard/snapshot-v2" || query.Get("include_trend") != "false" || query.Get("include_model_stats") != "true" || query.Get("include_group_stats") != "true" || query.Get("api_key_id") != "22" || query.Get("group_id") != "125" || query.Get("model") != "fixture-model" {
+			t.Fatal("usage breakdown did not preserve the selected native filters")
+		}
+		return 200, `{"code":0,"data":{"start_date":"2026-12-20","end_date":"2026-12-20","models":[{"model":"fixture-model","requests":4,"cost":1,"actual_cost":0.5,"access_token":"synthetic-private-body"}],"groups":[{"group_id":125,"group_name":"fixture-group","requests":4,"actual_cost":0.5}]}}`
+	})
+	result := svc.ReadAIUsageBreakdown(t.Context(), "user", "workspace", "site", billingTestWindow(t), []string{"models", "groups"}, "fixture-model", "125", "22", func(context.Context) bool { return true }, NewAIReadSlots())
+	encoded, _ := json.Marshal(result)
+	if calls != 1 || result.Status != "ok" || len(result.Trend) != 0 || len(result.Models) != 1 || len(result.Groups) != 1 || strings.Contains(string(encoded), "synthetic-private-body") {
+		t.Fatal("selected native aggregate views were not independently projected")
 	}
 }

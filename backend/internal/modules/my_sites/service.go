@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -887,6 +889,22 @@ func (s *Service) ListRealConnectionsForWorkspace(ctx context.Context, userID st
 		}
 	}
 	return operational, nil
+}
+
+// ListRealConnectionMetadataForWorkspace is the operational binding projection
+// for cost allocation. It deliberately does not access upstream Key values.
+func (s *Service) ListRealConnectionMetadataForWorkspace(ctx context.Context, user, workspace string) ([]RealConnection, error) {
+	reader, ok := s.connRepository.(interface {
+		ListRealConnectionMetadata(context.Context, string, string) ([]RealConnection, error)
+	})
+	if !ok {
+		return nil, errors.New("读取对接业务资料不可用")
+	}
+	connections, err := reader.ListRealConnectionMetadata(ctx, user, workspace)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(connections, func(conn RealConnection) bool { return !isOperationalRealConnection(conn) }), nil
 }
 
 func isOperationalRealConnection(conn RealConnection) bool {

@@ -62,6 +62,9 @@ func unassignedHistory(e priceEvidence) priceEvidence {
 }
 
 func (r *sitePriceReader) addHistory(result modelPrice, window historyWindow, adapter, group string, attribute bool) modelPrice {
+	if window.StartDate == "" {
+		return result
+	}
 	if group == "" || result.UpstreamModel == "" {
 		result.Status, result.Reason = "not_mapped", "没有精确的上游组和实际模型，无法定向查询历史"
 		return result
@@ -80,7 +83,9 @@ func (r *sitePriceReader) addHistory(result modelPrice, window historyWindow, ad
 		var evidence priceEvidence
 		var readErr error
 		if !r.service.cache.get(key, &evidence) {
-			evidence, readErr = r.history(result, window, adapter, group, attribute)
+			if readErr = r.prepareUser(); readErr == nil {
+				evidence, readErr = r.history(result, window, adapter, group, attribute)
+			}
 			if readErr == nil && evidence.History != nil && (len(evidence.History.Warnings) == 0 || !attribute && len(evidence.History.Warnings) == 1 && evidence.History.Warnings[0] == historyPlatformWarning) {
 				r.service.cache.put(key, evidence, 10*time.Minute)
 			}

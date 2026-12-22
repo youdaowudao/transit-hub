@@ -253,7 +253,7 @@ func planMainNative(item mainQueryItem, view mainNativeView) (mainQueryPlan, err
 		v = mainSnapshot(v, true, false, false, false)
 		v.Set("match_usage_filters", "true")
 	case "usage/windowStats":
-		if v.Get("dimension") == "account" && !v.Has("account_ids") || v.Get("dimension") == "group" && (v.Has("account_ids") || v.Has("group_id") || v.Has("include_upstream_errors")) || !mainHas("account group", v.Get("dimension")) {
+		if v.Get("dimension") == "account" && !v.Has("account_ids") || mainHas("group account_group", v.Get("dimension")) && (v.Has("account_ids") || v.Has("group_id") || v.Has("include_upstream_errors")) || !mainHas("account group account_group", v.Get("dimension")) {
 			return p, mainInvalid("dimension", "账号维度指定 account_ids，分组维度只支持时间")
 		}
 		if v.Has("start_time") {

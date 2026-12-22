@@ -23,7 +23,7 @@ func stationFixtureJSON(t *testing.T, raw string) map[string]any {
 	return out
 }
 func stationFixtureTarget() StationPerformanceTarget {
-	return StationPerformanceTarget{SiteID: "fixture-site", Models: []string{"example-model"}, MonitorMatches: []StationMonitorMatch{{GroupName: "example-group", Model: "example-model"}}, Range: "24h"}
+	return StationPerformanceTarget{SiteID: "fixture-site", Models: []string{"example-model"}, MonitorMatches: []StationMonitorMatch{{GroupName: "example-group", Model: "example-model"}}, Range: "24h", Views: []string{"groups", "group_models", "overview", "platforms", "platform_models", "models"}}
 }
 func stationNoSecret(t *testing.T, value any) {
 	t.Helper()
@@ -164,12 +164,12 @@ func TestAIStationPerformanceNewAPIStoredUser(t *testing.T) {
 		return 200, stationFixtureJSON(t, `{"success":true,"data":{"model_name":"example-model","groups":[{"group":"example-group","avg_latency_ms":20,"success_rate":99}],"session":"synthetic-secret"}}`)
 	})
 	allowed := func(context.Context) bool { return true }
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), allowed, make(chan struct{}, 4))
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), allowed, NewAIReadSlots())
 	if requests.Load() != 1 || out.Status != "ok" || out.Visibility != "user" || out.HTTPStatus != 200 {
 		t.Fatal("authenticated statistics not returned")
 	}
 	stationNoSecret(t, out)
-	denied := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "different-workspace", stationFixtureTarget(), allowed, make(chan struct{}, 4))
+	denied := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "different-workspace", stationFixtureTarget(), allowed, NewAIReadSlots())
 	if requests.Load() != 1 || denied.Status != "not_mapped" {
 		t.Fatal("foreign workspace performed a read")
 	}
@@ -211,7 +211,7 @@ func TestAIStationPerformanceSUBRefreshIsSaved(t *testing.T) {
 	})
 	repository = repo
 	allowed := func(context.Context) bool { return true }
-	slots := make(chan struct{}, 4)
+	slots := NewAIReadSlots()
 	var results [2]StationPerformance
 	var wg sync.WaitGroup
 	for i := range results {
@@ -237,43 +237,28 @@ func TestAIStationPerformanceSUBRefreshIsSaved(t *testing.T) {
 	}
 }
 
-func TestAIStationPerformanceSUBV1QuotaGuard(t *testing.T) {
+func TestAIStationPerformanceSUBV1QuotaProjection(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "safe", true: "quota-visible"}[enabled], func(t *testing.T) {
-			var called atomic.Int32
-			session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
-			svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
-				called.Add(1)
-				switch r.URL.Path {
-				case "/api/v1/settings/public":
-					return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v1", "channel_monitor_show_quota": enabled}}
-				case "/api/v1/channel-monitors":
-					if enabled {
-						t.Fatal("quota-bearing directory queried")
-					}
-					return 200, stationFixtureJSON(t, `{"data":{"items":[{"id":5,"group_name":"example-group","primary_model":"example-model"}]}}`)
-				case "/api/v1/channel-monitors/5/status":
-					return 200, stationFixtureJSON(t, `{"data":{"id":5,"group_name":"example-group","models":[{"model":"example-model","latest_status":"failed","availability_7d":0}]}}`)
-				case "/api/v1/channel-monitor-v2/matrix", "/api/v1/channel-monitor-v2/snapshot", "/api/v1/channel-monitor-v2/models":
-					if !enabled {
-						t.Error("unexpected fallback")
-					}
-					return 404, nil
-				default:
-					t.Error("unknown endpoint")
-					return 500, nil
-				}
-			})
-			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
-			if enabled {
-				if called.Load() != 1 || out.Status != "not_supported" {
-					t.Fatal("known V1 quota-bearing directory must not be queried or fall back to another version")
-				}
-			} else if called.Load() != 3 || out.Status != "ok" {
-				t.Fatal("V1 reads failed")
+		session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+		var calls atomic.Int32
+		svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+			calls.Add(1)
+			if r.URL.Path == "/api/v1/settings/public" {
+				return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v1", "channel_monitor_show_quota": enabled}}
 			}
-			stationNoSecret(t, out)
+			if r.URL.Path == "/api/v1/channel-monitors" {
+				return 200, stationFixtureJSON(t, `{"data":{"items":[{"id":5,"group_name":"example-group","primary_model":"example-model","primary_status":"ok","availability_7d":99,"latest_quota":{"success":true,"balance":25,"currency":"USD","unknown":"synthetic-secret"}}]}}`)
+			}
+			t.Fatal("unexpected monitor read")
+			return 500, nil
 		})
+		out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, NewAIReadSlots())
+		row := stationFind(t, out, func(r StationPerformance) bool { return r.MonitorID == "5" })
+		_, has := row.Health["quota"]
+		if has != enabled || calls.Load() != 2 {
+			t.Fatal("quota projection did not follow visibility")
+		}
+		stationNoSecret(t, out)
 	}
 }
 
@@ -288,7 +273,7 @@ func TestAIStationPerformanceSafeHTTPContract(t *testing.T) {
 		return 200, map[string]any{"success": false, "message": "synthetic-secret-private-error"}
 	})
 	site := &Site{BaseURL: "https://fixture.invalid", Platform: PlatformSub2API}
-	ctx, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return true }, make(chan struct{}, 1))
+	ctx, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return true }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,14 +291,14 @@ func TestAIStationPerformanceSafeHTTPContract(t *testing.T) {
 			t.Fatal("unapproved request accepted")
 		}
 	}
-	priceScope, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return true }, make(chan struct{}, 1))
+	priceScope, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return true }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = platform.httpClient.requestJSONWithContext(priceScope, site.BaseURL+"/api/v1/auth/refresh", requestOptions{Method: "POST", Body: map[string]string{"refresh_token": "synthetic-secret"}}); err == nil {
 		t.Fatal("price scope gained refresh authority")
 	}
-	denied, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return false }, make(chan struct{}, 1))
+	denied, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return false }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,10 +317,14 @@ func TestAIStationPerformanceNoRedirect(t *testing.T) {
 		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"https://different.invalid/collect"}}, Body: io.NopCloser(strings.NewReader("synthetic-secret")), Request: r}, nil
 	})})
 	site := &Site{BaseURL: "https://fixture.invalid", Platform: PlatformSub2API}
-	ctx, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return true }, make(chan struct{}, 1))
+	ctx, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return true }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
+	scope := ctx.Value(aiReadContextKey{}).(aiReadScope)
+	scope.paths = map[string]bool{"/api/v1/auth/refresh": true}
+	scope.allowRefresh = true
+	ctx = context.WithValue(ctx, aiReadContextKey{}, scope)
 	_, err = client.requestJSONWithContext(ctx, site.BaseURL+"/api/v1/auth/refresh", requestOptions{Method: "POST", Body: map[string]string{"refresh_token": "synthetic-secret"}})
 	if err == nil || calls.Load() != 1 || strings.Contains(err.Error(), "synthetic-secret") {
 		t.Fatal("refresh redirect or raw response escaped")
@@ -353,7 +342,7 @@ func TestAIStationPerformanceRefreshRejection(t *testing.T) {
 		}
 		return 401, map[string]any{"message": "synthetic-secret-private-error"}
 	})
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, NewAIReadSlots())
 	current := staleDurable(repo)
 	if calls.Load() != 1 || out.Status != "not_authorized" || out.HTTPStatus != 401 || current.ErrorKey == nil || *current.ErrorKey != ErrorRefreshTokenRejected {
 		t.Fatal("existing login rejection behavior not retained")
@@ -393,7 +382,7 @@ func TestAIStationPerformanceSafeFailureReasons(t *testing.T) {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sample.body)), Request: r}, nil
 			})})
 			site := &Site{BaseURL: "https://fixture.invalid", Platform: PlatformSub2API}
-			ctx, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return true }, make(chan struct{}, 1))
+			ctx, err := withAIStationRead(t.Context(), site, func(context.Context) bool { return true }, NewAIReadSlots())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -426,8 +415,8 @@ func TestAIStationPerformanceErrorBreakdownFailurePreservesMatrix(t *testing.T) 
 				}
 			})
 			target := stationFixtureTarget()
-			target.IncludeErrorBreakdown = true
-			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+			target.Views = append(target.Views, "errors")
+			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, NewAIReadSlots())
 			expected := map[int]string{403: "not_authorized", 429: "network_error"}[code]
 			matrix := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "platform_group_model" })
 			errorsRow := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "errors" })
@@ -485,7 +474,7 @@ func TestAIStationPerformanceLegacyV1WholeDirectory(t *testing.T) {
 			return 404, nil
 		}
 	})
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, NewAIReadSlots())
 	raw, _ := json.Marshal(out)
 	if out.Status != "ok" || !strings.Contains(string(raw), "different-label") {
 		t.Fatal("legacy monitor data discarded because mode or label does not match")
@@ -527,8 +516,8 @@ func TestAIStationPerformanceAllSixV2Views(t *testing.T) {
 			return 404, nil
 		}
 	})
-	target := StationPerformanceTarget{SiteID: "fixture-site", Range: "90m", IncludeErrorBreakdown: true}
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	target := StationPerformanceTarget{SiteID: "fixture-site", Range: "90m", Views: []string{"groups", "group_models", "overview", "platforms", "platform_models", "models", "errors"}}
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, NewAIReadSlots())
 	if len(paths) != 7 || out.Status != "ok" {
 		t.Fatalf("expected six views plus one error aggregation, got %v", paths)
 	}
@@ -548,6 +537,26 @@ func TestAIStationPerformanceAllSixV2Views(t *testing.T) {
 		t.Fatal("403 diagnostic lost")
 	}
 	stationNoSecret(t, out)
+}
+
+func TestAIStationPerformanceDefaultSelectsOneV2View(t *testing.T) {
+	session := &Session{Platform: PlatformSub2API, AuthMode: AuthModeToken, BaseURL: "https://fixture.invalid", AccessToken: "synthetic-secret"}
+	var calls []string
+	svc, _ := newStationService(t, session, func(r *http.Request) (int, any) {
+		calls = append(calls, r.URL.Path)
+		if r.URL.Path == "/api/v1/settings/public" {
+			return 200, map[string]any{"data": map[string]any{"channel_monitor_enabled": true, "channel_monitor_mode": "v2"}}
+		}
+		if r.URL.Path == "/api/v1/channel-monitor-v2/matrix" && r.URL.Query().Get("group_by") == "platform_group" {
+			return 200, stationV2Fixture(t, r)
+		}
+		t.Fatal("default query requested an unrelated view")
+		return 500, nil
+	})
+	got := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, NewAIReadSlots())
+	if len(calls) != 2 || got.Status != "ok" {
+		t.Fatalf("default performance request count=%d status=%s", len(calls), got.Status)
+	}
 }
 
 func TestAIStationPerformanceUnknownModeFallbackToV2(t *testing.T) {
@@ -572,8 +581,8 @@ func TestAIStationPerformanceUnknownModeFallbackToV2(t *testing.T) {
 					return 404, nil
 				}
 			})
-			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, make(chan struct{}, 4))
-			if len(calls) != 8 || calls[1] != "/api/v1/channel-monitors" || calls[2] != "/api/v1/channel-monitor-v2/matrix" {
+			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, NewAIReadSlots())
+			if len(calls) != 3 || calls[1] != "/api/v1/channel-monitors" || calls[2] != "/api/v1/channel-monitor-v2/matrix" {
 				t.Fatalf("fallback ordering incorrect: %v", calls)
 			}
 			if out.Status != "ok" {
@@ -598,7 +607,7 @@ func TestAIStationPerformanceSafeRemoteDiagnostic(t *testing.T) {
 			client := NewHTTPClient(&http.Client{Transport: keyUsageRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 403, Header: http.Header{"Content-Type": []string{sample.contentType}, "Cf-Mitigated": []string{sample.challenge}}, Body: io.NopCloser(strings.NewReader(sample.body)), Request: r}, nil
 			})})
-			ctx, err := withAIStationRead(t.Context(), &Site{BaseURL: "https://fixture.invalid", Platform: PlatformSub2API}, func(context.Context) bool { return true }, make(chan struct{}, 1))
+			ctx, err := withAIStationRead(t.Context(), &Site{BaseURL: "https://fixture.invalid", Platform: PlatformSub2API}, func(context.Context) bool { return true }, NewAIReadSlots())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -621,7 +630,7 @@ func TestAIStationPerformanceNewAPISummaryWholeSite(t *testing.T) {
 		}
 		return 200, stationFixtureJSON(t, `{"data":{"window_start":1766200000,"window_end":1766286400,"summary":{"success_rate":99,"avg_latency_ms":300},"models":[{"model_name":"gpt-one","success_rate":99},{"model_name":"claude-two","avg_tps":5}],"recent_success_series":{"gpt-one":[{"ts":1766200000,"success_rate":98}]},"unexpected":"synthetic-secret"}}`)
 	})
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", StationPerformanceTarget{SiteID: "fixture-site", Range: "24h"}, func(context.Context) bool { return true }, NewAIReadSlots())
 	model := stationFind(t, out, func(r StationPerformance) bool { return r.Model == "gpt-one" })
 	if len(stationParts(out)) != 3 || len(model.SummarySeries) != 1 || model.Scope != "model" || model.Window["actualTo"] == nil {
 		t.Fatal("station summary, model rows or actual time missing")
@@ -647,17 +656,26 @@ func TestAIStationPerformanceExplicitMonitorDetail(t *testing.T) {
 		}
 	})
 	target := StationPerformanceTarget{SiteID: "fixture-site", Range: "24h", MonitorID: "6", MonitorMatches: []StationMonitorMatch{{GroupName: "billing-label", Model: "example-model"}}}
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, NewAIReadSlots())
 	record := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_detail" && r.Model == "gpt-x" })
-	stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_list" && r.MonitorID == "5" })
+	for _, row := range stationParts(out) {
+		if row.MonitorID != "6" {
+			t.Fatal("explicit monitor query returned an unrelated monitor")
+		}
+	}
 	extra := stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_list" && r.Model == "extra" })
 	if details != 1 || record.Metrics["availability_30d"].Value == nil || extra.Metrics["availability_7d"].Value != nil {
 		t.Fatal("explicit detail or extra-model projection incorrect")
 	}
 	target.MonitorID = "99"
-	out = svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	out = svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, NewAIReadSlots())
 	if details != 1 || stationFind(t, out, func(r StationPerformance) bool { return r.Step == "monitor_detail" }).Status != "not_mapped" {
 		t.Fatal("unlisted monitor requested")
+	}
+	target.MonitorID, target.GroupIDs = "", []string{"6"}
+	out = svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", target, func(context.Context) bool { return true }, NewAIReadSlots())
+	if out.Status != "not_supported" || details != 1 {
+		t.Fatal("V1 freeform labels must not be treated as billing group IDs")
 	}
 	stationNoSecret(t, out)
 }
@@ -710,7 +728,7 @@ func TestAIStationPerformanceSUBV3Status(t *testing.T) {
 			return 404, nil
 		}
 	})
-	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+	out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, NewAIReadSlots())
 	if len(paths) != 2 || paths[1] != "/api/v1/channel-monitor-v3/status" || out.Status != "ok" {
 		t.Fatalf("known V3 must go directly to status, got %v / %s", paths, out.Status)
 	}
@@ -805,7 +823,7 @@ func TestAIStationPerformanceUnknownModeFallbackToV3(t *testing.T) {
 					return 404, nil
 				}
 			})
-			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, make(chan struct{}, 4))
+			out := svc.ReadAIStationPerformance(t.Context(), "fixture-user", "fixture-workspace", stationFixtureTarget(), func(context.Context) bool { return true }, NewAIReadSlots())
 			if scenario == "legacy" {
 				if len(paths) != 4 || paths[3] != "/api/v1/channel-monitor-v3/status" || out.Status != "ok" {
 					t.Fatalf("unknown mode fallback failed: %v / %s", paths, out.Status)

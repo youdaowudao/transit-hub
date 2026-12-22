@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
 	"math/big"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,25 +62,16 @@ type billingInput struct {
 	Targets []billingTarget `json:"targets"`
 }
 
-type billingSite struct {
-	ID       string            `json:"siteId"`
-	Name     string            `json:"siteName,omitempty"`
-	Platform upstream.Platform `json:"platform"`
-	Status   string            `json:"savedStatus,omitempty"`
-	Enabled  bool              `json:"enabled"`
-}
-
 type billingBinding struct {
 	ID, SiteID, GroupID, GroupName, KeyID string
 }
 
 type billingDirectory interface {
-	billingSites(context.Context, chanshui.Owner, string, bool) ([]billingSite, error)
 	billingBindings(context.Context, chanshui.Owner, billingSelector) ([]billingBinding, error)
 }
 
 type billingRecordReader interface {
-	ReadAIBillingRecords(context.Context, string, string, upstream.AIBillingRecordQuery, func(context.Context) bool, chan struct{}) upstream.AIBillingRecords
+	ReadAIBillingRecordsBatch(context.Context, string, string, string, []upstream.AIBillingRecordQuery, func(context.Context) bool, *upstream.AIReadSlots) []upstream.AIBillingRecords
 }
 
 type groupRateHistoryReader interface {
@@ -91,28 +80,6 @@ type groupRateHistoryReader interface {
 
 func (s *Service) SetGroupRateHistory(reader groupRateHistoryReader) {
 	s.upstreamRead.rateHistory = reader
-}
-
-func (r priceBindingRepository) billingSites(ctx context.Context, owner chanshui.Owner, name string, enabledOnly bool) ([]billingSite, error) {
-	// Unlike the regular site options cache, this query never decodes a
-	// site's saved session just to discover its business ID or name.
-	rows, err := r.db.Query(ctx, `SELECT id,name,platform,status,COALESCE(enabled,true)
-		FROM upstream_sites WHERE user_id=$1 AND admin_account_id=$2
-		AND ($3='' OR name=$3) AND (NOT $4 OR COALESCE(enabled,true)) ORDER BY name,id`,
-		owner.UserID, owner.WorkspaceID, name, enabledOnly)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []billingSite{}
-	for rows.Next() {
-		var site billingSite
-		if err := rows.Scan(&site.ID, &site.Name, &site.Platform, &site.Status, &site.Enabled); err != nil {
-			return nil, err
-		}
-		out = append(out, site)
-	}
-	return out, rows.Err()
 }
 
 func (r priceBindingRepository) billingBindings(ctx context.Context, owner chanshui.Owner, target billingSelector) ([]billingBinding, error) {
@@ -164,71 +131,6 @@ func billingProblem(status, reason string, retryable bool) billingResult {
 	return billingResult{AIBillingSummary: upstream.AIBillingSummary{Status: status, Reason: reason, Retryable: retryable}}
 }
 
-func (s *Service) upstreamBilling(w http.ResponseWriter, r *http.Request) {
-	var input billingInput
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
-	decoder.DisallowUnknownFields()
-	var tail any
-	if decoder.Decode(&input) != nil || decoder.Decode(&tail) != io.EOF ||
-		!slices.Contains([]string{"catalog", "summary", "records", "record", "request", "rate_history"}, input.Mode) ||
-		len(input.Targets) > 50 || (input.Mode == "catalog") != (len(input.Targets) == 0) {
-		fail(w, 422, makeProblem("input", "请指定有效的查询类别和明确目标（最多50项）；目录查询不填写目标。本次未读取上游", "not_started", true))
-		return
-	}
-	owner, ctx, allowed, done, ok := s.readContext(w, r)
-	if !ok {
-		return
-	}
-	defer done()
-	u := s.upstreamRead
-	if input.Mode == "catalog" {
-		directory, ok := u.bindings.(billingDirectory)
-		if !ok {
-			fail(w, 503, makeProblem("configuration", "当前实例未提供上游站点目录，请检查调度站版本", "not_started", false))
-			return
-		}
-		sites, err := directory.billingSites(ctx, owner, "", true)
-		if err != nil {
-			fail(w, 503, makeProblem("storage", "读取当前工作区站点目录失败，请检查调度站数据库后重试", "not_started", true))
-			return
-		}
-		type catalogItem struct {
-			billingSite
-			SummaryAvailable bool   `json:"summaryContractAvailable"`
-			DetailAvailable  bool   `json:"detailContractAvailable"`
-			CapabilityNote   string `json:"capabilityNote"`
-		}
-		items := make([]catalogItem, 0, len(sites))
-		for _, site := range sites {
-			if !site.Enabled || !upstream.SafeAIBusinessID(site.ID) {
-				continue
-			}
-			if !upstream.SafeAIBusinessLabel(site.Name) {
-				site.Name = ""
-			}
-			if !upstream.SafeAIBusinessLabel(site.Status) {
-				site.Status = ""
-			}
-			supported := site.Platform == upstream.PlatformNewAPI || site.Platform == upstream.PlatformSub2API
-			if !supported {
-				site.Platform = ""
-			}
-			note := "本站协议的账单能力未确认"
-			switch site.Platform {
-			case upstream.PlatformNewAPI:
-				note = "支持消费、错误、退款列表及按请求号读取；实际筛选和登录权限以站方为准"
-			case upstream.PlatformSub2API:
-				note = "支持消费明细、错误记录及消费请求号分页匹配；错误查看权限和退款能力以站方为准"
-			}
-			items = append(items, catalogItem{billingSite: site, SummaryAvailable: supported, DetailAvailable: supported, CapabilityNote: note})
-		}
-		readReply(w, r, allowed, map[string]any{"workspaceId": owner.WorkspaceID, "sites": items})
-		return
-	}
-	results := u.billingTargets(ctx, owner, input, allowed)
-	readReply(w, r, allowed, map[string]any{"workspaceId": owner.WorkspaceID, "mode": input.Mode, "results": results})
-}
-
 // Every target is explicit. An unresolved or conflicting selector never
 // widens the query to all sites or keys.
 func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner chanshui.Owner, target *billingSelector, mode string) (billingBinding, bool, error) {
@@ -250,14 +152,7 @@ func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner ch
 	}
 	directory, _ := u.bindings.(billingDirectory)
 	if target.SiteName != "" {
-		if directory == nil {
-			return billingBinding{}, false, errors.New("本站未提供站点名称目录，请使用站点编号")
-		}
-		sites, err := directory.billingSites(ctx, owner, target.SiteName, mode != "rate_history")
-		if err != nil || len(sites) != 1 || target.SiteID != "" && target.SiteID != sites[0].ID {
-			return billingBinding{}, false, errors.New("站点名称无法在当前工作区唯一定位，请使用目录中的准确站点编号")
-		}
-		target.SiteID, target.SiteName = sites[0].ID, ""
+		return billingBinding{}, false, errors.New("站点名称须先从当前工作区目录解析")
 	}
 	explicitBinding := target.ConnectionID != "" || target.AccountID != "" || target.AccountName != ""
 	if target.SiteID == "" && !explicitBinding {
@@ -318,6 +213,7 @@ type billingResolvedSelector struct {
 }
 
 type billingJob struct {
+	mode             string
 	target           billingTarget
 	binding          billingBinding
 	knownKey         bool
@@ -345,13 +241,28 @@ func billingTypes(mode string, types []string) ([]string, bool) {
 	return uniqueReadList(types), true
 }
 
-func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui.Owner, input billingInput, allowed func(context.Context) bool) []billingResult {
-	byIndex := make([][]billingResult, len(input.Targets))
+func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui.Owner, inputs []billingInput, allowed func(context.Context) bool, budget int) [][]billingResult {
+	type plannedTarget struct {
+		mode   string
+		target billingTarget
+	}
+	var targets []plannedTarget
+	for _, input := range inputs {
+		for _, target := range input.Targets {
+			targets = append(targets, plannedTarget{input.Mode, target})
+		}
+	}
+	byIndex := make([][]billingResult, len(targets))
 	jobsByKey := map[string]*billingJob{}
-	resolved := map[billingSelector]billingResolvedSelector{}
+	type resolvedKey struct {
+		selector billingSelector
+		history  bool
+	}
+	resolved := map[resolvedKey]billingResolvedSelector{}
 	siteJobs := map[string][]*billingJob{}
 	now := time.Now().UTC()
-	for index, target := range input.Targets {
+	for index, planned := range targets {
+		target, mode := planned.target, planned.mode
 		set := func(result billingResult) {
 			byIndex[index] = []billingResult{result}
 		}
@@ -363,19 +274,19 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			set(billingProblem("invalid_input", "请明确指定站点或已登记的主站对接账号", false))
 			continue
 		}
-		if input.Mode != "rate_history" {
-			types, ok := billingTypes(input.Mode, target.Types)
+		if mode != "rate_history" {
+			types, ok := billingTypes(mode, target.Types)
 			if !ok {
 				set(billingProblem("invalid_input", "请选择消费、错误或退款记录类型", false))
 				continue
 			}
 			target.Types = types
 		}
-		if input.Mode != "rate_history" && len(target.Keyword) != 0 {
+		if mode != "rate_history" && len(target.Keyword) != 0 {
 			set(billingProblem("not_supported", "账单查询支持明确业务条件；本站不提供正文关键词搜索", false))
 			continue
 		}
-		if input.Mode == "rate_history" && (len(target.Types) != 0 || target.KeyID != "" || target.KeyName != "" ||
+		if mode == "rate_history" && (len(target.Types) != 0 || target.KeyID != "" || target.KeyName != "" ||
 			target.Group != "" || target.Model != "" || target.ModelContains != "" || target.RequestID != "" ||
 			target.UpstreamRequestID != "" || target.RecordID != "" || target.StatusCode != nil || target.ErrorCategory != "" ||
 			len(target.Keyword) != 0 || target.Stream != nil || target.RequestType != "" || target.BillingType != nil ||
@@ -384,10 +295,10 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			continue
 		}
 		accountSelection := target.ConnectionID != "" || target.AccountID != "" || target.AccountName != ""
-		selector := target.billingSelector
+		selector := resolvedKey{target.billingSelector, mode == "rate_history"}
 		identity, exists := resolved[selector]
 		if !exists {
-			binding, knownKey, err := u.resolveBillingTarget(ctx, owner, &target.billingSelector, input.Mode)
+			binding, knownKey, err := u.resolveBillingTarget(ctx, owner, &target.billingSelector, mode)
 			if err != nil {
 				set(billingProblem("not_mapped", err.Error(), false))
 				continue
@@ -402,12 +313,12 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			set(billingProblem("invalid_input", "请使用已登记站点编号", false))
 			continue
 		}
-		if input.Mode == "summary" && (target.KeyName != "" && !upstream.SafeAIKeyBusinessName(target.KeyName, binding.ID) ||
+		if mode == "summary" && (target.KeyName != "" && !upstream.SafeAIKeyBusinessName(target.KeyName, binding.ID) ||
 			target.Model != "" && !upstream.SafeAIBusinessLabel(target.Model) || target.Group != "" && !upstream.SafeAIBusinessLabel(target.Group)) {
 			set(billingProblem("invalid_input", "请使用已登记的安全 Key 业务名称、模型和分组名称", false))
 			continue
 		}
-		if input.Mode == "rate_history" {
+		if mode == "rate_history" {
 			if (target.GroupID == "") == (target.GroupName == "") ||
 				target.GroupID != "" && !upstream.SafeAIBusinessID(target.GroupID) && !upstream.SafeAIBusinessLabel(target.GroupID) ||
 				target.GroupName != "" && !upstream.SafeAIBusinessLabel(target.GroupName) {
@@ -430,28 +341,29 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 		}
 		var window upstream.AIQueryWindow
 		hasWindow := target.From != "" || target.To != "" || target.StartDate != "" || target.EndDate != ""
-		if hasWindow || input.Mode == "summary" || input.Mode == "rate_history" || target.BoundedTimeFilter || target.Timezone != "" && target.Timezone != businesstime.Timezone {
+		if hasWindow || mode == "summary" || mode == "rate_history" || target.BoundedTimeFilter || target.Timezone != "" && target.Timezone != businesstime.Timezone {
 			window, err = upstream.ParseAIQueryWindow(target.From, target.To, target.StartDate, target.EndDate, target.Timezone, now)
 			if err != nil {
 				set(billingProblem("invalid_input", err.Error(), false))
 				continue
 			}
 		}
-		if input.Mode == "rate_history" && window.To.After(now) {
+		if mode == "rate_history" && window.To.After(now) {
 			window.To = now
 		}
 		keyBytes, _ := json.Marshal(struct {
+			Mode             string
 			Target           billingTarget
 			Binding          billingBinding
 			KnownKey         bool
 			AccountSelection bool
-		}{target, binding, knownKey, accountSelection})
+		}{mode, target, binding, knownKey, accountSelection})
 		key := string(keyBytes)
 		if existing := jobsByKey[key]; existing != nil {
 			existing.indices = append(existing.indices, index)
 			continue
 		}
-		job := &billingJob{target: target, binding: binding, knownKey: knownKey, accountSelection: accountSelection, window: window, asOf: now, indices: []int{index}}
+		job := &billingJob{mode: mode, target: target, binding: binding, knownKey: knownKey, accountSelection: accountSelection, window: window, asOf: now, indices: []int{index}}
 		jobsByKey[key] = job
 		siteJobs[target.SiteID] = append(siteJobs[target.SiteID], job)
 	}
@@ -462,13 +374,22 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 	close(work)
 	var workers sync.WaitGroup
 	var budgetMu sync.Mutex
-	remaining := 8 << 20
-	for range min(4, len(siteJobs)) {
+	remaining := budget
+	for range min(3, len(siteJobs)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for jobs := range work {
+				var queries []upstream.AIBillingRecordQuery
+				var queryJobs []*billingJob
 				for _, job := range jobs {
+					if job.mode == "rate_history" {
+						result := u.readBillingHistory(ctx, owner, job)
+						for _, index := range job.indices {
+							byIndex[index] = []billingResult{result}
+						}
+						continue
+					}
 					reserve := func(size int) bool {
 						budgetMu.Lock()
 						defer budgetMu.Unlock()
@@ -478,37 +399,58 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 						remaining -= size * len(job.indices)
 						return true
 					}
-					results := u.runBillingJob(ctx, owner, input.Mode, job, allowed, reserve)
+					for _, query := range billingQueries(job.mode, job, reserve) {
+						queries = append(queries, query)
+						queryJobs = append(queryJobs, job)
+					}
+				}
+				if len(queries) == 0 {
+					continue
+				}
+				reader, ok := u.sites.(billingRecordReader)
+				var records []upstream.AIBillingRecords
+				if ok {
+					records = reader.ReadAIBillingRecordsBatch(ctx, owner.UserID, owner.WorkspaceID, jobs[0].target.SiteID, queries, allowed, u.slots)
+				}
+				for i, query := range queries {
+					job := queryJobs[i]
+					result := billingProblem("not_supported", "当前实例未提供上游账单明细读取能力", false)
+					result.Type = query.Kind
+					if i < len(records) {
+						result = projectBillingRecords(job.mode, query.Kind, records[i])
+					}
+					if job.accountSelection && result.SiteID != "" {
+						if result.KeyIdentityNote != "" {
+							result.KeyIdentityNote += "。"
+						}
+						result.KeyIdentityNote += "按已登记的上游站、Key 和组查询；多个主站账号共享同一 Key/组时，账单总额不能归属其中单个账号"
+					}
 					for _, index := range job.indices {
-						byIndex[index] = results
+						byIndex[index] = append(byIndex[index], result)
 					}
 				}
 			}
 		}()
 	}
 	workers.Wait()
-	result := []billingResult{}
-	for index, entries := range byIndex {
-		for _, entry := range entries {
-			entry.Index = index
-			result = append(result, entry)
+	results := make([][]billingResult, len(inputs))
+	start := 0
+	for i, input := range inputs {
+		results[i] = []billingResult{}
+		for j, entries := range byIndex[start : start+len(input.Targets)] {
+			for _, entry := range entries {
+				entry.Index = j
+				results[i] = append(results[i], entry)
+			}
 		}
+		start += len(input.Targets)
 	}
-	return result
+	return results
 }
 
-func (u *upstreamReadService) runBillingJob(ctx context.Context, owner chanshui.Owner, mode string, job *billingJob, allowed func(context.Context) bool, reserve func(int) bool) []billingResult {
-	if ctx.Err() != nil {
-		return []billingResult{billingProblem("partial", "本次查询时间已到，该目标尚未读取，请减少目标后重试", true)}
-	}
-	if !allowed(ctx) {
-		return []billingResult{billingProblem("not_authorized", "当前工作区的 AI 上游读取许可无法确认，该目标未读取", false)}
-	}
-	if mode == "rate_history" {
-		return []billingResult{u.readBillingHistory(ctx, owner, job)}
-	}
+func billingQueries(mode string, job *billingJob, reserve func(int) bool) []upstream.AIBillingRecordQuery {
 	target := job.target
-	results := make([]billingResult, 0, len(target.Types))
+	results := make([]upstream.AIBillingRecordQuery, 0, len(target.Types))
 	for _, kind := range target.Types {
 		query := upstream.AIBillingSummaryQuery{
 			SiteID: target.SiteID, Group: target.Group, Model: target.Model, KeyID: target.KeyID,
@@ -523,29 +465,14 @@ func (u *upstreamReadService) runBillingJob(ctx context.Context, owner chanshui.
 		preferNative := mode == "summary" && kind == "consumption" && target.RequestID == "" && target.UpstreamRequestID == "" && target.RecordID == "" &&
 			target.ModelContains == "" && target.StatusCode == nil && target.ErrorCategory == "" && !target.BoundedTimeFilter &&
 			target.Page == 0 && target.PageSize == 0 && target.MaxPages == 0
-		reader, ok := u.sites.(billingRecordReader)
-		if !ok {
-			result := billingProblem("not_supported", "当前实例未提供上游账单明细读取能力", false)
-			result.Type = kind
-			results = append(results, result)
-			continue
-		}
-		records := reader.ReadAIBillingRecords(ctx, owner.UserID, owner.WorkspaceID, upstream.AIBillingRecordQuery{
+		results = append(results, upstream.AIBillingRecordQuery{
 			AIBillingSummaryQuery: query, Mode: mode, Kind: kind,
 			ModelContains: target.ModelContains,
 			RequestID:     target.RequestID, UpstreamRequestID: target.UpstreamRequestID, RecordID: target.RecordID,
 			StatusCode: target.StatusCode, ErrorCategory: target.ErrorCategory,
 			Page: target.Page, PageSize: target.PageSize, MaxPages: target.MaxPages,
 			PreferNative: preferNative, ReservePage: reserve,
-		}, allowed, u.slots)
-		result := projectBillingRecords(mode, kind, records)
-		if job.accountSelection && result.SiteID != "" {
-			if result.KeyIdentityNote != "" {
-				result.KeyIdentityNote += "。"
-			}
-			result.KeyIdentityNote += "按已登记的上游站、Key 和组查询；多个主站账号共享同一 Key/组时，账单总额不能归属其中单个账号"
-		}
-		results = append(results, result)
+		})
 	}
 	return results
 }

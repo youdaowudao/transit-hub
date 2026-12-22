@@ -227,7 +227,7 @@ func mainFilterValues(item mainQueryItem, allowed string, pageMax int) (url.Valu
 				"request_type":   "unknown sync stream ws_v2 cyber live",
 				"model_source":   "requested upstream mapping",
 				"period":         "today week month",
-				"dimension":      "total group account",
+				"dimension":      "total group account account_group",
 				"scope":          "all request upstream",
 				"display":        "grouped raw",
 				"finance":        "hide include only",

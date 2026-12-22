@@ -18,8 +18,8 @@ func TestAIUpstreamBillingRecordsUseExistingPermission(t *testing.T) {
 	fixture := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformSub2API)}
 	s, _, mux := fixturePriceService(fixture.priceFixture)
 	s.upstreamRead.bindings, s.upstreamRead.sites = fixture, fixture
-	const path = "/api/ai/upstream-billing"
-	const body = `{"mode":"request","targets":[{"accountId":"637","requestId":"fixture-request","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption"],"page":2}]}`
+	const path = "/api/ai/upstream-query"
+	const body = `{"queries":[{"id":"query","type":"usage","view":"request","filters":{"targets":[{"accountId":"637","requestId":"fixture-request","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption"],"page":2}]}}]}`
 	if w := request(mux, http.MethodPost, path, body, fixtureIP, false); w.Code != http.StatusForbidden {
 		t.Fatalf("未授权的上游账单查询应拒绝，HTTP %d", w.Code)
 	}
@@ -33,7 +33,7 @@ func TestAIUpstreamBillingRecordsUseExistingPermission(t *testing.T) {
 	if q.SiteID != "site" || q.KeyID != "22" || q.BindingGroupID != "125" || q.RequestID != "fixture-request" || q.Page != 2 {
 		t.Fatal("主站账号关联的站点/Key/分组或请求号丢失")
 	}
-	bad := request(mux, http.MethodPost, path, `{"mode":"records","targets":[{"siteId":"site","keyword":{"field":"key","value":"synthetic-secret"}}]}`, fixtureIP, false)
+	bad := request(mux, http.MethodPost, path, `{"queries":[{"id":"query","type":"usage","view":"records","filters":{"targets":[{"siteId":"site","keyword":{"field":"key","value":"synthetic-secret"}}]}}]}`, fixtureIP, false)
 	if bad.Code != 200 || len(fixture.recordQueries) != 1 || strings.Contains(bad.Body.String(), "synthetic-secret") {
 		t.Fatal("正文凭据搜索被转发")
 	}
@@ -42,6 +42,7 @@ func TestAIUpstreamBillingRecordsUseExistingPermission(t *testing.T) {
 type billingFixture struct {
 	*priceFixture
 	reads           atomic.Int32
+	batchCalls      atomic.Int32
 	bindingReads    int
 	siteReads       int
 	queries         []group_rates.AIHistoryQuery
@@ -50,7 +51,16 @@ type billingFixture struct {
 	summaryUnmapped bool
 }
 
-func (f *billingFixture) ReadAIBillingRecords(ctx context.Context, user, workspace string, q upstream.AIBillingRecordQuery, allowed func(context.Context) bool, slots chan struct{}) upstream.AIBillingRecords {
+func (f *billingFixture) ReadAIBillingRecordsBatch(ctx context.Context, user, workspace, siteID string, queries []upstream.AIBillingRecordQuery, allowed func(context.Context) bool, slots *upstream.AIReadSlots) []upstream.AIBillingRecords {
+	f.batchCalls.Add(1)
+	out := make([]upstream.AIBillingRecords, 0, len(queries))
+	for _, q := range queries {
+		out = append(out, f.ReadAIBillingRecords(ctx, user, workspace, q, allowed, slots))
+	}
+	return out
+}
+
+func (f *billingFixture) ReadAIBillingRecords(ctx context.Context, user, workspace string, q upstream.AIBillingRecordQuery, allowed func(context.Context) bool, slots *upstream.AIReadSlots) upstream.AIBillingRecords {
 	if q.PreferNative {
 		result := f.ReadAIBillingSummary(ctx, user, workspace, q.AIBillingSummaryQuery, allowed, slots)
 		if !f.summaryUnmapped {
@@ -67,20 +77,10 @@ func (f *billingFixture) ReadAIBillingRecords(ctx context.Context, user, workspa
 		Pagination: &upstream.AIBillingPagination{Page: q.Page, PageSize: 50, PagesRead: 1, Scanned: 50, NextPage: &next, HasMore: true}}
 }
 
-func (f *billingFixture) billingSites(_ context.Context, owner chanshui.Owner, name string, _ bool) ([]billingSite, error) {
+func (f *billingFixture) AISiteCatalog(ctx context.Context, user, workspace string) ([]upstream.AISiteCatalogItem, error) {
 	f.siteReads++
-	if owner != fixtureOwner {
-		return nil, nil
-	}
-	sites := []billingSite{}
-	for _, site := range f.sites {
-		if name == "" || site.Name == name {
-			sites = append(sites, billingSite{ID: site.ID, Name: site.Name, Platform: site.Platform, Enabled: true, Status: "connected"})
-		}
-	}
-	return sites, nil
+	return f.priceFixture.AISiteCatalog(ctx, user, workspace)
 }
-
 func (f *billingFixture) billingBindings(_ context.Context, owner chanshui.Owner, target billingSelector) ([]billingBinding, error) {
 	f.bindingReads++
 	if owner != fixtureOwner {
@@ -92,7 +92,7 @@ func (f *billingFixture) billingBindings(_ context.Context, owner chanshui.Owner
 	return nil, nil
 }
 
-func (f *billingFixture) ReadAIBillingSummary(ctx context.Context, user, workspace string, q upstream.AIBillingSummaryQuery, allowed func(context.Context) bool, _ chan struct{}) upstream.AIBillingSummary {
+func (f *billingFixture) ReadAIBillingSummary(ctx context.Context, user, workspace string, q upstream.AIBillingSummaryQuery, allowed func(context.Context) bool, _ *upstream.AIReadSlots) upstream.AIBillingSummary {
 	f.reads.Add(1)
 	if f.revoke != nil {
 		f.revoke()
@@ -111,7 +111,7 @@ func TestAIBillingSummaryFallbackKeepsExactKeyID(t *testing.T) {
 	s, _, mux := fixturePriceService(f.priceFixture)
 	s.upstreamRead.bindings, s.upstreamRead.sites = f, f
 	priceEnable(t, mux)
-	w := request(mux, "POST", "/api/ai/upstream-billing", `{"mode":"summary","targets":[{"siteId":"site","keyId":"22","group":"vip","startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	w := request(mux, "POST", "/api/ai/upstream-query", `{"queries":[{"id":"query","type":"usage","view":"summary","filters":{"targets":[{"siteId":"site","keyId":"22","group":"vip","startDate":"2026-12-20","endDate":"2026-12-20"}]}}]}`, fixtureIP, false)
 	if w.Code != 200 || f.reads.Load() != 1 || len(f.recordQueries) != 1 || f.recordQueries[0].KeyID != "22" || f.recordQueries[0].Group != "vip" || f.recordQueries[0].Mode != "summary" {
 		t.Fatal("fallback summary broadened the explicit Key/Group selector")
 	}
@@ -131,28 +131,28 @@ func TestAIUpstreamBillingBatchCatalogAndHistory(t *testing.T) {
 	s.upstreamRead.bindings, s.upstreamRead.sites = f, f
 	s.SetGroupRateHistory(f)
 	priceEnable(t, mux)
-	const path = "/api/ai/upstream-billing"
-	catalog := request(mux, "POST", path, `{"mode":"catalog"}`, fixtureIP, false)
-	if catalog.Code != 200 || !strings.Contains(catalog.Body.String(), "summaryContractAvailable") ||
+	const path = "/api/ai/upstream-query"
+	catalog := request(mux, "POST", path, `{"queries":[{"id":"query","type":"catalog","view":"sites","filters":{}}]}`, fixtureIP, false)
+	if catalog.Code != 200 || !strings.Contains(catalog.Body.String(), "siteId") ||
 		strings.Contains(catalog.Body.String(), "synthetic-user") || f.reads.Load() != 0 {
 		t.Fatal("catalog was not a scope-limited local projection")
 	}
-	const summary = `{"mode":"summary","targets":[{"siteId":"site","model":"test-model","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption","error"]},{"siteId":"site","model":"test-model","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption","error"]}]}`
+	const summary = `{"queries":[{"id":"query","type":"usage","view":"summary","filters":{"targets":[{"siteId":"site","model":"test-model","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption","error"]},{"siteId":"site","model":"test-model","startDate":"2026-12-20","endDate":"2026-12-20","types":["consumption","error"]}]}}]}`
 	w := request(mux, "POST", path, summary, fixtureIP, false)
 	var response struct{ Results []billingResult }
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 4 || f.reads.Load() != 1 ||
+	if w.Code != 200 || json.Unmarshal(func() json.RawMessage { value, _ := queryValue(w); return value }(), &response.Results) != nil || len(response.Results) != 4 || f.reads.Load() != 1 ||
 		response.Results[0].Metrics["total_requests"] != 2 || response.Results[1].Status != "not_supported" ||
 		response.Results[2].Index != 1 || response.Results[3].Status != "not_supported" {
 		t.Fatalf("bad duplicate/scoped batch: %d %s", w.Code, w.Body.String())
 	}
-	const history = `{"mode":"rate_history","targets":[{"accountId":"637","page":1}]}`
+	const history = `{"queries":[{"id":"query","type":"rate","view":"history","filters":{"targets":[{"accountId":"637","page":1}]}}]}`
 	w = request(mux, "POST", path, history, fixtureIP, false)
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 1 ||
+	if w.Code != 200 || json.Unmarshal(func() json.RawMessage { value, _ := queryValue(w); return value }(), &response.Results) != nil || len(response.Results) != 1 ||
 		len(response.Results[0].History) != 1 || response.Results[0].History[0].Multiplier != 0.2 ||
 		len(f.queries) != 1 || f.queries[0].GroupID != "125" || f.reads.Load() != 1 {
 		t.Fatalf("local account history not scoped: %d %s", w.Code, w.Body.String())
 	}
-	unsafe := request(mux, "POST", path, `{"mode":"summary","targets":[{"siteId":"site","keyword":{"field":"key","value":"synthetic-secret"},"startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	unsafe := request(mux, "POST", path, `{"queries":[{"id":"query","type":"usage","view":"summary","filters":{"targets":[{"siteId":"site","keyword":{"field":"key","value":"synthetic-secret"},"startDate":"2026-12-20","endDate":"2026-12-20"}]}}]}`, fixtureIP, false)
 	if unsafe.Code != 200 || strings.Contains(unsafe.Body.String(), "synthetic-secret") || f.reads.Load() != 1 {
 		t.Fatal("unsafe query was forwarded or echoed")
 	}
@@ -168,9 +168,9 @@ func TestAIBillingBatchReusesBusinessBindingAcrossFilters(t *testing.T) {
 	s, _, mux := fixturePriceService(f.priceFixture)
 	s.upstreamRead.bindings, s.upstreamRead.sites = f, f
 	priceEnable(t, mux)
-	w := request(mux, "POST", "/api/ai/upstream-billing", `{"mode":"request","targets":[{"siteName":"fixture","accountId":"637","requestId":"first-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"},{"siteName":"fixture","accountId":"637","requestId":"second-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"},{"siteName":"fixture","accountId":"637","requestId":"first-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	w := request(mux, "POST", "/api/ai/upstream-query", `{"queries":[{"id":"query","type":"usage","view":"request","filters":{"targets":[{"siteName":"fixture","accountId":"637","requestId":"first-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"},{"siteName":"fixture","accountId":"637","requestId":"second-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"},{"siteName":"fixture","accountId":"637","requestId":"first-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}}]}`, fixtureIP, false)
 	var response struct{ Results []billingResult }
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 3 || len(f.recordQueries) != 2 {
+	if w.Code != 200 || json.Unmarshal(func() json.RawMessage { value, _ := queryValue(w); return value }(), &response.Results) != nil || len(response.Results) != 3 || len(f.recordQueries) != 2 {
 		t.Fatalf("distinct request filters or duplicate output lost: HTTP %d", w.Code)
 	}
 	if f.bindingReads != 1 || f.siteReads != 1 {
@@ -195,7 +195,7 @@ func TestAIBillingMainRequestToUpstream(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"upstream_request_id":"fixture-request"`) || !strings.Contains(w.Body.String(), `"account_id":637`) {
 		t.Fatal("fixed main contract did not expose the direct upstream ID and account")
 	}
-	w = request(mux, "POST", "/api/ai/upstream-billing", `{"mode":"request","targets":[{"accountId":"637","requestId":"fixture-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}`, fixtureIP, false)
+	w = request(mux, "POST", "/api/ai/upstream-query", `{"queries":[{"id":"query","type":"usage","view":"request","filters":{"targets":[{"accountId":"637","requestId":"fixture-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}}]}`, fixtureIP, false)
 	if w.Code != 200 || len(f.recordQueries) != 1 || f.recordQueries[0].SiteID != "site" ||
 		f.recordQueries[0].KeyID != "22" || !strings.Contains(w.Body.String(), `"request_id":"client:fixture-request"`) {
 		t.Fatal("main request was not passed through the existing upstream binding")
@@ -211,5 +211,17 @@ func TestAIBillingCoveredAmountsRemainExact(t *testing.T) {
 	if result.PageTotals["quota"] != json.Number("9007199254740995") || result.Pagination.Complete == nil || *result.Pagination.Complete ||
 		result.Records != nil || len(result.Metrics) != 0 {
 		t.Fatal("partial exact page totals were rounded or misrepresented as a complete summary")
+	}
+}
+
+func TestAIUpstreamBillingCombinesOuterQueryItems(t *testing.T) {
+	fixture := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformSub2API)}
+	s, _, mux := fixturePriceService(fixture.priceFixture)
+	s.upstreamRead.bindings, s.upstreamRead.sites = fixture, fixture
+	priceEnable(t, mux)
+	w := request(mux, "POST", "/api/ai/upstream-query", `{"queries":[{"id":"a","type":"usage","view":"records","filters":{"targets":[{"accountId":"637","startDate":"2026-12-20","endDate":"2026-12-20"}]}},{"id":"b","type":"usage","view":"request","filters":{"targets":[{"accountId":"637","requestId":"fixture-request","types":["consumption"],"startDate":"2026-12-20","endDate":"2026-12-20"}]}}]}`, fixtureIP, false)
+	var response struct{ Results []mainQueryResult }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 2 || len(response.Results[0].Data) != 1 || len(response.Results[1].Data) != 1 || fixture.batchCalls.Load() != 1 || len(fixture.recordQueries) != 2 || fixture.bindingReads != 1 {
+		t.Fatal("outer query items failed to share the single site page planner")
 	}
 }

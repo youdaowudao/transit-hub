@@ -371,6 +371,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	metricsService := dashboard.NewMetricsService(dashboardSessionStore, platformService, upstreamService, metricsRepo, adminAccountsService)
 	metricsService.SetMySiteSync(mySitesService)
 	metricsService.SetRealConnectionReader(mySitesService)
+	server.aiCallService.SetUpstreamProfit(metricsService)
 
 	// 站点同步成功后检查余额预警和倍率变更，按配置发送通知。
 	if !cfg.APIOnly {

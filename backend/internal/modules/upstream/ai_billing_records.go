@@ -27,6 +27,9 @@ func MaskAIKey(value any) string {
 	if !aiKeyDisplayPattern.MatchString(key) || strings.Contains(key, "*") {
 		matches := aiMaskedKeyPattern.FindStringSubmatch(key)
 		if len(matches) == 3 {
+			if len(key) <= 8 || len(matches[1])+len(matches[2]) < 1 {
+				return mask
+			}
 			return matches[1] + mask + matches[2]
 		}
 		return mask
@@ -335,7 +338,7 @@ func planBillingRecords(site *Site, q AIBillingRecordQuery, now time.Time) (bill
 // is retained so record IDs and quota amounts do not round through float64.
 func billingRecordFields(row map[string]any, out map[string]any, integers, numbers, labels, bools string) {
 	for _, key := range strings.Fields(integers) {
-		if n, ok := billingInteger(row[key]); ok && (n >= 0 || key == "quota") {
+		if n, ok := billingInteger(row[key]); ok && (n >= 0 || key == "quota" || key == "subscription_post_delta") {
 			out[key] = json.Number(strconv.FormatInt(n, 10))
 		}
 	}
@@ -398,8 +401,8 @@ func projectBillingRecord(row map[string]any, newAPI bool, bindingID string) (ma
 		if SafeAIBillingRequestID(task) {
 			out["task_id"] = task
 		}
-		billingRecordFields(other, out, "cache_tokens cache_creation_tokens cache_creation_tokens_5m cache_creation_tokens_1h cache_creation_tokens_12h image_count audio_input_token_count",
-			"model_ratio group_ratio completion_ratio cache_ratio cache_creation_ratio model_price fixed_price", "", "")
+		billingRecordFields(other, out, "cache_tokens cache_creation_tokens cache_creation_tokens_5m cache_creation_tokens_1h cache_creation_tokens_12h image_count image_output image_cache_tokens audio_input_token_count audio_input audio_output text_input text_output subscription_id subscription_plan_id subscription_pre_consumed subscription_post_delta subscription_total subscription_used subscription_remain subscription_consumed wallet_quota_deducted",
+			"model_ratio group_ratio user_group_ratio completion_ratio cache_ratio cache_creation_ratio cache_creation_ratio_5m cache_creation_ratio_1h cache_creation_ratio_12h model_price fixed_price image_ratio audio_ratio audio_completion_ratio audio_input_price", "reasoning_effort matched_tier billing_unit", "")
 		for key, options := range map[string][]string{
 			"billing_source": {"wallet", "subscription"}, "billing_mode": {"ratio", "tiered_expr", "token", "per_request"},
 			"usage_semantic": {"openai", "anthropic", "claude"},
@@ -423,9 +426,9 @@ func projectBillingRecord(row map[string]any, newAPI bool, bindingID string) (ma
 			}
 		}
 	} else {
-		billingRecordFields(row, out, "api_key_id group_id account_id input_tokens output_tokens cache_creation_tokens cache_read_tokens cache_creation_5m_tokens cache_creation_1h_tokens cache_creation_30m_tokens cache_creation_12h_tokens billing_type duration_ms first_token_ms image_count image_input_tokens image_output_tokens status_code upstream_status_code",
+		billingRecordFields(row, out, "api_key_id group_id account_id subscription_id user_id input_tokens output_tokens cache_creation_tokens cache_read_tokens cache_creation_5m_tokens cache_creation_1h_tokens cache_creation_30m_tokens cache_creation_12h_tokens billing_type duration_ms first_token_ms image_count image_input_tokens image_output_tokens status_code upstream_status_code",
 			"input_cost output_cost cache_creation_cost cache_read_cost total_cost actual_cost rate_multiplier image_input_cost image_output_cost",
-			"model response_model group_name image_size image_input_size image_output_size", "stream openai_ws_mode key_deleted")
+			"model response_model group_name image_size image_input_size image_output_size image_size_source media_type service_tier reasoning_effort", "stream openai_ws_mode key_deleted long_context_billing_applied native_compaction_v2 cache_ttl_overridden")
 		if name, ok := row["key_name"].(string); ok && SafeAIKeyBusinessName(name, bindingID) {
 			out["key_name"] = name
 		}
@@ -466,6 +469,49 @@ func projectBillingRecord(row map[string]any, newAPI bool, bindingID string) (ma
 				out[key] = value
 			}
 		}
+	}
+	if !newAPI {
+		if text, ok := row["message"].(string); ok {
+			if safe := SafeAIDiagnosticText(text); safe != "" {
+				out["message"] = safe
+			}
+		}
+		for _, key := range []string{"inbound_endpoint", "upstream_endpoint"} {
+			if path, ok := row[key].(string); ok {
+				if safe := safeBillingEndpoint(path); safe != "" {
+					out[key] = safe
+				}
+			}
+		}
+		if values, ok := row["image_size_breakdown"].(map[string]any); ok {
+			projected := map[string]int64{}
+			for _, size := range []string{"1k", "2k", "4k", "8k", "1K", "2K", "4K", "8K"} {
+				if n, ok := billingInteger(values[size]); ok && n >= 0 {
+					projected[size] = n
+				}
+			}
+			if len(projected) > 0 {
+				out["image_size_breakdown"] = projected
+			}
+		}
+	} else if text, ok := row["content"].(string); ok {
+		if safe := SafeAIDiagnosticText(text); safe != "" {
+			out["message"] = safe
+		}
+	}
+	// Unknown source-controlled field names are never copied.
+	known := strings.Fields("id record_id display_id api_key_id api_key group_id group account_id user_id model model_name response_model key_name token_name token_id type quota prompt_tokens completion_tokens use_time is_stream other content username request_id upstream_request_id created_at message error_body inbound_endpoint upstream_endpoint ip_address client_ip user_agent session_id user subscription account image_size_breakdown")
+	for key := range out {
+		known = append(known, key)
+	}
+	count := 0
+	for key := range row {
+		if !slices.Contains(known, key) {
+			count++
+		}
+	}
+	if count > 0 {
+		out["unclassified_count"] = count
 	}
 	for _, key := range []string{"request_id", "upstream_request_id"} {
 		if value, ok := row[key].(string); ok && SafeAIBillingRequestID(value) {
@@ -593,33 +639,22 @@ func billingPageTotal(data map[string]any, key string) *int {
 	return &value
 }
 
-func (s *Service) ReadAIBillingRecords(ctx context.Context, user, workspace string, q AIBillingRecordQuery, allowed func(context.Context) bool, slots chan struct{}) AIBillingRecords {
-	result := AIBillingRecords{AIBillingSummary: AIBillingSummary{Status: "not_mapped"}}
-	if !q.Window.From.IsZero() {
-		result.RequestedWindow = &q.Window
-	}
-	site := s.billingSite(ctx, user, workspace, q.SiteID, allowed, &result.AIBillingSummary)
-	if site == nil {
-		return result
-	}
-	if q.Mode == "summary" && q.Kind == "consumption" && q.PreferNative {
-		// Keep the native aggregate when its contract can express the scope.
-		// Preflight fallback shares the same verified site and session.
-		summary := s.readAIBillingSummaryForSite(ctx, user, workspace, site, q.AIBillingSummaryQuery, allowed, slots, result.AIBillingSummary)
-		fallback := summary.SourcePath == "" &&
-			(site.Platform == PlatformNewAPI && (q.KeyID != "" || q.KeyName != "" || q.Stream != nil) ||
-				site.Platform == PlatformSub2API && (q.Window.StartDate == "" || q.GroupName != "" || q.BindingGroupID == "" && q.BindingGroupName != "")) &&
-			(summary.Status == "not_supported" || summary.Status == "not_mapped")
-		if !fallback {
-			result.AIBillingSummary = summary
-			return result
-		}
-	}
+type billingRecordState struct {
+	ctx                    context.Context
+	query                  AIBillingRecordQuery
+	plan                   billingRecordPlan
+	result                 *AIBillingRecords
+	seenPages, seenRecords map[string]bool
+	uncertain              bool
+	outputSize             int
+}
+
+func (s *Service) prepareBillingRecordState(ctx context.Context, site *Site, q AIBillingRecordQuery, allowed func(context.Context) bool, slots *AIReadSlots, result *AIBillingRecords) *billingRecordState {
 	if site.Platform == PlatformSub2API && q.KeyID == "" && q.KeyName != "" {
 		key, _, at, err := s.resolveBillingKey(ctx, site, q.AIBillingSummaryQuery)
 		if err != nil {
 			billingFailure(&result.AIBillingSummary, "not_mapped", err.Error(), false)
-			return result
+			return nil
 		}
 		q.KeyID, result.KeyIdentityAt = key, at
 	}
@@ -630,12 +665,12 @@ func (s *Service) ReadAIBillingRecords(ctx context.Context, user, workspace stri
 	plan, err := planBillingRecords(site, q, now)
 	if err != nil {
 		billingFailure(&result.AIBillingSummary, "not_supported", err.Error(), false)
-		return result
+		return nil
 	}
 	ctx, err = withAIBillingRead(ctx, site, allowed, slots, plan.path)
 	if err != nil {
 		billingFailure(&result.AIBillingSummary, "not_supported", err.Error(), false)
-		return result
+		return nil
 	}
 	result.Source, result.SourcePath = "own_upstream_usage", plan.path
 	result.Filters = map[string]string{}
@@ -683,149 +718,137 @@ func (s *Service) ReadAIBillingRecords(ctx context.Context, user, workspace stri
 	}
 	if q.Page < 1 || q.Page > 1000000 || q.PageSize < 1 || q.PageSize > 100 || q.MaxPages < 1 || q.MaxPages > 1000001-q.Page {
 		billingFailure(&result.AIBillingSummary, "not_supported", "页码及读取页数须为正整数，单页最多100条", false)
-		return result
+		return nil
 	}
 	pages := &AIBillingPagination{Page: q.Page, PageSize: q.PageSize}
 	result.Pagination = pages
 	result.Status = "ok"
 	result.Records = []map[string]any{}
-	uncertain := false
-	seenPages := map[string]bool{}
-	seenRecords := map[string]bool{}
-	outputSize := 0
-	for page := q.Page; page < q.Page+q.MaxPages; page++ {
-		if q.ReservePage != nil && !q.ReservePage(0) {
-			billingFailure(&result.AIBillingSummary, "partial", "本批账单结果达到读取大小限制，请从该页继续", true)
-			pages.HasMore, pages.NextPage = true, &page
-			break
+
+	return &billingRecordState{ctx: ctx, query: q, plan: plan, result: result, seenPages: map[string]bool{}, seenRecords: map[string]bool{}}
+}
+
+func (state *billingRecordState) applyPage(page int, raw map[string]any, readErr error) bool {
+	result, q, plan := state.result, state.query, state.plan
+	pages := result.Pagination
+	if readErr != nil {
+		billingNetworkFailure(&result.AIBillingSummary, readErr)
+		if pages.PagesRead > 0 {
+			result.Status = "partial"
 		}
-		params := plan.params
 		if !plan.detail {
-			pageKey := "page"
-			if plan.newAPI {
-				pageKey = "p"
-			}
-			params.Set(pageKey, strconv.Itoa(page))
-			params.Set("page_size", strconv.Itoa(q.PageSize))
-			if !plan.newAPI {
-				params.Set("sort_by", "created_at")
-				params.Set("sort_order", "desc")
-			}
-		}
-		raw, readErr := s.platformService.AIReadGET(ctx, site, plan.path, params, true)
-		if readErr != nil {
-			billingNetworkFailure(&result.AIBillingSummary, readErr)
-			if pages.PagesRead > 0 {
-				result.Status = "partial"
-			}
-			if !plan.detail {
-				pages.HasMore, pages.NextPage = true, &page
-			}
-			break
-		}
-		at := time.Now().UTC()
-		result.ObservedAt, result.HTTPStatus = &at, 200
-		data, ok := raw["data"].(map[string]any)
-		code, codeOK := billingInteger(raw["code"])
-		if !ok || plan.newAPI && raw["success"] != true || !plan.newAPI && (!codeOK || code != 0) {
-			billingFailure(&result.AIBillingSummary, "partial", "站方未返回可确认的账单数据", true)
-			break
-		}
-		rows, valid := data["items"].([]any)
-		if plan.detail {
-			rows, valid = []any{data}, true
-		}
-		if !valid || !plan.detail && len(rows) > q.PageSize {
-			billingFailure(&result.AIBillingSummary, "partial", "站方账单列表形态或分页大小不一致", true)
-			break
-		}
-		var matches []map[string]any
-		var identities [][]any
-		for _, rawRow := range rows {
-			row, _ := rawRow.(map[string]any)
-			projected, created := projectBillingRecord(row, plan.newAPI, q.BindingID)
-			identities = append(identities, []any{projected["record_id"], projected["display_id"], projected["request_id"], projected["created_at"], projected["type"], projected["quota"], projected["token_id"], projected["actual_cost"]})
-			if id, ok := projected["record_id"].(string); ok {
-				if seenRecords[id] {
-					uncertain = true
-					continue
-				}
-				seenRecords[id] = true
-			}
-			match, verified := plan.matches(projected, created)
-			if !verified {
-				uncertain = true
-			}
-			if match {
-				matches = append(matches, projected)
-			}
-		}
-		// Detect a repeated source page from independent business identifiers.
-		// Never fingerprint a Key or its masked display value.
-		identity, _ := json.Marshal(identities)
-		if len(rows) > 0 && seenPages[string(identity)] {
-			billingFailure(&result.AIBillingSummary, "partial", "站方重复返回已读取的账单页，请缩小查询范围后重试", true)
-			break
-		}
-		seenPages[string(identity)] = true
-		encoded, _ := json.Marshal(matches)
-		if outputSize+len(encoded) > 8<<20 || q.ReservePage != nil && !q.ReservePage(len(encoded)) {
-			billingFailure(&result.AIBillingSummary, "partial", "本次账单结果达到读取大小限制，请从下一页继续", true)
 			pages.HasMore, pages.NextPage = true, &page
-			break
 		}
-		outputSize += len(encoded)
-		pages.PagesRead++
-		pages.Scanned += len(rows)
-		result.Records = append(result.Records, matches...)
-		if plan.detail {
-			pages.Complete = !uncertain
-			break
-		}
-		total := billingPageTotal(data, "total")
-		if pages.SourceTotal != nil && total != nil && *pages.SourceTotal != *total {
-			uncertain = true
-		}
-		pages.SourceTotal = total
-		if returnedPage := billingPageTotal(data, "page"); returnedPage != nil && *returnedPage != page {
-			uncertain = true
-		}
-		if returnedSize := billingPageTotal(data, "page_size"); returnedSize != nil && *returnedSize != q.PageSize {
-			uncertain = true
-		}
-		capped := plan.newAPI && total != nil && *total >= newAPICostLogMaxRows
-		pages.HasMore = len(rows) == q.PageSize
-		if total != nil && !capped {
-			offset := (page - 1) * q.PageSize
-			expected := min(q.PageSize, max(0, *total-offset))
-			if len(rows) != expected {
-				uncertain = true
+		return false
+	}
+	at := time.Now().UTC()
+	result.ObservedAt, result.HTTPStatus = &at, 200
+	data, ok := raw["data"].(map[string]any)
+	code, codeOK := billingInteger(raw["code"])
+	if !ok || plan.newAPI && raw["success"] != true || !plan.newAPI && (!codeOK || code != 0) {
+		billingFailure(&result.AIBillingSummary, "partial", "站方未返回可确认的账单数据", true)
+		return false
+	}
+	rows, valid := data["items"].([]any)
+	if plan.detail {
+		rows, valid = []any{data}, true
+	}
+	if !valid || !plan.detail && len(rows) > q.PageSize {
+		billingFailure(&result.AIBillingSummary, "partial", "站方账单列表形态或分页大小不一致", true)
+		return false
+	}
+	var matches []map[string]any
+	var identities [][]any
+	for _, rawRow := range rows {
+		row, _ := rawRow.(map[string]any)
+		projected, created := projectBillingRecord(row, plan.newAPI, q.BindingID)
+		identities = append(identities, []any{projected["record_id"], projected["display_id"], projected["request_id"], projected["created_at"], projected["type"], projected["quota"], projected["token_id"], projected["actual_cost"]})
+		if id, ok := projected["record_id"].(string); ok {
+			if state.seenRecords[id] {
+				state.uncertain = true
+				continue
 			}
-			pages.HasMore = offset+len(rows) < *total
-		} else {
-			uncertain = true
+			state.seenRecords[id] = true
 		}
-		if pages.HasMore {
-			next := page + 1
-			pages.NextPage = &next
-		} else {
-			pages.NextPage = nil
-			pages.Complete = q.Page == 1 && !uncertain
-			break
+		match, verified := plan.matches(projected, created)
+		if !verified {
+			state.uncertain = true
 		}
-		if len(rows) == 0 {
-			uncertain = true
-			break
+		if match {
+			matches = append(matches, projected)
 		}
 	}
+	// Detect a repeated source page from independent business identifiers.
+	// Never fingerprint a Key or its masked display value.
+	identity, _ := json.Marshal(identities)
+	if len(rows) > 0 && state.seenPages[string(identity)] {
+		billingFailure(&result.AIBillingSummary, "partial", "站方重复返回已读取的账单页，请缩小查询范围后重试", true)
+		return false
+	}
+	state.seenPages[string(identity)] = true
+	encoded, _ := json.Marshal(matches)
+	if state.outputSize+len(encoded) > 8<<20 || q.ReservePage != nil && !q.ReservePage(len(encoded)) {
+		billingFailure(&result.AIBillingSummary, "partial", "本次账单结果达到读取大小限制，请从下一页继续", true)
+		pages.HasMore, pages.NextPage = true, &page
+		return false
+	}
+	state.outputSize += len(encoded)
+	pages.PagesRead++
+	pages.Scanned += len(rows)
+	result.Records = append(result.Records, matches...)
+	if plan.detail {
+		pages.Complete = !state.uncertain
+		return false
+	}
+	total := billingPageTotal(data, "total")
+	if pages.SourceTotal != nil && total != nil && *pages.SourceTotal != *total {
+		state.uncertain = true
+	}
+	pages.SourceTotal = total
+	if returnedPage := billingPageTotal(data, "page"); returnedPage != nil && *returnedPage != page {
+		state.uncertain = true
+	}
+	if returnedSize := billingPageTotal(data, "page_size"); returnedSize != nil && *returnedSize != q.PageSize {
+		state.uncertain = true
+	}
+	capped := plan.newAPI && total != nil && *total >= newAPICostLogMaxRows
+	pages.HasMore = len(rows) == q.PageSize
+	if total != nil && !capped {
+		offset := (page - 1) * q.PageSize
+		expected := min(q.PageSize, max(0, *total-offset))
+		if len(rows) != expected {
+			state.uncertain = true
+		}
+		pages.HasMore = offset+len(rows) < *total
+	} else {
+		state.uncertain = true
+	}
+	if pages.HasMore {
+		next := page + 1
+		pages.NextPage = &next
+	} else {
+		pages.NextPage = nil
+		pages.Complete = q.Page == 1 && !state.uncertain
+		return false
+	}
+	if len(rows) == 0 {
+		state.uncertain = true
+		return false
+	}
+	return true
+}
+
+func (s *Service) finishBillingRecordState(user, workspace string, site *Site, state *billingRecordState, allowed func(context.Context) bool) {
+	ctx, result, q, plan := state.ctx, state.result, state.query, state.plan
+	pages := result.Pagination
 	if result.Status == "ok" {
 		if plan.newAPI && plan.window.From.IsZero() && len(result.Records) == 0 && q.Mode != "records" {
 			pages.Complete = false
-			uncertain = true
+			state.uncertain = true
 			result.WindowNote = "站方默认时间范围内未匹配，请指定账单发生时间继续核查"
 		}
 		switch {
-		case uncertain:
+		case state.uncertain:
 			billingFailure(&result.AIBillingSummary, "partial", "站方筛选、账单总数或分页范围未能完整确认；请按返回范围继续或缩小条件", true)
 		case (q.Mode != "records" || len(result.Records) == 0) && !pages.Complete:
 			if pages.HasMore {
@@ -866,5 +889,176 @@ func (s *Service) ReadAIBillingRecords(ctx context.Context, user, workspace stri
 		result.Records, result.AmountBasis, result.Pagination = nil, nil, nil
 		billingFailure(&result.AIBillingSummary, "partial", "查询期间本站登录、配置或读取许可发生变化，结果未采用，请重新查询", true)
 	}
-	return result
+}
+
+// ReadAIBillingRecords uses the same page planner as the multi-target entry.
+func (s *Service) ReadAIBillingRecords(ctx context.Context, user, workspace string, q AIBillingRecordQuery, allowed func(context.Context) bool, slots *AIReadSlots) AIBillingRecords {
+	return s.ReadAIBillingRecordsBatch(ctx, user, workspace, q.SiteID, []AIBillingRecordQuery{q}, allowed, slots)[0]
+}
+
+type billingPageGroup struct {
+	path   string
+	params url.Values
+	states []*billingRecordState
+}
+type billingSummaryTask struct {
+	ctx    context.Context
+	result *AIBillingRecords
+}
+type billingSummaryGroup struct {
+	path   string
+	params url.Values
+	tasks  []billingSummaryTask
+}
+
+// ReadAIBillingRecordsBatch acquires each native page only once. Each target
+// projects and verifies that page independently, while the raw response is
+// still in scope. Only projected results survive the page.
+func (s *Service) ReadAIBillingRecordsBatch(ctx context.Context, user, workspace, siteID string, queries []AIBillingRecordQuery, allowed func(context.Context) bool, slots *AIReadSlots) []AIBillingRecords {
+	results := make([]AIBillingRecords, len(queries))
+	if len(queries) == 0 {
+		return results
+	}
+	ctx = context.WithValue(ctx, billingBasisCacheKey{}, &billingBasisCache{})
+	var initial AIBillingSummary
+	initial.Status = "not_mapped"
+	site := s.billingSite(ctx, user, workspace, siteID, allowed, slots, &initial)
+	pageGroups := map[string]*billingPageGroup{}
+	summaryGroups := map[string]*billingSummaryGroup{}
+	var orderedPages []*billingPageGroup
+	var orderedSummaries []*billingSummaryGroup
+	asOf := time.Now()
+	for i, q := range queries {
+		if q.AsOf.IsZero() {
+			q.AsOf = asOf
+		}
+		result := &results[i]
+		result.AIBillingSummary = initial
+		if !q.Window.From.IsZero() {
+			result.RequestedWindow = &q.Window
+		}
+		if site == nil {
+			continue
+		}
+		if q.SiteID != siteID {
+			billingFailure(&result.AIBillingSummary, "not_mapped", "账单目标与站点不一致", false)
+			continue
+		}
+		if q.Mode == "summary" && q.Kind == "consumption" && q.PreferNative {
+			summary := result.AIBillingSummary
+			scope, path, params, ok := s.prepareBillingSummary(ctx, site, q.AIBillingSummaryQuery, allowed, slots, &summary)
+			if ok {
+				result.AIBillingSummary = summary
+				key := path + "?" + params.Encode()
+				group := summaryGroups[key]
+				if group == nil {
+					group = &billingSummaryGroup{path: path, params: params}
+					summaryGroups[key] = group
+					orderedSummaries = append(orderedSummaries, group)
+				}
+				group.tasks = append(group.tasks, billingSummaryTask{scope, result})
+				continue
+			}
+			fallback := summary.SourcePath == "" &&
+				(site.Platform == PlatformNewAPI && (q.KeyID != "" || q.KeyName != "" || q.Stream != nil) ||
+					site.Platform == PlatformSub2API && (q.Window.StartDate == "" || q.GroupName != "" || q.BindingGroupID == "" && q.BindingGroupName != "")) &&
+				(summary.Status == "not_supported" || summary.Status == "not_mapped")
+			if !fallback {
+				result.AIBillingSummary = summary
+				continue
+			}
+		}
+		state := s.prepareBillingRecordState(ctx, site, q, allowed, slots, result)
+		if state == nil {
+			continue
+		}
+		key := state.plan.path + "?" + state.plan.params.Encode() + "|" + strconv.Itoa(state.query.Page) + "|" + strconv.Itoa(state.query.PageSize)
+		group := pageGroups[key]
+		if group == nil {
+			group = &billingPageGroup{path: state.plan.path, params: state.plan.params}
+			pageGroups[key] = group
+			orderedPages = append(orderedPages, group)
+		}
+		group.states = append(group.states, state)
+	}
+	for _, group := range orderedSummaries {
+		raw, err := s.platformService.AIReadGET(group.tasks[0].ctx, site, group.path, group.params, true)
+		for _, task := range group.tasks {
+			result := &task.result.AIBillingSummary
+			if err != nil {
+				billingNetworkFailure(result, err)
+				continue
+			}
+			at := time.Now().UTC()
+			result.ObservedAt, result.HTTPStatus = &at, 200
+			if !s.projectBillingSummary(task.ctx, site, raw, result) {
+				billingFailure(result, "shape_changed", "站方没有返回可确认的账户消费汇总，请核对本站接口版本", true)
+			} else if !s.billingSiteUnchanged(task.ctx, user, workspace, site) {
+				result.Metrics, result.AmountBasis = nil, nil
+				billingFailure(result, "partial", "查询期间本站登录或配置发生变化，结果未采用，请重新查询", true)
+			}
+		}
+	}
+	for _, group := range orderedPages {
+		active := group.states
+		start := active[0].query.Page
+		for page := start; len(active) > 0; page++ {
+			pending := make([]*billingRecordState, 0, len(active))
+			for _, state := range active {
+				q := state.query
+				if page >= q.Page+q.MaxPages {
+					continue
+				}
+				if q.ReservePage != nil && !q.ReservePage(0) {
+					billingFailure(&state.result.AIBillingSummary, "partial", "本批账单结果达到读取大小限制，请从该页继续", true)
+					state.result.Pagination.HasMore = true
+					next := page
+					state.result.Pagination.NextPage = &next
+					continue
+				}
+				pending = append(pending, state)
+			}
+			if len(pending) == 0 {
+				break
+			}
+			first := pending[0]
+			params := url.Values{}
+			for key, values := range group.params {
+				params[key] = append([]string(nil), values...)
+			}
+			if !first.plan.detail {
+				pageKey := "page"
+				if first.plan.newAPI {
+					pageKey = "p"
+				}
+				params.Set(pageKey, strconv.Itoa(page))
+				params.Set("page_size", strconv.Itoa(first.query.PageSize))
+				if !first.plan.newAPI {
+					params.Set("sort_by", "created_at")
+					params.Set("sort_order", "desc")
+				}
+			}
+			raw, err := s.platformService.AIReadGET(first.ctx, site, group.path, params, true)
+			active = nil
+			for _, state := range pending {
+				if state.applyPage(page, raw, err) {
+					active = append(active, state)
+				}
+			}
+		}
+		for _, state := range group.states {
+			s.finishBillingRecordState(user, workspace, site, state, allowed)
+		}
+	}
+	return results
+}
+
+func safeBillingEndpoint(raw string) string {
+	path, _, _ := strings.Cut(raw, "?")
+	switch path {
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/images/generations", "/v1/images/edits", "/v1/embeddings", "/v1/audio/transcriptions", "/v1/audio/speech", "/v1/models", "/v1/realtime", "/v1/messages/count_tokens":
+		return path
+	default:
+		return ""
+	}
 }

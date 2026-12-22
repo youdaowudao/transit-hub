@@ -317,6 +317,54 @@ func TestSiteReadCanceledAfterSuccessfulResponseStillSavesLogin(t *testing.T) {
 	}
 }
 
+func TestAIStationReadDisconnectionAfterRefreshDispatchPreservesRotation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int32
+	svc, cache, repo, site := siteReadExtraService(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/api/v1/auth/refresh" {
+			t.Error("canceled query continued with statistics")
+			return nil, errors.New("unexpected request")
+		}
+		calls.Add(1)
+		// The source consumed the old refresh token before delivering its new pair.
+		cancel()
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		return siteReadExtraSuccess(r)
+	})
+	svc.ReadAIStationPerformance(ctx, site.UserID, site.AdminAccountID, StationPerformanceTarget{SiteID: site.ID, Range: "24h"}, func(context.Context) bool { return true }, NewAIReadSlots())
+	current, _ := cache.Get(t.Context(), site.ID)
+	if calls.Load() != 1 || current.Session.AccessToken != "fixture-new" || staleDurable(repo).Session.AccessToken != "fixture-new" {
+		t.Fatal("disconnection after refresh dispatch discarded the rotated session")
+	}
+}
+
+func TestAIReadQueuedRefreshCancellationDoesNotRegisterFlight(t *testing.T) {
+	var calls atomic.Int32
+	svc, _, _, site := siteReadExtraService(t, func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return siteReadExtraSuccess(r)
+	})
+	slots := NewAIReadSlots()
+	for range 3 {
+		release, err := slots.acquire(t.Context(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := svc.PrepareAIReadSession(ctx, site, func(context.Context) bool { return true }, slots); err == nil || calls.Load() != 0 {
+		t.Fatal("canceled queued renewal reached source")
+	}
+	if _, err := svc.prepareSiteReadSession(t.Context(), *site, time.Minute, true); err != nil || calls.Load() != 1 {
+		t.Fatal("queued AI renewal affected ordinary synchronization")
+	}
+}
+
 func TestSiteReadRefreshThresholdsRemainIndependent(t *testing.T) {
 	var calls atomic.Int32
 	svc, cache, repo, site := siteReadExtraService(t, func(r *http.Request) (*http.Response, error) { calls.Add(1); return siteReadExtraSuccess(r) })
@@ -505,5 +553,34 @@ func TestSiteReadPauseSurvivesReloadAndDoesNotAffectOtherLoginTypes(t *testing.T
 		if svc.platformService.sessionNeedsRefresh(session, time.Minute, true) {
 			t.Fatal("unrelated login types acquired a new refresh behavior")
 		}
+	}
+}
+
+func TestAIReadDispatchedRefreshEOFIsUncertainAndNotRepeatedInBatch(t *testing.T) {
+	for _, scenario := range []string{"transport", "invalid-json", "no-access-token"} {
+		t.Run(scenario, func(t *testing.T) {
+			var calls atomic.Int32
+			svc, _, repo, site := siteReadExtraService(t, func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				if scenario == "transport" {
+					return nil, io.ErrUnexpectedEOF
+				}
+				body := `{"code":0,"data":{}}`
+				if scenario == "invalid-json" {
+					body = `{"code":0,"data":`
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			ctx := WithAIReadBatch(t.Context())
+			for range 2 {
+				_, err := svc.PrepareAIReadSession(ctx, site, func(context.Context) bool { return true }, NewAIReadSlots())
+				if err == nil || !strings.Contains(err.Error(), "续期结果未确认") {
+					t.Fatal("dispatched response loss must report uncertain rotation")
+				}
+			}
+			if calls.Load() != 1 || SiteReadAuthError(&repo.durable) != nil {
+				t.Fatal("uncertain rotation was repeated or incorrectly paused")
+			}
+		})
 	}
 }

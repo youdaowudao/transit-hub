@@ -619,16 +619,45 @@ func TestAIMainFinalRequestSuccessRate(t *testing.T) {
 
 func TestAIMainGroupRoutingOrderNullAndOrder(t *testing.T) {
 	_, _, f, mux := mainFixtureService()
-	f.responses = map[string]any{"/api/v1/admin/groups": mainObject{"items": []any{mainObject{"id": 1, "model_routing_order": nil}, mainObject{"id": 2, "model_routing_order": []any{}}, mainObject{"id": 3, "model_routing_order": []any{"gpt-*", "gemini-*"}}}, "total": 3}}
+	f.responses = map[string]any{"/api/v1/admin/groups": mainObject{"items": []any{mainObject{"id": 1, "model_routing_order": nil, "image_price_8k": nil}, mainObject{"id": 2, "model_routing_order": []any{}, "image_price_8k": json.Number("0")}, mainObject{"id": 3, "model_routing_order": []any{"gpt-*", "gemini-*"}, "image_price_8k": json.Number("0.12345678")}}, "total": 3}}
 	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
 	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"groups","type":"catalog","view":"groups"}]}`, fixtureIP, false)
 	for _, want := range []string{`"model_routing_order":null`, `"model_routing_order":[]`, `"model_routing_order":["gpt-*","gemini-*"]`} {
 		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
-			t.Errorf("routing order evidence missing %s", want)
+			t.Errorf("group projection evidence missing %s", want)
 		}
 	}
+	var response struct {
+		Results []mainQueryResult `json:"results"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(w.Body.String()))
+	decoder.UseNumber()
+	if err := decoder.Decode(&response); err != nil || len(response.Results) != 1 || len(response.Results[0].Data) != 1 {
+		t.Fatal("group response", err)
+	}
+	items, ok := mainGet(response.Results[0].Data[0].Value, "items").([]any)
+	if !ok || len(items) != 3 {
+		t.Fatal("group list shape")
+	}
+	expected := map[json.Number]any{"1": nil, "2": json.Number("0"), "3": json.Number("0.12345678")}
+	for _, item := range items {
+		row, ok := item.(mainObject)
+		if !ok {
+			t.Fatal("group row shape")
+		}
+		id, ok := row["id"].(json.Number)
+		want, known := expected[id]
+		price, present := row["image_price_8k"]
+		if !ok || !known || !present || price != want {
+			t.Fatalf("group %s unexpected 8K price", id)
+		}
+		delete(expected, id)
+	}
+	if len(expected) != 0 {
+		t.Fatal("expected 8K price rows missing")
+	}
 	if strings.Contains(w.Body.String(), "unclassified_fields") {
-		t.Fatal("known null routing order misclassified")
+		t.Fatal("known group fields misclassified")
 	}
 }
 

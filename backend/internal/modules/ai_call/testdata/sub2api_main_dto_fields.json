@@ -342,6 +342,7 @@
       "image_price_1k": "number",
       "image_price_2k": "number",
       "image_price_4k": "number",
+      "image_price_8k": "number",
       "image_rate_independent": "bool",
       "image_rate_multiplier": "number",
       "is_exclusive": "bool",
@@ -700,5 +701,5 @@
       "user_name": "string"
     }
   },
-  "source_revision": "c3db57ebe"
+  "source_revision": "7b3171fa8"
 }

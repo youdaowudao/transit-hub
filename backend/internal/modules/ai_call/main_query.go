@@ -74,6 +74,7 @@ type mainQueryBatch struct {
 	session     upstream.Session
 	allowed     func(context.Context, bool) bool
 	platform    mainQueryPlatform
+	asOf        time.Time
 	mu          sync.Mutex
 	cached      map[string]*mainQueryCached
 	outputSize  int
@@ -130,7 +131,7 @@ func (s *Service) mainQuery(w http.ResponseWriter, r *http.Request) {
 		list, err := s.store.mainWorkspaces(checkCtx, ips, owner.WorkspaceID)
 		return err == nil && len(list) == 1 && list[0].Owner == owner && (!details || (list[0].MainDetailsOrigin != "" && list[0].MainDetailsOrigin == session.BaseURL))
 	}
-	batch := &mainQueryBatch{service: s, owner: owner, session: session, allowed: allowed, platform: s.upstreamRead.platform.(mainQueryPlatform), cached: make(map[string]*mainQueryCached)}
+	batch := &mainQueryBatch{service: s, owner: owner, session: session, allowed: allowed, platform: s.upstreamRead.platform.(mainQueryPlatform), asOf: time.Now(), cached: make(map[string]*mainQueryCached)}
 	result := make([]mainQueryResult, len(input.Queries))
 	seen := make(map[string]bool, len(input.Queries))
 	var jobs []int
@@ -226,7 +227,7 @@ func (b *mainQueryBatch) execute(ctx context.Context, item mainQueryItem) mainQu
 		b.appendResult(&result, value, mainQuerySource{Path: "Hub", Method: "local", Status: "ok", ReceivedAt: time.Now().UTC()}, nil)
 		return result
 	}
-	plan, err := planMainQuery(item)
+	plan, err := planMainQuery(item, b.asOf)
 	if err != nil {
 		result.Status = "invalid"
 		if upstream.UnsafeAIQueryText(result.Type) || !requestIDPattern.MatchString(result.Type) {
@@ -271,6 +272,9 @@ func (b *mainQueryBatch) execute(ctx context.Context, item mainQueryItem) mainQu
 			return b.catalogTargets(ctx, plan.TargetGroup, plan.TargetModels)
 		})
 		b.appendResult(&result, value, source, err)
+	}
+	if item.Type == "usage" && item.View == "successRate" {
+		result.Aggregate = aggregateMainSuccessRate(result.Data)
 	}
 	if plan.Rolling && len(result.Data) == len(plan.Calls) {
 		var missing []string
@@ -581,7 +585,7 @@ func mainSourceWindow(call mainReadCall) map[string]string {
 
 func mainSourceFilters(query url.Values) map[string]string {
 	filters := map[string]string{}
-	for _, key := range []string{"user_id", "api_key_id", "account_id", "group_id", "group", "api_key_group_id", "request_id", "task_id", "page", "page_size", "limit", "top_n", "platform", "model", "model_source", "display", "kind", "sort_by", "sort_order", "include_window_stats", "include_running", "include_avoidance", "include_scheduler_score", "include_upstream_errors", "include_video_pricing_comparison", "include_pricing_anomalies", "status", "status_codes", "phase", "scope", "dimension", "reason", "route_family", "protocol", "metric"} {
+	for _, key := range []string{"user_id", "api_key_id", "account_id", "group_id", "group", "api_key_group_id", "request_id", "task_id", "page", "page_size", "limit", "top_n", "platform", "model", "model_source", "display", "kind", "sort_by", "sort_order", "include_window_stats", "include_running", "include_avoidance", "include_scheduler_score", "include_upstream_errors", "include_video_pricing_comparison", "include_pricing_anomalies", "status", "status_codes", "phase", "scope", "dimension", "reason", "route_family", "protocol", "metric", "send_state"} {
 		if value := strings.Join(query[key], ","); value != "" {
 			if !upstream.LooksLikeAICredential(value) {
 				filters[key] = value
@@ -733,13 +737,13 @@ func (b *mainQueryBatch) appendResult(result *mainQueryResult, value any, source
 	}
 	if source.Path == mainAdminPath+"/accounts" {
 		if source.Filters["include_window_stats"] == "1" && mainGet(value, "stats_window") == nil {
-			result.Missing = append(result.Missing, "主站未返回要求的统计窗口，请核对连接是否为完整管理员JWT及接口版本")
+			result.Missing = append(result.Missing, "主站未返回要求的统计窗口，请核对连接是否为完整管理员及接口版本")
 		}
 		if source.Filters["include_running"] == "1" && mainGet(value, "running_available") != true {
 			result.Missing = append(result.Missing, "主站未提供可用的运行中请求摘要，可能受连接权限或运行观测状态限制")
 		}
 		if source.Filters["include_avoidance"] == "1" && mainGet(mainGet(value, "avoidance_snapshot"), "available") != true {
-			result.Missing = append(result.Missing, "主站未返回可用的避让快照，请核对完整管理员JWT及观测状态")
+			result.Missing = append(result.Missing, "主站未返回可用的避让快照，请核对完整管理员权限及观测状态")
 		}
 	}
 	if source.Path == mainAdminPath+"/usage/cache-hit-rate" && mainGet(value, "error_state") != nil && mainGet(value, "error_state") != "available" {

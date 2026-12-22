@@ -77,18 +77,19 @@ type caddyPageResult struct {
 }
 
 type caddyQueryResult struct {
-	ID          string               `json:"id"`
-	View        string               `json:"view"`
-	Status      string               `json:"status"`
-	Window      map[string]time.Time `json:"window,omitempty"`
-	Sources     []caddySourceInfo    `json:"sources,omitempty"`
-	Coverage    []caddyCoverage      `json:"coverage,omitempty"`
-	Page        caddyPageResult      `json:"page"`
-	Data        []map[string]any     `json:"data"`
-	Aggregate   map[string]any       `json:"aggregate,omitempty"`
-	Association *caddyAssociation    `json:"association,omitempty"`
-	Missing     []string             `json:"missing,omitempty"`
-	Error       *chanshui.Problem    `json:"error,omitempty"`
+	ID                    string               `json:"id"`
+	View                  string               `json:"view"`
+	Status                string               `json:"status"`
+	Window                map[string]time.Time `json:"window,omitempty"`
+	Sources               []caddySourceInfo    `json:"sources,omitempty"`
+	Coverage              []caddyCoverage      `json:"coverage,omitempty"`
+	Page                  caddyPageResult      `json:"page"`
+	Data                  []map[string]any     `json:"data"`
+	Aggregate             map[string]any       `json:"aggregate,omitempty"`
+	Association           *caddyAssociation    `json:"association,omitempty"`
+	AssociationDurationMS *float64             `json:"association_duration_ms,omitempty"`
+	Missing               []string             `json:"missing,omitempty"`
+	Error                 *chanshui.Problem    `json:"error,omitempty"`
 }
 
 func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor, error) {
@@ -264,40 +265,71 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	results := make([]caddyQueryResult, 0, len(input.Queries))
+	plans := make([]caddyPlannedQuery, 0, len(input.Queries))
 	seen := map[string]bool{}
-	var mainBatch *mainQueryBatch
-	mainTried := false
-	remaining := (8 << 20) - 512 - len(owner.WorkspaceID) - len(input.Queries)*1024
 	for _, item := range input.Queries {
-		result := caddyQueryResult{ID: item.ID, View: item.View, Status: "invalid", Data: []map[string]any{}}
+		plan := caddyPlannedQuery{item: item, result: caddyQueryResult{ID: item.ID, View: item.View, Status: "invalid", Data: []map[string]any{}}}
 		if !requestIDPattern.MatchString(item.ID) || upstream.UnsafeAIQueryText(item.ID) || seen[item.ID] {
-			// Do not reflect arbitrary invalid labels supplied in JSON.
-			result.ID = ""
-			result.View = ""
-			result.Error = makeProblem("input", "每项查询应提供唯一的字母、数字、下划线或连字符编号", "not_started", true)
+			plan.result.ID = ""
+			plan.result.View = ""
+			plan.result.Error = makeProblem("input", "每项查询应提供唯一的字母、数字、下划线或连字符编号", "not_started", true)
 		} else {
 			seen[item.ID] = true
 			f, cursor, err := caddyParse(item, now)
 			if err != nil {
-				if !mainHas("access user request runtime", result.View) {
-					result.View = ""
+				if !mainHas("access user request runtime", plan.result.View) {
+					plan.result.View = ""
 				}
 				if errors.Is(err, errMainUnsupported) {
-					result.Status = "unsupported"
-					result.View = ""
+					plan.result.Status = "unsupported"
+					plan.result.View = ""
 				}
-				result.Error = makeProblem("input", err.Error(), "not_started", true)
+				plan.result.Error = makeProblem("input", err.Error(), "not_started", true)
 			} else {
-				if (item.View == "user" || item.View == "request") && !mainTried {
-					mainTried = true
-					mainBatch = newCaddyMainBatch(ctx, s, owner, ips, allowed)
-				}
-				result = reader.execute(ctx, owner.WorkspaceID, item, f, cursor, mainBatch, remaining)
+				plan.filters = f
+				plan.prior = cursor
+				plan.valid = true
 			}
 		}
+		plans = append(plans, plan)
+	}
+	var mainBatch *mainQueryBatch
+	mainTried := false
+	remaining := (8 << 20) - 512 - len(owner.WorkspaceID) - len(input.Queries)*1024
+	appendResult := func(result caddyQueryResult) {
 		packed, _ := json.Marshal(result)
 		remaining -= len(packed)
 		results = append(results, result)
+	}
+	for i := 0; i < len(plans); {
+		plan := plans[i]
+		if !plan.valid {
+			appendResult(plan.result)
+			i++
+			continue
+		}
+		if (plan.item.View == "user" || plan.item.View == "request") && !mainTried {
+			mainTried = true
+			mainBatch = newCaddyMainBatch(ctx, s, owner, ips, allowed)
+		}
+		// At most four narrow requests share a physical read, using their own
+		// bounded accumulators. Mixed views and continuations retain their
+		// independent snapshot/cursor handling.
+		if plan.shareable() {
+			end := i + 1
+			for end < len(plans) && end-i < 4 && plans[end].shareable() {
+				end++
+			}
+			if end-i > 1 {
+				for _, read := range reader.prepareNarrowRequests(ctx, owner.WorkspaceID, plans[i:end], mainBatch) {
+					appendResult(read.finish(remaining))
+				}
+				i = end
+				continue
+			}
+		}
+		appendResult(reader.execute(ctx, owner.WorkspaceID, plan.item, plan.filters, plan.prior, mainBatch, remaining))
+		i++
 	}
 	if !allowed(r.Context()) {
 		fail(w, 403, makeProblem("permission", "Caddy 日志读取许可、来源 IP 或日志源配置已变化，请核对 AI 调用设置；未返回查询结果", "not_started", false))
@@ -351,22 +383,25 @@ func (service *caddyService) selectSources(workspace, view string, f caddyFilter
 	return selected
 }
 
-func (service *caddyService) execute(ctx context.Context, workspace string, item caddyQueryItem, f caddyFilters, prior *caddyCursor, mainBatch *mainQueryBatch, budget int) caddyQueryResult {
+func (service *caddyService) prepareRead(ctx context.Context, workspace string, item caddyQueryItem, f caddyFilters, prior *caddyCursor, mainBatch *mainQueryBatch) caddyPreparedRead {
 	result := caddyQueryResult{ID: item.ID, View: item.View, Status: "ok", Data: []map[string]any{}, Page: caddyPageResult{CanRestart: true}}
 	sources := service.selectSources(workspace, item.View, f)
 	if len(sources) == 0 {
 		result.Status = "unavailable"
 		result.Error = makeProblem("source", "没有获准查询的 Caddy 日志源、域名或运行日志权限，请由运维核对当前工作区的日志源授权", "not_started", false)
-		return result
+		return caddyPreparedRead{result: result}
 	}
 	if item.View == "user" || item.View == "request" {
+		started := time.Now()
 		result.Association = resolveMainEvidence(ctx, mainBatch, &f)
+		elapsed := float64(time.Since(started)) / float64(time.Millisecond)
+		result.AssociationDurationMS = &elapsed
 		if !result.Association.hasEvidence() && !caddyHasDirectCondition(f) {
 			result.Status = "unavailable"
 			result.Error = makeProblem("association", caddyAssociationMissing(result.Association), "not_started", true)
 			result.Missing = result.Association.Missing
 			result.Window = map[string]time.Time{"start_time": f.Start, "end_time": f.End}
-			return result
+			return caddyPreparedRead{result: result}
 		}
 	}
 	result.Window = map[string]time.Time{"start_time": f.Start, "end_time": f.End}
@@ -379,21 +414,33 @@ func (service *caddyService) execute(ctx context.Context, workspace string, item
 	current := caddyCursor{Query: caddyHash([]any{caddyFilterHash(workspace, item.View, f), scope}), Start: f.Start, End: f.End, Files: map[string][]caddyFileBoundary{}, Journal: map[string]string{}, Main: result.Association.digest()}
 	if prior != nil {
 		if prior.Main != current.Main {
-			return caddyRestart(result, "主站关联记录已变化，请按原条件重新查询第一页")
+			return caddyPreparedRead{result: caddyRestart(result, "主站关联记录已变化，请按原条件重新查询第一页")}
 		}
 		if prior.Query != current.Query {
-			return caddyRestart(result, caddySnapshotChanged)
+			return caddyPreparedRead{result: caddyRestart(result, caddySnapshotChanged)}
 		}
 	}
 	scan := newCaddyAccumulator(f, prior, result.Association, item.View)
+	return caddyPreparedRead{result: result, current: current, scan: scan, sources: sources, prior: prior}
+}
+
+func (service *caddyService) execute(ctx context.Context, workspace string, item caddyQueryItem, f caddyFilters, prior *caddyCursor, mainBatch *mainQueryBatch, budget int) caddyQueryResult {
+	read := service.prepareRead(ctx, workspace, item, f, prior, mainBatch)
+	if read.scan == nil {
+		return read.result
+	}
+	result, current, scan, sources := read.result, read.current, read.scan, read.sources
+	f = scan.filters
 	for _, selected := range sources {
 		source, grant := selected.source, selected.grant
+		started := time.Now()
 		result.Sources = append(result.Sources, source.info(grant))
 		coverage := caddyCoverage{SourceID: source.ID, Complete: true, RotationConfigured: source.RotationGlob != ""}
 		if item.View == "runtime" {
 			select {
 			case service.runtimeSlot <- struct{}{}:
 				current.Journal[source.ID] = scanRuntime(ctx, service, source, grant, f.Start, f.End, &coverage, func(record caddyRecord) { scan.add(record, &coverage) })
+				coverage.PhysicalBytes, coverage.PhysicalLines = coverage.Bytes, coverage.Lines
 				<-service.runtimeSlot
 			case <-ctx.Done():
 				coverage.incomplete(caddyScanInterrupted)
@@ -416,6 +463,7 @@ func (service *caddyService) execute(ctx context.Context, workspace string, item
 						return caddyRestart(result, caddySnapshotChanged)
 					}
 					coverage.incomplete("无法打开固定访问日志或轮转文件，请由运维检查文件与服务读取权限")
+					coverage.ElapsedMS = float64(time.Since(started)) / float64(time.Millisecond)
 					result.Coverage = append(result.Coverage, coverage)
 					continue
 				}
@@ -436,8 +484,14 @@ func (service *caddyService) execute(ctx context.Context, workspace string, item
 		if item.View != "runtime" && !coverage.RotationConfigured {
 			coverage.note("此来源未配置轮转日志，统计仅覆盖当前访问文件")
 		}
+		coverage.ElapsedMS = float64(time.Since(started)) / float64(time.Millisecond)
 		result.Coverage = append(result.Coverage, coverage)
 	}
+	return finishCaddyRead(result, current, scan, prior, budget)
+}
+
+func finishCaddyRead(result caddyQueryResult, current caddyCursor, scan *caddyAccumulator, prior *caddyCursor, budget int) caddyQueryResult {
+	f := scan.filters
 	if len(current.Journal) == 0 {
 		current.Journal = nil
 	}
@@ -546,6 +600,7 @@ func clearCaddyResultData(result *caddyQueryResult) {
 	result.Data = []map[string]any{}
 	result.Aggregate = nil
 	result.Association = nil
+	result.AssociationDurationMS = nil
 	result.Coverage = nil
 	result.Missing = nil
 	result.Page = caddyPageResult{CanRestart: true}

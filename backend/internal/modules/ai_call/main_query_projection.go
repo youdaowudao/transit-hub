@@ -138,6 +138,12 @@ func mainRowField(out mainObject, in any, key string, project mainProjection) {
 }
 
 func mainValueArray(out mainObject, in any, key string, numbers bool) {
+	if obj, ok := in.(map[string]any); ok {
+		if value, exists := obj[key]; exists && value == nil {
+			out[key] = nil
+			return
+		}
+	}
 	value := mainGet(in, key)
 	rows, ok := value.([]any)
 	if !ok {
@@ -844,6 +850,12 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 		return mainPage(value, mainError), nil
 	case "errorDetail":
 		return mainErrorDetail(value), nil
+	case "requestCount":
+		count, ok := mainInteger(mainGet(value, "total"))
+		if !ok || count.Sign() < 0 {
+			return nil, errors.New("主站未返回有效的终态请求总数")
+		}
+		return mainObject{"kind": call.Query.Get("kind"), "total": json.Number(count.String())}, nil
 	case "requests":
 		return mainPage(value, func(v any) mainObject {
 			row := mainFields(v, mainEventIDs+" duration_ms first_token_ms status_code error_id", mainEventInfo+" kind phase severity", "stream")
@@ -869,7 +881,7 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 		out := mainFields(value, "", mainTimeInfo+" error_state", "")
 		mainRowField(out, value, "items", mainCache)
 		out["model_filter_source"] = "requested"
-		out["coverage_note"] = "requests 为已记录用量请求，upstream_error_count/rate_limit_count 为错误事件；两者不能计算客户端成功率。当前调度状态不代表历史可用性。日历日截至生成或取数时。"
+		out["coverage_note"] = "requests 为已记录用量请求，upstream_error_count/rate_limit_count 为错误事件；客户端终态请求成功率请使用 usage/successRate。当前调度状态不代表历史可用性。日历日截至生成或取数时。"
 		return out, nil
 	case "accountToday", "userToday", "keyToday":
 		out := mainObject{}

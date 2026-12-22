@@ -854,3 +854,158 @@ func TestAICaddyReviewQueryLabelsDoNotReflectCredentials(t *testing.T) {
 		t.Fatal("Caddy unsafe label reflected")
 	}
 }
+
+func TestAICaddyNarrowRequestBatchSharesPhysicalRead(t *testing.T) {
+	service, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{}
+	for i := 0; i < 3; i++ {
+		f.responses[fmt.Sprintf("/api/v1/admin/ops/errors/%d", i+1)] = mainObject{"id": i + 1, "request_id": fmt.Sprintf("fixture-%d", i+1), "created_at": time.Unix(1797836700+int64(i*20), 0).UTC().Format(time.RFC3339), "client_ip": "192.0.2.17"}
+	}
+	rows := ""
+	for i := 0; i < 3; i++ {
+		rows += fmt.Sprintf(`{"ts":%d,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses","remote_ip":"192.0.2.17"},"request_id":"fixture-%d","status":408,"duration":1}`+"\n", 1797836700+i*20, i+1)
+	}
+	rows += `{"ts":1797836710,"request":{"host":"other.example.test","method":"POST","uri":"/v1/responses"},"status":408,"bytes_read":999}` + "\n"
+	configureCaddyFixture(t, service, rows)
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	var queries []any
+	for i := 0; i < 3; i++ {
+		stamp := time.Unix(1797836700+int64(i*20), 0).UTC()
+		queries = append(queries, mainObject{"id": fmt.Sprintf("q%d", i), "view": "request", "filters": mainObject{"error_id": i + 1, "method": "POST", "start_time": stamp.Add(-4 * time.Second).Format(time.RFC3339), "end_time": stamp.Add(4 * time.Second).Format(time.RFC3339), "page_size": 10}})
+	}
+	raw, _ := json.Marshal(mainObject{"queries": queries})
+	w := request(mux, "POST", "/api/ai/caddy-query", string(raw), fixtureIP, false)
+	var r struct {
+		Results []struct {
+			Status   string       `json:"status"`
+			Data     []mainObject `json:"data"`
+			Coverage []struct {
+				PhysicalBytes int64 `json:"physicalScannedBytes"`
+				PhysicalLines int64 `json:"physicalScannedLines"`
+				Shared        bool  `json:"sharedScan"`
+				Complete      bool  `json:"complete"`
+			} `json:"coverage"`
+		} `json:"results"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &r) != nil || len(r.Results) != 3 {
+		t.Fatal("batch shape")
+	}
+	var bytes, lines int64
+	for i, result := range r.Results {
+		if result.Status != "ok" || len(result.Data) != 1 || result.Data[0]["request_id"] != fmt.Sprintf("fixture-%d", i+1) || result.Data[0]["bytes_read_state"] != "not_recorded" || len(result.Coverage) != 1 || !result.Coverage[0].Complete || !result.Coverage[0].Shared {
+			t.Errorf("batch result %d not correct/shared", i)
+			continue
+		}
+		bytes += result.Coverage[0].PhysicalBytes
+		lines += result.Coverage[0].PhysicalLines
+	}
+	if bytes != int64(len(rows)) || lines != 4 {
+		t.Errorf("actual physical reads bytes=%d lines=%d want %d/4", bytes, lines, len(rows))
+	}
+}
+
+func TestAICaddySharedRequestOverlapAndContinuation(t *testing.T) {
+	service, _, f, mux := mainFixtureService()
+	stamp := time.Unix(1797836700, 0).UTC()
+	f.responses = map[string]any{
+		"/api/v1/admin/ops/errors/1": mainObject{"id": 1, "request_id": "fixture-first", "created_at": stamp.Format(time.RFC3339), "client_ip": "192.0.2.17"},
+		"/api/v1/admin/ops/errors/2": mainObject{"id": 2, "request_id": "fixture-second", "created_at": stamp.Add(time.Second).Format(time.RFC3339), "client_ip": "192.0.2.17"},
+	}
+	configureCaddyFixture(t, service, `{"ts":1797836700,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses","remote_ip":"192.0.2.17"},"status":408,"duration":1,"bytes_read":0}
+{"ts":1797836701,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses","remote_ip":"192.0.2.17"},"status":499,"duration":2,"bytes_read":"invalid"}
+`)
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"caddyReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	selector := func(id int, cursor string) mainObject {
+		filter := mainObject{"error_id": id, "start_time": stamp.Add(-4 * time.Second).Format(time.RFC3339), "end_time": stamp.Add(4 * time.Second).Format(time.RFC3339), "page_size": 1}
+		if cursor != "" {
+			filter["cursor"] = cursor
+		}
+		return mainObject{"id": fmt.Sprintf("q%d", id), "view": "request", "filters": filter}
+	}
+	read := func(queries ...mainObject) []caddyQueryResult {
+		t.Helper()
+		raw, _ := json.Marshal(mainObject{"queries": queries})
+		w := request(mux, "POST", "/api/ai/caddy-query", string(raw), fixtureIP, false)
+		var r struct {
+			Results []caddyQueryResult `json:"results"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &r) != nil || len(r.Results) != len(queries) {
+			t.Fatal("query failed")
+		}
+		return r.Results
+	}
+	shared := read(selector(1, ""), selector(2, ""))
+	for i, r := range shared {
+		if r.Status != "ok" || len(r.Data) != 1 || r.Aggregate["total"] != float64(2) || !r.Page.HasMore || r.Page.NextCursor == "" || r.Data[0]["bytes_read_state"] != "invalid" {
+			t.Fatal("incomplete shared result", i)
+		}
+		evidence := mainGet(r.Data[0]["association"], "evidence").([]any)
+		if mainGet(evidence[0], "id") != float64(i+1) {
+			t.Fatal("cross-query association leaked")
+		}
+		// A shared cursor keeps the same source snapshot when consumed through
+		// the ordinary independent query path.
+		next := read(selector(i+1, r.Page.NextCursor))[0]
+		if next.Status != "ok" || next.Page.HasMore || len(next.Data) != 1 || next.Data[0]["bytes_read"] != float64(0) {
+			t.Fatal("shared cursor continuation changed", i)
+		}
+	}
+}
+
+func BenchmarkCaddyNarrowRequestReads(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "api-access.log")
+	row := `{"ts":1797830000,"request":{"host":"api.example.test","method":"POST","uri":"/v1/responses","headers":{"User-Agent":["synthetic-agent"],"Content-Length":["1024"],"Content-Type":["application/json"]}},"status":200,"duration":2,"size":10}` + "\n"
+	file, err := os.Create(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const size = 64 << 20
+	block := strings.Repeat(row, 256)
+	for count := 0; count < size; count += len(block) {
+		if _, err := file.WriteString(block); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		b.Fatal(err)
+	}
+	grant := caddyGrant{WorkspaceID: "fixture", Hosts: []string{"api.example.test"}}
+	source := caddySource{caddySourceConfig: caddySourceConfig{ID: "fixture", Name: "fixture", AccessFile: path, Grants: []caddyGrant{grant}}}
+	bench := func(b *testing.B, shared bool) {
+		var physical int64
+		for k := 0; k < b.N; k++ {
+			coverages := make([]caddyCoverage, 3)
+			windows := make([]caddyAccessScan, 3)
+			for i := range windows {
+				coverages[i].Complete = true
+				stamp := time.Unix(1797836700+int64(i*20), 0)
+				windows[i] = caddyAccessScan{start: stamp.Add(-4 * time.Second), end: stamp.Add(4 * time.Second), coverage: &coverages[i], visit: func(caddyRecord) {}}
+			}
+			read := func(windows []caddyAccessScan) {
+				coverage := caddyCoverage{Complete: true}
+				files, err := openSnapshot(source, nil, &coverage)
+				if err != nil {
+					b.Fatal(err)
+				}
+				scanAccessWindows(context.Background(), source, grant, files, &caddyRangeCache{}, windows)
+				closeCaddyFiles(files)
+			}
+			if shared {
+				read(windows)
+			} else {
+				for i := range windows {
+					read(windows[i : i+1])
+				}
+			}
+			for _, coverage := range coverages {
+				if !coverage.Complete {
+					b.Fatal("incomplete benchmark")
+				}
+				physical += coverage.PhysicalBytes
+			}
+		}
+		b.ReportMetric(float64(physical)/float64(b.N)/(1<<20), "physical-MiB/op")
+	}
+	b.Run("three-independent", func(b *testing.B) { bench(b, false) })
+	b.Run("shared", func(b *testing.B) { bench(b, true) })
+}

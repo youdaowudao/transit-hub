@@ -52,7 +52,7 @@ const (
 	mainOpsGroupFilters = "platform group_id"
 	mainErrorFilters    = mainIDFilters + " " + mainOpsWindow + " " + mainPageFilters + " platform model scope display finance view phase error_owner error_source category resolved status_codes status_codes_other sort_by sort_order q task_id timezone recovery_state"
 	mainRequestFilters  = mainIDFilters + " " + mainOpsWindow + " " + mainPageFilters + " platform model kind request_id q sort min_duration_ms max_duration_ms"
-	mainTaskFilters     = mainIDFilters + " " + mainUsageWindow + " " + mainPageFilters + " model status task_id billing_state failure_reason risk_only billing_check"
+	mainTaskFilters     = mainIDFilters + " " + mainUsageWindow + " " + mainPageFilters + " model status task_id billing_state failure_reason risk_only billing_check send_state"
 )
 
 var errMainUnsupported = errors.New("主站现有接口不支持此查询条件")
@@ -411,12 +411,11 @@ func mainSnapshot(values url.Values, trend, models, groups, stats bool) url.Valu
 	return out
 }
 
-func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
+func planMainQuery(item mainQueryItem, now time.Time) (mainQueryPlan, error) {
 	if native, ok := mainNativeViews[item.Type+"/"+item.View]; ok {
 		return planMainNative(item, native)
 	}
 	p := mainQueryPlan{}
-	now := time.Now()
 	parse := func(keys string, max int) (url.Values, error) { return mainFilterValues(item, keys, max) }
 	window := func(v url.Values, kind, fallback string) error {
 		var err error
@@ -590,6 +589,8 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 		} else {
 			p.add("/dashboard/groups", "groupsUsage", v)
 		}
+	case "usage/successRate":
+		return planMainSuccessRate(item, now)
 	case "usage/performance":
 		v, err := parse(mainUsageFilters+" "+mainUsageWindow+" dimension account_ids platform include_performance model_source", 0)
 		if err != nil {
@@ -866,7 +867,7 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 		}
 		p.Missing = append(p.Missing, "当前默认及配置价格不能确定历史单次请求的有效价格或个人优惠。")
 	case "tasks/list", "tasks/detail", "billing/video":
-		v, err := parse(mainTaskFilters+" send_state", 200)
+		v, err := parse(mainTaskFilters, 200)
 		if err != nil {
 			return p, err
 		}
@@ -884,8 +885,8 @@ func planMainQuery(item mainQueryItem) (mainQueryPlan, error) {
 		if v.Has("status") && !mainHas("processing confirmation completed failed", v.Get("status")) {
 			return p, mainInvalid("status", "选择有效任务状态")
 		}
-		if v.Has("send_state") {
-			return p, fmt.Errorf("%w。主站只在特定 VideoFull 限定Key身份应用 send_state；当前连接无法确认此筛选生效。", errMainUnsupported)
+		if v.Has("send_state") && v.Get("send_state") != "pending" {
+			return p, mainInvalid("send_state", "选择 pending")
 		}
 		if err := window(v, "video", "all_recorded"); err != nil {
 			return p, err

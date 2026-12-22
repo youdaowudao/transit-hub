@@ -17,7 +17,7 @@ const sources = [
 
 const ISSUE_KINDS = [
   'unlinked_key_cost', 'duplicate_connection', 'duplicate_connection_same_group', 'cost_without_usage', 'share_estimated',
-  'site_unsplittable', 'site_unsplittable_history_failed', 'site_cost_missing', 'account_read_failed', 'merged_key_unsplittable', 'multi_key_pool',
+  'site_unsplittable', 'site_unsplittable_history_failed', 'site_cost_missing', 'merged_key_unsplittable', 'multi_key_pool',
 ]
 
 describe('profit and margin locale keys', () => {

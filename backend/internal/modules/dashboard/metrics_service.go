@@ -44,6 +44,10 @@ type RealConnectionReader interface {
 	ListRealConnectionsForWorkspace(ctx context.Context, userID, adminAccountID string) ([]my_sites.RealConnection, error)
 }
 
+type ProfitConnectionReader interface {
+	RealConnectionReader
+	ListRealConnectionMetadataForWorkspace(context.Context, string, string) ([]my_sites.RealConnection, error)
+}
 type metricsStore interface {
 	Upsert(ctx context.Context, snapshot DailySnapshot) error
 	ListRange(ctx context.Context, userID, adminAccountID string, days int, businessDate string) ([]DailySnapshot, error)
@@ -104,7 +108,7 @@ type MetricsService struct {
 	upstreams           UpstreamLister
 	metricsRepo         metricsStore
 	accounts            AdminAccountService
-	realConnections     RealConnectionReader
+	realConnections     ProfitConnectionReader
 	sessionSync         MySiteStateSync
 	refreshInterval     time.Duration // 用于推导 maxStaleness；0 表示使用默认值 2h
 	additionalCosts     AdditionalCostRepository
@@ -154,7 +158,7 @@ func (s *MetricsService) SetMySiteSync(sync MySiteStateSync) {
 	s.sessionSync = sync
 }
 
-func (s *MetricsService) SetRealConnectionReader(reader RealConnectionReader) {
+func (s *MetricsService) SetRealConnectionReader(reader ProfitConnectionReader) {
 	s.realConnections = reader
 	if s.accountAssets != nil {
 		s.accountAssets.connections = reader

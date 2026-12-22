@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,14 +23,54 @@ type aiReadScope struct {
 	base               *url.URL
 	paths              map[string]bool
 	allowed            func(context.Context) bool
-	slots              chan struct{}
+	slots              *AIReadSlots
+	main               bool
+	held               bool
 	allowRefresh       bool
 	stationDiagnostics bool
 	mainQuery          bool
 	billingRead        bool
 }
 
-func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots chan struct{}) (context.Context, error) {
+// AIReadSlots shares the four HTTP request slots across all workspaces.
+// Upstream reads may occupy at most three, leaving one for the main site.
+type AIReadSlots struct {
+	total    chan struct{}
+	upstream chan struct{}
+}
+
+func NewAIReadSlots() *AIReadSlots {
+	return &AIReadSlots{total: make(chan struct{}, 4), upstream: make(chan struct{}, 3)}
+}
+
+func (s *AIReadSlots) acquire(ctx context.Context, main bool) (func(), error) {
+	if s == nil {
+		return nil, errors.New("缺少 AI 读取资源控制")
+	}
+	if !main {
+		select {
+		case s.upstream <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	select {
+	case s.total <- struct{}{}:
+		return func() {
+			<-s.total
+			if !main {
+				<-s.upstream
+			}
+		}, nil
+	case <-ctx.Done():
+		if !main {
+			<-s.upstream
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(context.Context) bool, slots *AIReadSlots) (context.Context, error) {
 	base, err := url.Parse(strings.TrimRight(baseURL, "/"))
 	if err != nil || base.User != nil || base.Host == "" || (base.Scheme != "https" && base.Scheme != "http") || base.RawQuery != "" || base.Fragment != "" || base.RawPath != "" {
 		return ctx, errors.New("站点地址无效，请在站点设置中检查 API 地址")
@@ -43,7 +84,7 @@ func WithAIRead(ctx context.Context, baseURL string, main bool, allowed func(con
 			paths[path] = true
 		}
 	}
-	return context.WithValue(ctx, aiReadContextKey{}, aiReadScope{base: base, paths: paths, allowed: allowed, slots: slots}), nil
+	return context.WithValue(ctx, aiReadContextKey{}, aiReadScope{base: base, paths: paths, allowed: allowed, slots: slots, main: main}), nil
 }
 
 // aiReadFailure contains only fixed diagnostic text from the restricted reader.
@@ -53,7 +94,8 @@ type aiReadFailure struct {
 	httpStatus int
 }
 
-func (e *aiReadFailure) Error() string { return e.message }
+func (e *aiReadFailure) Error() string        { return e.message }
+func (e *aiReadFailure) AIReadStatus() string { return e.status }
 
 func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scope aiReadScope) (jsonResponse, error) {
 	path := strings.TrimPrefix(req.URL.Path, scope.base.Path)
@@ -66,13 +108,17 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	if !routeAllowed || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || req.URL.Path != scope.base.Path+path {
 		return jsonResponse{}, &aiReadFailure{status: "not_supported", message: "请求地址超出已授权的只读接口范围"}
 	}
+	if !scope.held {
+		release, err := scope.slots.acquire(ctx, scope.main)
+		if err != nil {
+			return jsonResponse{}, err
+		}
+		defer release()
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	select {
-	case scope.slots <- struct{}{}:
-		defer func() { <-scope.slots }()
-	case <-ctx.Done():
-		return jsonResponse{}, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return jsonResponse{}, err
 	}
 	if !scope.allowed(ctx) {
 		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "AI 读取许可已关闭或无法确认"}
@@ -85,6 +131,9 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		if ctx.Err() != nil {
 			return jsonResponse{}, ctx.Err()
 		}
+		if refreshAllowed {
+			return jsonResponse{}, &RequestError{MessageKey: ErrorNetwork, MutationOutcome: MutationUncertain}
+		}
 		return jsonResponse{}, &aiReadFailure{status: "network_error", message: "连接上游失败，请检查站点地址、网络和证书后重试"}
 	}
 	defer resp.Body.Close()
@@ -94,6 +143,19 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 			messageKey = ErrorAuth
 		}
 		failure := &RequestError{StatusCode: resp.StatusCode, MessageKey: messageKey}
+		if scope.mainQuery && path == "/api/v1/admin/usage/cache-hit-rate" && req.URL.Query().Get("dimension") == "account_group" {
+			failure = newRequestErrorWithStatus(ErrorRequest, PlatformSub2API, resp.StatusCode)
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+			if readErr == nil {
+				var body map[string]any
+				if json.Unmarshal(raw, &body) == nil {
+					if message, ok := responseMessage(body); ok {
+						failure.UpstreamMessage = SafeAIDiagnosticText(message)
+					}
+				}
+			}
+			return jsonResponse{}, failure
+		}
 		if scope.stationDiagnostics && readAllowed {
 			readStationFailureMetadata(resp, failure, path == "/api/v1/usage/stats" || scope.billingRead)
 		}
@@ -105,9 +167,15 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		if refreshAllowed {
+			return jsonResponse{}, &RequestError{MessageKey: ErrorInvalidResponse, StatusCode: resp.StatusCode, MutationOutcome: MutationUncertain}
+		}
 		return jsonResponse{}, &aiReadFailure{status: "network_error", message: "读取上游响应失败，请检查网络后重试", httpStatus: resp.StatusCode}
 	}
 	if int64(len(raw)) > limit {
+		if refreshAllowed {
+			return jsonResponse{}, &RequestError{MessageKey: ErrorInvalidResponse, StatusCode: resp.StatusCode, MutationOutcome: MutationUncertain}
+		}
 		message := "上游目录超过 8 MiB，请检查站点返回内容"
 		if path == "/api/v1/settings/public" {
 			message = "上游公开设置超过 2 MiB，请检查站点返回内容"
@@ -148,9 +216,19 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 		decodeErr = json.Unmarshal(raw, &payload)
 	}
 	if decodeErr != nil || payload == nil {
+		if refreshAllowed {
+			return jsonResponse{}, &RequestError{MessageKey: ErrorInvalidResponse, StatusCode: resp.StatusCode, MutationOutcome: MutationUncertain}
+		}
 		return jsonResponse{}, &aiReadFailure{status: "shape_changed", message: "上游没有返回有效 JSON，请核对接口版本", httpStatus: resp.StatusCode}
 	}
 	if payload["success"] == false || businessFailureCode(payload["code"]) {
+		if scope.mainQuery && path == "/api/v1/admin/usage/cache-hit-rate" && req.URL.Query().Get("dimension") == "account_group" {
+			failure := newRequestErrorWithStatus(ErrorRequest, PlatformSub2API, resp.StatusCode)
+			if message, ok := responseMessage(payload); ok {
+				failure.UpstreamMessage = SafeAIDiagnosticText(message)
+			}
+			return jsonResponse{}, failure
+		}
 		if scope.billingRead {
 			return jsonResponse{}, billingStatFailure(payload, resp.StatusCode)
 		}
@@ -236,6 +314,10 @@ func (s *PlatformService) AIReadGET(ctx context.Context, site *Site, path string
 	}
 	options := requestOptions{}
 	if user {
+		scope := ctx.Value(aiReadContextKey{}).(aiReadScope)
+		if scope.base.Scheme != "https" {
+			return nil, errors.New("普通用户读取需要 HTTPS 地址")
+		}
 		if !AIReadUserSession(site) {
 			return nil, errors.New("本站无可用普通用户登录，请在上游站点编辑中重新登录")
 		}
@@ -279,6 +361,105 @@ func AIReadUserSession(site *Site) bool {
 	default:
 		return false
 	}
+}
+
+// AIReadCanUseUserSession includes renewable ordinary-user sessions for lazy price reads.
+func AIReadCanUseUserSession(site *Site) bool {
+	if AIReadUserSession(site) {
+		return true
+	}
+	return site != nil && site.IsEnabled() && SiteReadAuthError(site) == nil && site.Platform == PlatformSub2API &&
+		site.Session != nil && site.Session.Platform == site.Platform && site.Session.BaseURL == site.BaseURL && site.Session.RefreshToken != ""
+}
+
+type aiReadBatchRefreshKey struct{}
+type aiReadBatchRefresh struct {
+	mu       sync.Mutex
+	failures map[string]*aiReadFailure
+}
+
+// WithAIReadBatch keeps only safe failure outcomes for this request. A later
+// view in the same batch must not repeat an uncertain refresh POST.
+func WithAIReadBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, aiReadBatchRefreshKey{}, &aiReadBatchRefresh{failures: map[string]*aiReadFailure{}})
+}
+
+// PrepareAIReadSession completes a dispatched token rotation even if the AI
+// disconnects. Waiting for an HTTP slot does not register a rotation flight.
+func (s *Service) PrepareAIReadSession(ctx context.Context, site *Site, allowed func(context.Context) bool, slots *AIReadSlots) (*Site, error) {
+	if site == nil || !site.IsEnabled() || SiteReadAuthError(site) != nil {
+		return nil, errors.New("本站已停用或登录不可用")
+	}
+	batch, _ := ctx.Value(aiReadBatchRefreshKey{}).(*aiReadBatchRefresh)
+	if batch != nil {
+		batch.mu.Lock()
+		failure := batch.failures[site.ID]
+		batch.mu.Unlock()
+		if failure != nil {
+			return nil, failure
+		}
+	}
+	rememberFailure := func(err error) error {
+		if batch != nil {
+			var diagnostic StationPerformance
+			stationPerformanceFailure(&diagnostic, err)
+			batch.mu.Lock()
+			batch.failures[site.ID] = &aiReadFailure{status: diagnostic.Status, message: diagnostic.Reason, httpStatus: diagnostic.HTTPStatus}
+			batch.mu.Unlock()
+		}
+		return err
+	}
+	window := time.Duration(refreshSkewMS) * time.Millisecond
+	if site.Platform != PlatformSub2API || site.Session == nil || site.Session.BaseURL != site.BaseURL ||
+		site.Session.Platform != site.Platform || !s.platformService.sessionNeedsRefresh(*site.Session, window, true) {
+		return site, nil
+	}
+	configured, err := WithAIRead(ctx, site.BaseURL, false, allowed, slots)
+	if err != nil {
+		return nil, err
+	}
+	scope := configured.Value(aiReadContextKey{}).(aiReadScope)
+	if scope.base.Scheme != "https" {
+		return nil, errors.New("本站 API 地址需要使用 HTTPS 才能续期")
+	}
+	release, err := slots.acquire(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !allowed(ctx) {
+		return nil, &aiReadFailure{status: "not_authorized", message: "AI 读取许可已关闭或无法确认"}
+	}
+	scope.paths = map[string]bool{"/api/v1/auth/refresh": true}
+	scope.allowRefresh, scope.held, scope.stationDiagnostics = true, true, true
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(configured), 15*time.Second)
+	defer cancel()
+	refreshCtx = context.WithValue(refreshCtx, aiReadContextKey{}, scope)
+	prepared, err := s.prepareSiteReadSession(refreshCtx, *site, window, true)
+	if err != nil {
+		// A background sync may have rotated the same session while this read
+		// was waiting for a slot. Reuse the saved session, never retry rotation.
+		current, readErr := s.GetAIReadSite(refreshCtx, site.UserID, site.AdminAccountID, site.ID)
+		if readErr == nil && current != nil && current.BaseURL == site.BaseURL && current.Platform == site.Platform &&
+			current.IsEnabled() && AIReadUserSession(current) && !s.platformService.sessionNeedsRefresh(*current.Session, window, true) {
+			return current, ctx.Err()
+		}
+		var remote *RequestError
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+			errors.As(err, &remote) && (remote.MutationOutcome == MutationUncertain || remote.Stage == "refresh" && (remote.Reason == ErrorLoginIncomplete || remote.StatusCode >= 500)) {
+			return nil, rememberFailure(&aiReadFailure{status: "partial", message: "本站登录续期结果未确认，请核对保存的登录状态后再查询"})
+		}
+		return nil, rememberFailure(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	copy := *site
+	copy.Session = &prepared.Session
+	return &copy, nil
 }
 
 func AIReadGroupRate(name string, userRate, pricingRate *float64) *float64 {

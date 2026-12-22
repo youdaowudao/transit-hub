@@ -21,6 +21,10 @@ type sitePriceReader struct {
 	ctx         context.Context
 	baseKey     string
 	user        bool
+	prepared    bool
+	prepareErr  error
+	allowed     func(context.Context) bool
+	groupKeys   []string
 	directories map[string]priceDirectory
 	failures    map[string]error
 	histories   map[string]historyRead
@@ -36,9 +40,15 @@ func (r *sitePriceReader) directory(path string, user bool) (priceDirectory, err
 	}
 	key := priceKey(r.baseKey, requestKey)
 	var directory priceDirectory
-	if r.service.cache.get(key, &directory) {
+	if r.service.cache.get(key, &directory) && matchingLocalRates(directory.LocalRates, localPriceRates(r.item.site), r.groupKeys) {
 		r.directories[requestKey] = directory
 		return directory, nil
+	}
+	if user {
+		if err := r.prepareUser(); err != nil {
+			r.failures[requestKey] = err
+			return directory, err
+		}
 	}
 	raw, err := r.service.platform.AIReadGET(r.ctx, r.item.site, path, nil, user)
 	if err != nil {
@@ -50,13 +60,61 @@ func (r *sitePriceReader) directory(path string, user bool) (priceDirectory, err
 		r.failures[requestKey] = err
 		return directory, err
 	}
-	directory = priceDirectory{ObtainedAt: time.Now().UTC(), User: user, Record: projectPriceDirectory(path, raw)}
+	directory = priceDirectory{ObtainedAt: time.Now().UTC(), User: user, Record: projectPriceDirectory(path, raw), LocalRates: localPriceRates(r.item.site)}
 	if directory.Record == nil {
 		return directory, errors.New("本站目录返回了未确认的格式")
 	}
 	r.directories[requestKey] = directory
 	r.service.cache.put(key, directory, 30*time.Minute)
 	return directory, nil
+}
+
+func (r *sitePriceReader) prepareUser() error {
+	if !r.prepared {
+		r.prepared = true
+		if reader, ok := r.service.sites.(interface {
+			PrepareAIReadSession(context.Context, *upstream.Site, func(context.Context) bool, *upstream.AIReadSlots) (*upstream.Site, error)
+		}); ok {
+			var site *upstream.Site
+			site, r.prepareErr = reader.PrepareAIReadSession(r.ctx, r.item.site, r.allowed, r.service.slots)
+			if r.prepareErr == nil {
+				r.item.site = site
+			}
+		}
+	}
+	return r.prepareErr
+}
+
+func localPriceRates(site *upstream.Site) map[string]*float64 {
+	rates := map[string]*float64{}
+	for _, group := range site.Metrics.Groups {
+		if upstream.SafeAIBusinessLabel(group.ID) {
+			rates["id:"+group.ID] = group.Multiplier
+		}
+		if upstream.SafeAIBusinessLabel(group.Name) {
+			rates["name:"+group.Name] = group.Multiplier
+		}
+	}
+	return rates
+}
+
+func matchingLocalRates(before, current map[string]*float64, keys []string) bool {
+	if len(keys) == 0 {
+		if len(before) != len(current) {
+			return false
+		}
+		for key := range before {
+			keys = append(keys, key)
+		}
+	}
+	for _, key := range keys {
+		a, existsA := before[key]
+		b, existsB := current[key]
+		if existsA != existsB || (a == nil) != (b == nil) || a != nil && *a != *b {
+			return false
+		}
+	}
+	return true
 }
 
 func priceAdapter(site *upstream.Site) (adapter, hint string) {
@@ -87,7 +145,7 @@ func priceAdapter(site *upstream.Site) (adapter, hint string) {
 	return selection, hint
 }
 
-func (u *upstreamReadService) prices(ctx context.Context, owner chanshui.Owner, targets []readTarget, selected map[string]selectedSite, window historyWindow, allowed func(context.Context) bool) []modelPrice {
+func (u *upstreamReadService) prices(ctx context.Context, owner chanshui.Owner, targets []readTarget, selected map[string]selectedSite, window historyWindow, allowed func(context.Context) bool, capacity int) []modelPrice {
 	type siteTask struct {
 		siteID  string
 		targets []readTarget
@@ -116,17 +174,35 @@ func (u *upstreamReadService) prices(ctx context.Context, owner chanshui.Owner, 
 	}
 	close(work)
 	var mu sync.Mutex
+	remaining := capacity
+	reserve := func(n int) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if remaining <= 0 || n > remaining {
+			return false
+		}
+		remaining -= n
+		return true
+	}
 	var workers sync.WaitGroup
-	for range min(4, len(jobs)) {
+	for range min(3, len(jobs)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for job := range work {
+				if ctx.Err() != nil {
+					return
+				}
 				item := selected[job.siteID]
 				if item.site == nil {
 					continue
 				}
-				entries := u.readSitePrices(ctx, owner, item, job.targets, window, allowed)
+				var entries []modelPrice
+				if !reserve(0) {
+					entries = []modelPrice{priceCapacityResult(job.siteID)}
+				} else {
+					entries = u.readSitePrices(ctx, owner, item, job.targets, window, allowed, reserve)
+				}
 				mu.Lock()
 				results = append(results, entries...)
 				mu.Unlock()
@@ -151,21 +227,42 @@ func (u *upstreamReadService) prices(ctx context.Context, owner chanshui.Owner, 
 	return unique
 }
 
-func (u *upstreamReadService) readSitePrices(ctx context.Context, owner chanshui.Owner, item selectedSite, targets []readTarget, window historyWindow, allowed func(context.Context) bool) []modelPrice {
+func priceCapacityResult(siteID string) modelPrice {
+	return modelPrice{SiteID: siteID, Status: "partial", Reason: "本次报价组合超出读取容量，请缩小站点、分组或模型范围后继续", Retryable: true, Evidence: []priceEvidence{}, pending: true}
+}
+
+func (u *upstreamReadService) readSitePrices(ctx context.Context, owner chanshui.Owner, item selectedSite, targets []readTarget, window historyWindow, allowed func(context.Context) bool, reserve func(int) bool) []modelPrice {
 	adapter, hint := priceAdapter(item.site)
-	// A config or login update changes the site's existing database version.
-	// Reauthorization and version checking also prevent reuse of an old in-flight site.
+	// Configuration and authorization are checked without invalidating prices on ordinary sync.
 	check := func(ctx context.Context) bool {
 		if !allowed(ctx) {
 			return false
 		}
-		version, err := u.bindings.siteVersion(ctx, owner, item.site.ID)
-		return err == nil && version.Equal(item.version)
+		config, err := u.bindings.siteReadConfig(ctx, owner, item.site.ID)
+		return err == nil && config == priceConfig(item.site) && config.Enabled && config.PriceAdapter != "off"
 	}
 	scope, err := upstream.WithAIRead(ctx, item.site.BaseURL, false, check, u.slots)
-	reader := &sitePriceReader{service: u, item: item, ctx: scope, baseKey: sitePriceKey(owner, item), user: upstream.AIReadUserSession(item.site), directories: map[string]priceDirectory{}, failures: map[string]error{}, histories: map[string]historyRead{}}
+	reader := &sitePriceReader{service: u, item: item, ctx: scope, baseKey: sitePriceKey(owner, item), user: upstream.AIReadCanUseUserSession(item.site), allowed: check, directories: map[string]priceDirectory{}, failures: map[string]error{}, histories: map[string]historyRead{}}
+	for _, target := range targets {
+		if target.UpstreamGroupID != "" {
+			reader.groupKeys = append(reader.groupKeys, "id:"+target.UpstreamGroupID)
+		} else if target.UpstreamGroupName != "" {
+			reader.groupKeys = append(reader.groupKeys, "name:"+target.UpstreamGroupName)
+		}
+	}
 	result := []modelPrice{}
 	configured := check(ctx)
+	if configured && err == nil && (adapter == "sub_model_plaza" && item.site.Platform == upstream.PlatformSub2API || adapter == "newapi_pricing" && item.site.Platform == upstream.PlatformNewAPI) {
+		var withinBudget bool
+		targets, withinBudget = reader.expandPriceTargets(targets)
+		if !withinBudget {
+			return []modelPrice{priceCapacityResult(item.site.ID)}
+		}
+	}
+	if !reserve(len(targets)) {
+		return []modelPrice{priceCapacityResult(item.site.ID)}
+	}
+priceLoop:
 	for _, target := range targets {
 		platformHint := target.UpstreamPlatform
 		if platformHint == "" && target.SitePlatform == upstream.PlatformSub2API {
@@ -184,7 +281,12 @@ func (u *upstreamReadService) readSitePrices(ctx context.Context, owner chanshui
 		case adapter == "newapi_pricing" && item.site.Platform == upstream.PlatformNewAPI:
 			base = reader.newAPIPrice(base, window)
 		case adapter == "sub_model_plaza" && item.site.Platform == upstream.PlatformSub2API:
-			result = append(result, reader.subPrices(base, window, hint)...)
+			parts := reader.subPrices(base, window, hint)
+			if len(parts) > 1 && !reserve(len(parts)-1) {
+				result = append(result, priceCapacityResult(item.site.ID))
+				break priceLoop
+			}
+			result = append(result, parts...)
 			continue
 		default:
 			base.Status, base.Reason = "not_supported", "已选读取方式与已确认站点平台不匹配，请选择自动或本站对应方式"
@@ -196,13 +298,132 @@ func (u *upstreamReadService) readSitePrices(ctx context.Context, owner chanshui
 		}
 		result = append(result, base)
 	}
-	if ctx.Err() == nil && !check(ctx) {
+	checkCtx := ctx
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var cancel context.CancelFunc
+		checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+	}
+	current, currentErr := u.sites.GetAIReadSite(checkCtx, owner.UserID, owner.WorkspaceID, item.site.ID)
+	if !check(checkCtx) || currentErr != nil || current == nil || upstream.SiteReadAuthError(current) != nil {
 		for i := range result {
 			result[i].Evidence = []priceEvidence{}
 			result[i].Status, result[i].Reason, result[i].Retryable = "partial", "读取期间站点资料或许可已变化，请重新查询", true
 		}
 	}
 	return result
+}
+
+// Expand group/model selections from the projected native directory. Directory
+// reads are still coalesced by site, path and visibility.
+func (r *sitePriceReader) expandPriceTargets(targets []readTarget) ([]readTarget, bool) {
+	var expanded []readTarget
+	for _, target := range targets {
+		if target.UpstreamModel != "" && (target.UpstreamGroupID != "" || target.UpstreamGroupName != "") {
+			if len(expanded) >= maxPriceTargets {
+				return nil, false
+			}
+			expanded = append(expanded, target)
+			continue
+		}
+		added := false
+		if r.item.site.Platform == upstream.PlatformSub2API {
+			dir, err := r.preferredDirectory("/api/v1/model-plaza")
+			if err == nil {
+				groups := array(dir.Record["groups"])
+				if target.UpstreamGroupID == "" && target.UpstreamGroupName != "" {
+					matched := 0
+					for _, value := range groups {
+						if textValue(record(value)["name"]) == target.UpstreamGroupName {
+							matched++
+						}
+					}
+					if matched != 1 {
+						if len(expanded) >= maxPriceTargets {
+							return nil, false
+						}
+						expanded = append(expanded, target)
+						continue
+					}
+				}
+				for _, value := range groups {
+					group := record(value)
+					if target.UpstreamGroupID != "" || target.UpstreamGroupName != "" {
+						if !groupMatches(group, modelPrice{UpstreamGroupID: target.UpstreamGroupID, UpstreamGroupName: target.UpstreamGroupName}) {
+							continue
+						}
+					}
+					row := target
+					if id := num(group, "id"); id != nil {
+						row.UpstreamGroupID = strconv.FormatFloat(*id, 'f', -1, 64)
+					}
+					row.UpstreamGroupName = textValue(group["name"])
+					if row.UpstreamModel != "" {
+						if len(expanded) >= maxPriceTargets {
+							return nil, false
+						}
+						expanded = append(expanded, row)
+						added = true
+						continue
+					}
+					for _, value := range array(group["models"]) {
+						if name := textValue(record(value)["name"]); name != "" {
+							model := row
+							model.UpstreamModel, model.RequestedModel = name, name
+							if len(expanded) >= maxPriceTargets {
+								return nil, false
+							}
+							expanded = append(expanded, model)
+							added = true
+						}
+					}
+				}
+			}
+		} else {
+			dir, err := r.preferredDirectory("/api/pricing")
+			if err == nil {
+				groups := []string{nonempty(target.UpstreamGroupID, target.UpstreamGroupName)}
+				if groups[0] == "" {
+					groups = nil
+					for group := range record(dir.Record["usable_group"]) {
+						groups = append(groups, group)
+					}
+					sort.Strings(groups)
+				}
+				for _, group := range groups {
+					row := target
+					row.UpstreamGroupID, row.UpstreamGroupName = group, group
+					if row.UpstreamModel != "" {
+						if len(expanded) >= maxPriceTargets {
+							return nil, false
+						}
+						expanded = append(expanded, row)
+						added = true
+						continue
+					}
+					for _, value := range array(dir.Record["data"]) {
+						entry := record(value)
+						if name := textValue(entry["model_name"]); name != "" && (hasText(array(entry["enable_groups"]), group) || hasText(array(entry["enable_groups"]), "all")) {
+							model := row
+							model.UpstreamModel, model.RequestedModel = name, name
+							if len(expanded) >= maxPriceTargets {
+								return nil, false
+							}
+							expanded = append(expanded, model)
+							added = true
+						}
+					}
+				}
+			}
+		}
+		if !added {
+			if len(expanded) >= maxPriceTargets {
+				return nil, false
+			}
+			expanded = append(expanded, target)
+		}
+	}
+	return expanded, true
 }
 
 func (r *sitePriceReader) preferredDirectory(path string) (priceDirectory, error) {
@@ -443,6 +664,11 @@ func (r *sitePriceReader) subPrices(result modelPrice, window historyWindow, hin
 		}
 		if matchedGroup != nil {
 			g := matchedGroup
+			if result.UpstreamGroupID == "" {
+				if id := num(g, "id"); id != nil && *id > 0 {
+					result.UpstreamGroupID = strconv.FormatFloat(*id, 'f', -1, 64)
+				}
+			}
 			rate, rates := r.subGroupRate(g, dir)
 			selection := result
 			if actual := groupPlatform(g); actual != "" {
@@ -499,6 +725,10 @@ func (r *sitePriceReader) subPrices(result modelPrice, window historyWindow, hin
 	} else {
 		result.Status, result.Retryable = readErrorStatus(err)
 		result.Reason = safeReadReason(err)
+	}
+	if result.UpstreamGroupID == "" && result.UpstreamGroupName != "" && matchedGroup == nil {
+		result.Status, result.Reason = "not_mapped", "本站目录未能唯一确认所选分组名称，请使用站内分组编号"
+		return []modelPrice{result}
 	}
 	if len(out) == 0 {
 		result.UpstreamPlatform = groupPlatform(matchedGroup)

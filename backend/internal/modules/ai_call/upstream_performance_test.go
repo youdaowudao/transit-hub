@@ -15,7 +15,7 @@ type performanceFixtureReader struct {
 	composite bool
 }
 
-func (f *performanceFixtureReader) ReadAIStationPerformance(ctx context.Context, user, workspace string, target upstream.StationPerformanceTarget, allowed func(context.Context) bool, slots chan struct{}) upstream.StationPerformance {
+func (f *performanceFixtureReader) ReadAIStationPerformance(ctx context.Context, user, workspace string, target upstream.StationPerformanceTarget, allowed func(context.Context) bool, slots *upstream.AIReadSlots) upstream.StationPerformance {
 	if user != fixtureOwner.UserID || workspace != fixtureOwner.WorkspaceID || !allowed(ctx) {
 		panic("unapproved query")
 	}
@@ -32,41 +32,30 @@ func (f *performanceFixtureReader) ReadAIStationPerformance(ctx context.Context,
 }
 
 func TestAIUpstreamPerformanceScopedAndIndependent(t *testing.T) {
-	price := newPriceFixture(upstream.PlatformNewAPI)
-	price.sites["site"].Settings.PriceAdapter = "off"
+	price := newPriceFixture(upstream.PlatformSub2API)
 	fixture := &performanceFixtureReader{priceFixture: price}
 	s, _, mux := fixturePriceService(price)
 	s.upstreamRead.sites = fixture
-	path := "/api/ai/upstream-performance?groupId=61&model=client&siteId=site&range=24h"
-	if w := request(mux, "GET", path, "", fixtureIP, false); w.Code != 403 || len(fixture.calls) != 0 {
-		t.Fatal("disabled permission allowed call")
+	filters := map[string]any{"siteIds": []string{"site"}, "models": []string{"actual"}, "range": "24h"}
+	if w := queryUpstream(mux, "performance", "site", filters, fixtureIP); w.Code != 403 || len(fixture.calls) != 0 {
+		t.Fatal("unpermitted station performance")
 	}
 	priceEnable(t, mux)
-	for _, invalid := range []struct {
-		path, ip string
-		status   int
-	}{
-		{path, wrongIP, 403},
-		{"/api/ai/upstream-performance?groupId=61&model=client&siteId=outside&range=24h", fixtureIP, 422},
-		{"/api/ai/upstream-performance?groupId=61&model=client&siteId=site&range=unknown", fixtureIP, 422},
-	} {
-		if w := request(mux, "GET", invalid.path, "", invalid.ip, false); w.Code != invalid.status || len(fixture.calls) != 0 {
-			t.Fatalf("invalid request was not rejected: %d", w.Code)
+	for _, invalid := range []map[string]any{{"siteIds": []string{"outside"}, "range": "24h"}, {"siteIds": []string{"site"}, "range": "unknown"}} {
+		w := queryUpstream(mux, "performance", "site", invalid, fixtureIP)
+		_, status := queryValue(w)
+		if w.Code != 200 || status != "invalid" || len(fixture.calls) != 0 {
+			t.Fatal("invalid target reached reader")
 		}
 	}
-	w := request(mux, "GET", path, "", fixtureIP, false)
-	if w.Code != 200 || len(fixture.calls) != 1 || len(fixture.calls[0].Models) != 1 || fixture.calls[0].Models[0] != "actual" || len(fixture.calls[0].MonitorMatches) == 0 || fixture.calls[0].MonitorMatches[0].GroupName != "vip" {
-		t.Fatalf("scope/dedup failed status=%d calls=%d", w.Code, len(fixture.calls))
+	w := queryUpstream(mux, "performance", "site", filters, fixtureIP)
+	value, status := queryValue(w)
+	var rows []upstream.StationPerformance
+	if w.Code != 200 || status != "ok" || json.Unmarshal(value, &rows) != nil || len(rows) != 1 || len(fixture.calls) != 1 || fixture.calls[0].Models[0] != "actual" {
+		t.Fatal("site model not read")
 	}
-	var response struct {
-		Upstream []upstream.StationPerformance
-		Targets  []readTarget
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Upstream) != 1 || len(response.Targets) != 2 || response.Upstream[0].GroupName != "station-other-group" {
-		t.Fatal("missing scoped result")
-	}
-	if strings.Contains(w.Body.String(), "synthetic-user") || strings.Contains(w.Body.String(), "outside") {
-		t.Fatal("incorrect scope or sensitive output")
+	if strings.Contains(w.Body.String(), "synthetic-user") {
+		t.Fatal("credential escaped")
 	}
 }
 
@@ -76,48 +65,10 @@ func TestAIUpstreamPerformanceCompositeResult(t *testing.T) {
 	s, _, mux := fixturePriceService(price)
 	s.upstreamRead.sites = fixture
 	priceEnable(t, mux)
-	w := request(mux, "GET", "/api/ai/upstream-performance?groupId=61&model=client&siteId=site&range=24h", "", fixtureIP, false)
-	var response struct{ Upstream []upstream.StationPerformance }
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Upstream) != 2 || response.Upstream[0].Platform != "grok" || response.Upstream[1].Platform != "openai" {
-		t.Fatal("actual concrete platform rows not preserved")
-	}
-}
-
-func TestAIUpstreamPerformanceSiteOnly(t *testing.T) {
-	price := newPriceFixture(upstream.PlatformNewAPI)
-	fixture := &performanceFixtureReader{priceFixture: price}
-	s, _, mux := fixturePriceService(price)
-	s.upstreamRead.sites = fixture
-	priceEnable(t, mux)
-	w := request(mux, "GET", "/api/ai/upstream-performance?siteId=site&range=24h", "", fixtureIP, false)
-	if w.Code != 200 || len(fixture.calls) != 1 {
-		t.Fatalf("explicit owned site without group or model was not read: HTTP %d, calls %d", w.Code, len(fixture.calls))
-	}
-}
-
-func TestAIUpstreamPerformanceGroupSelectionKeepsBoundaries(t *testing.T) {
-	price := newPriceFixture(upstream.PlatformSub2API)
-	// Missing upstream group ID is now irrelevant for selecting the station.
-	price.bindings[0].GroupID = ""
-	price.bindings[1].GroupID = ""
-	fixture := &performanceFixtureReader{priceFixture: price}
-	s, _, mux := fixturePriceService(price)
-	s.upstreamRead.sites = fixture
-	priceEnable(t, mux)
-	path := "/api/ai/upstream-performance?groupId=61&range=24h"
-	w := request(mux, "GET", path, "", fixtureIP, false)
-	if w.Code != 200 || len(fixture.calls) != 1 || len(fixture.calls[0].Models) != 0 {
-		t.Fatal("station group selection still requires upstream group/model")
-	}
-	price.bindings[0].Status = "inactive"
-	price.bindings[1].Status = "inactive"
-	w = request(mux, "GET", path, "", fixtureIP, false)
-	if w.Code != 200 || len(fixture.calls) != 1 {
-		t.Fatal("inactive binding selected for station reads")
-	}
-	price.sites["site"].UserID = "outside"
-	w = request(mux, "GET", "/api/ai/upstream-performance?siteId=site&range=24h", "", fixtureIP, false)
-	if w.Code != 422 || len(fixture.calls) != 1 {
-		t.Fatal("foreign owner allowed explicit site read")
+	w := queryUpstream(mux, "performance", "site", map[string]any{"siteIds": []string{"site"}, "range": "24h"}, fixtureIP)
+	value, _ := queryValue(w)
+	var rows []upstream.StationPerformance
+	if w.Code != 200 || json.Unmarshal(value, &rows) != nil || len(rows) != 2 || rows[0].Platform != "grok" || rows[1].Platform != "openai" {
+		t.Fatal("concrete platform rows lost")
 	}
 }

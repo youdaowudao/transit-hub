@@ -307,7 +307,7 @@ type GroupProfitAccount struct {
 type GroupProfitIssue struct {
 	// Kind: unlinked_key_cost | duplicate_connection | duplicate_connection_same_group |
 	// cost_without_usage | share_estimated | site_unsplittable | site_cost_missing |
-	// account_read_failed | merged_key_unsplittable | multi_key_pool
+	// merged_key_unsplittable | multi_key_pool
 	Kind            string   `json:"kind"`
 	SiteName        string   `json:"siteName,omitempty"`
 	KeyName         string   `json:"keyName,omitempty"`

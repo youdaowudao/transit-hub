@@ -86,17 +86,16 @@ type fakePlatformClient struct {
 	capturedPlatform     upstream.Platform
 
 	// 分组利润：全站今天的分组用量、按账号的分组用量（可按账号设置错误和延迟）。
-	siteGroupStats        []upstream.AccountGroupStat
-	siteGroupStatsErr     error
-	siteGroupStatsDelay   time.Duration
-	siteGroupStatsRanges  []string // 每次读取的日期范围
-	accountGroupStats     map[string][]upstream.AccountGroupStat
-	accountGroupErr       map[string]error
-	accountGroupDelay     map[string]time.Duration
-	accountGroupIgnoreCtx bool // 为 true 时等满延迟、不理会 ctx，模拟“读完正文才发现超时”
-	accountGroupCalls     []string
-	accountGroupMu        sync.Mutex
-	groupsDelay           time.Duration
+	siteGroupStats       []upstream.AccountGroupStat
+	siteGroupStatsErr    error
+	siteGroupStatsDelay  time.Duration
+	siteGroupStatsRanges []string // 每次读取的日期范围
+	accountGroupStats    map[string][]upstream.AccountGroupStat
+	matrixErr            error
+	matrixDelay          time.Duration
+	matrixRanges         []string
+	accountGroupMu       sync.Mutex
+	groupsDelay          time.Duration
 }
 
 func (f *fakePlatformClient) NormalizeURL(value string) (string, error) { return value, nil }
@@ -158,20 +157,59 @@ func (f *fakePlatformClient) FetchSub2APIGroupStatsRange(ctx context.Context, _ 
 	}
 	return f.siteGroupStats, f.siteGroupStatsErr
 }
-func (f *fakePlatformClient) FetchSub2APIAccountGroupStats(ctx context.Context, _ upstream.Session, accountID, _, _ string) ([]upstream.AccountGroupStat, error) {
+func (f *fakePlatformClient) FetchSub2APIAccountGroupMatrix(ctx context.Context, _ upstream.Session, startDate, endDate string) ([]upstream.AccountGroupUsage, error) {
 	f.accountGroupMu.Lock()
-	f.accountGroupCalls = append(f.accountGroupCalls, accountID)
-	delay := f.accountGroupDelay[accountID]
+	f.matrixRanges = append(f.matrixRanges, startDate+".."+endDate)
 	f.accountGroupMu.Unlock()
-	if f.accountGroupIgnoreCtx {
-		time.Sleep(delay)
-	} else if err := fakeSleep(ctx, delay); err != nil {
+	if err := fakeSleep(ctx, f.matrixDelay); err != nil {
 		return nil, err
 	}
-	if err := f.accountGroupErr[accountID]; err != nil {
-		return nil, err
+	if f.matrixErr != nil {
+		return nil, f.matrixErr
 	}
-	return f.accountGroupStats[accountID], nil
+	if f.siteGroupStatsErr != nil {
+		return nil, f.siteGroupStatsErr
+	}
+	// Existing scenario fixtures describe the account and site totals.
+	// Supply outside-pool revenue as additional rows of the matrix.
+	var matrix []upstream.AccountGroupUsage
+	sums := map[string]upstream.AccountGroupStat{}
+	names := map[string]string{}
+	for _, group := range f.adminGroups {
+		names[group.ID] = group.Name
+	}
+	for _, stat := range f.siteGroupStats {
+		if stat.GroupName != "" {
+			names[stat.GroupID] = stat.GroupName
+		}
+	}
+	for id, stats := range f.accountGroupStats {
+		for _, stat := range stats {
+			requests := int64(0)
+			if stat.Requests != nil {
+				requests = *stat.Requests
+			} else if stat.StandardCost > 0 || stat.ActualCost > 0 {
+				requests = 1
+			}
+			name := names[stat.GroupID]
+			if name == "" {
+				name = stat.GroupName
+			}
+			matrix = append(matrix, upstream.AccountGroupUsage{AccountID: id, GroupID: stat.GroupID, GroupName: name, StandardCost: stat.StandardCost, ActualCost: stat.ActualCost, Requests: requests})
+			sum := sums[stat.GroupID]
+			sum.ActualCost += stat.ActualCost
+			sum.StandardCost += stat.StandardCost
+			sums[stat.GroupID] = sum
+		}
+	}
+	for _, stat := range f.siteGroupStats {
+		sum := sums[stat.GroupID]
+		actual, standard := max(0, stat.ActualCost-sum.ActualCost), max(0, stat.StandardCost-sum.StandardCost)
+		if actual > 0 || standard > 0 {
+			matrix = append(matrix, upstream.AccountGroupUsage{AccountID: "9999999999", GroupID: stat.GroupID, GroupName: names[stat.GroupID], StandardCost: standard, ActualCost: actual, Requests: 1})
+		}
+	}
+	return matrix, nil
 }
 
 // fakeSleep 模拟慢读：等满延迟，或者在 ctx 被取消、超时时提前返回错误。
@@ -316,6 +354,10 @@ type fakeRealConnectionReader struct {
 }
 
 func (f fakeRealConnectionReader) ListRealConnectionsForWorkspace(context.Context, string, string) ([]my_sites.RealConnection, error) {
+	return f.connections, f.err
+}
+
+func (f fakeRealConnectionReader) ListRealConnectionMetadataForWorkspace(context.Context, string, string) ([]my_sites.RealConnection, error) {
 	return f.connections, f.err
 }
 

@@ -491,7 +491,8 @@ func projectNativeMain(call mainReadCall, value any) (any, bool, error) {
 		mainNested(out, value, "stats_window", mainTypedFields("group_id", mainTimeInfo, "", "", ""))
 		mainMapRows(out, value, "stats", true, mainWindowStats)
 		mainRowField(out, value, "groups", mainGroupUsage)
-		if out["stats_window"] == nil || (call.Query.Get("dimension") == "account" && out["stats"] == nil || call.Query.Get("dimension") == "group" && out["groups"] == nil) {
+		mainRowField(out, value, "rows", mainTypedFields("account_id group_id requests tokens cost standard_cost user_cost", "group_name", "", "", ""))
+		if out["stats_window"] == nil || (call.Query.Get("dimension") == "account" && out["stats"] == nil || call.Query.Get("dimension") == "group" && out["groups"] == nil || call.Query.Get("dimension") == "account_group" && out["rows"] == nil) {
 			err = errors.New("主站未返回指定的完整统计窗口")
 		}
 		result = out

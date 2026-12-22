@@ -13,9 +13,10 @@ import (
 type priceRecord = map[string]any
 
 type priceDirectory struct {
-	ObtainedAt time.Time   `json:"obtainedAt"`
-	User       bool        `json:"user"`
-	Record     priceRecord `json:"record"`
+	ObtainedAt time.Time           `json:"obtainedAt"`
+	User       bool                `json:"user"`
+	Record     priceRecord         `json:"record"`
+	LocalRates map[string]*float64 `json:"localRates,omitempty"`
 }
 
 type priceItem struct {
@@ -57,6 +58,7 @@ type priceEvidence struct {
 }
 
 type modelPrice struct {
+	pending           bool
 	SiteID            string          `json:"siteId"`
 	UpstreamGroupID   string          `json:"upstreamGroupId"`
 	UpstreamGroupName string          `json:"upstreamGroupName"`

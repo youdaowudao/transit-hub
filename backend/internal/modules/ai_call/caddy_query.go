@@ -248,11 +248,11 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, makeProblem("configuration", "当前服务未提供 AI 读取资源控制，请由运维核对 Hub 服务配置", "not_started", false))
 		return
 	}
-	if !s.upstreamRead.begin(owner) {
+	if !s.upstreamRead.begin(owner, "caddy") {
 		fail(w, 429, makeProblem("read", "当前工作区已有 AI 数据读取，请等待查询结束后重试", "not_started", true))
 		return
 	}
-	defer s.upstreamRead.end(owner)
+	defer s.upstreamRead.end(owner, "caddy")
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	ips := sourceIP(r)

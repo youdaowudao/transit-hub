@@ -581,14 +581,13 @@ export type GroupProfitIssueKind =
   | 'share_estimated'
   | 'site_unsplittable'
   | 'site_cost_missing'
-  | 'account_read_failed'
   | 'merged_key_unsplittable'
   | 'multi_key_pool'
 
 /** 页面认识的全部提醒类型；响应里出现这之外的类型时，不显示翻译键，整次按“无法识别”处理。 */
 export const GROUP_PROFIT_ISSUE_KINDS: readonly GroupProfitIssueKind[] = [
   'unlinked_key_cost', 'duplicate_connection', 'duplicate_connection_same_group', 'cost_without_usage', 'share_estimated',
-  'site_unsplittable', 'site_cost_missing', 'account_read_failed', 'merged_key_unsplittable', 'multi_key_pool',
+  'site_unsplittable', 'site_cost_missing', 'merged_key_unsplittable', 'multi_key_pool',
 ]
 
 /** 需要用户处理或知晓的登记问题；页面按 kind 显示对应的白话文字。 */

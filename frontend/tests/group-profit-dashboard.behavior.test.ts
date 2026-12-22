@@ -488,15 +488,12 @@ describe('group profit table on the dashboard', () => {
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({ issues: [
       profitIssue({ kind: 'multi_key_pool', accountName: '账号十', count: 3 }),
       profitIssue({ kind: 'share_estimated', siteName: '站点甲', basis: '2026-08-21' }),
-      profitIssue({ kind: 'account_read_failed', accountName: '账号二十', amount: 8, reason: '读取超过允许的时间' }),
       profitIssue({ kind: 'unlinked_key_cost', siteName: '站点乙', keyName: 'Key乙', amount: 3 }),
     ] }))
     const wrapper = await mountDashboard()
     const issues = wrapper.get('[data-testid="group-profit-issues"]')
-    expect(issues.text()).toContain('登记提醒（4）')
-    expect(issues.findAll('li').map(li => li.attributes('data-issue-kind'))).toEqual(['unlinked_key_cost', 'account_read_failed', 'share_estimated', 'multi_key_pool'])
-    expect(issues.text()).toContain('主站账号“账号二十”这次没有读到分组用量（读取超过允许的时间）')
-    expect(issues.text()).toContain('可以点仪表盘的“刷新仪表盘数据”再读一次')
+    expect(issues.text()).toContain('登记提醒（3）')
+    expect(issues.findAll('li').map(li => li.attributes('data-issue-kind'))).toEqual(['unlinked_key_cost', 'share_estimated', 'multi_key_pool'])
     expect(wrapper.find('[data-testid="group-profit-retry"]').exists()).toBe(false)
   })
 
@@ -562,8 +559,6 @@ describe('group profit table on the dashboard', () => {
       ['站点“站点甲”今天有 4.00 成本', '今天没有可用的逐 Key 记录', '没能读到近 7 天的记录（近 7 天的逐 Key 记录读取失败）', '这部分成本没有分到任何分组', '刷新仪表盘数据', '“今日成本”明细里查看这个站点逐 Key 的读取情况']],
     [profitIssue({ kind: 'site_cost_missing', siteName: '站点甲' }),
       ['站点“站点甲”今天的成本现在读不到', '上游管理', '刷新仪表盘数据']],
-    [profitIssue({ kind: 'account_read_failed', accountName: '账号乙', amount: 8, reason: '读取超过允许的时间' }),
-      ['主站账号“账号乙”这次没有读到分组用量（读取超过允许的时间）', '这一批成本（共 8.00）本次没有分到分组', '相关分组的利润会偏高']],
     [profitIssue({ kind: 'merged_key_unsplittable', siteName: '站点甲', keyName: '同名Key', amount: 2 }),
       ['站点“站点甲”有多把名为“同名Key”的 Key', '2.00', '改成不同的名字']],
     [profitIssue({ kind: 'multi_key_pool', accountName: '账号乙', count: 3 }),

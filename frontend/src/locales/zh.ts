@@ -561,7 +561,6 @@ export default {
           smallIssueKinds: {
             unlinked_key_cost: '缺少关联',
             cost_without_usage: '有费用但标准价为零',
-            account_read_failed: '主站用量读取失败',
             site_unsplittable: '站点费用无法分配',
             merged_key_unsplittable: '同名 Key 无法分开',
           },
@@ -581,7 +580,6 @@ export default {
             site_unsplittable: '站点“{site}”今天有 {amount} 成本，但没有可用的各 Key 比例，这部分成本没有分到任何分组。请在首页“今日成本”明细里查看这个站点逐 Key 读取失败的原因；恢复后会自动分摊。',
             site_unsplittable_history_failed: '站点“{site}”今天有 {amount} 成本，今天没有可用的逐 Key 记录，也没能读到近 7 天的记录（{reason}），所以没有可用的各 Key 比例，这部分成本没有分到任何分组。可以点仪表盘的“刷新仪表盘数据”再读一次，也可以在首页“今日成本”明细里查看这个站点逐 Key 的读取情况；恢复后会自动分摊。',
             site_cost_missing: '站点“{site}”今天的成本现在读不到（还没读到，或读到的已经过期），用这个站点 Key 的账号暂时没有分到成本。请在“上游管理”页查看这个站点的同步状态；同步成功后点“刷新仪表盘数据”。',
-            account_read_failed: '主站账号“{account}”这次没有读到分组用量（{reason}），和它共用 Key 的这一批成本（共 {amount}）本次没有分到分组，相关分组的利润会偏高。可以点仪表盘的“刷新仪表盘数据”再读一次。',
             merged_key_unsplittable: '站点“{site}”有多把名为“{key}”的 Key，系统分不清它们各自的成本，这部分 {amount} 没有分到任何分组。请在上游把这些 Key 改成不同的名字；同步后会自动分开。',
             multi_key_pool: '主站账号“{account}”同时用着 {count} 把上游 Key，它们的进价可能不同，分到各分组的成本是按标准价比例估算的。不需要操作。'
           }

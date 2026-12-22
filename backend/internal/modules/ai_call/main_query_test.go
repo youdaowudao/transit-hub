@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"transithub/backend/internal/modules/chanshui"
 	"transithub/backend/internal/modules/upstream"
 )
 
@@ -275,7 +274,7 @@ func TestAIMainOpsHealthAndUnsupportedSourceConditions(t *testing.T) {
 func mainFixtureService() (*Service, *memoryStore, *mainFixture, *http.ServeMux) {
 	s, store, _, mux := setupFixture()
 	f := &mainFixture{priceFixture: &priceFixture{}}
-	s.upstreamRead = &upstreamReadService{sessions: f, platform: f, sites: f, bindings: f, slots: make(chan struct{}, 4), inflight: map[chanshui.Owner]bool{}}
+	s.upstreamRead = &upstreamReadService{sessions: f, platform: f, sites: f, bindings: f, slots: upstream.NewAIReadSlots(), inflight: map[readAdmission]bool{}}
 	return s, store, f, mux
 }
 

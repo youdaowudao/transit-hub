@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 type aiReadTransport func(*http.Request) (*http.Response, error)
@@ -26,7 +27,7 @@ func TestAIReadRestrictionNeverFollowsRedirectOrSendsAdminKeyToUserRoute(t *test
 	platform := NewPlatformService(NewHTTPClient(client))
 	site := &Site{BaseURL: "https://fixture.example.test", Platform: PlatformSub2API, Session: &Session{Platform: PlatformSub2API, BaseURL: "https://fixture.example.test", AccessToken: "synthetic-user", AdminAPIKey: "synthetic-admin"}}
 	allowed := true
-	ctx, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return allowed }, make(chan struct{}, 4))
+	ctx, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return allowed }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +55,30 @@ func TestAIReadRestrictionNeverFollowsRedirectOrSendsAdminKeyToUserRoute(t *test
 	}
 }
 
+func TestAIReadSlotsKeepMainSiteAvailable(t *testing.T) {
+	slots := NewAIReadSlots()
+	for i := 0; i < 3; i++ {
+		release, err := slots.acquire(t.Context(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if release, err := slots.acquire(ctx, false); err == nil {
+		release()
+		t.Fatal("upstream consumed the reserved main slot")
+	}
+	mainCtx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	release, err := slots.acquire(mainCtx, true)
+	if err != nil {
+		t.Fatal("main read blocked by three upstream requests")
+	}
+	release()
+}
+
 func TestAIReadResponseLimitAndBusinessError(t *testing.T) {
 	reply := `{"success":false,"message":"secret-fixture"}`
 	client := &http.Client{Transport: aiReadTransport(func(req *http.Request) (*http.Response, error) {
@@ -61,7 +86,7 @@ func TestAIReadResponseLimitAndBusinessError(t *testing.T) {
 	})}
 	platform := NewPlatformService(NewHTTPClient(client))
 	site := &Site{BaseURL: "https://fixture.example.test", Platform: PlatformNewAPI}
-	ctx, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return true }, make(chan struct{}, 4))
+	ctx, err := WithAIRead(t.Context(), site.BaseURL, false, func(context.Context) bool { return true }, NewAIReadSlots())
 	if err != nil {
 		t.Fatal(err)
 	}

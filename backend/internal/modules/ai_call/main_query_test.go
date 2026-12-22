@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"transithub/backend/internal/modules/chanshui"
 	"transithub/backend/internal/modules/upstream"
@@ -20,13 +22,14 @@ type mainFixtureCall struct {
 }
 type mainFixture struct {
 	*priceFixture
-	mu           sync.Mutex
-	calls        []mainFixtureCall
-	origin       string
-	rosterReads  int
-	groupReads   int
-	groupRosters map[string][]upstream.AdminGroupAccountInfo
-	responses    map[string]any
+	mu            sync.Mutex
+	calls         []mainFixtureCall
+	origin        string
+	rosterReads   int
+	groupReads    int
+	groupRosters  map[string][]upstream.AdminGroupAccountInfo
+	responses     map[string]any
+	requestCounts map[string]any
 }
 
 func (f *mainFixture) StoredSession(ctx context.Context, user, workspace string) (upstream.Session, bool, error) {
@@ -59,6 +62,11 @@ func (f *mainFixture) AIMainRead(_ context.Context, _ upstream.Session, path str
 	f.calls = append(f.calls, mainFixtureCall{path, query, ids})
 	f.mu.Unlock()
 	var data any
+	if path == "/api/v1/admin/ops/requests" && f.requestCounts != nil {
+		if total, ok := f.requestCounts[query.Get("kind")]; ok {
+			return map[string]any{"code": json.Number("0"), "data": mainObject{"items": []any{}, "total": total, "page": 1, "page_size": 1}}, nil
+		}
+	}
 	if data, ok := f.responses[path]; ok {
 		return map[string]any{"code": json.Number("0"), "data": data}, nil
 	}
@@ -223,6 +231,7 @@ func TestAIMainAccountInspectionKeepsModelAndErrorPopulation(t *testing.T) {
 func TestAIMainOpsHealthAndUnsupportedSourceConditions(t *testing.T) {
 	_, _, f, mux := mainFixtureService()
 	f.responses = map[string]any{
+		"/api/v1/admin/video-tasks":                        mainObject{"items": []any{mainObject{"task_id": "fixture-task", "billing_state": "held", "display_stage": "submitting", "sent_at": nil, "upstream_task_id": ""}}, "total": 1},
 		"/api/v1/admin/ops/auth-cache-invalidation/health": mainObject{"outbox": mainObject{"running": true, "processed": 12, "pending": 0, "healthy_sla": 100000000}, "subscriber": mainObject{"connected": true, "failures": 0}, "lookup": mainObject{"total": 25, "rejected": 0}, "invalid_abuse": mainObject{"enabled": true, "tracked": 0}},
 		"/api/v1/admin/dashboard/ws-ingress-runtime":       mainObject{"budget_total_bytes": 10000, "budget_used_bytes": 0, "enabled": true, "retry_metrics": mainObject{"retry_attempts_total": 0}},
 		"/api/v1/admin/accounts":                           mainObject{"items": []any{mainObject{"id": 637, "schedulable": true}}, "total": 1, "avoidance_snapshot": mainObject{"scope": "instance", "reason": "not_authorized", "available": false}},
@@ -236,7 +245,7 @@ func TestAIMainOpsHealthAndUnsupportedSourceConditions(t *testing.T) {
 	{"id":"matrix","type":"ops","view":"passiveMonitorMatrix","filters":{"group_ids":[61,61],"models":["fixture-model"],"range":"24h","group_by":"platform_group_model"}},
 	{"id":"send","type":"tasks","view":"list","filters":{"send_state":"pending"}}
 	]}`, fixtureIP, false)
-	if w.Code != 200 || len(f.calls) != 4 {
+	if w.Code != 200 || len(f.calls) != 5 {
 		t.Fatalf("ops source requests %d %d", w.Code, len(f.calls))
 	}
 	var response struct {
@@ -245,7 +254,7 @@ func TestAIMainOpsHealthAndUnsupportedSourceConditions(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 5 {
 		t.Fatal("ops response", err)
 	}
-	if response.Results[2].Status != "partial" || len(response.Results[2].Missing) < 2 || response.Results[3].Status != "partial" || response.Results[4].Status != "unsupported" {
+	if response.Results[2].Status != "partial" || len(response.Results[2].Missing) < 2 || response.Results[3].Status != "partial" || response.Results[4].Status != "ok" {
 		t.Fatal("source condition reported as successful")
 	}
 	for _, want := range []string{`"pending":0`, `"budget_used_bytes":0`, `"retry_attempts_total":0`, `"upstream_attempt_count":4`, `"p95_ms":100`} {
@@ -254,6 +263,9 @@ func TestAIMainOpsHealthAndUnsupportedSourceConditions(t *testing.T) {
 		}
 	}
 	for _, call := range f.calls {
+		if strings.HasSuffix(call.path, "/video-tasks") && call.query.Get("send_state") != "pending" {
+			t.Fatal("video pending selector lost")
+		}
 		if strings.HasSuffix(call.path, "/matrix") && (call.query.Get("group_id") != "61" || call.query.Get("model") != "fixture-model" || call.query.Get("group_by") != "platform_group_model") {
 			t.Fatal("native matrix filter lost")
 		}
@@ -560,5 +572,146 @@ func TestAIMainReviewNativeContracts(t *testing.T) {
 	}
 	if response.Results[6].Status != "partial" {
 		t.Error("new structured fields were not flagged")
+	}
+}
+
+func TestAIMainFinalRequestSuccessRate(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.requestCounts = map[string]any{"success": json.Number("17"), "error": json.Number("0")}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	filters := `{"account_id":582,"group_id":16,"model":"fixture-model","start_time":"2026-12-22T10:02:00+08:00","end_time":"2026-12-22T11:02:00+08:00"}`
+	body := `{"queries":[{"id":"one","type":"usage","view":"successRate","filters":` + filters + `},{"id":"same","type":"usage","view":"successRate","filters":` + filters + `}]}`
+	w := request(mux, "POST", "/api/ai/main-query", body, fixtureIP, false)
+	var response struct {
+		Results []mainQueryResult `json:"results"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 2 {
+		t.Fatal("success rate result", err)
+	}
+	if w.Code != 200 || len(f.calls) != 2 {
+		t.Errorf("expected two source count calls, got %d", len(f.calls))
+	}
+	for _, r := range response.Results {
+		if r.Status != "ok" || mainGet(r.Aggregate, "success_count") != float64(17) || mainGet(r.Aggregate, "failure_count") != float64(0) || mainGet(r.Aggregate, "success_rate") != float64(100) {
+			t.Errorf("unexpected final request result: %s", r.Status)
+		}
+	}
+	for _, call := range f.calls {
+		if !strings.HasSuffix(call.path, "/ops/requests") || call.query.Get("account_id") != "582" || call.query.Get("group_id") != "16" || call.query.Get("model") != "fixture-model" || call.query.Get("page_size") != "1" || call.query.Get("start_time") != "2026-12-22T10:02:00+08:00" {
+			t.Error("source filters lost")
+		}
+	}
+	for _, fixture := range []struct {
+		counts map[string]any
+		status string
+	}{{map[string]any{"success": json.Number("0"), "error": json.Number("0")}, "ok"}, {map[string]any{"success": json.Number("17"), "error": nil}, "partial"}} {
+		f.requestCounts = fixture.counts
+		response.Results = nil
+		w = request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"rate","type":"usage","view":"successRate","filters":`+filters+`}]}`, fixtureIP, false)
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Results) != 1 {
+			t.Fatal("null rate result", err)
+		}
+		if response.Results[0].Status != fixture.status || response.Results[0].Aggregate == nil || mainGet(response.Results[0].Aggregate, "success_rate") != nil {
+			t.Errorf("unknown or empty rate incorrectly represented: %s", response.Results[0].Status)
+		}
+	}
+}
+
+func TestAIMainGroupRoutingOrderNullAndOrder(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{"/api/v1/admin/groups": mainObject{"items": []any{mainObject{"id": 1, "model_routing_order": nil}, mainObject{"id": 2, "model_routing_order": []any{}}, mainObject{"id": 3, "model_routing_order": []any{"gpt-*", "gemini-*"}}}, "total": 3}}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"groups","type":"catalog","view":"groups"}]}`, fixtureIP, false)
+	for _, want := range []string{`"model_routing_order":null`, `"model_routing_order":[]`, `"model_routing_order":["gpt-*","gemini-*"]`} {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("routing order evidence missing %s", want)
+		}
+	}
+	if strings.Contains(w.Body.String(), "unclassified_fields") {
+		t.Fatal("known null routing order misclassified")
+	}
+}
+
+func TestAIMainFullAdministratorReadContract(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.responses = map[string]any{
+		"/api/v1/admin/accounts":                          mainObject{"items": []any{mainObject{"id": 582, "scheduled_test_enabled": true, "saved_whitelist_testable_count": 2, "window_stats": mainObject{"requests": 17, "user_cost": 2.5, "cost": 1.5}, "running_summary": mainObject{"count": 1, "models": []any{mainObject{"model": "fixture-model", "count": 1}}}}}, "total": 1, "stats_window": mainObject{"group_id": 16, "window_start": "2026-12-22T10:02:00+08:00", "window_end": "2026-12-22T11:02:00+08:00"}, "running_available": true, "group_running_count": 1, "avoidance_snapshot": mainObject{"scope": "instance", "available": true, "by_account": mainObject{"582": mainObject{"whitelist_count": 1, "total_count": 1, "items": []any{mainObject{"kind": "whitelist_pause", "model": "fixture-paused", "state": "active"}}}}}},
+		"/api/v1/admin/usage/cache-hit-rate":              mainObject{"stats": mainObject{"582": mainObject{"requests": 17, "user_cost": 2.5, "cost": 1.5}}, "stats_window": mainObject{"group_id": 16, "window_start": "2026-12-22T10:02:00+08:00", "window_end": "2026-12-22T11:02:00+08:00"}},
+		"/api/v1/admin/usage/running":                     mainObject{"items": []any{mainObject{"execution_id": "7", "user_id": 123, "user_name": "fixture-user", "api_key_id": 456, "api_key_name": "fixture-key", "group_id": 16, "account_id": 582, "requested_model": "fixture-model", "api_key": "synthetic-private-body"}}, "total": 1, "page": 1, "page_size": 1, "scope": "instance", "available": true, "summary": mainObject{"running_count": 1, "user_count": 1}},
+		"/api/v1/admin/accounts/582/scheduled-test-plans": []any{mainObject{"id": 3, "account_id": 582, "enabled": true}},
+		"/api/v1/admin/video-tasks":                       mainObject{"items": []any{}, "total": 0},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[
+ {"id":"accounts","type":"catalog","view":"accounts","filters":{"group_id":16,"include_window_stats":true,"include_running":true,"include_avoidance":true,"sort_by":"today_user_cost","page_size":1,"start_time":"2026-12-22T10:02:00+08:00","end_time":"2026-12-22T11:02:00+08:00"}},
+ {"id":"window","type":"usage","view":"windowStats","filters":{"dimension":"account","account_ids":[582],"group_id":16,"start_time":"2026-12-22T10:02:00+08:00","end_time":"2026-12-22T11:02:00+08:00"}},
+ {"id":"running","type":"ops","view":"running","filters":{"account_id":582,"page_size":1}},
+ {"id":"plans","type":"catalog","view":"scheduledTests","filters":{"account_id":582}},
+ {"id":"pending","type":"tasks","view":"list","filters":{"send_state":"pending","page_size":1}},
+ {"id":"invalid","type":"tasks","view":"list","filters":{"send_state":"invalid"}}
+ ]}`, fixtureIP, false)
+	var response struct {
+		Results []mainQueryResult `json:"results"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Results) != 6 || len(f.calls) != 5 {
+		t.Fatal("full-admin response shape or source count")
+	}
+	for i := 0; i < 5; i++ {
+		if response.Results[i].Status != "ok" {
+			t.Errorf("source %d: %s %v", i, response.Results[i].Status, response.Results[i].Missing)
+		}
+	}
+	if response.Results[5].Status != "invalid" {
+		t.Error("invalid send_state was accepted")
+	}
+	for _, want := range []string{`"user_cost":2.5`, `"cost":1.5`, `"running_available":true`, `"group_running_count":1`, `"api_key_id":456`, `"api_key_name":"fixture-key"`, `"saved_whitelist_testable_count":2`, `"scheduled_test_enabled":true`, `"model":"fixture-paused"`, `"total":0`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing evidence %s", want)
+		}
+	}
+	if strings.Contains(w.Body.String(), "synthetic-private-body") {
+		t.Fatal("running secret returned")
+	}
+	for _, call := range f.calls {
+		switch call.path {
+		case "/api/v1/admin/accounts":
+			if call.query.Get("include_window_stats") != "1" || call.query.Get("include_running") != "1" || call.query.Get("include_avoidance") != "1" || call.query.Get("sort_by") != "today_user_cost" {
+				t.Error("account source flags lost")
+			}
+		case "/api/v1/admin/usage/cache-hit-rate":
+			if call.query.Get("include_window_stats") != "1" || call.query.Get("account_ids") != "582" {
+				t.Error("window filter lost")
+			}
+		case "/api/v1/admin/video-tasks":
+			if call.query.Get("send_state") != "pending" {
+				t.Error("send state lost")
+			}
+		}
+	}
+}
+
+func TestAIMainFinalRequestSuccessRateSharedWindow(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.requestCounts = map[string]any{"success": json.Number("17"), "error": json.Number("1")}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"r1","type":"usage","view":"successRate","filters":{"account_id":1,"time_range":"1h"}},{"id":"r2","type":"usage","view":"successRate","filters":{"account_id":1,"time_range":"1h"}}]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.calls) != 2 {
+		t.Fatal("relative window was not deduplicated")
+	}
+	if f.calls[0].query.Get("start_time") != f.calls[1].query.Get("start_time") || f.calls[0].query.Get("end_time") != f.calls[1].query.Get("end_time") || f.calls[0].query.Has("time_range") {
+		t.Fatal("relative requests have different exact source intervals")
+	}
+	loc, _ := time.LoadLocation("Asia/Singapore")
+	now := time.Now().In(loc)
+	today := now.Format(time.DateOnly)
+	item := mainQueryItem{Type: "usage", View: "successRate", Filters: map[string]json.RawMessage{"account_id": json.RawMessage("1"), "start_date": json.RawMessage(strconv.Quote(today)), "end_date": json.RawMessage(strconv.Quote(today)), "timezone": json.RawMessage(`"Asia/Singapore"`)}}
+	plan, err := planMainQuery(item, now)
+	if err != nil || len(plan.Calls) != 2 {
+		t.Fatal("calendar plan", err)
+	}
+	for _, call := range plan.Calls {
+		if call.Query.Get("end_time") != now.Format(time.RFC3339Nano) || call.Query.Has("start_date") || call.Query.Has("timezone") {
+			t.Fatal("calendar source end not clipped as of query time")
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -475,6 +476,10 @@ func closeCaddyFiles(files []caddyFile) {
 type caddyCoverage struct {
 	SourceID           string     `json:"sourceId"`
 	Bytes              int64      `json:"scannedBytes"`
+	PhysicalBytes      int64      `json:"physicalScannedBytes"`
+	PhysicalLines      int64      `json:"physicalScannedLines"`
+	SharedScan         bool       `json:"sharedScan,omitempty"`
+	ElapsedMS          float64    `json:"elapsedMs"`
 	Lines              int64      `json:"scannedLines"`
 	Matched            int64      `json:"matchedLines"`
 	Start              *time.Time `json:"actualStart,omitempty"`
@@ -725,20 +730,44 @@ func caddyPlainAccessKeys(line []byte) bool {
 	}
 }
 
+type caddyAccessScan struct {
+	start, end time.Time
+	coverage   *caddyCoverage
+	visit      func(caddyRecord)
+}
+
 func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files []caddyFile, start, end time.Time, coverage *caddyCoverage, cache *caddyRangeCache, visit func(caddyRecord)) {
+	scanAccessWindows(ctx, source, grant, files, cache, []caddyAccessScan{{start: start, end: end, coverage: coverage, visit: visit}})
+}
+
+// Read each fixed snapshot file once for independent query windows of the
+// same granted source. Only records within one of those exact windows are
+// decoded/projected. Each consumer retains its own matches and coverage.
+func scanAccessWindows(ctx context.Context, source caddySource, grant caddyGrant, files []caddyFile, cache *caddyRangeCache, windows []caddyAccessScan) {
 	grantID := caddyHash(grant)
 	for _, file := range files {
 		if ctx.Err() != nil {
-			coverage.incomplete(caddyScanInterrupted)
+			for _, window := range windows {
+				window.coverage.incomplete(caddyScanInterrupted)
+			}
 			break
 		}
 		key := caddyRangeKey{file.boundary.ID, grantID}
-		if bounds, skip := cache.lookup(key, file, start, end); skip {
+		active := make([]caddyAccessScan, 0, len(windows))
+		for _, window := range windows {
+			bounds, skip := cache.lookup(key, file, window.start, window.end)
+			if !skip {
+				active = append(active, window)
+				continue
+			}
+			coverage := window.coverage
 			coverage.reusedNonempty = coverage.reusedNonempty || bounds.nonempty
 			if bounds.start != nil {
 				coverage.observe(*bounds.start)
 				coverage.observe(*bounds.end)
 			}
+		}
+		if len(active) == 0 {
 			continue
 		}
 		fileCoverage := caddyCoverage{Complete: true}
@@ -749,12 +778,21 @@ func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files
 			var err error
 			gzipFile, err = gzip.NewReader(caddyContextReader{ctx, count})
 			if err != nil {
-				coverage.Bytes += count.bytes
-				coverage.incomplete("轮转压缩日志无法解压，请由运维检查日志文件后重试")
+				for i, window := range active {
+					window.coverage.Bytes += count.bytes
+					if len(active) > 1 {
+						window.coverage.SharedScan = true
+					}
+					if i == 0 {
+						window.coverage.PhysicalBytes += count.bytes
+					}
+					window.coverage.incomplete("轮转压缩日志无法解压，请由运维检查日志文件后重试")
+				}
 				continue
 			}
 			reader = gzipFile
 		}
+		matched := make([]caddyAccessScan, 0, len(active))
 		scanCaddyLines(ctx, reader, &fileCoverage, func(line []byte, position int64) {
 			host, stamp, validTime, validJSON, raw := caddyAccessScope(line)
 			if !validJSON {
@@ -769,7 +807,15 @@ func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files
 				return
 			}
 			fileCoverage.observe(stamp)
-			if stamp.Before(start) || !stamp.Before(end) {
+			// The route always has at least one active interval. Compare exact
+			// timestamps and avoid projecting records from the gaps.
+			matched = matched[:0]
+			for _, window := range active {
+				if !stamp.Before(window.start) && stamp.Before(window.end) {
+					matched = append(matched, window)
+				}
+			}
+			if len(matched) == 0 {
 				return
 			}
 			if raw == nil {
@@ -785,7 +831,13 @@ func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files
 				return
 			}
 			record.Position = file.boundary.ID + ":" + strconv.FormatInt(position, 10)
-			visit(record)
+			for _, window := range matched {
+				copyRecord := record
+				if len(matched) > 1 {
+					copyRecord.Data = maps.Clone(record.Data)
+				}
+				window.visit(copyRecord)
+			}
 		})
 		if gzipFile != nil {
 			gzipFile.Close()
@@ -794,14 +846,26 @@ func scanAccess(ctx context.Context, source caddySource, grant caddyGrant, files
 			fileCoverage.incomplete("日志文件长度发生变化，未能完整读取原有记录；请重新查询")
 		}
 		cache.remember(key, file, fileCoverage)
-		coverage.Bytes += count.bytes
-		coverage.Lines += fileCoverage.Lines
-		if fileCoverage.Start != nil {
-			coverage.observe(*fileCoverage.Start)
-			coverage.observe(*fileCoverage.End)
-		}
-		for _, reason := range fileCoverage.Reasons {
-			coverage.incomplete(reason)
+		for i, window := range active {
+			coverage := window.coverage
+			coverage.Bytes += count.bytes
+			coverage.Lines += fileCoverage.Lines
+			if len(active) > 1 {
+				coverage.SharedScan = true
+			}
+			// Attribute the physical read once, so a caller can sum the new
+			// physical counters over the batch. Logical scan counts remain intact.
+			if i == 0 {
+				coverage.PhysicalBytes += count.bytes
+				coverage.PhysicalLines += fileCoverage.Lines
+			}
+			if fileCoverage.Start != nil {
+				coverage.observe(*fileCoverage.Start)
+				coverage.observe(*fileCoverage.End)
+			}
+			for _, reason := range fileCoverage.Reasons {
+				coverage.incomplete(reason)
+			}
 		}
 	}
 }

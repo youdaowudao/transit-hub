@@ -418,6 +418,13 @@ func projectAccess(source caddySource, grant caddyGrant, raw map[string]any) (ca
 			out[key] = n.Int64()
 		}
 	}
+	if _, ok := out["bytes_read"]; !ok {
+		if _, present := raw["bytes_read"]; present {
+			out["bytes_read_state"] = "invalid"
+		} else {
+			out["bytes_read_state"] = "not_recorded"
+		}
+	}
 	if d, ok := caddyFloat(raw["duration"]); ok && d >= 0 && d < float64(math.MaxInt64)/1e9 {
 		out["duration_ms"] = d * 1000
 		out["estimated_start_time"] = stamp.Add(-time.Duration(d * 1e9))

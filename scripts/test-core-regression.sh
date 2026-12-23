@@ -60,6 +60,12 @@ run_connection_health_gate() {
   run_step "frontend probe diagnostics and platform help behavior" \
     bash -c "cd '$ROOT_DIR/frontend' && npm run test -- connection-health-probe-diagnostics.behavior.test.ts"
 
+  # CI 没有主站源码；本机存在时对照主站最新字段，漏接新字段直接失败。
+  if [[ -d "$ROOT_DIR/../sub2api/backend" ]]; then
+    run_step "Sub2API latest field contract" \
+      python3 "$ROOT_DIR/scripts/check-main-query-dto.py" "$ROOT_DIR/../sub2api"
+  fi
+
   run_step "AI upstream permission, scope and price evidence regression" \
     bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/ai_call ./internal/modules/upstream -run 'TestAI' -count=1"
 

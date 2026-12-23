@@ -189,7 +189,7 @@ func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor,
 		return f, nil, errors.New("耗时筛选无效，请填写非负且顺序正确的毫秒数")
 	}
 	for _, v := range []string{f.Path, f.Keyword, f.Component} {
-		if v != "" && (!validReadText(v, 1024) || upstream.UnsafeAIQueryText(v)) {
+		if v != "" && (!plainReadText(v, 1024) || upstream.UnsafeAIQueryText(v)) {
 			return f, nil, errors.New("路径、关键词或组件名称无效，请填写安全业务文本")
 		}
 	}

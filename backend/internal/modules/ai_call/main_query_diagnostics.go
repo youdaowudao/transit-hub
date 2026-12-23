@@ -92,7 +92,7 @@ func mainDTOUnknown(out mainObject, value any, excluded string) {
 	mainUnclassified(out, value, known.String())
 }
 
-const observationNumbers = "input_items input_images inline_images inline_image_bytes max_inline_image_bytes ws_turn body_bytes inbound_encoded_bytes inbound_decoded_bytes upstream_body_bytes attempted_body_bytes send_attempts upstream_encoded_bytes upstream_decoded_bytes replay_input_items upstream_retries account_switches read_limit bytes_read ws_close_code declared_bytes"
+const observationNumbers = "input_items input_images inline_images inline_image_bytes max_inline_image_bytes ws_turn body_bytes upload_ms inbound_encoded_bytes inbound_decoded_bytes upstream_body_bytes attempted_body_bytes send_attempts upstream_encoded_bytes upstream_decoded_bytes replay_input_items upstream_retries account_switches read_limit bytes_read ws_close_code declared_bytes"
 const observationStrings = "received_at gateway_request_id client_transport inbound_encoding upstream_transport upstream_encoding bridge_reason failure_stage failure_kind"
 const observationBools = "has_previous_response has_compaction_item history_replay"
 const memoryNumbers = "requested_bytes total_used total_limit ws_used ws_limit connection_used connection_limit user_used user_limit"

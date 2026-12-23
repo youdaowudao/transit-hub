@@ -3944,6 +3944,7 @@ export default {
         title: '源码升级',
         statusLabel: '当前状态',
         currentVersion: '当前版本',
+        newVersion: '新版本',
         action: '立即升级',
         running: '升级中...',
         successTitle: '升级成功',
@@ -4147,7 +4148,7 @@ export default {
       version: '版本 {version}',
       openRelease: '查看发布说明',
       openGithubRepository: '在 GitHub 上查看源码',
-      updateAvailable: '有新版本',
+      newVersion: '有新版本 {version}',
       errors: {
         network: '系统信息请求失败，请检查网络连接。',
         request: '系统请求失败，请稍后重试。'

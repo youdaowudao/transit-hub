@@ -140,7 +140,7 @@ func validCaddySource(source caddySourceConfig) bool {
 	}
 	grants := map[string]bool{}
 	for _, grant := range source.Grants {
-		if !validReadText(grant.WorkspaceID, 128) || grants[grant.WorkspaceID] || len(grant.Hosts) == 0 {
+		if !requestIDPattern.MatchString(grant.WorkspaceID) || grants[grant.WorkspaceID] || len(grant.Hosts) == 0 {
 			return false
 		}
 		grants[grant.WorkspaceID] = true

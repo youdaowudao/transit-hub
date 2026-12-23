@@ -15,6 +15,7 @@ import RateReportSettings from '../components/settings/RateReportSettings.vue'
 import SignupRiskNotificationSettings from '../components/settings/SignupRiskNotificationSettings.vue'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { NotificationControllerKey } from '../composables/useNotifications'
+import { useSystemVersion } from '../composables/useSystemVersion'
 import {
   getCredentialsStatus,
   getSystemRestartStatus,
@@ -1051,16 +1052,7 @@ const loadCredentialsStatus = async () => {
   }
 }
 
-const currentVersion = ref('')
-
-const loadCurrentVersion = async () => {
-  try {
-    const payload = await getSystemVersion()
-    currentVersion.value = payload.version
-  } catch {
-    currentVersion.value = ''
-  }
-}
+const versionInfo = useSystemVersion()
 
 const reloadReportSettings = async () => {
   const generation = strategyGeneration
@@ -1112,7 +1104,6 @@ onMounted(() => {
   if (notifications) void nextTick().then(() => { if (!settingsDisposed) void notifications.loadPreferences() })
   void reloadReportSettings()
   void loadSmtp()
-  void loadCurrentVersion()
   void loadCredentialsStatus()
   void restoreUpgradeStatus()
   void restoreRestartStatus()
@@ -1662,8 +1653,11 @@ onBeforeUnmount(() => {
                     ></span>
                     <span>{{ t('admin.settings.upgrade.statusLabel') }}：{{ t(upgradeStatusKey) }}</span>
                   </div>
-                  <div v-if="currentVersion" class="mt-0.5 text-xs text-muted-foreground/60">
-                    {{ t('admin.settings.upgrade.currentVersion') }}：{{ currentVersion }}
+                  <div v-if="versionInfo" class="mt-0.5 text-xs text-muted-foreground/60">
+                    {{ t('admin.settings.upgrade.currentVersion') }}：{{ versionInfo.version }}
+                  </div>
+                  <div v-if="versionInfo?.newVersion" class="mt-0.5 text-xs font-medium text-primary" data-testid="settings-new-version">
+                    {{ t('admin.settings.upgrade.newVersion') }}：{{ versionInfo.newVersion }}
                   </div>
                 </div>
               </div>

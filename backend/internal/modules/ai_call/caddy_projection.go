@@ -163,7 +163,7 @@ var caddyVideoTaskPattern = regexp.MustCompile(`^video_[a-f0-9]{32}$`)
 var caddyModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$`)
 
 func caddyModel(value string) bool {
-	return caddyModelPattern.MatchString(value) && !upstream.LooksLikeAICredential(value)
+	return caddyModelPattern.MatchString(value) && validReadText(value, 256)
 }
 
 func caddyQueryValue(name, value string) bool {
@@ -256,7 +256,7 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 		safe := []any{}
 		for _, entry := range list {
 			value, ok := entry.(string)
-			if !ok || !validReadText(value, 2048) {
+			if !ok || !plainReadText(value, 2048) {
 				continue
 			}
 			switch name {
@@ -307,7 +307,7 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 			case "content-type", "accept":
 				for _, item := range strings.Split(value, ",") {
 					media, _, err := mime.ParseMediaType(strings.TrimSpace(item))
-					if err == nil && caddyMediaType.MatchString(media) && !upstream.LooksLikeAICredential(media) {
+					if err == nil && caddyMediaType.MatchString(media) && validReadText(media, 128) {
 						safe = append(safe, media)
 					}
 				}
@@ -347,7 +347,7 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 }
 
 var caddyMediaType = regexp.MustCompile(`^[a-z0-9*.+-]+/[a-z0-9*.+-]+$`)
-var caddyByteRange = regexp.MustCompile(`^bytes(?:=| )[0-9*,-]+(?:/[0-9*]+)?$`)
+var caddyByteRange = regexp.MustCompile(`^bytes[= ](?:[0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19}|\*)(?:,(?:[0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19}))*(?:/(?:[0-9]{1,19}|\*))?$`)
 
 func caddyHeaderID(headers map[string]any, key string) string {
 	values, _ := headers[key].([]any)

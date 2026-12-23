@@ -344,6 +344,7 @@ func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chans
 			return nil, nil, errors.New("所选主站组及站点的报价目标超出本次结果容量，请缩小范围")
 		}
 		if len(models) == 0 {
+			t.ModelMapping, t.ModelMappingKnown = safeModelMapping(t.ModelMapping, t.ModelMappingKnown)
 			targets = append(targets, t)
 			continue
 		}
@@ -379,6 +380,7 @@ func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chans
 				if stationRead {
 					result.UpstreamModel, result.MappingStatus = name, "name_only"
 				} else {
+					result.UpstreamModel = ""
 					result.Status, result.Reason = "not_mapped", "实际模型名无法确定，请核对主站账号的模型映射"
 				}
 			}
@@ -392,9 +394,29 @@ func (u *upstreamReadService) targetsFromRoster(ctx context.Context, owner chans
 
 var errReadGroup = errors.New("当前工作区没有所选主站分组，请先查询上游分组目录")
 
-func validReadText(value string, max int) bool {
-	return len(value) <= max && modelcatalog.ValidText(value) && upstream.SafeAIBusinessLabel(value) && !upstream.UnsafeAIQueryText(value)
+// plainReadText 只检查长度和可显示字符；凭据判断由调用处按各自字段完成。
+func plainReadText(value string, max int) bool {
+	return len(value) <= max && modelcatalog.ValidText(value)
 }
+
+// validReadText 用于报价等直接返回的标签，会拒绝形似凭据的长串，不能用来检查内部编号。
+func validReadText(value string, max int) bool {
+	return plainReadText(value, max) && upstream.SafeAIBusinessLabel(value) && !upstream.UnsafeAIQueryText(value)
+}
+
+// safeModelMapping 返回可展示的映射副本；有条目无法确认时省略该条目，并标明映射不完整。
+func safeModelMapping(mapping map[string]string, known bool) (map[string]string, bool) {
+	safe := make(map[string]string, len(mapping))
+	for model, mapped := range mapping {
+		if validReadText(model, 256) && validReadText(mapped, 256) {
+			safe[model] = mapped
+		} else {
+			known = false
+		}
+	}
+	return safe, known
+}
+
 func knownPricePlatform(value string) string {
 	switch value {
 	case "openai", "anthropic", "gemini", "antigravity", "kimi", "zhipu", "deepseek", "minimax", "ollama", "qwen":

@@ -31,7 +31,7 @@ beforeEach(() => {
   vi.useFakeTimers(); vi.resetAllMocks(); api.current.value = account(); api.switching.value = false
   api.saveSmtp.mockImplementation(async values => ({ ...values, passwordConfigured: false, updatedAt: null })); api.smtpTest.mockResolvedValue({ success: true })
   api.templates.mockResolvedValue([{ id: 'marketing', name: 'A-template-name', subject: 'A-template-subject', htmlBody: '<p>A-template-body</p>', isBuiltIn: true, createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z' }])
-  api.smtp.mockResolvedValue({ host: '', port: 587, username: '', fromEmail: '', fromName: '', tlsMode: 'starttls', passwordConfigured: false, updatedAt: null }); api.version.mockResolvedValue({ version: '2.8.10' }); api.upgrade.mockResolvedValue({ state: 'idle' }); api.restart.mockResolvedValue({ state: 'idle' }); api.rollback.mockResolvedValue({ state: 'idle' })
+  api.smtp.mockResolvedValue({ host: '', port: 587, username: '', fromEmail: '', fromName: '', tlsMode: 'starttls', passwordConfigured: false, updatedAt: null }); api.version.mockResolvedValue({ version: '2.8.10', newVersion: '' }); api.upgrade.mockResolvedValue({ state: 'idle' }); api.restart.mockResolvedValue({ state: 'idle' }); api.rollback.mockResolvedValue({ state: 'idle' })
   api.preview.mockResolvedValue(reportPreview()); api.test.mockResolvedValue({ ...scope, attempted: 1, sent: 1, failed: 0, unknown: 0, results: [{ botId: 'bot-1', name: 'Saved bot', status: 'sent', reason: 'Telegram已确认。' }] })
   api.channels.mockResolvedValue({ telegram: structuredClone(bots) }); api.strategy.mockResolvedValue(strategy()); api.saveLegacy.mockImplementation(async old => ({ ...strategy(), ...old })); api.saveReport.mockImplementation(async (_scope, old, patch) => ({ ...strategy(), ...old, ...patch })); api.saveChannels.mockImplementation(async channels => channels); api.testBot.mockResolvedValue({ success: true }); api.status.mockResolvedValue({ configured: false, mode: 'legacy', message: legacyMessage })
 })
@@ -105,6 +105,14 @@ describe('Settings legacy strategy and daily patch integration', () => {
     await w.get('#settings-tab-system').trigger('click'); expect(w.text()).toContain(legacyMessage); expect(w.find('input[type="password"]').exists()).toBe(false); expect(api.status).toHaveBeenCalledOnce()
     await w.get('#settings-tab-channels').trigger('click'); await button(w, t('admin.settings.sections.channels.testConnection')).trigger('click'); await flushPromises(); expect(api.testBot).toHaveBeenCalledOnce()
     const add = w.findAll('button').find(b => b.text().includes(t('admin.settings.addTelegramBot'))); expect(add).toBeDefined(); const before = w.findAll('input').length; await add!.trigger('click'); expect(w.findAll('input').length).toBeGreaterThan(before)
+  })
+  it('源码升级区域同时显示当前版本和新版本，没有新版本时只显示当前版本', async () => {
+    api.version.mockResolvedValue({ version: 'V3.3.13', newVersion: 'V3.3.16' })
+    const w = settings(); await flushPromises(); await w.get('#settings-tab-system').trigger('click')
+    const system = w.get('#settings-panel-system')
+    expect(system.text()).toContain('当前版本：V3.3.13'); expect(system.get('[data-testid="settings-new-version"]').text()).toBe('新版本：V3.3.16')
+    api.version.mockResolvedValue({ version: 'V3.3.16', newVersion: '' }); await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(system.text()).toContain('当前版本：V3.3.16'); expect(system.find('[data-testid="settings-new-version"]').exists()).toBe(false)
   })
   it.each([{ configured: true, mode: 'encrypted', message: '管理凭据已启用加密，启动核验完成。' }, { configured: false, mode: 'unverified', message: '启动核验尚未完成，请检查本站日志。' }])('shows verified system status $mode without an enable control', async status => {
     api.status.mockResolvedValue(status); const w = settings(); await flushPromises(); await w.get('#settings-tab-system').trigger('click'); expect(w.text()).toContain(status.message); expect(w.get('#settings-panel-system').findAll('input').length).toBe(0); expect(w.text()).not.toContain('输入密钥')

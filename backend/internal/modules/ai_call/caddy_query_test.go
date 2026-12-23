@@ -430,6 +430,116 @@ func TestAICaddyLocalConfigurationUsesExistingPermission(t *testing.T) {
 	}
 }
 
+// 真实工作区编号是 adminacct_ 加 64 位十六进制，保存、重新读取和查询都要能用。
+func TestAICaddyAcceptsRealWorkspaceIDFormat(t *testing.T) {
+	previous := fixtureOwner
+	fixtureOwner.WorkspaceID = "adminacct_" + strings.Repeat("0123456789abcdef", 4)
+	t.Cleanup(func() { fixtureOwner = previous })
+	service, store, _, mux := mainFixtureService()
+	service.SetCaddySources("")
+	store.caddyAllowed, store.caddyLocalAllowed, store.ip = true, true, fixtureIP
+	service.caddy.journalReader = func(context.Context, time.Time, time.Time) (io.ReadCloser, func() error, error) {
+		return io.NopCloser(strings.NewReader(`{"__CURSOR":"s=fixture","__REALTIME_TIMESTAMP":"1797836700000000","MESSAGE":"{\"level\":\"error\",\"msg\":\"context canceled\"}"}` + "\n")), func() error { return nil }, nil
+	}
+	mainEnable(t, mux, fmt.Sprintf(`{"workspaceId":%q,"caddyConfig":{"accessFile":"/var/log/caddy/api-access.log","hosts":["www.example.test","api.example.test"],"runtime":true}}`, fixtureOwner.WorkspaceID))
+	w := request(mux, "GET", "/api/settings/ai-call", "", fixtureIP, true)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "请在本页填写") || !strings.Contains(w.Body.String(), `"hosts":["www.example.test","api.example.test"]`) || !strings.Contains(w.Body.String(), `"id":"local-caddy"`) {
+		t.Fatalf("saved configuration unusable after reload: %d %s", w.Code, w.Body)
+	}
+	w = request(mux, "POST", "/api/ai/caddy-query", `{"queries":[{"id":"runtime","view":"runtime","filters":{`+caddyFixtureWindow+`}}]}`, fixtureIP, false)
+	if w.Code != 200 || caddyAggregate(t, w.Body.Bytes()).Total != 1 || !strings.Contains(w.Body.String(), "context canceled") {
+		t.Fatalf("saved source not used by query: %d %s", w.Code, w.Body)
+	}
+	config, _ := json.Marshal([]any{map[string]any{"id": "edge", "name": "Fixture Caddy", "accessFile": "/var/log/caddy/api-access.log", "grants": []any{map[string]any{"workspaceId": fixtureOwner.WorkspaceID, "hosts": []string{"api.example.test"}}}}})
+	service.SetCaddySources(string(config))
+	if service.caddy.reason != "" || len(service.caddy.sources) != 1 {
+		t.Fatalf("deployment source rejected: %s", service.caddy.reason)
+	}
+	for _, id := range []string{"", "has space", "quote\"id", strings.Repeat("a", 129)} {
+		if _, valid := (localCaddyConfig{AccessFile: defaultCaddyAccessFile, Hosts: []string{"api.example.test"}}).source(id); valid {
+			t.Errorf("accepted invalid workspace id %q", id)
+		}
+	}
+}
+
+func TestAICaddyKeepsOrdinaryFiltersAndHeaders(t *testing.T) {
+	task, opaque := strings.Repeat("0123456789abcdef", 2), strings.Repeat("fedcba9876543210", 2)
+	parse := func(name, value string) error {
+		raw, _ := json.Marshal(value)
+		_, _, err := caddyParse(caddyQueryItem{View: "access", Filters: map[string]json.RawMessage{name: raw}}, time.Now())
+		return err
+	}
+	for _, value := range []string{"/v1/images/tasks/imgtask_" + task, "/v1/videos/video_" + task} {
+		if err := parse("path", value); err != nil {
+			t.Errorf("rejected task path: %v", err)
+		}
+	}
+	if err := parse("keyword", "status=408"); err != nil {
+		t.Errorf("rejected keyword: %v", err)
+	}
+	if parse("keyword", "sk-synthetic0123456789abcdefghijkl") == nil {
+		t.Error("credential-shaped keyword accepted")
+	}
+	grant := caddyGrant{WorkspaceID: "fixture", Hosts: []string{"api.example.test"}}
+	headers, _ := json.Marshal(projectCaddyHeaders(map[string]any{
+		"Content-Type":  []any{"application/json; charset=utf-8"},
+		"Accept":        []any{"text/event-stream", "application/" + opaque},
+		"Cache-Control": []any{"max-age=0"},
+		"X-Request-Id":  []any{task},
+		"Referer":       []any{"https://www.example.test/v1/models?view=usage&token=synthetic-private-value"},
+		"User-Agent":    []any{"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0"},
+		"Authorization": []any{"Bearer synthetic-private-value"},
+	}, grant))
+	if caddyQueryValue("view", task) || caddyQueryValue("model", task) || !caddyQueryValue("sort_by", "today_account_cost") || !caddyQueryValue("model", "gpt-6.2-sol") {
+		t.Error("query parameter rule mismatch")
+	}
+	if validCaddySource(caddySourceConfig{ID: "edge", Name: task, AccessFile: defaultCaddyAccessFile, Grants: []caddyGrant{grant}}) {
+		t.Error("opaque source name accepted")
+	}
+	for _, want := range []string{`"application/json"`, `"text/event-stream"`, `"max-age=0"`, task, `"/v1/models"`, `"view":["usage"]`, "Windows NT 10.0"} {
+		if !strings.Contains(string(headers), want) {
+			t.Errorf("missing header evidence %s in %s", want, headers)
+		}
+	}
+	if strings.Contains(string(headers), "synthetic-private-value") || strings.Contains(string(headers), opaque) {
+		t.Fatal("unsafe header value exposed")
+	}
+}
+
+// 除请求编号外，任何请求头、参数或路径位置误填的长串凭据都不能返回。
+func TestAICaddyHeadersNeverReturnOpaqueValues(t *testing.T) {
+	grant := caddyGrant{WorkspaceID: "fixture", Hosts: []string{"api.example.test"}}
+	names := strings.Fields("host content-type accept accept-encoding content-encoding transfer-encoding content-length cache-control range content-range retry-after server user-agent forwarded x-forwarded-for referer location")
+	params := strings.Fields("alt stream model page page_size limit offset format view duration duration_ms user_id group_id account_id api_key_id status min_duration_ms max_duration_ms exact_total include_stats include_performance resolved risk_only start_time end_time start_date end_date display scope finance sort_order sort_by period model_source endpoint_type kind platform")
+	for _, opaque := range []string{strings.Repeat("fedcba9876543210", 2), strings.Repeat("Ab3dEf7h", 4), strings.Repeat("9876543210", 4)[:32]} {
+		values := []string{opaque, "application/" + opaque, opaque + "/json", "bytes=" + opaque + "-", "bytes 0-1/" + opaque, "bytes=0-1," + opaque + "-", "max-age=" + opaque, "for=" + opaque, "Client/" + opaque, "https://" + opaque + ".example.test/"}
+		for _, path := range []string{"/", "/v1/models/", "/v1/videos/", "/v1/images/tasks/", "/api/v1/admin/users/", "/v1beta/models/", "/antigravity/v1beta/models/"} {
+			values = append(values, path+opaque, "https://www.example.test"+path+opaque+":generateContent")
+		}
+		for _, param := range params {
+			values = append(values, "/v1/models?"+param+"="+opaque)
+		}
+		for _, name := range names {
+			for _, value := range values {
+				if raw, _ := json.Marshal(projectCaddyHeaders(map[string]any{name: []any{value}}, grant)); strings.Contains(string(raw), opaque) {
+					t.Errorf("%s returned an opaque value: %s", name, raw)
+				}
+			}
+		}
+	}
+	for name, values := range map[string][]string{
+		"range":         {"bytes=0-1023", "bytes=100-", "bytes=-500", "bytes=0-1,5-9"},
+		"content-range": {"bytes 0-1023/2048", "bytes 0-1023/*", "bytes */2048"},
+		"referer":       {"/v1beta/models/gemini-3-pro:generateContent"},
+	} {
+		for _, value := range values {
+			if raw, _ := json.Marshal(projectCaddyHeaders(map[string]any{name: []any{value}}, grant)); !strings.Contains(string(raw), value) {
+				t.Errorf("dropped ordinary %s %q: %s", name, value, raw)
+			}
+		}
+	}
+}
+
 func TestAICaddyRotationDuringSnapshotCaptureIsPartial(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "api-access.log")

@@ -508,6 +508,7 @@
       "received_at": "string",
       "replay_input_items": "number",
       "send_attempts": "number",
+      "upload_ms": "number",
       "upstream_body_bytes": "number",
       "upstream_decoded_bytes": "number",
       "upstream_encoded_bytes": "number",
@@ -701,5 +702,5 @@
       "user_name": "string"
     }
   },
-  "source_revision": "7b3171fa8"
+  "source_revision": "b980b4b8a"
 }

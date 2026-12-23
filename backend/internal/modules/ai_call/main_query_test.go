@@ -108,6 +108,54 @@ func (f *mainFixture) AIMainRead(_ context.Context, _ upstream.Session, path str
 	return map[string]any{"code": json.Number("0"), "data": data}, nil
 }
 
+// 误填进模型映射或模型筛选的凭据不能返回给 AI；正常模型名照常使用。
+func TestAIMainModelMappingNeverReturnsCredentials(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	f.priceFixture = newPriceFixture(upstream.PlatformSub2API)
+	schedulable := true
+	prefixed, opaque, proxy := "sk-synthetic0123456789abcdefghijkl", strings.Repeat("0123456789abcdef", 2), "synthetic-user:synthetic-pass@proxy.example.test:8080"
+	f.accounts = []upstream.AdminGroupAccountInfo{
+		{ID: "1", Name: "first", GroupIDs: []string{"61"}, Status: "active", Schedulable: &schedulable, ModelMappingKnown: true, ModelMapping: map[string]string{"fixture-model": prefixed, "other-model": opaque, "proxy-model": proxy, "opus": "claude-opus-4-6"}},
+		{ID: "2", Name: "second", GroupIDs: []string{"61"}, Status: "active", Schedulable: &schedulable, ModelMappingKnown: true, ModelMapping: map[string]string{"unrelated-model": "actual"}},
+	}
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"all","type":"catalog","view":"targets","filters":{"group_id":61}},{"id":"one","type":"catalog","view":"targets","filters":{"group_id":61,"models":["fixture-model","other-model","proxy-model","opus"]}},{"id":"supply","type":"catalog","view":"supply","filters":{"group_id":61,"models":["fixture-model","other-model","proxy-model","opus"]}}]}`, fixtureIP, false)
+	body := w.Body.String()
+	if w.Code != 200 || strings.Contains(body, prefixed) || strings.Contains(body, opaque) || strings.Contains(body, "synthetic-pass") {
+		t.Errorf("mapping credential exposed: %d %s", w.Code, body)
+	}
+	for _, want := range []string{`"opus":"claude-opus-4-6"`, `"upstreamModel":"claude-opus-4-6"`, `"mappedModel":"claude-opus-4-6"`, `"unknownEligibility":1`, `"modelMappingKnown":false`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing mapping evidence %s in %s", want, body)
+		}
+	}
+	if len(f.accounts[0].ModelMapping) != 4 {
+		t.Error("projection changed the shared account mapping")
+	}
+	reads := f.rosterReads
+	for _, filter := range []string{`"model":"` + opaque + `"`, `"models":["opus","` + opaque + `"]`} {
+		for _, view := range []string{"targets", "supply"} {
+			w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"q","type":"catalog","view":"`+view+`","filters":{"group_id":61,`+filter+`}}]}`, fixtureIP, false)
+			if !strings.Contains(w.Body.String(), `"status":"invalid"`) || strings.Contains(w.Body.String(), opaque) {
+				t.Errorf("credential-shaped model filter accepted by %s: %s", view, w.Body)
+			}
+		}
+	}
+	if f.rosterReads != reads {
+		t.Error("invalid model filter still read the account directory")
+	}
+}
+
+// 主站账号性能接口只接受 total、group、account；账号×分组汇总走 windowStats。
+func TestAIMainPerformanceRejectsAccountGroupDimension(t *testing.T) {
+	_, _, f, mux := mainFixtureService()
+	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
+	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[{"id":"p","type":"usage","view":"performance","filters":{"dimension":"account_group"}}]}`, fixtureIP, false)
+	if w.Code != 200 || len(f.calls) != 0 || !strings.Contains(w.Body.String(), "usage/windowStats") {
+		t.Fatalf("unsupported dimension reached the main site: %d calls=%d %s", w.Code, len(f.calls), w.Body)
+	}
+}
+
 func TestAIMainQueryUploadEvidence(t *testing.T) {
 	_, _, f, mux := mainFixtureService()
 	f.responses = map[string]any{
@@ -115,7 +163,7 @@ func TestAIMainQueryUploadEvidence(t *testing.T) {
 			"id": 17, "request_id": "request-17", "api_key_id": 456, "session_id": "conversation-17", "ip_address": "192.0.2.17", "user_agent": "Codex CLI/1.2", "actual_cost": json.Number("0.12345678"),
 			"request_observation": mainObject{"client_transport": "http", "body_bytes": 1000, "input_items": 3, "input_images": 0, "has_previous_response": false, "send_attempts": 2, "attempted_body_bytes": 2000, "upstream_retries": 1, "account_switches": 0, "secret_blob": "synthetic-private-body"},
 		}}, "total": 1, "page": 1, "page_size": 20},
-		"/api/v1/admin/ops/errors/42":   mainObject{"id": 42, "request_id": "request-17", "client_ip": "192.0.2.17", "user_agent": "Codex CLI/1.2", "message": "Timed out reading request body", "duration_ms": 30001, "request_observation": mainObject{"failure_stage": "read_body", "failure_kind": "timeout", "declared_bytes": 1000, "bytes_read": 0, "memory_budget": mainObject{"requested_bytes": 0, "total_used": 1024, "total_limit": 4096, "connection_exceeded": false}}, "error_body": "synthetic-private-body"},
+		"/api/v1/admin/ops/errors/42":   mainObject{"id": 42, "request_id": "request-17", "client_ip": "192.0.2.17", "user_agent": "Codex CLI/1.2", "message": "Timed out reading request body", "duration_ms": 30001, "request_observation": mainObject{"failure_stage": "read_body", "failure_kind": "timeout", "declared_bytes": 1000, "bytes_read": 0, "upload_ms": 120034, "memory_budget": mainObject{"requested_bytes": 0, "total_used": 1024, "total_limit": 4096, "connection_exceeded": false}}, "error_body": "synthetic-private-body"},
 		"/api/v1/admin/ops/system-logs": mainObject{"items": []any{mainObject{"request_id": "request-17", "message": "request body read failed", "extra": mainObject{"error_kind": "timeout", "status": 408, "protocol": "HTTP/2.0", "content_encoding": "identity", "content_length": 1000, "chunked": false, "bytes_read": 0, "read_ms": 30000, "authorization": "synthetic-private-body"}}}, "total": 1},
 	}
 	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"mainReadDetailsEnabled":true,"allowedIp":"192.0.2.10"}`)
@@ -123,7 +171,7 @@ func TestAIMainQueryUploadEvidence(t *testing.T) {
 	if w.Code != 200 || len(f.calls) != 3 {
 		t.Fatalf("upload evidence requests: %d %d", w.Code, len(f.calls))
 	}
-	for _, want := range []string{`"session_id":"conversation-17"`, `"input_images":0`, `"has_previous_response":false`, `"attempted_body_bytes":2000`, `"bytes_read":0`, `"declared_bytes":1000`, `"total_used":1024`, `"connection_exceeded":false`, `"read_ms":30000`, `"client_ip":"192.0.2.17"`, `"user_agent":"Codex CLI/1.2"`, `Timed out reading request body`} {
+	for _, want := range []string{`"session_id":"conversation-17"`, `"input_images":0`, `"has_previous_response":false`, `"attempted_body_bytes":2000`, `"bytes_read":0`, `"declared_bytes":1000`, `"upload_ms":120034`, `"total_used":1024`, `"connection_exceeded":false`, `"read_ms":30000`, `"client_ip":"192.0.2.17"`, `"user_agent":"Codex CLI/1.2"`, `Timed out reading request body`} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("missing upload evidence %s", want)
 		}
@@ -150,7 +198,9 @@ func TestAIMainQueryExpandedNativeOperations(t *testing.T) {
 		"/api/v1/admin/video-tasks":                mainObject{"items": []any{mainObject{"task_id": "video_0123456789abcdef0123456789abcdef", "upstream_task_id": "provider-task-17", "upstream_status_ids": mainObject{"id": mainObject{"first": "provider-task-17", "latest": "provider-task-18"}}, "billing_state": "refunded", "billing": mainObject{"refunded_amount": "0.12345678", "charged_amount": "0.00000000"}, "storage_size": 0, "storage_attempts": 2, "upstream_diagnostic": mainObject{"body": "synthetic-private-body"}}}, "total": 1},
 	}
 	mainEnable(t, mux, `{"workspaceId":"fixture-workspace","mainReadEnabled":true,"allowedIp":"192.0.2.10"}`)
-	w := request(mux, "POST", "/api/ai/main-query", `{"queries":[
+	// 账号用量指标只支持昨天、今天，日期取当天，避免写死后过期。
+	today := time.Now().In(time.FixedZone("Asia/Singapore", 8*60*60)).Format(time.DateOnly)
+	w := request(mux, "POST", "/api/ai/main-query", strings.ReplaceAll(`{"queries":[
 	{"id":"account","type":"catalog","view":"accounts","filters":{"group_id":61,"sort_by":"today_user_cost","sort_order":"desc","include_window_stats":true,"start_date":"2026-12-21","end_date":"2026-12-21","timezone":"Asia/Singapore","page":2,"page_size":10}},
 	{"id":"users","type":"users","view":"list","filters":{"api_key_group_id":61,"sort_by":"usage_today","sort_order":"desc"}},
 	{"id":"rates","type":"catalog","view":"rateMultipliers","filters":{"group_id":61}},
@@ -159,7 +209,7 @@ func TestAIMainQueryExpandedNativeOperations(t *testing.T) {
 	{"id":"ingress","type":"ops","view":"ingressRejections","filters":{"client_ip":"192.0.2.17","reason":"ip_restricted"}},
 	{"id":"video","type":"tasks","view":"detail","filters":{"task_id":"video_0123456789abcdef0123456789abcdef"}},
 	{"id":"caps","type":"catalog","view":"capabilities"}
-	]}`, fixtureIP, false)
+	]}`, "2026-12-21", today), fixtureIP, false)
 	if w.Code != 200 || len(f.calls) != 7 {
 		t.Fatalf("expanded native source count: %d %d", w.Code, len(f.calls))
 	}

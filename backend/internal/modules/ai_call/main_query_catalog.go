@@ -599,6 +599,9 @@ func planMainQuery(item mainQueryItem, now time.Time) (mainQueryPlan, error) {
 		if !v.Has("dimension") {
 			v.Set("dimension", "account")
 		}
+		if v.Get("dimension") == "account_group" {
+			return p, mainInvalid("dimension", "账号×分组汇总请使用 usage/windowStats")
+		}
 		if v.Has("model_source") && v.Get("model_source") != "requested" {
 			return p, fmt.Errorf("%w。账号性能按请求模型筛选；上游模型构成请使用 usage/models 的 upstream 视角。", errMainUnsupported)
 		}
@@ -837,6 +840,9 @@ func planMainQuery(item mainQueryItem, now time.Time) (mainQueryPlan, error) {
 					return p, mainInvalid("models", "选择单个或多个模型")
 				}
 				p.TargetModels = []string{v.Get("model")}
+			}
+			if !validReadList(p.TargetModels, 0) {
+				return p, mainInvalid("models", "填写有效的模型名")
 			}
 			if item.View == "supply" {
 				if len(p.TargetModels) == 0 {

@@ -15,6 +15,8 @@ import (
 const (
 	updateCheckURL      = "https://raw.githubusercontent.com/youdaowudao/transit-hub/main/backend/internal/config/config.go"
 	updateCheckInterval = time.Hour
+	// startupCheckRetry 是启动时遇到维护动作还没结束，再看一次的间隔。
+	startupCheckRetry   = 30 * time.Second
 	updateCheckTimeout  = 15 * time.Second
 	updateCheckMaxBytes = 256 * 1024
 	// 定时检查只在新加坡时间 8:00 到 24:00 进行。
@@ -96,26 +98,28 @@ func newHTTPUpdateFetch(client *http.Client, url string) updateFetchFunc {
 	}
 }
 
-func (c *updateChecker) checkOnce(ctx context.Context) {
+// checkOnce 取一次最新版本。返回本次确认的新版本号；取数失败或没有新版本时为空，
+// 失败时仍保留上次结果供页面显示。
+func (c *updateChecker) checkOnce(ctx context.Context) string {
 	if c.fetch == nil {
-		return
+		return ""
 	}
 	current, ok := parseAppVersion(c.current)
 	if !ok {
 		log.Printf("[system] update check failed: current version unparsable")
-		return
+		return ""
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, updateCheckTimeout)
 	defer cancel()
 	source, err := c.fetch(checkCtx)
 	if err != nil {
 		log.Printf("[system] update check failed: %v", err)
-		return
+		return ""
 	}
 	remote, latest, ok := extractRemoteAppVersion(source)
 	if !ok {
 		log.Printf("[system] update check failed: remote version not found")
-		return
+		return ""
 	}
 	available := versionGreater(remote, current)
 	newVersion := ""
@@ -126,6 +130,7 @@ func (c *updateChecker) checkOnce(ctx context.Context) {
 	c.newVersion = newVersion
 	c.mu.Unlock()
 	log.Printf("[system] update check ok current=%s latest=%s available=%t", c.current, latest, available)
+	return newVersion
 }
 
 func (c *updateChecker) NewVersion() string {

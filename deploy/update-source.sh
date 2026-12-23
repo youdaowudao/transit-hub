@@ -13,6 +13,14 @@ HEALTH_URL='http://127.0.0.1:10621/api/health'
 STATE_DIR='/var/lib/transithub'
 ROLLBACK_POINT_FILE="$STATE_DIR/rollback-point.json"
 VERIFIED_COMMIT_FILE="$STATE_DIR/verified-commit.json"
+ATTEMPTED_VERSION_FILE="$STATE_DIR/attempted-version.json"
+MIGRATIONS_DIR="$PROJECT_DIR/backend/internal/database/migrations"
+BINARY="$PROJECT_DIR/transithub-api"
+BINARY_NEXT="$PROJECT_DIR/transithub-api.next"
+BINARY_PREVIOUS="$PROJECT_DIR/transithub-api.previous"
+DIST_DIR="$PROJECT_DIR/frontend/dist"
+DIST_NEXT="$PROJECT_DIR/frontend/dist.next"
+DIST_PREVIOUS="$PROJECT_DIR/frontend/dist.previous"
 LOCK_FILE='/run/lock/transithub-maintenance.lock'
 SYSTEMD_UNIT_DIR='/etc/systemd/system'
 MAINTENANCE_SCRIPTS=(
@@ -79,6 +87,7 @@ target = Path(sys.argv[2]).absolute()
 allowed = {
     root / 'chanshui/.artifacts/build.next',
     root / 'chanshui/.artifacts/build.previous',
+    root / 'chanshui/.artifacts/build.committed',
     root / 'chanshui/.artifacts/bin/transithub-chanshui',
     root / 'chanshui/web/out-build',
     root / 'chanshui/web/out',
@@ -114,8 +123,19 @@ chanshui_build_stage() {
         return 65
     fi
     if [[ -e "$chanshui_pair_backup" || -L "$chanshui_pair_backup" ]]; then
-        printf '检测构建已停止：上次旧产物备份仍位于%s，请先核查并恢复该备份；本次不会覆盖它。\n' "$chanshui_pair_backup" >&2
-        return 65
+        # 构建锁保证此刻没有其他构建在用这份备份，它只可能来自上次替换途中被强行中断。
+        # 先把旧文件换回原处再继续；换不回来就停止，备份既不覆盖也不丢弃。
+        printf '上次替换检测文件时被中断，正在恢复当时的旧文件。\n'
+        chanshui_backup_created=1
+        if [[ -e "$chanshui_pair_backup/transithub-chanshui" || -L "$chanshui_pair_backup/transithub-chanshui" ]]; then
+            chanshui_bin_backup_ready=1
+            chanshui_bin_switched=1
+        fi
+        if [[ -e "$chanshui_pair_backup/web" || -L "$chanshui_pair_backup/web" ]]; then
+            chanshui_web_backup_ready=1
+            chanshui_web_switched=1
+        fi
+        chanshui_restore_pair || return 65
     fi
     chanshui_stage_created=1
     chanshui_remove_artifact "$root" "$stage"
@@ -223,7 +243,11 @@ chanshui_commit_pair() {
     chanshui_web_switched=0
     if ((chanshui_backup_created == 1)); then
         chanshui_backup_created=0
-        chanshui_remove_artifact "$chanshui_pair_root" "$chanshui_pair_backup"
+        # 先整体改名再删除：删到一半被中断时，残缺的旧文件不会被下次构建当成可恢复的备份。
+        local committed="$chanshui_pair_root/chanshui/.artifacts/build.committed"
+        chanshui_remove_artifact "$chanshui_pair_root" "$committed"
+        mv -fT "$chanshui_pair_backup" "$committed"
+        chanshui_remove_artifact "$chanshui_pair_root" "$committed"
     fi
 }
 
@@ -234,11 +258,15 @@ chanshui_cleanup_stage() {
 }
 # END GENERATED CHANSHUI BUILD FUNCTIONS
 
-# 升级前所在提交、是否已切换源码、是否已开始改写线上产物。
-# 失败时据此决定能否把源码退回原提交，见 restore_source_before_artifacts。
+# 升级前的提交、版本和数据库迁移版本，以及本次走到了哪一步。
+# 失败时据此决定只退回源码还是连同线上文件一起恢复，见 undo_failed_upgrade。
 previous_commit=''
+previous_version=''
+previous_schema_version=''
 source_switched=0
 artifacts_touched=0
+new_version_started=0
+install_verified=0
 
 on_error() {
     local exit_code=$?
@@ -248,8 +276,7 @@ on_error() {
     if [[ "$2" == *systemctl* || "$2" == *curl* || "$2" == *health_response* ]]; then
         print_service_diagnostics
     fi
-    chanshui_restore_pair || true
-    restore_source_before_artifacts
+    undo_failed_upgrade
     exit "$exit_code"
 }
 
@@ -258,11 +285,23 @@ print_service_diagnostics() {
     sudo journalctl -u "$SERVICE" -n 100 --no-pager >&2 || true
 }
 
-# 切换源码之后、改写前端 dist 之前失败（备份、npm ci 等）时，线上服务和产物都还是旧版，
-# 把源码退回原提交，保持「工作树 = 正在运行的版本」。否则下次重试会把这次未验证的新提交
-# 当作还原点写入，回滚就退不回真正的旧版本。已开始改写产物后不再退回，交给一键回滚处理。
+# 安装没有成功时的统一收尾：新版本已通过健康检查就不动它；线上文件还没换就只退回源码；
+# 线上文件已经开始替换则恢复升级前的整套版本。
+undo_failed_upgrade() {
+    if ((install_verified == 1)); then
+        printf '新版本已通过健康检查并正在运行，只有最后的收尾步骤没有完成，因此没有恢复旧版本。\n' >&2
+    elif ((artifacts_touched == 1)); then
+        restore_previous_version || true
+    else
+        restore_source_before_artifacts
+    fi
+}
+
+# 备份和构建都在暂存位置进行，此时失败线上服务和文件都还是旧版，把源码退回原提交，
+# 保持「工作树 = 正在运行的版本」。
 restore_source_before_artifacts() {
-    if ((source_switched == 0 || artifacts_touched == 1)) || [[ -z "$previous_commit" ]]; then
+    if ((source_switched == 0)) || [[ -z "$previous_commit" ]]; then
+        printf '本次还没有改动代码和线上服务。\n' >&2
         return 0
     fi
     if git -C "$PROJECT_DIR" switch --detach "$previous_commit" >/dev/null 2>&1; then
@@ -272,6 +311,60 @@ restore_source_before_artifacts() {
         printf '源码未能退回升级前的提交 %s，重新升级前请先在服务器执行：git -C %s switch --detach %s\n' \
             "$previous_commit" "$PROJECT_DIR" "$previous_commit" >&2
     fi
+}
+
+# 新版本装坏了：换回升级前留存的程序和页面并重启，不重新构建，也不改数据库。
+# 新版本启动时可能已经改过数据库结构，旧版本不能在其上运行时与一键回滚一样拒绝恢复。
+restore_previous_version() {
+    local restore_error='' tier='additive-none' current_schema_version
+
+    # 新版本还没启动过就不可能改过数据库，直接换回旧文件；启动过则先停下它再判定，避免判定
+    # 之后它又改动数据库。迁移文件只存在于新提交中，判定必须在退回源码之前完成；新版本停不下来
+    # 或读不到数据库时按不能恢复处理。
+    if ((new_version_started == 1)); then
+        tier='destructive'
+        if sudo systemctl stop "$SERVICE" && current_schema_version="$(read_schema_version)"; then
+            tier="$(classify_rollback "$previous_schema_version" "$current_schema_version")"
+        fi
+    fi
+    if [[ "$tier" == 'destructive' ]]; then
+        # 旧版本不能用时，只有新版本还可能恢复服务，检测程序也与它保持同一版本。
+        chanshui_commit_pair || true
+        sudo systemctl start "$SERVICE" || true
+        printf '没有自动恢复到升级前的版本 %s：数据库结构已改变或无法确认，旧版本可能无法在上面运行，必须人工处理。\n' \
+            "$previous_version" >&2
+        return 1
+    fi
+
+    printf '正在自动恢复到升级前的版本 %s，请稍候。\n' "$previous_version" >&2
+    if [[ -d "$DIST_PREVIOUS" ]]; then
+        if ! rm -rf "$DIST_DIR" || ! mv -f "$DIST_PREVIOUS" "$DIST_DIR"; then
+            restore_error='前端页面恢复失败'
+        fi
+    fi
+    if ! mv -f "$BINARY_PREVIOUS" "$BINARY"; then
+        restore_error="${restore_error:+$restore_error；}后端程序恢复失败"
+    fi
+    if ! chanshui_restore_pair; then
+        restore_error="${restore_error:+$restore_error；}模型检测程序和页面恢复失败"
+    fi
+    if ! git -C "$PROJECT_DIR" switch --detach "$previous_commit" >/dev/null 2>&1; then
+        restore_error="${restore_error:+$restore_error；}源码退回提交 $previous_commit 失败"
+    fi
+
+    # 新版本反复启动失败会占用 systemd 的启动次数限制，先清零，避免旧版本被一并拒绝启动。
+    sudo systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+    if ! sudo systemctl restart "$SERVICE"; then
+        restore_error="${restore_error:+$restore_error；}服务重启失败"
+    elif ! wait_for_health >/dev/null 2>&1; then
+        restore_error="${restore_error:+$restore_error；}重启后未通过健康检查"
+    fi
+    if [[ -n "$restore_error" ]]; then
+        printf '自动恢复失败：%s；服务可能不可用，必须人工处理。升级失败原因见上。\n' "$restore_error" >&2
+        return 1
+    fi
+    printf '已自动恢复到升级前的版本 %s，服务已通过健康检查，还原点没有改变。升级失败原因见上。\n' \
+        "$previous_version" >&2
 }
 
 # systemd 以固定 PATH 拉起升级服务，不会加载登录 shell 里的 nvm 等环境。
@@ -346,7 +439,7 @@ wait_for_health() {
     local attempt
     local health_response
     for ((attempt = 1; attempt <= attempts; attempt++)); do
-        if health_response="$(curl -fsS "$HEALTH_URL" 2>/dev/null)"; then
+        if health_response="$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
             if printf '%s' "$health_response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
                 printf '%s\n' "$health_response"
                 return 0
@@ -355,7 +448,7 @@ wait_for_health() {
         sleep 1
     done
 
-    printf '升级失败：健康接口在 %s 秒内未返回 status=ok。\n' "$attempts" >&2
+    printf '升级失败：连续检查 %s 次，健康接口都没有返回 status=ok。\n' "$attempts" >&2
     return 1
 }
 
@@ -363,6 +456,8 @@ cleanup() {
     chanshui_cleanup_stage || true
     sudo docker exec "$POSTGRES_CONTAINER" rm -f "$CONTAINER_BACKUP" >/dev/null 2>&1 || true
     sudo rm -f "$BACKUP_NEXT" >/dev/null 2>&1 || true
+    sudo rm -rf "$DIST_NEXT" >/dev/null 2>&1 || true
+    sudo rm -f "$BINARY_NEXT" >/dev/null 2>&1 || true
 }
 
 acquire_maintenance_lock() {
@@ -380,10 +475,9 @@ acquire_maintenance_lock() {
     fi
 }
 
-# 读取库内已应用的最大迁移版本号，供回滚时判定 schema 是否发生变化。
+# 读取库内已应用的最大迁移版本号，供恢复旧版本和回滚时判定数据库结构是否发生变化；读不到时返回失败。
 # schema_migrations.version 是 TEXT，存去掉 .sql 的完整文件名；文件名带零填充的
 # 定宽数字前缀，字典序与数值序一致，所以取 MAX 后截出数字前缀即为迁移序号。
-# 读取失败时回落到 0，避免升级流程因为还原点元数据而中断。
 read_schema_version() {
     local raw
     raw="$(sudo docker exec "$POSTGRES_CONTAINER" psql \
@@ -391,13 +485,69 @@ read_schema_version() {
         --dbname=transithub \
         --no-align --tuples-only --quiet \
         --command="SELECT COALESCE(MAX(version), '000000') FROM schema_migrations;" 2>/dev/null |
-        tr -d '[:space:]')" || raw=''
+        tr -d '[:space:]')" || return 1
     raw="${raw%%_*}"
-    if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
-        printf '0'
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$((10#$raw))"
+}
+
+# 判定旧版本能否在当前数据库上运行；函数体与 rollback-source.sh 保持一致，由测试核对。
+# A 档 additive-none：库内最大迁移版本等于还原点版本，schema 未变化。
+# B 档 additive：新增迁移全部声明为 additive，旧代码可容忍多出来的结构。
+# C 档 destructive：存在破坏性迁移或缺少声明，拒绝自动回滚。
+classify_rollback() {
+    local point_schema="$1"
+    local current_schema="$2"
+
+    if ((current_schema == point_schema)); then
+        printf 'additive-none'
         return 0
     fi
-    printf '%s' "$((10#$raw))"
+
+    # current_schema < point_schema：数据库迁移版本低于还原点，这不应发生——
+    # 说明还原点记录来自比当前库更新的部署，直接拒绝，避免旧代码面对未知结构。
+    if ((current_schema < point_schema)); then
+        printf '回滚受阻：当前库迁移版本 (%s) 低于还原点 (%s)，拒绝执行。\n' \
+            "$current_schema" "$point_schema" >&2
+        printf 'destructive'
+        return 0
+    fi
+
+    local file version marker
+    local unsafe=()
+    local seen=()
+    for file in "$MIGRATIONS_DIR"/*.sql; do
+        [[ -e "$file" ]] || continue
+        version="$(basename "$file")"
+        version="${version%%_*}"
+        [[ "$version" =~ ^[0-9]+$ ]] || continue
+        version=$((10#$version))
+        ((version > point_schema && version <= current_schema)) || continue
+        seen+=("$version")
+
+        marker="$(sed -n 's/^--[[:space:]]*rollback-safe:[[:space:]]*\([a-z-]*\).*/\1/p' "$file" | head -n 1)"
+        if [[ "$marker" != 'additive' ]]; then
+            unsafe+=("$(basename "$file")：${marker:-缺少 rollback-safe 声明}")
+        fi
+    done
+
+    # 库内已应用却找不到对应迁移文件，说明无法判断这些变更的性质，一律按破坏性处理。
+    local expected=$((current_schema - point_schema))
+    if ((${#seen[@]} != expected)); then
+        printf '回滚受阻：区间 (%s, %s] 应有 %s 个迁移文件，实际只找到 %s 个。\n' \
+            "$point_schema" "$current_schema" "$expected" "${#seen[@]}" >&2
+        printf 'destructive'
+        return 0
+    fi
+
+    if ((${#unsafe[@]} > 0)); then
+        printf '回滚受阻：以下迁移不满足增量式回滚条件。\n' >&2
+        printf '  - %s\n' "${unsafe[@]}" >&2
+        printf 'destructive'
+        return 0
+    fi
+
+    printf 'additive'
 }
 
 write_json_atomic() {
@@ -410,17 +560,45 @@ write_json_atomic() {
     sudo mv -f "$next" "$target"
 }
 
-# 切换代码前记录还原点：此刻是取到旧提交号的唯一时机。
-capture_rollback_point() {
-    local commit="$1"
-    local version="$2"
-    local schema_version="$3"
+read_json_string() {
+    local file="$1"
+    local key="$2"
+    sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1
+}
 
-    sudo install -d -m 0755 "$STATE_DIR"
+read_json_number() {
+    local file="$1"
+    local key="$2"
+    sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$file" | head -n 1
+}
+
+# 只在安装成功后调用：把升级前最后一个通过验证的版本写成还原点；重装同一版本时不变。
+# 上次安装没有成功也没能恢复时，升级前的源码并未通过验证，改用已验证记录里的版本。
+update_rollback_point() {
+    local commit="$previous_commit"
+    local version="$previous_version"
+    local schema_version="$previous_schema_version"
+
+    if [[ -s "$VERIFIED_COMMIT_FILE" && "$(read_json_string "$VERIFIED_COMMIT_FILE" 'commit')" != "$commit" ]]; then
+        commit="$(read_json_string "$VERIFIED_COMMIT_FILE" 'commit')"
+        version="$(read_json_string "$VERIFIED_COMMIT_FILE" 'version')"
+        schema_version="$(read_json_number "$VERIFIED_COMMIT_FILE" 'schemaVersion')"
+    fi
+    if [[ -z "$commit" || "$commit" == "$(git -C "$PROJECT_DIR" rev-parse HEAD)" ]]; then
+        return 0
+    fi
     write_json_atomic "$ROLLBACK_POINT_FILE" "$(
         printf '{"commit":"%s","version":"%s","schemaVersion":%s,"dumpPath":"%s","capturedAt":"%s"}' \
             "$commit" "$version" "${schema_version:-0}" "$BACKUP_FILE" \
             "$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')"
+    )"
+}
+
+# 记下这个版本已经装过一次，不论成败：后台自动安装据此不再重复安装同一版本，手动升级不受影响。
+record_attempted_version() {
+    write_json_atomic "$ATTEMPTED_VERSION_FILE" "$(
+        printf '{"version":"%s","attemptedAt":"%s"}' \
+            "$(read_app_version "$PROJECT_DIR")" "$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')"
     )"
 }
 
@@ -448,18 +626,18 @@ on_signal() {
     trap - ERR
     trap '' INT TERM HUP
     printf '升级失败：收到 %s 信号，已停止执行。\n' "$1" >&2
-    chanshui_restore_pair || true
-    restore_source_before_artifacts
+    undo_failed_upgrade
     exit "$2"
 }
 
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
-trap cleanup EXIT
 trap 'on_signal INT 130' INT
 trap 'on_signal TERM 143' TERM
 trap 'on_signal HUP 129' HUP
 
 acquire_maintenance_lock
+# 抢到维护锁之后才登记清理，否则抢锁失败退出时会删掉正在执行的那一次的暂存文件。
+trap cleanup EXIT
 require_commands git sudo docker curl node npm go python3
 chanshui_acquire_build_lock "$PROJECT_DIR"
 
@@ -468,15 +646,16 @@ git fetch origin main
 
 previous_commit="$(git rev-parse HEAD)"
 previous_version="$(read_app_version "$PROJECT_DIR")"
-previous_schema_version="$(read_schema_version)"
+if ! previous_schema_version="$(read_schema_version)"; then
+    printf '升级失败：无法读取数据库当前迁移版本，装坏后将无法判断能否恢复。本次还没有改动代码和线上服务。\n' >&2
+    exit 70
+fi
 
-# 还原点必须在 git switch 之前写入：切换后若升级失败，工作树已漂移到新提交，
-# 下次升级如果此时才写还原点，记录的将是未经验证的提交。
-# dumpPath 指向固定路径，后续 pg_dump 会写入该路径，此处先行记录不影响正确性。
-capture_rollback_point "$previous_commit" "$previous_version" "$previous_schema_version"
+sudo install -d -m 0755 "$STATE_DIR"
 
 source_switched=1
 git switch --detach origin/main
+record_attempted_version
 
 sudo mkdir -p "$BACKUP_DIR"
 sudo docker exec "$POSTGRES_CONTAINER" rm -f "$CONTAINER_BACKUP"
@@ -497,18 +676,29 @@ chanshui_build_stage "$PROJECT_DIR" "$PROJECT_DIR/chanshui/.artifacts/build.next
 
 cd "$PROJECT_DIR/frontend"
 npm ci --registry=https://registry.npmjs.org
-# npm run build 会直接改写线上前端 dist，从这里起失败不再退回源码。
-artifacts_touched=1
-npm --ignore-scripts run build
+npm --ignore-scripts run build -- --outDir dist.next --emptyOutDir
+test -f "$DIST_NEXT/index.html"
 
 cd "$PROJECT_DIR/backend"
 prepare_go_environment
 GOPROXY=https://proxy.golang.org,direct CGO_ENABLED=0 go build \
-    -o "$PROJECT_DIR/transithub-api.next" \
+    -o "$BINARY_NEXT" \
     ./cmd/api
-test -x "$PROJECT_DIR/transithub-api.next"
+test -x "$BINARY_NEXT"
+
+# 全部构建成功后才替换线上文件，并先留一份旧程序和旧页面，新版本起不来时用它们恢复。
+rm -rf "$DIST_PREVIOUS"
+rm -f "$BINARY_PREVIOUS"
+if [[ -x "$BINARY" ]]; then
+    cp -p "$BINARY" "$BINARY_PREVIOUS"
+fi
+artifacts_touched=1
 chanshui_publish_pair
-mv -f "$PROJECT_DIR/transithub-api.next" "$PROJECT_DIR/transithub-api"
+if [[ -d "$DIST_DIR" ]]; then
+    mv -f "$DIST_DIR" "$DIST_PREVIOUS"
+fi
+mv -f "$DIST_NEXT" "$DIST_DIR"
+mv -f "$BINARY_NEXT" "$BINARY"
 
 sudo systemctl stop "$SERVICE"
 if ! sudo systemctl stop transithub-chanshui.slice; then
@@ -518,17 +708,24 @@ if ! sudo systemctl stop transithub-chanshui.slice; then
         false
     fi
 fi
+new_version_started=1
 sudo systemctl start "$SERVICE"
 sudo systemctl is-active --quiet "$SERVICE"
 
 health_response="$(trap - ERR; wait_for_health)"
 printf '%s\n' "$health_response"
+install_verified=1
 chanshui_commit_pair
+rm -rf "$DIST_PREVIOUS"
+rm -f "$BINARY_PREVIOUS"
 
+# 先用旧的已验证记录确定还原点，再把新版本标记为已验证。
+current_schema_version="$(read_schema_version)"
+update_rollback_point
 mark_verified_commit \
     "$(git -C "$PROJECT_DIR" rev-parse HEAD)" \
     "$(read_app_version "$PROJECT_DIR")" \
-    "$(read_schema_version)"
+    "$current_schema_version"
 
 # 放在健康检查与已验证点之后：升级中途失败时不应把新版维护脚本留在执行位置，
 # 否则回滚要依赖的恰好是这批未经验证的脚本。

@@ -206,7 +206,10 @@ func TestStartUpdateCheckRunsHourlyInDaytimeOnly(t *testing.T) {
 				time.Sleep(time.Until(first))
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				service := newServiceWithExecutors(config.Config{AppVersion: "V2.9.11"}, nil, nil, nil)
+				service := newServiceWithExecutors(config.Config{AppVersion: "V2.9.11"},
+					&fakeUpgradeExecutor{status: UpgradeStatusResponse{State: UpgradeStateIdle}},
+					&fakeRestartExecutor{status: RestartStatusResponse{State: RestartStateIdle}},
+					newIdleRollbackExecutor())
 				var checkedAt []time.Time
 				service.updateChecker.fetch = func(context.Context) (string, error) {
 					checkedAt = append(checkedAt, time.Now().In(singapore))
@@ -218,6 +221,7 @@ func TestStartUpdateCheckRunsHourlyInDaytimeOnly(t *testing.T) {
 				if len(checkedAt) != 1 || !checkedAt[0].Equal(first) {
 					t.Fatalf("startup checks = %v, want exactly one at %v", checkedAt, first)
 				}
+				handOver(service)
 				time.Sleep(48*time.Hour - time.Minute)
 				synctest.Wait()
 				perHour := map[string]int{}

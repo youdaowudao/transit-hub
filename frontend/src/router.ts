@@ -8,6 +8,7 @@ import {
   isWorkspaceActive,
   setWorkspaceChecked,
 } from './lib/workspaceGuard'
+import { reopenPageAfterUpdate } from './lib/reopenPageAfterUpdate'
 import { clearRouteError, setRouteError } from './lib/routeError'
 
 const routes = [
@@ -181,5 +182,7 @@ router.beforeEach(async (to) => {
 
   return true
 })
+
+reopenPageAfterUpdate(router)
 
 export { resetWorkspaceCheck, markWorkspaceActive }

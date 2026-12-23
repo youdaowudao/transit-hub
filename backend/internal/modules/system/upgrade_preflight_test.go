@@ -16,7 +16,8 @@ func TestMaintenanceScriptsCheckRequiredCommandsBeforeAnyChange(t *testing.T) {
 	const preflight = "\nrequire_commands git sudo docker curl node npm go python3\n"
 	for relativePath, firstChanges := range map[string][]string{
 		"deploy/update-source.sh": {
-			`capture_rollback_point "$previous_commit"`,
+			"\nrecord_attempted_version\n",
+			"\nartifacts_touched=1\n",
 			"git switch --detach origin/main",
 			"npm ci --registry",
 		},
@@ -77,52 +78,37 @@ func TestRequireCommandsReportsMissingNodeToolchain(t *testing.T) {
 	}
 }
 
-// 切换源码后、改写前端 dist 前失败，线上仍是旧版，源码要退回原提交；
-// 否则下次重试会把未验证的新提交写成还原点。改写产物后则保持不动，交给回滚。
+// 前端、检测程序和后端全部在暂存位置构建成功后才允许动线上文件；
+// 在此之前失败时线上仍是旧版，源码也要退回原提交。
 func TestUpgradeRestoresSourceOnlyBeforeArtifactsChange(t *testing.T) {
 	script := readProjectFileForUpgradeTest(t, "deploy/update-source.sh")
 	requireTextContains(t, script, "source_switched=1\ngit switch --detach origin/main\n")
-	npmCIAt := strings.Index(script, "npm ci --registry")
+	builtAt := strings.Index(script, "\ntest -x \"$BINARY_NEXT\"\n")
 	touchedAt := strings.Index(script, "\nartifacts_touched=1\n")
-	buildAt := strings.Index(script, "\nnpm --ignore-scripts run build\n")
-	if npmCIAt < 0 || touchedAt < npmCIAt || buildAt < touchedAt {
-		t.Fatalf("artifacts_touched 必须位于 npm ci 与 npm run build 之间：ci=%d touched=%d build=%d", npmCIAt, touchedAt, buildAt)
+	if builtAt < 0 || touchedAt < builtAt {
+		t.Fatalf("artifacts_touched 必须在全部构建成功之后：built=%d touched=%d", builtAt, touchedAt)
+	}
+	for _, change := range []string{"\nchanshui_publish_pair\n", "\nmv -f \"$DIST_NEXT\" \"$DIST_DIR\"\n", "\nmv -f \"$BINARY_NEXT\" \"$BINARY\"\n"} {
+		if at := strings.Index(script, change); at < touchedAt {
+			t.Fatalf("%q 必须在 artifacts_touched 之后：touched=%d change=%d", change, touchedAt, at)
+		}
 	}
 	for _, handler := range []string{"on_error", "on_signal"} {
-		requireTextContains(t, extractShellFunction(t, "deploy/update-source.sh", handler), "restore_source_before_artifacts")
+		requireTextContains(t, extractShellFunction(t, "deploy/update-source.sh", handler), "undo_failed_upgrade")
 	}
 
-	function := extractShellFunction(t, "deploy/update-source.sh", "restore_source_before_artifacts")
-	for _, tc := range []struct {
-		name              string
-		artifactsTouched  string
-		expectOldHead     bool
-		expectOutputMatch string
-	}{
-		{name: "改写产物前失败", artifactsTouched: "0", expectOldHead: true, expectOutputMatch: "已把源码退回升级前的提交"},
-		{name: "改写产物后失败", artifactsTouched: "1", expectOldHead: false},
-	} {
-		repoDir, oldCommit, newCommit := initTwoCommitRepository(t)
-		snippet := "PROJECT_DIR=" + shellQuote(repoDir) + "\n" +
-			"previous_commit=" + shellQuote(oldCommit) + "\n" +
-			"source_switched=1\n" +
-			"artifacts_touched=" + tc.artifactsTouched + "\n" +
-			function + "\nrestore_source_before_artifacts\n"
-		output, exitCode := runShellSnippet(t, "", snippet)
-		if exitCode != 0 {
-			t.Fatalf("%s：退出码 %d：%s", tc.name, exitCode, output)
-		}
-		head := gitOutput(t, repoDir, "rev-parse", "HEAD")
-		want := newCommit
-		if tc.expectOldHead {
-			want = oldCommit
-		}
-		if head != want {
-			t.Fatalf("%s：HEAD 应为 %s，实际 %s；输出：%s", tc.name, want, head, output)
-		}
-		if tc.expectOutputMatch != "" && !strings.Contains(output, tc.expectOutputMatch) {
-			t.Fatalf("%s：输出应包含 %q：%s", tc.name, tc.expectOutputMatch, output)
-		}
+	functions := extractShellFunction(t, "deploy/update-source.sh", "undo_failed_upgrade") + "\n" +
+		extractShellFunction(t, "deploy/update-source.sh", "restore_source_before_artifacts")
+	repoDir, oldCommit, _ := initTwoCommitRepository(t)
+	output, exitCode := runShellSnippet(t, "", "PROJECT_DIR="+shellQuote(repoDir)+"\n"+
+		"previous_commit="+shellQuote(oldCommit)+"\n"+
+		"source_switched=1\nartifacts_touched=0\ninstall_verified=0\n"+
+		functions+"\nundo_failed_upgrade\n")
+	if exitCode != 0 || !strings.Contains(output, "已把源码退回升级前的提交") {
+		t.Fatalf("退出码 %d：%s", exitCode, output)
+	}
+	if head := gitOutput(t, repoDir, "rev-parse", "HEAD"); head != oldCommit {
+		t.Fatalf("HEAD 应为 %s，实际 %s；输出：%s", oldCommit, head, output)
 	}
 }
 

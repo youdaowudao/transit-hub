@@ -118,6 +118,20 @@ export const getSystemUpgradeStatus = async (): Promise<SystemUpgradeStatusRespo
   requestJson<SystemUpgradeStatusResponse>('/system/upgrade')
 )
 
+export interface SystemAutoUpgradeResponse {
+  enabled: boolean
+  // 最近一次开始安装的版本，不论手动还是自动、成功还是失败；没有记录时为空。
+  attemptedVersion: string
+}
+
+export const getSystemAutoUpgrade = async (): Promise<SystemAutoUpgradeResponse> => (
+  requestJson<SystemAutoUpgradeResponse>('/system/auto-upgrade')
+)
+
+export const setSystemAutoUpgrade = async (enabled: boolean): Promise<SystemAutoUpgradeResponse> => (
+  requestJson<SystemAutoUpgradeResponse>('/system/auto-upgrade', { method: 'PUT', body: JSON.stringify({ enabled }) })
+)
+
 export type SystemRestartState = 'idle' | 'starting' | 'running' | 'succeeded' | 'failed'
 
 export interface SystemRestartStartResponse {

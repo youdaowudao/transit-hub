@@ -47,7 +47,7 @@ func newMaintenanceFixture(t *testing.T, initial string) *maintenanceFixture {
 	makeDetectionArtifact(t, filepath.Join(f.project, "data/chanshui/history.db"), "author reports stay", false)
 	common := `#!/usr/bin/env python3
 from pathlib import Path
-import json, os, shutil, sys
+import json, os, shutil, signal, sys, time
 base = Path(os.environ['CS_MAINTENANCE_FIXTURE'])
 project = base / 'project'
 name = Path(sys.argv[0]).name
@@ -100,6 +100,10 @@ elif args[:1] == ['switch']:
     if tag == 'new':
         package['scripts']['prebuild'] = 'bash ../scripts/build-chanshui.sh'
     write(project / 'frontend/package.json', json.dumps(package))
+    migration = project / 'backend/internal/database/migrations/000001_fixture.sql'
+    if migration.exists(): migration.unlink()
+    if tag == 'new' and (setting('migration') or setting('late-migration')):
+        write(migration, '-- rollback-safe: ' + (setting('migration') or setting('late-migration')) + '\n')
 elif args[:1] == ['cat-file']:
     if args[-1].split('^')[0] not in tags:
         raise SystemExit(1)
@@ -142,7 +146,9 @@ if 'pg_dump' in args:
     output = next(a.split('=',1)[1] for a in args if a.startswith('--file='))
     write(base / 'container' / Path(output).name, 'fixture database dump')
 elif 'psql' in args:
-    print('000000')
+    print(setting('schema') or '000000')
+    if head in setting('fail-psql').split():
+        raise SystemExit(2)
 elif args[:1] == ['cp']:
     source = base / 'container' / Path(args[1].split(':',1)[1]).name
     target = Path(args[2])
@@ -152,12 +158,36 @@ elif 'rm' not in args:
     raise SystemExit('fixture unexpected docker command')
 `,
 		"curl": `
-if setting('fail-health') == head:
+if setting('hang-health') == head:
+    write(base / 'health-started', head)
+    if '--max-time' not in args:
+        time.sleep(60)
+    time.sleep(float(args[args.index('--max-time')+1]))
+    raise SystemExit(28)
+if head in setting('fail-health').split():
     print('fixture health refused', file=sys.stderr)
     raise SystemExit(7)
 print('{"status":"ok"}')
 `,
-		"systemctl":  "\nraise SystemExit(0)\n",
+		"systemctl": `
+if args[-1:] == ['transithub-api.service']:
+    if args[0] == 'stop' and setting('kill-on-stop') == head:
+        os.kill(os.getppid(), signal.SIGKILL)
+    if args[0] == 'stop' and setting('new-started'):
+        if setting('fail-stop') == head:
+            print('fixture service refused to stop', file=sys.stderr)
+            raise SystemExit(6)
+        if setting('late-migration'):
+            write(base / 'schema', '000001_fixture')
+    if args[0] in ('start', 'restart'):
+        if setting('fail-start') == head:
+            print('fixture service refused to start', file=sys.stderr)
+            raise SystemExit(5)
+        if tag == 'new':
+            write(base / 'new-started', head)
+            if setting('migration'):
+                write(base / 'schema', '000001_fixture')
+`,
 		"journalctl": "\nprint('fixture journal')\n",
 		"rm": `
 for value in args:
@@ -266,7 +296,13 @@ func (f *maintenanceFixture) assertSwitchOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	const order = "systemctl stop transithub-api.service\nsystemctl stop transithub-chanshui.slice\nsystemctl start transithub-api.service\n"
-	if !strings.Contains(string(commands), order) {
+	var services strings.Builder
+	for line := range strings.Lines(string(commands)) {
+		if strings.HasPrefix(line, "systemctl ") {
+			services.WriteString(line)
+		}
+	}
+	if !strings.Contains(services.String(), order) {
 		t.Fatalf("detector slice was not stopped between main service stop and start:\n%s", commands)
 	}
 }
@@ -285,7 +321,7 @@ func (f *maintenanceFixture) assertPoint(t *testing.T, name, commit, version str
 
 func (f *maintenanceFixture) assertNoStaging(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"chanshui/.artifacts/build.next", "chanshui/.artifacts/build.previous"} {
+	for _, name := range []string{"chanshui/.artifacts/build.next", "chanshui/.artifacts/build.previous", "chanshui/.artifacts/build.committed"} {
 		if _, err := os.Lstat(filepath.Join(f.project, name)); !os.IsNotExist(err) {
 			t.Fatalf("maintenance left detection staging %s: %v", name, err)
 		}
@@ -347,13 +383,21 @@ func testUpgradeBuildPath(t *testing.T, installed, kind string) {
 			wantHead = maintenanceNew
 			wantVue = "new-vue"
 		}
+		if installed == "current" {
+			// Every build finishes in staging first, so no failure leaves a new page or source behind.
+			wantHead, wantVue = maintenanceOld, "old-vue"
+		}
 		assertFileContent(t, filepath.Join(f.base, "head"), wantHead)
 		assertFileContent(t, filepath.Join(f.project, "frontend/dist/index.html"), wantVue)
 		if _, err := os.Stat(filepath.Join(f.base, "state/verified-commit.json")); !os.IsNotExist(err) {
 			t.Fatalf("failed upgrade was marked verified: %v", err)
 		}
 	}
-	f.assertPoint(t, "rollback-point.json", maintenanceOld, "V3.1.12")
+	if kind == "success" || installed != "current" {
+		f.assertPoint(t, "rollback-point.json", maintenanceOld, "V3.1.12")
+	} else if _, err := os.Stat(filepath.Join(f.base, "state/rollback-point.json")); !os.IsNotExist(err) {
+		t.Fatalf("failed upgrade must not create a rollback point: %v", err)
+	}
 	f.assertNoStaging(t)
 	f.assertData(t)
 }
@@ -398,10 +442,9 @@ func TestChanshuiRealUpgradeHealthFailureRestoresDetectionPairOnce(t *testing.T)
 	if strings.Count(output, "升级失败（第 ") != 1 {
 		t.Fatalf("upgrade must handle the failing health check exactly once: %s", output)
 	}
-	// Main Vue/Go failure handling remains the pre-existing update behavior;
-	// the detector's previous complete pair must be restored exactly once.
-	f.assertArtifacts(t, "new", "old")
-	f.assertPoint(t, "rollback-point.json", maintenanceOld, "V3.1.12")
+	// The whole previous combination comes back, the detector's pair exactly once.
+	f.assertArtifacts(t, "old", "old")
+	assertFileContent(t, filepath.Join(f.base, "head"), maintenanceOld)
 	f.assertNoStaging(t)
 	f.assertData(t)
 }

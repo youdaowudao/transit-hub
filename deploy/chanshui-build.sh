@@ -48,6 +48,7 @@ target = Path(sys.argv[2]).absolute()
 allowed = {
     root / 'chanshui/.artifacts/build.next',
     root / 'chanshui/.artifacts/build.previous',
+    root / 'chanshui/.artifacts/build.committed',
     root / 'chanshui/.artifacts/bin/transithub-chanshui',
     root / 'chanshui/web/out-build',
     root / 'chanshui/web/out',
@@ -83,8 +84,19 @@ chanshui_build_stage() {
         return 65
     fi
     if [[ -e "$chanshui_pair_backup" || -L "$chanshui_pair_backup" ]]; then
-        printf '检测构建已停止：上次旧产物备份仍位于%s，请先核查并恢复该备份；本次不会覆盖它。\n' "$chanshui_pair_backup" >&2
-        return 65
+        # 构建锁保证此刻没有其他构建在用这份备份，它只可能来自上次替换途中被强行中断。
+        # 先把旧文件换回原处再继续；换不回来就停止，备份既不覆盖也不丢弃。
+        printf '上次替换检测文件时被中断，正在恢复当时的旧文件。\n'
+        chanshui_backup_created=1
+        if [[ -e "$chanshui_pair_backup/transithub-chanshui" || -L "$chanshui_pair_backup/transithub-chanshui" ]]; then
+            chanshui_bin_backup_ready=1
+            chanshui_bin_switched=1
+        fi
+        if [[ -e "$chanshui_pair_backup/web" || -L "$chanshui_pair_backup/web" ]]; then
+            chanshui_web_backup_ready=1
+            chanshui_web_switched=1
+        fi
+        chanshui_restore_pair || return 65
     fi
     chanshui_stage_created=1
     chanshui_remove_artifact "$root" "$stage"
@@ -192,7 +204,11 @@ chanshui_commit_pair() {
     chanshui_web_switched=0
     if ((chanshui_backup_created == 1)); then
         chanshui_backup_created=0
-        chanshui_remove_artifact "$chanshui_pair_root" "$chanshui_pair_backup"
+        # 先整体改名再删除：删到一半被中断时，残缺的旧文件不会被下次构建当成可恢复的备份。
+        local committed="$chanshui_pair_root/chanshui/.artifacts/build.committed"
+        chanshui_remove_artifact "$chanshui_pair_root" "$committed"
+        mv -fT "$chanshui_pair_backup" "$committed"
+        chanshui_remove_artifact "$chanshui_pair_root" "$committed"
     fi
 }
 

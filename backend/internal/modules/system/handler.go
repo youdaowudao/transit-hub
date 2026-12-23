@@ -20,6 +20,8 @@ func RegisterRoutes(mux *http.ServeMux, service *Service) {
 	mux.HandleFunc("GET /api/system/credentials/status", handler.credentialsStatus)
 	mux.HandleFunc("POST /api/system/upgrade", handler.startUpgrade)
 	mux.HandleFunc("GET /api/system/upgrade", handler.upgradeStatus)
+	mux.HandleFunc("GET /api/system/auto-upgrade", handler.autoUpgradeStatus)
+	mux.HandleFunc("PUT /api/system/auto-upgrade", handler.setAutoUpgrade)
 	mux.HandleFunc("POST /api/system/restart", handler.startRestart)
 	mux.HandleFunc("GET /api/system/restart", handler.restartStatus)
 	mux.HandleFunc("POST /api/system/rollback", handler.startRollback)
@@ -76,6 +78,31 @@ func (h *Handler) startRestart(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) upgradeStatus(w http.ResponseWriter, r *http.Request) {
 	response, err := h.service.UpgradeStatus(r.Context())
+	if err != nil {
+		httpjson.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httpjson.Write(w, http.StatusOK, response)
+}
+
+func (h *Handler) autoUpgradeStatus(w http.ResponseWriter, _ *http.Request) {
+	response, err := h.service.AutoUpgradeStatus()
+	if err != nil {
+		httpjson.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httpjson.Write(w, http.StatusOK, response)
+}
+
+func (h *Handler) setAutoUpgrade(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := httpjson.Decode(r, &request); err != nil || request.Enabled == nil {
+		httpjson.WriteError(w, http.StatusBadRequest, "请求内容不正确，自动安装设置没有改变；请刷新页面后重试。")
+		return
+	}
+	response, err := h.service.SetAutoUpgrade(*request.Enabled)
 	if err != nil {
 		httpjson.WriteError(w, http.StatusInternalServerError, err.Error())
 		return

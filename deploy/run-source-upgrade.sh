@@ -59,7 +59,9 @@ trap 'on_signal HUP 129' HUP
 # 这里再持一次会因 tee 管道继承 fd 而造成锁生命周期难以判断。
 # 必须放在 if 条件里执行：ERR trap 不受 set +e 约束，裸执行时升级脚本一失败就会进入
 # on_error，多打一行指向 tee 的误导性错误。条件里的失败不触发 ERR，PIPESTATUS 照常保留。
-if "$UPGRADE_SCRIPT" 2>&1 | tee -a "$LOG_FILE"; then
+# systemd 停止本单元时会同时通知所有进程；tee 必须等升级脚本写完才结束，
+# 否则升级脚本恢复旧版本的途中一写日志就会因管道断开而退出。
+if "$UPGRADE_SCRIPT" 2>&1 | (trap '' INT TERM HUP; exec tee -a "$LOG_FILE"); then
     pipeline_status=(0 0)
 else
     pipeline_status=("${PIPESTATUS[@]}")

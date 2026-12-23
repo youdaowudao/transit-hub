@@ -18,6 +18,8 @@ const (
 	idleTimeout    = 10 * time.Minute
 	startupMessage = "检测程序没有启动成功，这次检测没有提交；请稍后重试。"
 	closingMessage = "检测程序正在关闭，这次没有提交，请稍后重试。"
+
+	maintenanceMessage = "系统正在升级、重启或回滚，这次没有提交，请等几分钟再试。"
 )
 
 type RuntimeConfig struct {
@@ -40,6 +42,8 @@ type authorRuntime struct {
 	connect  func(context.Context) (unitManager, error)
 	prepare  func() error
 	readyFor time.Duration
+	// outsideMaintenance 在升级、重启或回滚期间返回原因且不执行 start，否则刚启动的检测会被停掉。
+	outsideMaintenance func(ctx context.Context, start func()) error
 
 	mu         sync.Mutex // serializes access recording, start, and idle stop
 	lastAccess time.Time
@@ -53,6 +57,7 @@ func newAuthorRuntime(cfg RuntimeConfig) *authorRuntime {
 		client:  &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		connect: func(ctx context.Context) (unitManager, error) { return connectManager(ctx, cfg) },
 		prepare: cfg.preparePaths, readyFor: startupTimeout, lastAccess: time.Now(),
+		outsideMaintenance: func(_ context.Context, start func()) error { start(); return nil },
 	}
 }
 
@@ -114,7 +119,10 @@ func (a *authorRuntime) ensureUnit(ctx context.Context) error {
 	if !missing {
 		manager.reset(ctx)
 	}
-	if err := manager.start(ctx, a.cfg); err != nil {
+	if a.outsideMaintenance(ctx, func() { err = manager.start(ctx, a.cfg) }) != nil {
+		return problem(http.StatusServiceUnavailable, "maintenance", maintenanceMessage)
+	}
+	if err != nil {
 		return startupProblem("systemd 启动检测服务失败：" + err.Error())
 	}
 	return nil

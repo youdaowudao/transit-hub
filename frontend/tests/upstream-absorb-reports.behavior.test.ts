@@ -5,12 +5,12 @@ import DailyReportPanel from '@/modules/admin/components/settings/DailyReportPan
 import SettingsView from '@/modules/admin/views/SettingsView.vue'
 import { t } from '@/locales'
 import { account, deferred, reportPreview, scope, strategy } from './fixtures/upstreamAbsorb'
-const api = vi.hoisted(() => ({ preview: vi.fn(), test: vi.fn(), saveReport: vi.fn(), channels: vi.fn(), saveChannels: vi.fn(), strategy: vi.fn(), saveLegacy: vi.fn(), testBot: vi.fn(), status: vi.fn(), smtp: vi.fn(), saveSmtp: vi.fn(), smtpTest: vi.fn(), version: vi.fn(), upgrade: vi.fn(), restart: vi.fn(), rollback: vi.fn(), templates: vi.fn(), updateTemplate: vi.fn(), createTemplate: vi.fn(), deleteTemplate: vi.fn(), templateTest: vi.fn(), current: null as any, switching: null as any }))
+const api = vi.hoisted(() => ({ preview: vi.fn(), test: vi.fn(), saveReport: vi.fn(), channels: vi.fn(), saveChannels: vi.fn(), strategy: vi.fn(), saveLegacy: vi.fn(), testBot: vi.fn(), status: vi.fn(), smtp: vi.fn(), saveSmtp: vi.fn(), smtpTest: vi.fn(), version: vi.fn(), upgrade: vi.fn(), startUpgrade: vi.fn(), auto: vi.fn(), setAuto: vi.fn(), restart: vi.fn(), rollback: vi.fn(), templates: vi.fn(), updateTemplate: vi.fn(), createTemplate: vi.fn(), deleteTemplate: vi.fn(), templateTest: vi.fn(), current: null as any, switching: null as any }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {}, path: '/settings' }), useRouter: () => ({ replace: vi.fn() }) }))
 vi.mock('@/modules/admin/composables/useAdminAccounts', async () => { const { ref } = await import('vue'); api.current = ref(null); api.switching = ref(false); return { useAdminAccounts: () => ({ currentAccount: api.current, isSwitching: api.switching, loadCurrentAccount: vi.fn() }) } })
 vi.mock('@/modules/admin/api/reports', () => ({ getDailyReportPreview: api.preview, testDailyReport: api.test, saveStrategyWithDailyReport: api.saveReport }))
 vi.mock('@/modules/admin/api/settings', () => ({ getNotificationChannelSettings: api.channels, saveNotificationChannelSettings: api.saveChannels, getStrategySettings: api.strategy, saveStrategySettings: api.saveLegacy, testNotificationChannel: api.testBot, getSmtpSettings: api.smtp, saveSmtpSettings: api.saveSmtp, testSmtpEmail: api.smtpTest, getEmailTemplates: api.templates, updateEmailTemplate: api.updateTemplate, createEmailTemplate: api.createTemplate, deleteEmailTemplate: api.deleteTemplate, testEmailTemplate: api.templateTest }))
-vi.mock('@/modules/admin/api/system', () => ({ getCredentialsStatus: api.status, getSystemVersion: api.version, getSystemUpgradeStatus: api.upgrade, getSystemRestartStatus: api.restart, getSystemRollbackStatus: api.rollback, isRollbackRouteNotFound: vi.fn(() => false), isTransientSystemApiError: vi.fn(() => false), startSystemUpgrade: vi.fn(), startSystemRestart: vi.fn(), startSystemRollback: vi.fn() }))
+vi.mock('@/modules/admin/api/system', () => ({ getCredentialsStatus: api.status, getSystemVersion: api.version, getSystemUpgradeStatus: api.upgrade, getSystemAutoUpgrade: api.auto, setSystemAutoUpgrade: api.setAuto, getSystemRestartStatus: api.restart, getSystemRollbackStatus: api.rollback, isRollbackRouteNotFound: vi.fn(() => false), isTransientSystemApiError: vi.fn(() => false), startSystemUpgrade: api.startUpgrade, startSystemRestart: vi.fn(), startSystemRollback: vi.fn() }))
 const bots = [{ id: 'bot-1', name: 'Saved bot', enabled: true, botToken: 'fixture-token', chatId: 'fixture-chat', proxyUrl: '' }]
 const wrappers: VueWrapper[] = []
 const keep = (w: VueWrapper) => { wrappers.push(w); return w }
@@ -31,7 +31,7 @@ beforeEach(() => {
   vi.useFakeTimers(); vi.resetAllMocks(); api.current.value = account(); api.switching.value = false
   api.saveSmtp.mockImplementation(async values => ({ ...values, passwordConfigured: false, updatedAt: null })); api.smtpTest.mockResolvedValue({ success: true })
   api.templates.mockResolvedValue([{ id: 'marketing', name: 'A-template-name', subject: 'A-template-subject', htmlBody: '<p>A-template-body</p>', isBuiltIn: true, createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z' }])
-  api.smtp.mockResolvedValue({ host: '', port: 587, username: '', fromEmail: '', fromName: '', tlsMode: 'starttls', passwordConfigured: false, updatedAt: null }); api.version.mockResolvedValue({ version: '2.8.10', newVersion: '' }); api.upgrade.mockResolvedValue({ state: 'idle' }); api.restart.mockResolvedValue({ state: 'idle' }); api.rollback.mockResolvedValue({ state: 'idle' })
+  api.smtp.mockResolvedValue({ host: '', port: 587, username: '', fromEmail: '', fromName: '', tlsMode: 'starttls', passwordConfigured: false, updatedAt: null }); api.version.mockResolvedValue({ version: '2.8.10', newVersion: '' }); api.upgrade.mockResolvedValue({ state: 'idle' }); api.auto.mockResolvedValue({ enabled: false, attemptedVersion: '' }); api.restart.mockResolvedValue({ state: 'idle' }); api.rollback.mockResolvedValue({ state: 'idle' })
   api.preview.mockResolvedValue(reportPreview()); api.test.mockResolvedValue({ ...scope, attempted: 1, sent: 1, failed: 0, unknown: 0, results: [{ botId: 'bot-1', name: 'Saved bot', status: 'sent', reason: 'Telegram已确认。' }] })
   api.channels.mockResolvedValue({ telegram: structuredClone(bots) }); api.strategy.mockResolvedValue(strategy()); api.saveLegacy.mockImplementation(async old => ({ ...strategy(), ...old })); api.saveReport.mockImplementation(async (_scope, old, patch) => ({ ...strategy(), ...old, ...patch })); api.saveChannels.mockImplementation(async channels => channels); api.testBot.mockResolvedValue({ success: true }); api.status.mockResolvedValue({ configured: false, mode: 'legacy', message: legacyMessage })
 })
@@ -113,6 +113,30 @@ describe('Settings legacy strategy and daily patch integration', () => {
     expect(system.text()).toContain('当前版本：V3.3.13'); expect(system.get('[data-testid="settings-new-version"]').text()).toBe('新版本：V3.3.16')
     api.version.mockResolvedValue({ version: 'V3.3.16', newVersion: '' }); await vi.advanceTimersByTimeAsync(10 * 60_000)
     expect(system.text()).toContain('当前版本：V3.3.16'); expect(system.find('[data-testid="settings-new-version"]').exists()).toBe(false)
+  })
+  it('自动安装默认关闭，打开和关闭都以后端保存结果为准，保存失败时保留原状态并写明原因', async () => {
+    const w = settings(); await flushPromises(); await w.get('#settings-tab-system').trigger('click')
+    const card = w.get('[data-testid="settings-auto-upgrade"]'); const toggle = card.get('[role="switch"]')
+    expect(toggle.attributes('aria-checked')).toBe('false'); expect(card.text()).toContain('自动安装新版本'); expect(card.text()).toContain('只更新本系统，不改动主站')
+    api.setAuto.mockRejectedValueOnce(new Error('保存自动安装设置失败：磁盘已满')); await toggle.trigger('click'); await flushPromises()
+    expect(api.setAuto).toHaveBeenLastCalledWith(true); expect(toggle.attributes('aria-checked')).toBe('false'); expect(card.get('[role="alert"]').text()).toBe('保存自动安装设置失败：磁盘已满')
+    const saving = deferred<any>(); api.setAuto.mockReturnValueOnce(saving.promise); await toggle.trigger('click'); expect(toggle.attributes('disabled')).toBeDefined(); expect(toggle.attributes('aria-checked')).toBe('false')
+    saving.resolve({ enabled: true, attemptedVersion: '' }); await flushPromises(); expect(toggle.attributes('aria-checked')).toBe('true'); expect(toggle.attributes('disabled')).toBeUndefined(); expect(card.find('[role="alert"]').exists()).toBe(false)
+    api.setAuto.mockResolvedValueOnce({ enabled: false, attemptedVersion: '' }); await toggle.trigger('click'); await flushPromises()
+    expect(api.setAuto).toHaveBeenLastCalledWith(false); expect(toggle.attributes('aria-checked')).toBe('false'); expect(api.startUpgrade).not.toHaveBeenCalled()
+  })
+  it('读不到自动安装设置时开关不可操作，并显示原因', async () => {
+    api.auto.mockRejectedValue(new Error('读取自动安装设置失败：文件损坏')); const w = settings(); await flushPromises(); await w.get('#settings-tab-system').trigger('click')
+    const card = w.get('[data-testid="settings-auto-upgrade"]'); expect(card.get('[role="switch"]').attributes('disabled')).toBeDefined(); expect(card.get('[role="alert"]').text()).toContain('文件损坏')
+    await card.get('[role="switch"]').trigger('click'); expect(api.setAuto).not.toHaveBeenCalled(); expect(button(w, '立即升级').attributes('disabled')).toBeUndefined()
+  })
+  it('新版本已装过一次时说明不会再自动安装，手动升级仍可点，失败原因可再次查看', async () => {
+    api.version.mockResolvedValue({ version: 'V3.3.19', newVersion: 'V3.3.20' }); api.auto.mockResolvedValue({ enabled: true, attemptedVersion: 'V3.3.20' })
+    api.upgrade.mockResolvedValue({ state: 'failed', startedAt: '2030-01-01T00:00:00Z', exitCode: 1, output: '已自动恢复到升级前的版本 V3.3.19' })
+    const w = settings(); await flushPromises(); await w.get('#settings-tab-system').trigger('click')
+    expect(w.get('[data-testid="settings-auto-upgrade-attempted"]').text()).toContain('V3.3.20 已经安装过一次，不会再自动安装'); expect(button(w, '立即升级').attributes('disabled')).toBeUndefined()
+    expect(w.text()).not.toContain('已自动恢复到升级前的版本 V3.3.19'); await button(w, '查看失败原因').trigger('click'); expect(w.get('[role="dialog"]').text()).toContain('已自动恢复到升级前的版本 V3.3.19')
+    api.version.mockResolvedValue({ version: 'V3.3.19', newVersion: 'V3.3.21' }); await vi.advanceTimersByTimeAsync(10 * 60_000); expect(w.find('[data-testid="settings-auto-upgrade-attempted"]').exists()).toBe(false)
   })
   it.each([{ configured: true, mode: 'encrypted', message: '管理凭据已启用加密，启动核验完成。' }, { configured: false, mode: 'unverified', message: '启动核验尚未完成，请检查本站日志。' }])('shows verified system status $mode without an enable control', async status => {
     api.status.mockResolvedValue(status); const w = settings(); await flushPromises(); await w.get('#settings-tab-system').trigger('click'); expect(w.text()).toContain(status.message); expect(w.get('#settings-panel-system').findAll('input').length).toBe(0); expect(w.text()).not.toContain('输入密钥')

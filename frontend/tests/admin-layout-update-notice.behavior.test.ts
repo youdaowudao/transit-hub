@@ -150,6 +150,35 @@ describe('页头新版本提醒', () => {
     }
   })
 
+  it('后台自动换了版本后，旧页面提醒刷新；点击后重新载入，后台恢复原版本则提醒消失', async () => {
+    vi.useFakeTimers()
+    const reload = vi.fn()
+    vi.stubGlobal('location', { ...window.location, reload })
+    try {
+      const read = vi.mocked(getSystemVersion)
+      read.mockResolvedValue({ version: 'V3.3.19', newVersion: 'V3.3.20' })
+      const { wrapper } = await mountLayout()
+      const updated = () => wrapper.findAll('[data-testid^="admin-updated-version"]')
+      expect(updated()).toHaveLength(0)
+
+      read.mockResolvedValue({ version: 'V3.3.20', newVersion: 'V3.3.21' })
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(updated().map(item => item.text())).toEqual(['已更新到 V3.3.20，点击刷新页面', '已更新到 V3.3.20，点击刷新页面'])
+      expect(wrapper.find('[data-testid^="admin-new-version"]').exists()).toBe(false)
+      expect(reload).not.toHaveBeenCalled()
+      await updated()[1]!.trigger('click')
+      expect(reload).toHaveBeenCalledOnce()
+
+      read.mockResolvedValue({ version: 'V3.3.19', newVersion: 'V3.3.20' })
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(updated()).toHaveLength(0)
+      expect(wrapper.get('[data-testid="admin-new-version"]').text()).toBe('有新版本 V3.3.20')
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
   it('较早的读取很晚才返回时，不覆盖后一次读到的结果', async () => {
     vi.useFakeTimers()
     try {

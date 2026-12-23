@@ -35,6 +35,14 @@ const notifications = useNotifications({
 provide(NotificationControllerKey, notifications)
 
 const versionInfo = useSystemVersion()
+// 本页打开时的后台版本；之后后台换了版本，这个页面仍是旧的，要提醒刷新。
+const openedVersion = ref('')
+watch(versionInfo, info => { openedVersion.value ||= info?.version ?? '' })
+const updatedVersion = computed(() => {
+  const version = versionInfo.value?.version ?? ''
+  return openedVersion.value && version !== openedVersion.value ? version : ''
+})
+const reloadPage = () => window.location.reload()
 // GitHub 仓库地址是本项目唯一来源，版本号链接和图标入口都从这里派生，避免散落硬编码。
 const githubRepoUrl = 'https://github.com/youdaowudao/transit-hub'
 
@@ -309,8 +317,17 @@ watch(
           </button>
           <div class="min-w-0">
             <h1 class="truncate text-base font-semibold sm:text-lg">{{ pageTitle }}</h1>
+            <button
+              v-if="updatedVersion"
+              type="button"
+              class="block max-w-full truncate text-xs font-medium text-primary underline sm:hidden"
+              data-testid="admin-updated-version-mobile"
+              @click="reloadPage"
+            >
+              {{ t('admin.system.updatedVersion', { version: updatedVersion }) }}
+            </button>
             <p
-              v-if="versionInfo?.newVersion"
+              v-else-if="versionInfo?.newVersion"
               class="truncate text-xs font-medium text-primary sm:hidden"
               data-testid="admin-new-version-mobile"
             >
@@ -334,8 +351,17 @@ watch(
             >
               {{ versionLabel }}
             </a>
+            <button
+              v-if="updatedVersion"
+              type="button"
+              class="hidden whitespace-nowrap rounded text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:inline"
+              data-testid="admin-updated-version"
+              @click="reloadPage"
+            >
+              {{ t('admin.system.updatedVersion', { version: updatedVersion }) }}
+            </button>
             <span
-              v-if="versionInfo?.newVersion"
+              v-else-if="versionInfo?.newVersion"
               class="hidden sm:inline whitespace-nowrap text-xs font-medium text-primary"
               data-testid="admin-new-version"
             >

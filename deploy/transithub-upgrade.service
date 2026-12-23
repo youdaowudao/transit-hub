@@ -12,6 +12,9 @@ Environment=GOPATH=/root/go
 Environment=GOMODCACHE=/root/go/pkg/mod
 Environment=GOCACHE=/root/.cache/go-build
 ExecStart=/opt/transithub/run-source-upgrade.sh
-TimeoutStartSec=infinity
+# 正常升级约 2 分钟；有限超时避免构建卡死时一直占着维护锁，后续检查和升级都无法进行。
+# 停止时留出时间，让升级脚本停下新版本、恢复升级前的版本并等它通过健康检查。
+TimeoutStartSec=2400
+TimeoutStopSec=300
 StandardOutput=journal
 StandardError=journal

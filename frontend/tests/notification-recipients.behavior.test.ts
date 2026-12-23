@@ -55,6 +55,7 @@ vi.mock('@/modules/admin/api/system', () => ({
   getSystemRollbackStatus: vi.fn(async () => ({ state: 'idle' })),
   getSystemVersion: vi.fn(async () => ({ version: '2.8.10' })),
   isRollbackRouteNotFound: vi.fn(() => false), isTransientSystemApiError: vi.fn(() => false),
+  getSystemAutoUpgrade: vi.fn(async () => ({ enabled: false, attemptedVersion: '' })), setSystemAutoUpgrade: vi.fn(),
   startSystemUpgrade: vi.fn(), startSystemRestart: vi.fn(), startSystemRollback: vi.fn(),
 }))
 

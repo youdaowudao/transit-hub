@@ -38,6 +38,7 @@ vi.mock('@/modules/admin/api/system', () => ({
   getCredentialsStatus: vi.fn(async () => ({ configured: false, mode: 'legacy', message: 'Fixture existing credential state' })),
   getSystemVersion: vi.fn(async () => ({ version: 'V3.0.5' })),
   getSystemRestartStatus: vi.fn(async () => ({ state: 'idle' })), getSystemRollbackStatus: vi.fn(async () => ({ state: 'idle' })), getSystemUpgradeStatus: vi.fn(async () => ({ state: 'idle' })),
+  getSystemAutoUpgrade: vi.fn(async () => ({ enabled: false, attemptedVersion: '' })), setSystemAutoUpgrade: vi.fn(),
   isRollbackRouteNotFound: vi.fn(() => false), isTransientSystemApiError: vi.fn(() => false), startSystemRestart: vi.fn(), startSystemRollback: vi.fn(), startSystemUpgrade: vi.fn(),
 }))
 

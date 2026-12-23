@@ -36,6 +36,8 @@ func staticHandler(publicDir string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// 入口页每次都向服务器确认，升级后重新打开页面才能拿到新版本。
+		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, indexPath)
 	})
 }

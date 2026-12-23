@@ -18,18 +18,21 @@ import { NotificationControllerKey } from '../composables/useNotifications'
 import { useSystemVersion } from '../composables/useSystemVersion'
 import {
   getCredentialsStatus,
+  getSystemAutoUpgrade,
   getSystemRestartStatus,
   getSystemRollbackStatus,
   getSystemUpgradeStatus,
   getSystemVersion,
   isRollbackRouteNotFound,
   isTransientSystemApiError,
+  setSystemAutoUpgrade,
   startSystemRestart,
   startSystemRollback,
   startSystemUpgrade,
 } from '../api/system'
 import type {
   CredentialsStatusResponse,
+  SystemAutoUpgradeResponse,
   SystemRestartStatusResponse,
   SystemRollbackStatusResponse,
   SystemUpgradeStatusResponse,
@@ -662,6 +665,7 @@ async function pollUpgradeStatus() {
     if (status.state === 'failed') {
       showUpgradeFailure(t('admin.settings.upgrade.failedMessage'), status.output ?? '')
       currentUpgradeRequestedAt = ''
+      void loadAutoUpgrade()
     }
   } catch (error) {
     if (isTransientSystemApiError(error) && Date.now() < upgradePollDeadline) {
@@ -712,6 +716,37 @@ const closeUpgradeResult = () => {
     return
   }
   upgradeResult.value = null
+}
+
+// === Automatic upgrade switch ===
+const autoUpgrade = ref<SystemAutoUpgradeResponse | null>(null)
+const isSavingAutoUpgrade = ref(false)
+const autoUpgradeError = ref('')
+const isNewVersionAttempted = computed(() => (
+  autoUpgrade.value?.enabled === true && Boolean(versionInfo.value?.newVersion) &&
+  versionInfo.value?.newVersion === autoUpgrade.value.attemptedVersion
+))
+
+const loadAutoUpgrade = async () => {
+  try {
+    autoUpgrade.value = await getSystemAutoUpgrade()
+    autoUpgradeError.value = ''
+  } catch (error) {
+    autoUpgradeError.value = localizeSystemError(error)
+  }
+}
+
+const toggleAutoUpgrade = async () => {
+  if (!autoUpgrade.value || isSavingAutoUpgrade.value) return
+  isSavingAutoUpgrade.value = true
+  autoUpgradeError.value = ''
+  try {
+    autoUpgrade.value = await setSystemAutoUpgrade(!autoUpgrade.value.enabled)
+  } catch (error) {
+    autoUpgradeError.value = localizeSystemError(error)
+  } finally {
+    isSavingAutoUpgrade.value = false
+  }
 }
 
 // === Source version rollback ===
@@ -1106,6 +1141,7 @@ onMounted(() => {
   void loadSmtp()
   void loadCredentialsStatus()
   void restoreUpgradeStatus()
+  void loadAutoUpgrade()
   void restoreRestartStatus()
   void restoreRollbackStatus()
 })
@@ -1652,6 +1688,14 @@ onBeforeUnmount(() => {
                       :class="isUpgradeBusy ? 'animate-pulse bg-blue-500' : (upgradeStatus.state === 'failed' ? 'bg-destructive' : (upgradeStatus.state === 'succeeded' ? 'bg-green-500' : 'bg-muted-foreground/50'))"
                     ></span>
                     <span>{{ t('admin.settings.upgrade.statusLabel') }}：{{ t(upgradeStatusKey) }}</span>
+                    <button
+                      v-if="upgradeStatus.state === 'failed'"
+                      type="button"
+                      class="rounded text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      @click="showUpgradeFailure(t('admin.settings.upgrade.failedMessage'), upgradeStatus.output)"
+                    >
+                      {{ t('admin.settings.upgrade.viewFailure') }}
+                    </button>
                   </div>
                   <div v-if="versionInfo" class="mt-0.5 text-xs text-muted-foreground/60">
                     {{ t('admin.settings.upgrade.currentVersion') }}：{{ versionInfo.version }}
@@ -1666,6 +1710,31 @@ onBeforeUnmount(() => {
                 <RefreshCw v-else class="mr-2 h-4 w-4" />
                 {{ isUpgradeBusy ? t('admin.settings.upgrade.running') : t('admin.settings.upgrade.action') }}
               </Button>
+            </div>
+            <div class="flex items-start justify-between gap-4 border-t border-border/50 px-6 py-4" data-testid="settings-auto-upgrade">
+              <div class="min-w-0">
+                <p class="text-sm font-medium text-foreground">{{ t('admin.settings.upgrade.auto.label') }}</p>
+                <p class="mt-0.5 text-xs leading-5 text-muted-foreground">{{ t('admin.settings.upgrade.auto.help') }}</p>
+                <p v-if="isNewVersionAttempted" class="mt-1 text-xs leading-5 text-amber-600 dark:text-amber-400" data-testid="settings-auto-upgrade-attempted">
+                  {{ t('admin.settings.upgrade.auto.attempted', { version: versionInfo?.newVersion ?? '' }) }}
+                </p>
+                <p v-if="autoUpgradeError" class="mt-1 text-xs leading-5 text-destructive" role="alert">{{ autoUpgradeError }}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="autoUpgrade?.enabled ?? false"
+                :aria-label="t('admin.settings.upgrade.auto.label')"
+                :disabled="!autoUpgrade || isSavingAutoUpgrade"
+                class="relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-50"
+                :class="autoUpgrade?.enabled ? 'bg-primary' : 'bg-muted-foreground/40'"
+                @click="toggleAutoUpgrade"
+              >
+                <span
+                  class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition duration-200"
+                  :class="autoUpgrade?.enabled ? 'translate-x-5' : 'translate-x-0'"
+                />
+              </button>
             </div>
           </section>
 

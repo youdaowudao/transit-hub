@@ -89,6 +89,11 @@ func NewService(cfg config.Config, workspace WorkspaceResolver, targets TargetRe
 	return s
 }
 
+// SetMaintenanceGuard 让检测程序只在没有升级、重启或回滚时启动。
+func (s *Service) SetMaintenanceGuard(guard func(ctx context.Context, start func()) error) {
+	s.runtime.outsideMaintenance = guard
+}
+
 func (s *Service) SetSessionAuthenticator(auth sessionAuthenticator) { s.auth = auth }
 
 // StartMaintenance is called by the running server, not by the constructor or

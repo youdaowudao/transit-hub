@@ -23,6 +23,13 @@ type UpgradeStartResponse struct {
 	RequestedAt string       `json:"requestedAt"`
 }
 
+// AutoUpgradeResponse GET、PUT /api/system/auto-upgrade 响应。
+// AttemptedVersion 是最近一次开始安装的版本，自动安装不会再装它；没有记录时为空。
+type AutoUpgradeResponse struct {
+	Enabled          bool   `json:"enabled"`
+	AttemptedVersion string `json:"attemptedVersion"`
+}
+
 // UpgradeStatusResponse GET /api/system/upgrade 响应。
 type UpgradeStatusResponse struct {
 	State      UpgradeState `json:"state"`
@@ -67,7 +74,7 @@ const (
 	RollbackStateFailed    RollbackState = "failed"
 )
 
-// RollbackPoint 升级脚本在切换代码前写入的还原点，缺失表示尚未升级过。
+// RollbackPoint 升级成功时记录的升级前版本；升级失败并恢复旧版本后保持原内容，缺失表示尚未成功升级过。
 // SchemaVersion 是迁移文件名的数字前缀，由 deploy/update-source.sh 以 JSON 数字写入。
 type RollbackPoint struct {
 	Commit        string `json:"commit"`

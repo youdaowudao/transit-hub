@@ -3,6 +3,7 @@ package system
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -135,25 +136,103 @@ func TestChanshuiBuildLockRejectsConcurrentPublication(t *testing.T) {
 		t.Fatalf("concurrent builder not refused: %d %s", code, output)
 	}
 }
-func TestChanshuiBuildRefusesToDiscardUnrecoveredBackup(t *testing.T) {
+
+// 上次替换途中被强杀会留下旧文件备份：下次构建先把它换回原处；换不回来就停止，备份不丢。
+func TestChanshuiBuildRestoresBackupLeftByInterruptedPublication(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, restorable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("restorable=%t", restorable), func(t *testing.T) {
+			root := t.TempDir()
+			makeDetectionArtifact(t, filepath.Join(root, "chanshui/cmd/transit-hub/main.go"), "fixture", false)
+			binary := filepath.Join(root, "chanshui/.artifacts/bin/transithub-chanshui")
+			web := filepath.Join(root, "chanshui/web/out-build")
+			previous := filepath.Join(root, "chanshui/.artifacts/build.previous")
+			makeDetectionArtifact(t, binary, "half-published-cli", true)
+			makeDetectionArtifact(t, filepath.Join(root, "chanshui/web/package.json"), "{}", false)
+			makeDetectionArtifact(t, filepath.Join(previous, "transithub-chanshui"), "good-cli", true)
+			makeDetectionArtifact(t, filepath.Join(previous, "web/index.html"), "good-web", false)
+			tools := filepath.Join(root, "tools")
+			if err := os.Mkdir(tools, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"node", "npm"} {
+				writeExecutable(t, filepath.Join(tools, name), "#!/bin/sh\nexit 0\n")
+			}
+			writeExecutable(t, filepath.Join(tools, "go"), "#!/bin/sh\necho 'fixture compiler failure' >&2\nexit 41\n")
+			if !restorable {
+				writeExecutable(t, filepath.Join(tools, "python3"), "#!/usr/bin/env bash\nif [[ ${3:-} == "+shellQuote(binary)+" ]]; then exit 53; fi\nexec "+shellQuote(python)+" \"$@\"\n")
+			}
+			body := readProjectFileForUpgradeTest(t, "deploy/chanshui-build.sh") + "\nexport PATH=" + shellQuote(tools) + ":$PATH\nfailed(){ local code=$?; trap - ERR; chanshui_restore_pair || true; exit \"$code\"; };trap failed ERR\nchanshui_build_stage " + shellQuote(root) + " " + shellQuote(filepath.Join(root, "chanshui/.artifacts/build.next")) + "\n"
+			output, code := runShellSnippet(t, "", body)
+			if !restorable {
+				if code != 65 || !strings.Contains(output, "旧备份已保留") {
+					t.Fatalf("unrestorable backup must stop the build: %d %s", code, output)
+				}
+				assertFileContent(t, filepath.Join(previous, "transithub-chanshui"), "good-cli")
+				return
+			}
+			if code != 41 || !strings.Contains(output, "正在恢复当时的旧文件") {
+				t.Fatalf("interrupted publication was not recovered: %d %s", code, output)
+			}
+			assertFileContent(t, binary, "good-cli")
+			assertFileContent(t, filepath.Join(web, "index.html"), "good-web")
+			if _, err := os.Lstat(previous); !os.IsNotExist(err) {
+				t.Fatalf("recovered backup remains: %v", err)
+			}
+		})
+	}
+}
+
+// 新文件已确认可用、旧备份删到一半时被强杀：下次构建不能用残缺的旧备份换掉完整的新文件。
+func TestChanshuiBuildIgnoresHalfDeletedCommittedBackup(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
+	artifacts := filepath.Join(root, "chanshui/.artifacts")
+	web := filepath.Join(root, "chanshui/web/out-build")
 	makeDetectionArtifact(t, filepath.Join(root, "chanshui/cmd/transit-hub/main.go"), "fixture", false)
-	backup := filepath.Join(root, "chanshui/.artifacts/build.previous/transithub-chanshui")
-	makeDetectionArtifact(t, backup, "only-good-copy", true)
+	makeDetectionArtifact(t, filepath.Join(artifacts, "bin/transithub-chanshui"), "new-cli", true)
+	makeDetectionArtifact(t, filepath.Join(web, "index.html"), "new-web", false)
+	makeDetectionArtifact(t, filepath.Join(artifacts, "build.previous/web/index.html"), "old-web", false)
+	makeDetectionArtifact(t, filepath.Join(artifacts, "build.previous/web/_next/app.js"), "old-script", false)
 	tools := filepath.Join(root, "tools")
 	if err := os.Mkdir(tools, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"go", "node", "npm"} {
+	for _, name := range []string{"node", "npm"} {
 		writeExecutable(t, filepath.Join(tools, name), "#!/bin/sh\nexit 0\n")
 	}
-	body := readProjectFileForUpgradeTest(t, "deploy/chanshui-build.sh") + "\nexport PATH=" + shellQuote(tools) + ":$PATH\nfailed(){ local code=$?; trap - ERR; chanshui_restore_pair; exit \"$code\"; };trap failed ERR\nchanshui_build_stage " + shellQuote(root) + " " + shellQuote(filepath.Join(root, "chanshui/.artifacts/build.next")) + "\n"
-	output, code := runShellSnippet(t, "", body)
-	if code != 65 || !strings.Contains(output, "不会覆盖") {
-		t.Fatalf("unrecovered backup not protected: %d %s", code, output)
+	writeExecutable(t, filepath.Join(tools, "go"), "#!/bin/sh\necho 'fixture compiler failure' >&2\nexit 41\n")
+	// 删除旧备份时只删掉一个文件就强杀整个脚本。
+	writeExecutable(t, filepath.Join(tools, "python3"), "#!/usr/bin/env bash\nif [[ -f ${3:-}/web/_next/app.js ]]; then unlink \"$3/web/_next/app.js\"; kill -KILL $PPID; exit 1; fi\nexec "+shellQuote(python)+" \"$@\"\n")
+	header := readProjectFileForUpgradeTest(t, "deploy/chanshui-build.sh") + "\nexport PATH=" + shellQuote(tools) + ":$PATH\n"
+	commit := fmt.Sprintf("chanshui_pair_root=%s\nchanshui_pair_backup=%s\nchanshui_backup_created=1\nchanshui_commit_pair\n", shellQuote(root), shellQuote(filepath.Join(artifacts, "build.previous")))
+	if output, code := runShellSnippet(t, "", header+commit); code == 0 {
+		t.Fatalf("commit must be killed: %s", output)
 	}
-	assertFileContent(t, backup, "only-good-copy")
+	build := "chanshui_build_stage " + shellQuote(root) + " " + shellQuote(filepath.Join(artifacts, "build.next")) + "\n"
+	if output, code := runShellSnippet(t, "", header+build); code != 41 {
+		t.Fatalf("build=%d %s", code, output)
+	}
+	assertFileContent(t, filepath.Join(artifacts, "bin/transithub-chanshui"), "new-cli")
+	assertFileContent(t, filepath.Join(web, "index.html"), "new-web")
+	// 下一次提交时清掉上次的残留。
+	makeDetectionArtifact(t, filepath.Join(artifacts, "build.previous/transithub-chanshui"), "old-cli", true)
+	if output, code := runShellSnippet(t, "", header+commit); code != 0 {
+		t.Fatalf("commit=%d %s", code, output)
+	}
+	for _, name := range []string{"build.previous", "build.committed"} {
+		if _, err := os.Lstat(filepath.Join(artifacts, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s remains: %v", name, err)
+		}
+	}
 }
+
 func TestChanshuiSelfContainedFunctionsBuildOldAndMissingTargetsThenUpgradeAgain(t *testing.T) {
 	root := t.TempDir()
 	sourceMain := filepath.Join(root, "chanshui/cmd/transit-hub/main.go")

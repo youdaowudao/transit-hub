@@ -77,6 +77,7 @@ target = Path(sys.argv[2]).absolute()
 allowed = {
     root / 'chanshui/.artifacts/build.next',
     root / 'chanshui/.artifacts/build.previous',
+    root / 'chanshui/.artifacts/build.committed',
     root / 'chanshui/.artifacts/bin/transithub-chanshui',
     root / 'chanshui/web/out-build',
     root / 'chanshui/web/out',
@@ -112,8 +113,19 @@ chanshui_build_stage() {
         return 65
     fi
     if [[ -e "$chanshui_pair_backup" || -L "$chanshui_pair_backup" ]]; then
-        printf '检测构建已停止：上次旧产物备份仍位于%s，请先核查并恢复该备份；本次不会覆盖它。\n' "$chanshui_pair_backup" >&2
-        return 65
+        # 构建锁保证此刻没有其他构建在用这份备份，它只可能来自上次替换途中被强行中断。
+        # 先把旧文件换回原处再继续；换不回来就停止，备份既不覆盖也不丢弃。
+        printf '上次替换检测文件时被中断，正在恢复当时的旧文件。\n'
+        chanshui_backup_created=1
+        if [[ -e "$chanshui_pair_backup/transithub-chanshui" || -L "$chanshui_pair_backup/transithub-chanshui" ]]; then
+            chanshui_bin_backup_ready=1
+            chanshui_bin_switched=1
+        fi
+        if [[ -e "$chanshui_pair_backup/web" || -L "$chanshui_pair_backup/web" ]]; then
+            chanshui_web_backup_ready=1
+            chanshui_web_switched=1
+        fi
+        chanshui_restore_pair || return 65
     fi
     chanshui_stage_created=1
     chanshui_remove_artifact "$root" "$stage"
@@ -221,7 +233,11 @@ chanshui_commit_pair() {
     chanshui_web_switched=0
     if ((chanshui_backup_created == 1)); then
         chanshui_backup_created=0
-        chanshui_remove_artifact "$chanshui_pair_root" "$chanshui_pair_backup"
+        # 先整体改名再删除：删到一半被中断时，残缺的旧文件不会被下次构建当成可恢复的备份。
+        local committed="$chanshui_pair_root/chanshui/.artifacts/build.committed"
+        chanshui_remove_artifact "$chanshui_pair_root" "$committed"
+        mv -fT "$chanshui_pair_backup" "$committed"
+        chanshui_remove_artifact "$chanshui_pair_root" "$committed"
     fi
 }
 
@@ -424,7 +440,7 @@ read_schema_version() {
         --dbname=transithub \
         --no-align --tuples-only --quiet \
         --command="SELECT COALESCE(MAX(version), '000000') FROM schema_migrations;" 2>/dev/null |
-        tr -d '[:space:]')"
+        tr -d '[:space:]')" || return 1
     raw="${raw%%_*}"
     [[ "$raw" =~ ^[0-9]+$ ]] || return 1
     printf '%s' "$((10#$raw))"
@@ -532,12 +548,13 @@ dump_current_database() {
     sudo docker exec "$POSTGRES_CONTAINER" rm -f "$CONTAINER_BACKUP"
 }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
-trap cleanup EXIT
 trap 'on_signal INT 130' INT
 trap 'on_signal TERM 143' TERM
 trap 'on_signal HUP 129' HUP
 
 acquire_maintenance_lock
+# 抢到维护锁之后才登记清理，否则抢锁失败退出时会删掉正在执行的那一次的暂存文件。
+trap cleanup EXIT
 require_commands git sudo docker curl node npm go python3
 chanshui_acquire_build_lock "$PROJECT_DIR"
 
@@ -637,6 +654,16 @@ binary_switched=1
 mv -f "$PROJECT_DIR/transithub-api.next" "$BINARY"
 
 sudo systemctl stop "$SERVICE"
+# 构建期间服务一直在运行，停下之后再核对一次；数据库结构变了，前面的判定就不再有效。
+if ! stopped_schema_version="$(read_schema_version)"; then
+    printf '回滚失败：停下服务后无法读取数据库当前迁移版本，没有启动旧版本。\n' >&2
+    false
+fi
+if [[ "$stopped_schema_version" != "$current_schema_version" ]]; then
+    printf '回滚失败：构建期间数据库结构发生了变化（%s → %s），没有启动旧版本；请重新点击回滚，系统会重新判定能否回滚。\n' \
+        "$current_schema_version" "$stopped_schema_version" >&2
+    false
+fi
 if ! sudo systemctl stop transithub-chanshui.slice; then
     slice_state="$(sudo systemctl show --property=LoadState --value transithub-chanshui.slice)"
     if [[ "$slice_state" != not-found ]]; then

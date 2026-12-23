@@ -399,6 +399,7 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	// 系统信息 API：展示版本号及新版本提示，API-only 不启动后台检查。
 	systemService := system.NewService(cfg)
 	systemService.SetCredentialsVerified(credentialBox != nil)
+	server.chanshuiService.SetMaintenanceGuard(systemService.StartOutsideMaintenance)
 	if !cfg.APIOnly {
 		systemService.StartUpdateCheck(context.Background())
 	}

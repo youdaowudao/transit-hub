@@ -103,6 +103,19 @@ func TestAuthorPageStartFailureRendersHTML(t *testing.T) {
 	}
 }
 
+func TestDetectionDoesNotStartDuringMaintenance(t *testing.T) {
+	s, _, _ := fixture(t)
+	unit := &fakeManager{status: "inactive"}
+	s.runtime.connect = func(context.Context) (unitManager, error) { return unit, nil }
+	s.runtime.prepare = func() error { return nil }
+	s.SetMaintenanceGuard(func(context.Context, func()) error { return errors.New("系统升级正在执行") })
+	w := httptest.NewRecorder()
+	s.StaticHandler().ServeHTTP(w, loggedPage("/chanshui/api/test"))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), maintenanceMessage) || unit.starts != 0 {
+		t.Fatalf("status=%d starts=%d body=%s", w.Code, unit.starts, w.Body.String())
+	}
+}
+
 func TestAuthorIdleChecksNeverCountAsAccess(t *testing.T) {
 	s, _, _ := fixture(t)
 	m := &fakeManager{}

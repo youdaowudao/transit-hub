@@ -20,8 +20,8 @@ const (
 	maximumRollbackLogBytes   = 32 * 1024
 )
 
-// ErrRollbackPointMissing 表示尚未记录还原点：升级脚本在切换代码前才会写入它，
-// 因此全新部署或从未升级过的实例无法回滚。
+// ErrRollbackPointMissing 表示尚未记录还原点：升级成功后才会留下它，
+// 因此全新部署或从未成功升级过的实例无法回滚。
 var ErrRollbackPointMissing = errors.New("当前没有可用的还原点")
 
 type systemdRollbackExecutor struct {

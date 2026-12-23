@@ -3952,6 +3952,12 @@ export default {
         failedTitle: '升级失败',
         failedMessage: '升级已停止，本次执行的错误输出如下。',
         timeout: '等待升级结果超时，请检查服务状态。',
+        viewFailure: '查看失败原因',
+        auto: {
+          label: '自动安装新版本',
+          help: '打开后，每天 8:00 到 24:00 每小时检查一次，发现新版本就自动安装，安装时页面会断开几秒。同一个版本只自动安装一次；安装失败会自动恢复到原来的版本；如果新版本已经改动数据库、不能直接退回，会停下来等人工处理。模型检测正在运行时推迟到下一次检查。只更新本系统，不改动主站。',
+          attempted: '{version} 已经安装过一次，不会再自动安装。需要再装时请点“立即升级”。'
+        },
         close: '关闭',
         reload: '刷新页面',
         statuses: {
@@ -4149,7 +4155,9 @@ export default {
       openRelease: '查看发布说明',
       openGithubRepository: '在 GitHub 上查看源码',
       newVersion: '有新版本 {version}',
+      updatedVersion: '已更新到 {version}，点击刷新页面',
       errors: {
+        pageLoad: '页面没有打开：系统可能正在更新或网络暂时中断，请稍后重试或刷新页面。',
         network: '系统信息请求失败，请检查网络连接。',
         request: '系统请求失败，请稍后重试。'
       }

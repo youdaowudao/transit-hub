@@ -33,7 +33,7 @@ type RollbackExecutor interface {
 	Status(ctx context.Context) (RollbackStatusResponse, error)
 }
 
-// Service 提供系统版本查询和维护操作，只检查 GitHub 上有没有新版本，不会自动更新。
+// Service 提供系统版本查询和维护操作；开关打开时，定时检查到新版本会自动启动升级。
 type Service struct {
 	credentials      CredentialsStatus
 	cfg              config.Config
@@ -41,6 +41,7 @@ type Service struct {
 	restartExecutor  RestartExecutor
 	rollbackExecutor RollbackExecutor
 	updateChecker    *updateChecker
+	autoUpgrade      *autoUpgrade
 	maintenanceMu    sync.Mutex
 
 	lastUpgradeRequestedAt  time.Time
@@ -67,34 +68,63 @@ func newServiceWithExecutors(
 		restartExecutor:  restartExecutor,
 		rollbackExecutor: rollbackExecutor,
 		updateChecker:    &updateChecker{current: cfg.AppVersion},
+		autoUpgrade:      newAutoUpgrade(),
 	}
 }
 
-// StartUpdateCheck 启动时检查一次，之后每天 8:00 到 24:00 每小时检查一次，结果只保存在内存。
+// StartUpdateCheck 启动时检查一次，只用于显示；升级、重启或回滚还没结束时等它结束再查。
+// 之后每天 8:00 到 24:00 每小时检查一次，只有这些定时检查会自动安装，避免服务一重启就再次触发安装。
 func (s *Service) StartUpdateCheck(ctx context.Context) {
-	check := func() {
+	run := func(check func(context.Context)) {
 		defer func() {
 			if value := recover(); value != nil {
 				log.Printf("[system] update check failed: panic=%v", value)
 			}
 		}()
-		s.updateChecker.checkOnce(ctx)
+		check(ctx)
 	}
 	go func() {
 		ticker := time.NewTicker(updateCheckInterval)
 		defer ticker.Stop()
-		check()
+		run(func(ctx context.Context) {
+			for maintenanceConflict(s.maintenanceRunning(ctx)) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(startupCheckRetry):
+				}
+			}
+			s.updateChecker.checkOnce(ctx)
+		})
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				if time.Now().In(updateCheckLocation).Hour() >= updateCheckStartHour {
-					check()
+					run(s.scheduledUpdateCheck)
 				}
 			}
 		}
 	}()
+}
+
+func (s *Service) maintenanceRunning(ctx context.Context) error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	return s.ensureNoMaintenanceRunning(ctx, time.Now().UTC())
+}
+
+// StartOutsideMaintenance 供启动模型检测程序使用：升级、重启或回滚正在执行时返回原因，不执行 start；
+// start 执行期间也不会开始新的维护动作，避免检测刚启动就被升级停掉。
+func (s *Service) StartOutsideMaintenance(ctx context.Context, start func()) error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if err := s.ensureNoMaintenanceRunning(ctx, time.Now().UTC()); maintenanceConflict(err) {
+		return err
+	}
+	start()
+	return nil
 }
 
 // ensureNoMaintenanceRunning 三个维护动作共享同一把系统级维护锁，
@@ -132,11 +162,19 @@ func (s *Service) ensureNoMaintenanceRunning(ctx context.Context, now time.Time)
 
 // StartUpgrade 启动固定的 systemd 升级单元。
 func (s *Service) StartUpgrade(ctx context.Context) (UpgradeStartResponse, error) {
+	return s.startUpgrade(ctx, func() error { return nil })
+}
+
+// startUpgrade 在维护锁内、确认没有其他维护动作之后执行 allow，它返回错误时不启动升级。
+func (s *Service) startUpgrade(ctx context.Context, allow func() error) (UpgradeStartResponse, error) {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 
 	now := time.Now().UTC()
 	if err := s.ensureNoMaintenanceRunning(ctx, now); err != nil {
+		return UpgradeStartResponse{}, err
+	}
+	if err := allow(); err != nil {
 		return UpgradeStartResponse{}, err
 	}
 	if err := s.upgradeExecutor.Start(ctx); err != nil {
@@ -223,6 +261,9 @@ func (s *Service) RollbackStatus(ctx context.Context) (RollbackStatusResponse, e
 
 // UpgradeStatus 读取独立执行器写入的固定状态。
 func (s *Service) UpgradeStatus(ctx context.Context) (UpgradeStatusResponse, error) {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+
 	status, err := s.upgradeExecutor.Status(ctx)
 	if err != nil {
 		return UpgradeStatusResponse{}, fmt.Errorf("读取升级状态失败：%w", err)

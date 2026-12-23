@@ -42,7 +42,7 @@ export const isRollbackRouteNotFound = (error: unknown): boolean => (
   error instanceof SystemApiError && error.status === 404
 )
 
-const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<T> => {
+const requestJson = async <T>(path: string, options: RequestInit = {}, keepSession = false): Promise<T> => {
   let response: Response
   try {
     response = await fetch(endpoint(path), {
@@ -74,7 +74,7 @@ const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<
 
   if (!response.ok) {
     if (isUnauthorizedApiResponse(response.status, payload)) {
-      handleAuthExpired()
+      if (!keepSession) handleAuthExpired()
       throw new Error(authUnauthorizedErrorKey)
     }
     const message = [payload.message, payload.output].filter(Boolean).join('\n') || 'admin.system.errors.request'
@@ -86,11 +86,13 @@ const requestJson = async <T>(path: string, options: RequestInit = {}): Promise<
 
 export interface SystemVersionResponse {
   version: string
-  updateAvailable?: boolean
+  // GitHub 上比当前更新的版本号，没有时为空。
+  newVersion: string
 }
 
-export const getSystemVersion = async (): Promise<SystemVersionResponse> => (
-  requestJson<SystemVersionResponse>('/system/version')
+// 后台定时读取只更新提示，遇到 401 不清除登录状态、不跳转登录页。
+export const getSystemVersion = async (background = false): Promise<SystemVersionResponse> => (
+  requestJson<SystemVersionResponse>('/system/version', {}, background)
 )
 
 export type SystemUpgradeState = 'idle' | 'starting' | 'running' | 'succeeded' | 'failed'

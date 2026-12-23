@@ -11,12 +11,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"transithub/backend/internal/config"
 )
 
-func TestVersionUpdateAvailableDefault(t *testing.T) {
+func TestVersionNewVersionDefault(t *testing.T) {
 	service := newServiceWithExecutors(config.Config{AppVersion: "V2.9.11"}, nil, nil, nil)
 	mux := http.NewServeMux()
 	RegisterRoutes(mux, service)
@@ -32,13 +33,13 @@ func TestVersionUpdateAvailableDefault(t *testing.T) {
 	if body["version"] != "V2.9.11" {
 		t.Fatalf("version = %v, want V2.9.11", body["version"])
 	}
-	available, exists := body["updateAvailable"]
-	if !exists || available != false {
-		t.Fatalf("updateAvailable exists=%t value=%v, want existing false", exists, available)
+	newVersion, exists := body["newVersion"]
+	if !exists || newVersion != "" {
+		t.Fatalf("newVersion exists=%t value=%v, want existing empty string", exists, newVersion)
 	}
 }
 
-func TestVersionUpdateAvailableAfterCheck(t *testing.T) {
+func TestVersionNewVersionAfterCheck(t *testing.T) {
 	service := newServiceWithExecutors(config.Config{AppVersion: "V2.9.11"}, nil, nil, nil)
 	service.updateChecker.fetch = func(context.Context) (string, error) {
 		return `defaultAppVersion = "V2.9.12"`, nil
@@ -55,8 +56,8 @@ func TestVersionUpdateAvailableAfterCheck(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["version"] != "V2.9.11" || body["updateAvailable"] != true {
-		t.Fatalf("response = %v, want original version and updateAvailable=true", body)
+	if body["version"] != "V2.9.11" || body["newVersion"] != "V2.9.12" {
+		t.Fatalf("response = %v, want original version and newVersion=V2.9.12", body)
 	}
 	if len(body) != 2 {
 		t.Fatalf("response has extra fields: %v", body)
@@ -125,15 +126,16 @@ func TestUpdateCheckPreservesLastSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name, source string
 		err          error
-		want         bool
+		want         string
 		logText      string
 	}{
-		{"newer", `defaultAppVersion = "V2.9.12"`, nil, true, "[system] update check ok current=V2.9.11 latest=V2.9.12 available=true"},
-		{"fetch fails after true", "", errors.New("offline"), true, "[system] update check failed: offline"},
-		{"format fails after true", `defaultAppVersion = "v2.9.12"`, nil, true, "[system] update check failed: remote version not found"},
-		{"equal", `defaultAppVersion = "V2.9.11"`, nil, false, "[system] update check ok current=V2.9.11 latest=V2.9.11 available=false"},
-		{"fetch fails after false", "", errors.New("offline"), false, "[system] update check failed: offline"},
-		{"older", `defaultAppVersion = "V2.9.10"`, nil, false, "[system] update check ok current=V2.9.11 latest=V2.9.10 available=false"},
+		{"newer", `defaultAppVersion = "V2.9.12"`, nil, "V2.9.12", "[system] update check ok current=V2.9.11 latest=V2.9.12 available=true"},
+		{"newer again", `defaultAppVersion = "V2.10.0"`, nil, "V2.10.0", "[system] update check ok current=V2.9.11 latest=V2.10.0 available=true"},
+		{"fetch fails after newer", "", errors.New("offline"), "V2.10.0", "[system] update check failed: offline"},
+		{"format fails after newer", `defaultAppVersion = "v2.9.12"`, nil, "V2.10.0", "[system] update check failed: remote version not found"},
+		{"equal", `defaultAppVersion = "V2.9.11"`, nil, "", "[system] update check ok current=V2.9.11 latest=V2.9.11 available=false"},
+		{"fetch fails after equal", "", errors.New("offline"), "", "[system] update check failed: offline"},
+		{"older", `defaultAppVersion = "V2.9.10"`, nil, "", "[system] update check ok current=V2.9.11 latest=V2.9.10 available=false"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
@@ -147,8 +149,8 @@ func TestUpdateCheckPreservesLastSuccess(t *testing.T) {
 				return tc.source, tc.err
 			}
 			checker.checkOnce(context.Background())
-			if checker.Available() != tc.want || calls != 1 {
-				t.Fatalf("available=%t calls=%d, want %t and 1", checker.Available(), calls, tc.want)
+			if checker.NewVersion() != tc.want || calls != 1 {
+				t.Fatalf("newVersion=%q calls=%d, want %q and 1", checker.NewVersion(), calls, tc.want)
 			}
 			if strings.Count(logs.String(), "\n") != 1 || !strings.Contains(logs.String(), tc.logText) {
 				t.Fatalf("want one log containing %q, got %q", tc.logText, logs.String())
@@ -175,15 +177,65 @@ func TestUpdateCheckBeforeFirstSuccess(t *testing.T) {
 				return tc.source, tc.err
 			}}
 			checker.checkOnce(context.Background())
-			if checker.Available() || calls != tc.wantCalls {
-				t.Fatalf("available=%t calls=%d, want false and %d", checker.Available(), calls, tc.wantCalls)
+			if checker.NewVersion() != "" || calls != tc.wantCalls {
+				t.Fatalf("newVersion=%q calls=%d, want empty and %d", checker.NewVersion(), calls, tc.wantCalls)
 			}
 		})
 	}
 	checker := &updateChecker{current: "V2.9.11"}
 	checker.checkOnce(context.Background())
-	if checker.Available() {
-		t.Fatal("nil fetch must leave available=false")
+	if checker.NewVersion() != "" {
+		t.Fatal("nil fetch must leave newVersion empty")
+	}
+}
+
+// 使用虚拟时钟跑完整两天，核对真实启动循环在每个新加坡时间小时内的取数次数。
+func TestStartUpdateCheckRunsHourlyInDaytimeOnly(t *testing.T) {
+	previousOutput := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+	singapore := time.FixedZone("Asia/Singapore", 8*60*60)
+	// 07:59:55 启动且首次取数用时 10 秒，核对跨过 8 点时不漏掉 8 点这一小时。
+	for _, start := range []string{"12:29:00", "02:29:00", "07:59:55"} {
+		t.Run("started at "+start, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, err := time.ParseInLocation("2006-01-02 15:04:05", "2000-01-02 "+start, singapore)
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Until(first))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				service := newServiceWithExecutors(config.Config{AppVersion: "V2.9.11"}, nil, nil, nil)
+				var checkedAt []time.Time
+				service.updateChecker.fetch = func(context.Context) (string, error) {
+					checkedAt = append(checkedAt, time.Now().In(singapore))
+					time.Sleep(10 * time.Second)
+					return `defaultAppVersion = "V2.9.12"`, nil
+				}
+				service.StartUpdateCheck(ctx)
+				synctest.Wait()
+				if len(checkedAt) != 1 || !checkedAt[0].Equal(first) {
+					t.Fatalf("startup checks = %v, want exactly one at %v", checkedAt, first)
+				}
+				time.Sleep(48*time.Hour - time.Minute)
+				synctest.Wait()
+				perHour := map[string]int{}
+				for _, at := range checkedAt[1:] {
+					perHour[at.Format("01-02 15")]++
+				}
+				for i := 1; i < 48; i++ {
+					at := first.Add(time.Duration(i) * time.Hour)
+					want := 1
+					if at.Hour() < 8 {
+						want = 0
+					}
+					if got := perHour[at.Format("01-02 15")]; got != want {
+						t.Errorf("checks during %s = %d, want %d", at.Format("01-02 15:04"), got, want)
+					}
+				}
+			})
+		})
 	}
 }
 

@@ -13,8 +13,7 @@ import NotificationDrawer from '../components/notifications/NotificationDrawer.v
 import NotificationSummary from '../components/notifications/NotificationSummary.vue'
 import NotificationCriticalDialog from '../components/notifications/NotificationCriticalDialog.vue'
 import { signOutWithChanshui } from '../api/chanshui'
-import { getSystemVersion } from '../api/system'
-import type { SystemVersionResponse } from '../api/system'
+import { useSystemVersion } from '../composables/useSystemVersion'
 import logoUrl from '@/assets/logo.png'
 const route = useRoute()
 const router = useRouter()
@@ -35,15 +34,7 @@ const notifications = useNotifications({
 })
 provide(NotificationControllerKey, notifications)
 
-// 后端告诉页面有没有新版本，页面只显示提示文字。
-const versionInfo = ref<SystemVersionResponse | null>(null)
-const loadVersionInfo = async () => {
-  try {
-    versionInfo.value = await getSystemVersion()
-  } catch {
-    // 版本信息加载失败不阻塞页面
-  }
-}
+const versionInfo = useSystemVersion()
 // GitHub 仓库地址是本项目唯一来源，版本号链接和图标入口都从这里派生，避免散落硬编码。
 const githubRepoUrl = 'https://github.com/youdaowudao/transit-hub'
 
@@ -85,7 +76,6 @@ const handleKeydown = (event: KeyboardEvent) => {
 
 onMounted(() => {
   void loadCurrentAccount()
-  void loadVersionInfo()
   document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleKeydown)
 })
@@ -317,7 +307,16 @@ watch(
           >
             <Menu class="h-4 w-4" />
           </button>
-          <h1 class="min-w-0 truncate text-base font-semibold sm:text-lg">{{ pageTitle }}</h1>
+          <div class="min-w-0">
+            <h1 class="truncate text-base font-semibold sm:text-lg">{{ pageTitle }}</h1>
+            <p
+              v-if="versionInfo?.newVersion"
+              class="truncate text-xs font-medium text-primary sm:hidden"
+              data-testid="admin-new-version-mobile"
+            >
+              {{ t('admin.system.newVersion', { version: versionInfo.newVersion }) }}
+            </p>
+          </div>
         </div>
 
         <div class="flex min-w-0 shrink-0 items-center gap-1 sm:gap-4">
@@ -336,11 +335,11 @@ watch(
               {{ versionLabel }}
             </a>
             <span
-              v-if="versionInfo?.updateAvailable"
-              class="hidden sm:inline text-xs text-muted-foreground"
-              data-testid="admin-update-available"
+              v-if="versionInfo?.newVersion"
+              class="hidden sm:inline whitespace-nowrap text-xs font-medium text-primary"
+              data-testid="admin-new-version"
             >
-              {{ t('admin.system.updateAvailable') }}
+              {{ t('admin.system.newVersion', { version: versionInfo.newVersion }) }}
             </span>
             <a
               :href="githubRepoUrl"

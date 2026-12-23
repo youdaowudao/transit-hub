@@ -70,7 +70,7 @@ func newServiceWithExecutors(
 	}
 }
 
-// StartUpdateCheck 启动时检查一次，之后每 8 小时检查一次，结果只保存在内存。
+// StartUpdateCheck 启动时检查一次，之后每天 8:00 到 24:00 每小时检查一次，结果只保存在内存。
 func (s *Service) StartUpdateCheck(ctx context.Context) {
 	check := func() {
 		defer func() {
@@ -81,15 +81,17 @@ func (s *Service) StartUpdateCheck(ctx context.Context) {
 		s.updateChecker.checkOnce(ctx)
 	}
 	go func() {
-		check()
 		ticker := time.NewTicker(updateCheckInterval)
 		defer ticker.Stop()
+		check()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				check()
+				if time.Now().In(updateCheckLocation).Hour() >= updateCheckStartHour {
+					check()
+				}
 			}
 		}
 	}()
@@ -243,7 +245,7 @@ func (s *Service) RestartStatus(ctx context.Context) (RestartStatusResponse, err
 // Version 返回当前系统版本信息
 func (s *Service) Version() VersionResponse {
 	return VersionResponse{
-		Version:         s.cfg.AppVersion,
-		UpdateAvailable: s.updateChecker.Available(),
+		Version:    s.cfg.AppVersion,
+		NewVersion: s.updateChecker.NewVersion(),
 	}
 }

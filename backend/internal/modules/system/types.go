@@ -1,10 +1,10 @@
 package system
 
 // VersionResponse GET /api/system/version 响应。
-// 版本号和 GitHub 上有没有新版本只用于展示。
+// NewVersion 是 GitHub 上比当前更新的版本号，没有时为空；两个字段都只用于展示。
 type VersionResponse struct {
-	Version         string `json:"version"`
-	UpdateAvailable bool   `json:"updateAvailable"`
+	Version    string `json:"version"`
+	NewVersion string `json:"newVersion"`
 }
 
 type UpgradeState string

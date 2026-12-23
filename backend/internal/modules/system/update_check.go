@@ -14,10 +14,14 @@ import (
 
 const (
 	updateCheckURL      = "https://raw.githubusercontent.com/youdaowudao/transit-hub/main/backend/internal/config/config.go"
-	updateCheckInterval = 8 * time.Hour
+	updateCheckInterval = time.Hour
 	updateCheckTimeout  = 15 * time.Second
 	updateCheckMaxBytes = 256 * 1024
+	// 定时检查只在新加坡时间 8:00 到 24:00 进行。
+	updateCheckStartHour = 8
 )
+
+var updateCheckLocation = time.FixedZone("Asia/Singapore", 8*60*60)
 
 var (
 	appVersionPattern       = regexp.MustCompile(`^V(\d+)\.(\d+)\.(\d+)$`)
@@ -27,10 +31,10 @@ var (
 type updateFetchFunc func(ctx context.Context) (string, error)
 
 type updateChecker struct {
-	current   string
-	fetch     updateFetchFunc // nil 时不取数，供未启动检查的服务和测试使用。
-	mu        sync.RWMutex
-	available bool
+	current    string
+	fetch      updateFetchFunc // nil 时不取数，供未启动检查的服务和测试使用。
+	mu         sync.RWMutex
+	newVersion string // 比当前运行版本新的版本号；没有新版本时为空。
 }
 
 func parseAppVersion(s string) ([3]int, bool) {
@@ -114,14 +118,18 @@ func (c *updateChecker) checkOnce(ctx context.Context) {
 		return
 	}
 	available := versionGreater(remote, current)
+	newVersion := ""
+	if available {
+		newVersion = latest
+	}
 	c.mu.Lock()
-	c.available = available
+	c.newVersion = newVersion
 	c.mu.Unlock()
 	log.Printf("[system] update check ok current=%s latest=%s available=%t", c.current, latest, available)
 }
 
-func (c *updateChecker) Available() bool {
+func (c *updateChecker) NewVersion() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.available
+	return c.newVersion
 }

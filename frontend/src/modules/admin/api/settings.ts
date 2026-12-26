@@ -151,6 +151,18 @@ export const testSmtpEmail = async (payload: TestSmtpEmailPayload): Promise<Test
 )
 
 export interface MainAccountCheckScope { workspaceAdminAccountId: string; workspaceCreatedAt: string }
+export interface MainAccountSyncSettings extends MainAccountCheckScope {
+  enabled: boolean
+  intervalMinutes: number
+  problem?: string
+  latest?: { startedAt: string; finishedAt?: string; lastSuccessAt?: string; updated: number; registered: number; verified: number; verificationFailures?: number; failures: number; error?: string }
+}
+const syncSettingsPath = '/settings/main-account-sync'
+export const readMainAccountSync = (scope: MainAccountCheckScope, signal: AbortSignal) =>
+  requestJson<MainAccountSyncSettings>(syncSettingsPath + '?' + new URLSearchParams({ ...scope }), { signal })
+export const saveMainAccountSync = (scope: MainAccountCheckScope, enabled: boolean, intervalMinutes: number, signal: AbortSignal) =>
+  requestJson<MainAccountSyncSettings>(syncSettingsPath, { method: 'PUT', body: JSON.stringify({ ...scope, enabled, intervalMinutes }), signal })
+
 export interface MainAccountCheckRecord {
   scheduledAt: string; startedAt: string; finishedAt?: string
   status: 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'unknown'

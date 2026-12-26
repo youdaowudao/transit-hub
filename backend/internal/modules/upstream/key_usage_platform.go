@@ -83,7 +83,7 @@ func (s *PlatformService) fetchSub2APIKeyUsageBatch(ctx context.Context, session
 			if *amount <= 0 && !includeZero {
 				continue
 			}
-			stats = append(stats, KeyUsageTodayStat{KeyID: record.id, KeyIDs: []string{record.id}, KeyName: record.name, GroupName: record.groupName, TodayAmount: *amount})
+			stats = append(stats, KeyUsageTodayStat{KeyID: record.id, GroupID: record.groupID, KeyIDs: []string{record.id}, KeyName: record.name, GroupName: record.groupName, TodayAmount: *amount})
 		}
 	}
 	return stats, true, nil

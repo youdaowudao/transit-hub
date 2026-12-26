@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"transithub/backend/internal/shared/businesstime"
 
 	"github.com/jackc/pgx/v5"
 	"transithub/backend/internal/modules/notifications"
@@ -29,6 +30,8 @@ type RateNoticeInput struct {
 }
 
 type RateNoticeBinding struct {
+	State             string
+	VerifiedAt        *time.Time
 	AccountID         string
 	AccountName       string
 	KeyID             string
@@ -38,26 +41,10 @@ type RateNoticeBinding struct {
 	UpstreamGroupName string
 }
 
-type RateNoticeKeyAssignment struct {
-	Confirmed   bool
-	Deleted     bool
-	GroupID     string
-	GroupName   string
-	ConfirmedAt time.Time
-	Reason      string
-}
-
-type RateNoticeKeyAssignmentReader interface {
-	PeekKeyAssignments(userID, workspaceID, siteID string, mainPlatform Platform, bindings []RateNoticeBinding) map[string]RateNoticeKeyAssignment
-}
-
 type rateNoticeWriter interface {
 	AppendTx(context.Context, pgx.Tx, notifications.NoticeInput) (string, bool, error)
 }
 
-func (r *Repository) SetRateNoticeKeyAssignmentReader(reader RateNoticeKeyAssignmentReader) {
-	r.rateNoticeKeyAssignments = reader
-}
 func (r *Repository) SetRateNoticeWriter(writer rateNoticeWriter) { r.rateNoticeWriter = writer }
 
 func observationFromGroupAudit(audit *GroupSnapshotAudit, observedAt time.Time) *RateNoticeObservation {
@@ -133,7 +120,7 @@ func (r *Repository) ReadRateNoticeBindingsTx(ctx context.Context, tx pgx.Tx, us
 	if err := tx.QueryRow(ctx, `SELECT platform FROM admin_accounts WHERE user_id=$1 AND id=$2`, userID, workspaceID).Scan(&platform); err != nil {
 		return nil, "", fmt.Errorf("核查本站主站平台失败：%s", notifications.SafeStorageCause(err))
 	}
-	rows, err := tx.Query(ctx, `SELECT admin_account_id,admin_account_name,upstream_key_id,status,admin_platform,upstream_group_id,upstream_group_name FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND upstream_site_id=$3 ORDER BY id`, userID, workspaceID, siteID)
+	rows, err := tx.Query(ctx, `SELECT admin_account_id,admin_account_name,upstream_key_id,status,admin_platform,upstream_group_id,upstream_group_name,upstream_state,upstream_verified_at FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND upstream_site_id=$3 ORDER BY id`, userID, workspaceID, siteID)
 	if err != nil {
 		return nil, "", fmt.Errorf("读取本站已登记主站接入失败：%s", notifications.SafeStorageCause(err))
 	}
@@ -141,7 +128,7 @@ func (r *Repository) ReadRateNoticeBindingsTx(ctx context.Context, tx pgx.Tx, us
 	bindings := make([]RateNoticeBinding, 0)
 	for rows.Next() {
 		var b RateNoticeBinding
-		if err := rows.Scan(&b.AccountID, &b.AccountName, &b.KeyID, &b.Status, &b.AdminPlatform, &b.UpstreamGroupID, &b.UpstreamGroupName); err != nil {
+		if err := rows.Scan(&b.AccountID, &b.AccountName, &b.KeyID, &b.Status, &b.AdminPlatform, &b.UpstreamGroupID, &b.UpstreamGroupName, &b.State, &b.VerifiedAt); err != nil {
 			return nil, "", fmt.Errorf("核查本站已登记主站接入资料失败：%s", notifications.SafeStorageCause(err))
 		}
 		if platform == PlatformSub2API && (strings.TrimSpace(b.AdminPlatform) == "" || strings.EqualFold(strings.TrimSpace(b.AdminPlatform), string(PlatformSub2API))) {
@@ -195,7 +182,7 @@ func (r *Repository) recordRateNoticesTx(ctx context.Context, tx pgx.Tx, site Si
 		return fmt.Errorf("读取本站倍率比较记录未完成：%s", notifications.SafeStorageCause(rowErr))
 	}
 	var bindings []RateNoticeBinding
-	var assignments map[string]RateNoticeKeyAssignment
+
 	bindingsRead := false
 	for _, group := range groups {
 		key := rateNoticeGroupKey(group.ID, group.Name)
@@ -211,17 +198,13 @@ func (r *Repository) recordRateNoticesTx(ctx context.Context, tx pgx.Tx, site Si
 		}
 		if exists && old.multiplier != *group.Multiplier {
 			if !bindingsRead {
-				var platform Platform
-				bindings, platform, err = r.ReadRateNoticeBindingsTx(ctx, tx, site.UserID, site.AdminAccountID, site.ID)
+				bindings, _, err = r.ReadRateNoticeBindingsTx(ctx, tx, site.UserID, site.AdminAccountID, site.ID)
 				if err != nil {
 					return err
 				}
-				if r.rateNoticeKeyAssignments != nil {
-					assignments = r.rateNoticeKeyAssignments.PeekKeyAssignments(site.UserID, site.AdminAccountID, site.ID, platform, bindings)
-				}
 				bindingsRead = true
 			}
-			inputNotice, err := rateChangeNotice(site, group, old.multiplier, input.Observation.ObservedAt, bindings, assignments)
+			inputNotice, err := rateChangeNotice(site, group, old.multiplier, input.Observation.ObservedAt, bindings)
 			if err != nil {
 				return err
 			}
@@ -249,18 +232,17 @@ func (r *Repository) recordRateNoticesTx(ctx context.Context, tx pgx.Tx, site Si
 }
 
 type rateNoticeClassification struct {
-	level          notifications.Level
-	description    string
-	accountNames   []string
-	accountCount   int
-	confirmedAt    time.Time
-	unknownReasons []string
+	level        notifications.Level
+	description  string
+	accountNames []string
+	accountCount int
+	confirmedAt  time.Time
 }
 
-func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding, assignments map[string]RateNoticeKeyAssignment) rateNoticeClassification {
+func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding) rateNoticeClassification {
 	result := rateNoticeClassification{level: notifications.LevelNormal, description: "未匹配到接入"}
 	matched := make(map[string]string)
-	reasons := make(map[string]bool)
+
 	var actualMatch, usedRegistration, unknown bool
 	for _, binding := range bindings {
 		if status := strings.TrimSpace(binding.Status); status != "" && status != "active" {
@@ -271,17 +253,12 @@ func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding, assignmen
 			unknown = true
 			continue
 		}
-		assignment := assignments[strings.TrimSpace(binding.KeyID)]
-		if assignment.Reason != "" {
-			reasons[safeCostReason(assignment.Reason)] = true
-		}
-		if assignment.Deleted {
+		if binding.State == "key_deleted" || binding.State == "group_unavailable" {
 			continue
 		}
-		id, name := assignment.GroupID, assignment.GroupName
-		actual := assignment.Confirmed && (id != "" || name != "")
+		id, name := binding.UpstreamGroupID, binding.UpstreamGroupName
+		actual := binding.State == "verified" && binding.VerifiedAt != nil
 		if !actual {
-			id, name = binding.UpstreamGroupID, binding.UpstreamGroupName
 			usedRegistration = true
 		}
 		// 有双侧编号时不以同名替代。已核实的分组即使未命中，也不再回看登记。
@@ -297,8 +274,8 @@ func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding, assignmen
 		}
 		if actual {
 			actualMatch = true
-			if !assignment.ConfirmedAt.IsZero() && (result.confirmedAt.IsZero() || assignment.ConfirmedAt.Before(result.confirmedAt)) {
-				result.confirmedAt = assignment.ConfirmedAt
+			if !(*binding.VerifiedAt).IsZero() && (result.confirmedAt.IsZero() || (*binding.VerifiedAt).Before(result.confirmedAt)) {
+				result.confirmedAt = (*binding.VerifiedAt)
 			}
 		}
 		if matched[accountID] == "" {
@@ -308,14 +285,14 @@ func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding, assignmen
 	switch {
 	case actualMatch:
 		result.level = notifications.LevelUrgent
-		result.description = "按最近核实的分组判断"
+		result.description = "按" + result.confirmedAt.In(businesstime.Location()).Format("15:04") + "核实的分组判断"
 	case len(matched) > 0:
 		result.level = notifications.LevelUrgent
-		result.description = "按登记分组判断，实际归属暂未核实。换过组请到分组健康核对。"
+		result.description = "本轮尚未核实，最近的对接分组与当前变价分组一致。"
 	case unknown:
 		result.description = "接入待核实，请到分组健康核对账号和分组"
 	case usedRegistration:
-		result.description = "按登记判断，未匹配到接入"
+		result.description = "尚未核实，没有匹配的接入"
 	}
 	result.accountCount = len(matched)
 	ids := make([]string, 0, len(matched))
@@ -330,10 +307,6 @@ func classifyRateNotice(group GroupInfo, bindings []RateNoticeBinding, assignmen
 		}
 		result.accountNames = append(result.accountNames, limitRateNoticeText(name, 40))
 	}
-	for reason := range reasons {
-		result.unknownReasons = append(result.unknownReasons, reason)
-	}
-	sort.Strings(result.unknownReasons)
 	return result
 }
 
@@ -346,12 +319,12 @@ func limitRateNoticeText(value string, limit int) string {
 	return value
 }
 
-func rateChangeNotice(site Site, group GroupInfo, old float64, observedAt time.Time, bindings []RateNoticeBinding, assignments map[string]RateNoticeKeyAssignment) (notifications.NoticeInput, error) {
+func rateChangeNotice(site Site, group GroupInfo, old float64, observedAt time.Time, bindings []RateNoticeBinding) (notifications.NoticeInput, error) {
 	eventKey, err := notifications.NewID()
 	if err != nil {
 		return notifications.NoticeInput{}, err
 	}
-	classification := classifyRateNotice(group, bindings, assignments)
+	classification := classifyRateNotice(group, bindings)
 	oldText, newText := strconv.FormatFloat(old, 'g', -1, 64), strconv.FormatFloat(*group.Multiplier, 'g', -1, 64)
 	siteName, groupName := limitRateNoticeText(site.Name, 100), limitRateNoticeText(group.Name, 100)
 	details := []notifications.Detail{{Label: "网站", Value: siteName}, {Label: "分组", Value: groupName}, {Label: "上游倍率", Value: oldText + "×变为" + newText + "×"}, {Label: "接入判断", Value: classification.description}, {Label: "发现时间", Value: observedAt.Format(time.RFC3339)}}
@@ -383,9 +356,6 @@ func rateChangeNotice(site Site, group GroupInfo, old float64, observedAt time.T
 	}
 	if !classification.confirmedAt.IsZero() {
 		details = append(details, notifications.Detail{Label: "最近分组归属确认时间", Value: classification.confirmedAt.Format(time.RFC3339)})
-	}
-	if len(classification.unknownReasons) > 0 {
-		details = append(details, notifications.Detail{Label: "需要核查的原因", Value: limitRateNoticeText(strings.Join(classification.unknownReasons, "；"), 1000)})
 	}
 	action := &notifications.Action{Kind: "group_rates", SiteID: site.ID}
 	if group.ID != "" {

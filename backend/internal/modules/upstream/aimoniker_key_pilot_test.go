@@ -77,7 +77,7 @@ func TestAimOnikerBackgroundCollectionUsesOneCutoffAndNoRawLog(t *testing.T) {
 			site.Platform = PlatformNewAPI
 			cache := newKeySnapshotTestCache(site)
 			if mode != "open total changed" && mode != "statistics pending missing" {
-				if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, fixtureKeySnapshot(now.Add(-time.Hour), 4)); err != nil {
+				if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, fixtureKeySnapshot(now.Add(-time.Hour), 4)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -162,7 +162,7 @@ func TestAimonikerPilotDoesNotReplayWrittenStatistics(t *testing.T) {
 	site.Platform = PlatformNewAPI
 	cache := newKeySnapshotTestCache(site)
 	previous := fixtureKeySnapshot(now.Add(-time.Hour), 4)
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, previous); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, previous); err != nil {
 		t.Fatal(err)
 	}
 	platform := NewPlatformService(NewHTTPClient(&http.Client{Transport: transport}))

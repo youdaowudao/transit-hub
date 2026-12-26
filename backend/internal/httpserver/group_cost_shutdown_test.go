@@ -14,7 +14,8 @@ type groupCostShutdownRecorder struct {
 	stoppedBeforeSampling bool
 }
 
-func (r *groupCostShutdownRecorder) StopSiteSyncRetries() { r.retriesStopped = true }
+func (r *groupCostShutdownRecorder) ShutdownKeyUsage(context.Context) error { return nil }
+func (r *groupCostShutdownRecorder) StopSiteSyncRetries()                   { r.retriesStopped = true }
 
 func (r *groupCostShutdownRecorder) ShutdownGroupCostSampling(ctx context.Context) error {
 	r.called = true

@@ -87,7 +87,7 @@ func (s *Service) AIHistory(ctx context.Context, userID, workspaceID string, q A
 		WITH history AS (
 			SELECT id,site_id,site_name,group_id,group_name,platform,multiplier,deleted,created_at,last_seen_at,
 				CASE WHEN NOT deleted THEN last_seen_at END AS confirmed_at,
-				LEAD(multiplier) OVER w AS previous_multiplier,
+				LEAD(CASE WHEN end_reason='' THEN multiplier END) OVER w AS previous_multiplier,
 				LEAD(CASE WHEN NOT deleted THEN last_seen_at END) OVER w AS previous_confirmed_at
 			FROM group_rate_snapshots
 			WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3

@@ -240,7 +240,7 @@ func TestAIBillingRequestUnmatchedDuplicatePageAndBoundGroup(t *testing.T) {
 		t.Fatal("overlapping nonmatching native rows must invalidate complete no-match")
 	}
 	newAPI := billingRecordFixture(PlatformNewAPI, func(r *http.Request) (int, string) { t.Fatal("unsafe binding was transmitted"); return 500, "{}" })
-	got = readBillingFixture(t, newAPI, AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: "site", KeyID: "22", BindingGroupName: "sk-synthetic-group"}, Mode: "records", Kind: "consumption"})
+	got = readBillingFixture(t, newAPI, AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: "site", KeyID: "22", GroupName: "sk-synthetic-group"}, Mode: "records", Kind: "consumption"})
 	encoded, _ := json.Marshal(got)
 	if got.Status != "not_supported" || strings.Contains(string(encoded), "sk-synthetic-group") {
 		t.Fatal("binding group bypassed safe selection")
@@ -266,19 +266,19 @@ func TestAIBillingAmbiguousRequestAndPageBudget(t *testing.T) {
 	}
 }
 
-func TestAIBillingSummaryOldGroupNameBinding(t *testing.T) {
+func TestAIBillingSummaryExplicitGroupName(t *testing.T) {
 	calls := 0
 	svc := billingRecordFixture(PlatformSub2API, func(r *http.Request) (int, string) {
 		calls++
 		if r.URL.Path != "/api/v1/usage" || r.URL.Query().Get("api_key_id") != "22" || r.URL.Query().Get("group_id") != "" {
-			t.Fatal("name-only legacy binding must use the closest native scoped list")
+			t.Fatal("explicit name-only group must use the closest native scoped list")
 		}
 		return 200, `{"code":0,"data":{"total":2,"items":[{"id":1,"api_key_id":22,"group":{"name":"old-group"},"created_at":"2026-12-20T02:30:00Z","actual_cost":0.125},{"id":2,"api_key_id":22,"group":{"name":"other-group"},"created_at":"2026-12-20T02:30:00Z","actual_cost":1}]}}`
 	})
-	q := AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: "site", KeyID: "22", BindingGroupName: "old-group", Window: billingTestWindow(t)}, Mode: "summary", Kind: "consumption", PreferNative: true}
+	q := AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: "site", KeyID: "22", GroupName: "old-group", Window: billingTestWindow(t)}, Mode: "summary", Kind: "consumption", PreferNative: true}
 	got := readBillingFixture(t, svc, q)
 	if calls != 1 || got.Status != "ok" || !got.Pagination.Complete || len(got.Records) != 1 || got.Records[0]["actual_cost"] != json.Number("0.125") {
-		t.Fatal("legacy group-name-only account summary must preserve the registered group scope")
+		t.Fatal("explicit group name must be applied to the records used for the summary")
 	}
 }
 

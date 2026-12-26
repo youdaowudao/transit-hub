@@ -32,7 +32,7 @@ type KeyUsageSnapshot struct {
 
 type KeyUsageSnapshotStore interface {
 	GetKeyUsageSnapshot(context.Context, string) (*KeyUsageSnapshot, error)
-	SaveKeyUsageSnapshot(context.Context, string, KeyUsageSnapshot) error
+	SaveKeyUsageSnapshot(context.Context, string, KeyUsageSnapshot) (bool, error)
 	DeleteKeyUsageSnapshot(context.Context, string) error
 }
 
@@ -76,10 +76,11 @@ func newerKeyUsageSnapshot(previous *KeyUsageSnapshot, value KeyUsageSnapshot) (
 	return value, true
 }
 
-func (c *RedisSiteCache) SaveKeyUsageSnapshot(ctx context.Context, id string, value KeyUsageSnapshot) error {
+func (c *RedisSiteCache) SaveKeyUsageSnapshot(ctx context.Context, id string, value KeyUsageSnapshot) (bool, error) {
 	key := keyUsageKeyPrefix + id
 	var finalErr error
 	for attempt := 0; attempt < 5; attempt++ {
+		accepted := false
 		finalErr = c.client.Watch(ctx, func(tx *redis.Tx) error {
 			raw, err := tx.Get(ctx, key).Bytes()
 			var previous *KeyUsageSnapshot
@@ -96,6 +97,7 @@ func (c *RedisSiteCache) SaveKeyUsageSnapshot(ctx context.Context, id string, va
 			if !write {
 				return nil
 			}
+			accepted = true
 			payload, err := json.Marshal(next)
 			if err != nil {
 				return err
@@ -104,10 +106,10 @@ func (c *RedisSiteCache) SaveKeyUsageSnapshot(ctx context.Context, id string, va
 			return err
 		}, key)
 		if finalErr != redis.TxFailedErr {
-			return finalErr
+			return accepted && finalErr == nil, finalErr
 		}
 	}
-	return finalErr
+	return false, finalErr
 }
 
 func (c *RedisSiteCache) DeleteKeyUsageSnapshot(ctx context.Context, id string) error {

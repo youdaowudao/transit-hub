@@ -34,7 +34,7 @@ func (c *keySnapshotTestCache) GetKeyUsageSnapshot(_ context.Context, id string)
 	copy := value
 	return &copy, nil
 }
-func (c *keySnapshotTestCache) SaveKeyUsageSnapshot(_ context.Context, id string, value KeyUsageSnapshot) error {
+func (c *keySnapshotTestCache) SaveKeyUsageSnapshot(_ context.Context, id string, value KeyUsageSnapshot) (bool, error) {
 	c.snapshotsMu.Lock()
 	defer c.snapshotsMu.Unlock()
 	previous, exists := c.snapshots[id]
@@ -44,7 +44,7 @@ func (c *keySnapshotTestCache) SaveKeyUsageSnapshot(_ context.Context, id string
 	}
 	next, write := newerKeyUsageSnapshot(prior, value)
 	if !write {
-		return nil
+		return false, nil
 	}
 	value = next
 	c.snapshots[id] = value
@@ -52,7 +52,7 @@ func (c *keySnapshotTestCache) SaveKeyUsageSnapshot(_ context.Context, id string
 	case c.writes <- value:
 	default:
 	}
-	return nil
+	return true, nil
 }
 func (c *keySnapshotTestCache) DeleteKeyUsageSnapshot(_ context.Context, id string) error {
 	c.snapshotsMu.Lock()
@@ -76,10 +76,10 @@ func TestHomeCostStageAReadsSameDateSnapshotsWithCurrentRateAndRetention(t *test
 	value.FailureReason = ErrorRateLimited
 	failure := now.Add(2 * time.Second)
 	value.FailureAt = &failure
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), primary.ID, value)
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), foreign.ID, fixtureKeySnapshot(now, 99))
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), disabled.ID, fixtureKeySnapshot(now, 99))
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), missing.ID, fixtureKeySnapshot(now.Add(-24*time.Hour), 99))
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), primary.ID, value)
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), foreign.ID, fixtureKeySnapshot(now, 99))
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), disabled.ID, fixtureKeySnapshot(now, 99))
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), missing.ID, fixtureKeySnapshot(now.Add(-24*time.Hour), 99))
 	svc := NewService(nil, nil, nil, cache)
 	svc.now = func() time.Time { return now }
 	result, err := svc.CachedKeyUsageForDate(context.Background(), "user", "workspace", "")
@@ -105,6 +105,66 @@ func TestHomeCostStageAReadsSameDateSnapshotsWithCurrentRateAndRetention(t *test
 	}
 }
 
+type followStopProbe struct{ started, stopped chan struct{} }
+
+func (p followStopProbe) FollowUpstreamKeys(ctx context.Context, _ Site, _ KeyUsageSnapshot) error {
+	close(p.started)
+	select {
+	case <-ctx.Done():
+		close(p.stopped)
+		return ctx.Err()
+	case <-time.After(3 * time.Second):
+		return nil
+	}
+}
+func TestConnectionFollowShutdown(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/usage/stats", "/api/v1/usage/dashboard/stats":
+			writeJSON(w, map[string]any{"data": map[string]any{"today_actual_cost": 3, "total_actual_cost": 3}})
+		case "/api/v1/keys":
+			writeJSON(w, map[string]any{"data": []map[string]any{{"id": 1, "name": "one"}}, "total": 1})
+		case "/api/v1/usage/dashboard/api-keys-usage", "/api/v1/usage/dashboard/api-keys-usage/":
+			writeJSON(w, map[string]any{"data": map[string]any{"stats": map[string]any{"1": map[string]any{"today_actual_cost": 3, "total_actual_cost": 3}}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	site := newTestSite("one", "user", "workspace", 1, &Session{Platform: PlatformSub2API, BaseURL: server.URL, AccessToken: "fixture"})
+	cache := newKeySnapshotTestCache(site)
+	s := NewService(NewPlatformService(NewHTTPClient(server.Client())), nil, nil, cache)
+	probe := followStopProbe{make(chan struct{}), make(chan struct{})}
+	s.now = func() time.Time { return time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC) }
+	s.SetKeyFollower(probe)
+	s.enqueueKeyUsageCollection(*site)
+	select {
+	case <-probe.started:
+	case <-time.After(time.Second):
+		select {
+		case v := <-cache.writes:
+			t.Fatalf("follower not reached, snapshot complete=%t", v.Complete)
+		default:
+			t.Fatal("collector did not publish")
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := s.ShutdownKeyUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-probe.stopped:
+	default:
+		t.Fatal("returned before follow write stopped")
+	}
+	s.enqueueKeyUsageCollection(*site)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.keyUsageFlights) > 0 {
+		t.Fatal("work started after shutdown")
+	}
+}
 func TestHomeCostStageANotifiesSyncBeforeCollectingAndQueuesOnlyOnce(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 	var keyReads atomic.Int32
@@ -127,7 +187,7 @@ func TestHomeCostStageANotifiesSyncBeforeCollectingAndQueuesOnlyOnce(t *testing.
 				return
 			}
 			writeJSON(w, map[string]any{"data": []map[string]any{{"id": 1, "name": "one"}}, "total": 1})
-		case "/api/v1/usage/dashboard/api-keys-usage":
+		case "/api/v1/usage/dashboard/api-keys-usage", "/api/v1/usage/dashboard/api-keys-usage/":
 			writeJSON(w, map[string]any{"data": map[string]any{"stats": map[string]any{"1": map[string]any{"today_actual_cost": 3, "total_actual_cost": 3}}}})
 		default:
 			http.NotFound(w, r)
@@ -212,7 +272,7 @@ func TestHomeCostStageACollectorRetainsFailureAndWorkspaceCleanup(t *testing.T) 
 	defer server.Close()
 	site := newTestSite("one", "user", "workspace", 1, &Session{Platform: PlatformSub2API, BaseURL: server.URL, AccessToken: "fixture"})
 	cache := newKeySnapshotTestCache(site)
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), site.ID, fixtureKeySnapshot(now.Add(-time.Minute), 3))
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), site.ID, fixtureKeySnapshot(now.Add(-time.Minute), 3))
 	svc := NewService(NewPlatformService(NewHTTPClient(server.Client())), nil, nil, cache)
 	svc.now = func() time.Time { return now }
 	svc.collectKeyUsageSnapshot(*site)

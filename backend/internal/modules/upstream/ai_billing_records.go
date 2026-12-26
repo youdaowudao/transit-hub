@@ -173,11 +173,9 @@ func planBillingRecords(site *Site, q AIBillingRecordQuery, now time.Time) (bill
 		return unsupported("流式与请求类型筛选请选择其一")
 	}
 
-	// A binding may constrain both forms of group identity. The upstream's
-	// native group identifier is separate from the main-site group.
 	group := q.Group
 	if p.newAPI {
-		if q.GroupID != "" && q.GroupID != q.GroupName && q.GroupID != q.BindingGroupID {
+		if q.GroupID != "" && q.GroupID != q.GroupName {
 			return unsupported("NewAPI 请选择站内实际分组名称")
 		}
 		if group == "" {
@@ -185,15 +183,7 @@ func planBillingRecords(site *Site, q AIBillingRecordQuery, now time.Time) (bill
 		} else if q.GroupName != "" && group != q.GroupName {
 			return unsupported("指定分组条件不一致")
 		}
-		if q.BindingGroupID != "" && q.BindingGroupName == "" {
-			return unsupported("所选账号缺少 NewAPI 分组名称，请核对绑定")
-		}
-		if q.BindingGroupName != "" {
-			if group != "" && group != q.BindingGroupName {
-				return unsupported("指定分组与所选账号绑定不一致")
-			}
-			group = q.BindingGroupName
-		}
+
 	} else {
 		if q.GroupID != "" && group != "" && group != q.GroupID {
 			return unsupported("指定分组编号不一致")
@@ -201,21 +191,10 @@ func planBillingRecords(site *Site, q AIBillingRecordQuery, now time.Time) (bill
 		if q.GroupID != "" {
 			group = q.GroupID
 		}
-		if q.BindingGroupID != "" {
-			if group != "" && group != q.BindingGroupID {
-				return unsupported("指定分组与所选账号绑定不一致")
-			}
-			group = q.BindingGroupID
-		}
 		if group != "" && billingPositiveID(group) == "" {
 			return unsupported("Sub2API 请使用数字分组编号")
 		}
-		if q.GroupName != "" && q.BindingGroupName != "" && q.GroupName != q.BindingGroupName {
-			return unsupported("指定分组名称与所选账号绑定不一致")
-		}
-		if q.GroupName == "" && (q.Kind == "error" || q.BindingGroupID == "") {
-			q.GroupName = q.BindingGroupName
-		}
+
 	}
 	q.Group = group
 	if q.Group != "" && !SafeAIBusinessLabel(q.Group) || q.GroupName != "" && !SafeAIBusinessLabel(q.GroupName) {
@@ -961,7 +940,7 @@ func (s *Service) ReadAIBillingRecordsBatch(ctx context.Context, user, workspace
 			}
 			fallback := summary.SourcePath == "" &&
 				(site.Platform == PlatformNewAPI && (q.KeyID != "" || q.KeyName != "" || q.Stream != nil) ||
-					site.Platform == PlatformSub2API && (q.Window.StartDate == "" || q.GroupName != "" || q.BindingGroupID == "" && q.BindingGroupName != "")) &&
+					site.Platform == PlatformSub2API && (q.Window.StartDate == "" || q.GroupName != "")) &&
 				(summary.Status == "not_supported" || summary.Status == "not_mapped")
 			if !fallback {
 				result.AIBillingSummary = summary

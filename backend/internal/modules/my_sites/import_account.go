@@ -431,7 +431,7 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 		failure.AdminResourceID, failure.UpstreamKeyID, failure.UpstreamResourceName = accountID, credential.ID, resourceName
 		return RealConnectResponse{}, failure
 	}
-	if err = s.persistImportedConnection(ctx, conn); err != nil {
+	if err = s.persistImportedConnection(ctx, &conn); err != nil {
 		failure := importFailure(ErrorImportPersistencePending, "persistence", "local", "retained", http.StatusInternalServerError, err)
 		failure.AdminResourceID, failure.UpstreamKeyID, failure.UpstreamResourceName = accountID, credential.ID, resourceName
 		if connectionCommitOutcome(err) == CommitConfirmedNotCommitted {
@@ -737,6 +737,9 @@ func (s *Service) replayImportedConnection(ctx context.Context, state *State, co
 func (s *Service) cleanupImportKey(ctx context.Context, connectionCtx connectionContext, keyID string, failure *ImportFailure) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if s.retainBoundImport(cleanupCtx, connectionCtx, "", keyID, failure) {
+		return
+	}
 	credentialSession, credentialOptions := connectionCtx.importCredentialSession()
 	cleanup, err := s.platformService.DeleteImportUpstreamCredentialContext(cleanupCtx, credentialSession, keyID, credentialOptions)
 	failure.Cleanup = cleanup
@@ -760,6 +763,9 @@ func (s *Service) cleanupImportKey(ctx context.Context, connectionCtx connection
 func (s *Service) compensateImport(ctx context.Context, userID string, connectionCtx connectionContext, accountID, keyID string, failure *ImportFailure) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	if s.retainBoundImport(cleanupCtx, connectionCtx, accountID, keyID, failure) {
+		return
+	}
 	err := s.safeDeleteAdminResource(cleanupCtx, userID, connectionCtx.adminAccountID, connectionCtx.state.Session, accountID, "compensate_delete")
 	if err != nil {
 		failure.Diagnostics = append(failure.Diagnostics, newImportDiagnostic("account_cleanup", "main", "admin.mySites.errors.compensationPendingVerification", err, ""))
@@ -782,8 +788,13 @@ func (s *Service) compensateImport(ctx context.Context, userID string, connectio
 	}
 }
 
-func (s *Service) persistImportedConnection(ctx context.Context, conn RealConnection) error {
-	err := s.persistConnection(ctx, conn)
+func (s *Service) persistImportedConnection(ctx context.Context, conn *RealConnection) error {
+	var err error
+	if repo, ok := s.connRepository.(*Repository); ok {
+		err = repo.saveImport(ctx, conn)
+	} else {
+		err = s.persistConnection(ctx, *conn)
+	}
 	if err == nil || connectionCommitOutcome(err) == CommitConfirmedNotCommitted {
 		return err
 	}

@@ -5,13 +5,14 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"transithub/backend/internal/modules/my_sites"
 	"transithub/backend/internal/modules/upstream"
 )
 
 func TestNewAPIGroupSnapshotReadEvidenceAndAttemptLifecycle(t *testing.T) {
-	service, entry, _, now := rateNoticePeekFixture()
+	service, entry, now := newAPIGroupObservationFixture()
 	entry.site.groups = nil // Price directory is intentionally unavailable.
 	entry.keyIDs, entry.bindingSignature = []string{"11", "22"}, "11\x0022"
 	entry.keys = nil
@@ -174,4 +175,19 @@ func TestNewAPIGroupRefreshNeverRegisters(t *testing.T) {
 			})
 		}
 	}
+}
+
+func newAPIGroupObservationFixture() (*Service, *multiplierSnapshotEntry, time.Time) {
+	now := time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC)
+	key := multiplierSnapshotKey("user", "workspace", "site")
+	entry := &multiplierSnapshotEntry{
+		workspaceKey: key, siteID: "site", userID: "user", adminAccountID: "workspace",
+		platform: upstream.PlatformSub2API, bindingSignature: "key-1", keyIDs: []string{"key-1"}, generation: 4,
+		status: "complete", fetchedAt: now.Add(-10 * time.Second), expiresAt: now.Add(50 * time.Second),
+		lastAccessAt: now.Add(-5 * time.Second),
+		keys:         map[string]upstreamKeyMetadata{"key-1": {id: "key-1", groupID: "group-1", groupName: "甲组"}},
+		site:         multiplierSiteMetadata{groups: []upstream.GroupInfo{{ID: "group-1", Name: "甲组"}}},
+	}
+	service := &Service{multiplierNow: func() time.Time { return now }, multiplierSnapshots: map[string]*multiplierSnapshotEntry{key: entry}}
+	return service, entry, now
 }

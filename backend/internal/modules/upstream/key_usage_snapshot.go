@@ -16,6 +16,8 @@ import (
 const keyUsageCollectionTimeout = 45 * time.Second
 
 type keyUsageFlight struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
 	pending *Site
 	done    chan struct{}
 }
@@ -55,7 +57,7 @@ func (s *Service) recordKnownKeyUsageCostFailure(site Site, failure keyUsageCost
 		current.Metrics.TodayConsumeErrorDetail != failure.reason || s.keyUsageDate() != date {
 		return
 	}
-	if err := store.SaveKeyUsageSnapshot(ctx, site.ID, value); err != nil {
+	if _, err := store.SaveKeyUsageSnapshot(ctx, site.ID, value); err != nil {
 		log.Printf("[upstream] 逐Key快照写入失败 site=%s", site.ID)
 		return
 	}
@@ -80,13 +82,35 @@ func (s *Service) keyUsageNow() time.Time {
 }
 func (s *Service) keyUsageDate() string { return businesstime.DateAt(s.keyUsageNow()) }
 
+// Closing enrollment and capturing the flights under one lock prevents an
+// unobserved SQL writer starting between cancellation and the database close.
+func (s *Service) ShutdownKeyUsage(ctx context.Context) error {
+	s.mu.Lock()
+	s.keyUsageClosed = true
+	pending := make([]<-chan struct{}, 0, len(s.keyUsageFlights))
+	for _, flight := range s.keyUsageFlights {
+		flight.pending = nil
+		flight.cancel()
+		pending = append(pending, flight.done)
+	}
+	s.mu.Unlock()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 // Called only after sync's done channel is closed, so upstream-page waiting is unchanged.
 func (s *Service) enqueueKeyUsageCollection(site Site) {
 	if s.keyUsageStore() == nil || !site.IsEnabled() || site.Session == nil || SiteReadAuthError(&site) != nil {
 		return
 	}
 	s.mu.Lock()
-	if _, deleted := s.deletedSites[site.ID]; deleted {
+	if _, deleted := s.deletedSites[site.ID]; deleted || s.keyUsageClosed {
 		s.mu.Unlock()
 		return
 	}
@@ -100,7 +124,8 @@ func (s *Service) enqueueKeyUsageCollection(site Site) {
 		s.mu.Unlock()
 		return
 	}
-	flight := &keyUsageFlight{done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	flight := &keyUsageFlight{ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	s.keyUsageFlights[site.ID] = flight
 	s.keyUsageNotifyLocked()
 	s.mu.Unlock()
@@ -115,6 +140,7 @@ func (s *Service) keyUsageNotifyLocked() {
 }
 
 func (s *Service) runKeyUsageFlight(site Site, flight *keyUsageFlight) {
+	defer flight.cancel()
 	defer func() {
 		if recover() != nil {
 			log.Printf("[upstream] 逐Key读取失败 site=%s name=%s host=%s reason=%s status=0", site.ID, safeUpstreamMessage(site.Name), safeHost(site.BaseURL), ErrorUnknown)
@@ -129,7 +155,7 @@ func (s *Service) runKeyUsageFlight(site Site, flight *keyUsageFlight) {
 	}()
 	for {
 		attemptStartedAt := s.keyUsageNow()
-		s.collectKeyUsageSnapshot(site)
+		s.collectKeyUsageSnapshotContext(flight.ctx, site)
 		s.mu.Lock()
 		if s.keyUsageFinished == nil {
 			s.keyUsageFinished = make(map[string]time.Time)
@@ -150,6 +176,9 @@ func (s *Service) runKeyUsageFlight(site Site, flight *keyUsageFlight) {
 }
 
 func (s *Service) collectKeyUsageSnapshot(site Site) {
+	s.collectKeyUsageSnapshotContext(context.Background(), site)
+}
+func (s *Service) collectKeyUsageSnapshotContext(lifetime context.Context, site Site) {
 	if site.Session == nil {
 		return
 	}
@@ -163,7 +192,7 @@ func (s *Service) collectKeyUsageSnapshot(site Site) {
 	startedAt := s.keyUsageNow()
 	date := businesstime.DateAt(startedAt)
 	value := KeyUsageSnapshot{BusinessDate: date, StartedAt: startedAt, AttemptStartedAt: startedAt, ConsumeDate: site.Metrics.TodayConsumeDate, Items: []KeyUsageTodayStat{}}
-	ctx, cancel := context.WithTimeout(context.Background(), keyUsageCollectionTimeout)
+	ctx, cancel := context.WithTimeout(lifetime, keyUsageCollectionTimeout)
 	defer cancel()
 	if s.isSiteDeleted(site.ID) {
 		return
@@ -225,31 +254,49 @@ func (s *Service) collectKeyUsageSnapshot(site Site) {
 		return
 	}
 	// Removal holds the same lock across deletion, preventing a late writer's resurrection.
+	if lifetime.Err() != nil || !s.publishFollowSnapshot(site, value, session, sessionPersisted, date) || s.keyFollower == nil {
+		return
+	}
+	// runKeyUsageFlight serializes each site. No service mutex is held during SQL.
+	followCtx, finish := context.WithTimeout(lifetime, 10*time.Second)
+	defer finish()
+	if err := s.keyFollower.FollowUpstreamKeys(followCtx, site, value); err != nil {
+		log.Print("[upstream] 保存本轮上游对接核对结果失败，下一轮重试")
+	}
+}
+
+type KeyFollower interface {
+	FollowUpstreamKeys(context.Context, Site, KeyUsageSnapshot) error
+}
+
+func (s *Service) publishFollowSnapshot(site Site, value KeyUsageSnapshot, session Session, sessionPersisted bool, date string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, deleted := s.deletedSites[site.ID]; deleted {
-		return
+		return false
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.Background(), persistenceTimeout)
 	defer saveCancel()
 	current, cacheErr := s.cache.Get(saveCtx, site.ID)
 	if cacheErr != nil || !keyUsageSiteMatches(current, site) || value.Complete && SiteReadAuthError(current) != nil {
-		return
+		return false
 	}
-	if pilot && (current.BaseURL != site.BaseURL || s.keyUsageDate() != date) {
-		return
+	if current.BaseURL != site.BaseURL || !reflect.DeepEqual(current.LastSyncedAt, site.LastSyncedAt) || s.keyUsageDate() != date {
+		return false
 	}
 	// An in-flight attempt must not publish results for a replaced session.
 	// Failed persistence may leave the original cache value; it can only publish
 	// the failure record, never a complete collection.
 	if !reflect.DeepEqual(current.Session, &session) && (sessionPersisted || !reflect.DeepEqual(current.Session, site.Session)) {
-		return
+		return false
 	}
 	// Persistence gets an independent bounded context after the 45s attempt finishes.
-	if saveErr := s.keyUsageStore().SaveKeyUsageSnapshot(saveCtx, site.ID, value); saveErr != nil {
+	wrote, saveErr := s.keyUsageStore().SaveKeyUsageSnapshot(saveCtx, site.ID, value)
+	if saveErr != nil {
 		log.Printf("[upstream] 逐Key快照写入失败 site=%s", site.ID)
 	}
 	s.keyUsageNotifyLocked()
+	return wrote && value.Complete
 }
 
 func keyUsageSiteMatches(current *Site, original Site) bool {

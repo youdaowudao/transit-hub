@@ -935,6 +935,7 @@ func (s *PlatformService) fetchSub2APIAdminAllGroupsContext(ctx context.Context,
 		return nil, newRequestError(ErrorAuth, PlatformSub2API)
 	}
 	authOptions := adminAuthOptions(session)
+	authOptions.NoRedirect = true
 	const pageSize = 100
 	const maxPages = 100
 	items := make([]map[string]any, 0)
@@ -1401,6 +1402,7 @@ func retryableKeyUsageError(err error) bool {
 
 // sub2APIKeyRecord 是分页拉取 /api/v1/keys 后缓存的 key 基本信息，供后续并发查询 usage stats 使用。
 type sub2APIKeyRecord struct {
+	groupID   string
 	id        string
 	name      string
 	groupName string
@@ -1465,7 +1467,7 @@ func (s *PlatformService) fetchSub2APIKeyUsage(ctx context.Context, session Sess
 			records = append(records, sub2APIKeyRecord{
 				id:        id,
 				name:      safeString(record, "name"),
-				groupName: sub2APIKeyGroupName(record),
+				groupName: sub2APIKeyGroupName(record), groupID: sub2APIKeyGroupID(record),
 			})
 		}
 		if len(records) > 10000 || declaredTotal >= 0 && len(records) > declaredTotal {
@@ -1539,7 +1541,7 @@ func (s *PlatformService) fetchSub2APIKeyUsage(ctx context.Context, session Sess
 			groupName := record.groupName
 			mu.Lock()
 			stats = append(stats, KeyUsageTodayStat{
-				KeyID:       record.id,
+				KeyID: record.id, GroupID: record.groupID,
 				KeyIDs:      []string{record.id},
 				KeyName:     record.name,
 				GroupName:   groupName,
@@ -3062,6 +3064,27 @@ func (s *PlatformService) ListNewAPITokensUntilContext(ctx context.Context, sess
 	return s.listNewAPITokensContext(ctx, session, stringSet(tokenIDs))
 }
 
+// Project only the requested token's identity and registered group. The
+// actual credential is fetched separately using the exact-ID import reader.
+func (s *PlatformService) ReadFollowNewAPIToken(ctx context.Context, session Session, id string) (Sub2APIKeyItem, error) {
+	if _, valid := strictSub2APIInventoryID(id); !valid {
+		return Sub2APIKeyItem{}, newRequestError(ErrorInvalidResponse, PlatformNewAPI)
+	}
+	opts := ImportCredentialOptions{DisableRedirects: true}
+	rows, err := s.listNewAPITokensContext(ctx, session, stringSet([]string{id}), opts)
+	if err != nil {
+		return Sub2APIKeyItem{}, err
+	}
+	if len(rows) != 1 || rows[0].NewAPIGroup == nil {
+		return Sub2APIKeyItem{}, newRequestError(ErrorInvalidResponse, PlatformNewAPI)
+	}
+	group := *rows[0].NewAPIGroup
+	key, err := s.ReadImportUpstreamCredentialContext(ctx, session, id, opts)
+	if err != nil {
+		return Sub2APIKeyItem{}, err
+	}
+	return Sub2APIKeyItem{ID: id, GroupID: group, GroupName: group, Key: key}, nil
+}
 func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session Session, remaining map[string]struct{}, importOptions ...ImportCredentialOptions) ([]Sub2APIKeyItem, error) {
 	if session.Platform != PlatformNewAPI {
 		return nil, newRequestError(ErrorAuth, PlatformNewAPI)
@@ -3114,8 +3137,10 @@ func (s *PlatformService) listNewAPITokensContext(ctx context.Context, session S
 				}
 				token.ID = id
 			}
-			if k := firstString(record, []string{"key"}); k != nil {
-				token.Key = *k
+			if remaining == nil || len(importOptions) == 0 {
+				if k := firstString(record, []string{"key"}); k != nil {
+					token.Key = *k
+				}
 			}
 			if status := firstStringy(record, []string{"status"}); status != "" {
 				token.Status = status
@@ -4194,6 +4219,7 @@ func (s *PlatformService) fetchSub2APIKeysCostForDate(session Session, date stri
 	pageSize := 100
 	page := 1
 	type sub2APIKeyRecord struct {
+		groupID   string
 		id        string
 		name      string
 		groupName string
@@ -4226,7 +4252,7 @@ func (s *PlatformService) fetchSub2APIKeysCostForDate(session Session, date stri
 			records = append(records, sub2APIKeyRecord{
 				id:        id,
 				name:      safeString(record, "name"),
-				groupName: sub2APIKeyGroupName(record),
+				groupName: sub2APIKeyGroupName(record), groupID: sub2APIKeyGroupID(record),
 			})
 		}
 		total, hasTotal := paginationTotal(response.Payload)

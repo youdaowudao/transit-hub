@@ -103,7 +103,7 @@ func (r *Repository) EnsureSchema(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return r.ensureFollowSchema(ctx)
 }
 
 func (r *Repository) Get(ctx context.Context, userID string, adminAccountID string) (*State, error) {
@@ -328,29 +328,66 @@ func saveRealConnectionWithPricingMapping(ctx context.Context, conn RealConnecti
 }
 
 func saveRealConnectionWithPricingMappingTx(ctx context.Context, tx pgx.Tx, conn RealConnection, boxes ...*secretbox.Box) error {
+	return commitPricingConnection(ctx, tx, &conn, boxes...)
+}
+
+// An import must return the stable binding ID if the scheduler won the race.
+func (r *Repository) saveImport(ctx context.Context, conn *RealConnection) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
+	}
+	return commitPricingConnection(ctx, tx, conn, r.box)
+}
+
+func commitPricingConnection(ctx context.Context, tx pgx.Tx, input *RealConnection, boxes ...*secretbox.Box) error {
+	conn := *input
 	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback(ctx)
 		}
 	}()
-
+	adopted := false
 	if conn.PricingMappingEnabled || conn.AdminPlatform == string(upstream.PlatformSub2API) {
-		state, err := scanState(tx.QueryRow(ctx, `SELECT user_id, admin_account_id, base_url, email, session, mappings, own_groups FROM my_site_states WHERE user_id = $1 AND admin_account_id = $2 FOR UPDATE`, conn.UserID, conn.WorkspaceAdminAccountID), boxes...)
+		// Take the same account lock as the scheduler before locking mappings.
+		// The next statement must use a fresh READ COMMITTED snapshot after the wait.
+		query := `SELECT user_id, admin_account_id, base_url, email, session, mappings, own_groups FROM my_site_states s`
+		args := []any{conn.UserID, conn.WorkspaceAdminAccountID}
+		if conn.AdminPlatform == string(upstream.PlatformSub2API) && conn.AdminAccountID != "" {
+			query += " CROSS JOIN pg_advisory_xact_lock(hashtext($2),hashtext($3))"
+			args = append(args, conn.AdminAccountID)
+		}
+		query += " WHERE user_id=$1 AND admin_account_id=$2 FOR UPDATE OF s"
+		state, err := scanState(tx.QueryRow(ctx, query, args...), boxes...)
 		if err != nil {
 			return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
 		}
 		if state == nil {
 			return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: fmt.Errorf("save real connection: workspace state not found")}
 		}
-		if conn.AdminPlatform == string(upstream.PlatformSub2API) && conn.UpstreamGroupID != "" {
+		if conn.AdminPlatform == string(upstream.PlatformSub2API) && (conn.UpstreamGroupID != "" || conn.AdminAccountID != "") {
+			// Reusing an account requires it to be free even of missing records.
+			// For new accounts keep historical manual multi-group imports intact.
 			var exists bool
-			err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM real_connections WHERE user_id = $1 AND workspace_admin_account_id = $2 AND upstream_site_id = $3 AND upstream_group_id = $4 AND status IN ('active', ''))`, conn.UserID, conn.WorkspaceAdminAccountID, conn.UpstreamSiteID, conn.UpstreamGroupID).Scan(&exists)
+			err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM real_connections
+ WHERE user_id=$1 AND workspace_admin_account_id=$2 AND (
+ ($3<>'' AND admin_account_id=$3 AND admin_platform IN ('','sub2api') AND
+ ($6::boolean OR (status IN ('active','') AND EXISTS (
+   SELECT 1 FROM real_connection_changes c WHERE c.user_id=$1 AND c.workspace_admin_account_id=$2
+   AND c.admin_account_id=$3 AND c.connection_id=real_connections.id AND c.kind='auto_registered')))) OR
+ (status IN ('active','') AND $5<>'' AND upstream_site_id=$4 AND upstream_group_id=$5)))`, conn.UserID, conn.WorkspaceAdminAccountID, conn.AdminAccountID, conn.UpstreamSiteID, conn.UpstreamGroupID, conn.ProvisioningMode == ProvisioningModeManagedKey || conn.ProvisioningMode == ProvisioningModeExisting).Scan(&exists)
 			if err != nil {
 				return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
 			}
 			if exists {
-				return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: requestError(ErrorConnectionExists)}
+				if conn.AdminAccountID == "" || conn.UpstreamKeyID == "" || conn.UpstreamGroupID == "" || conn.UpstreamPlatform == "" {
+					return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: requestError(ErrorConnectionExists)}
+				}
+				if err := takeOverRegistration(ctx, tx, &conn); err != nil {
+					return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
+				}
+				adopted = true
 			}
 		}
 		if conn.PricingMappingEnabled {
@@ -361,8 +398,10 @@ func saveRealConnectionWithPricingMappingTx(ctx context.Context, tx pgx.Tx, conn
 		}
 	}
 
-	if err := insertRealConnection(ctx, tx, conn, boxes...); err != nil {
-		return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
+	if !adopted {
+		if err := insertRealConnection(ctx, tx, conn, boxes...); err != nil {
+			return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		outcome := CommitUncertain
@@ -372,7 +411,56 @@ func saveRealConnectionWithPricingMappingTx(ctx context.Context, tx pgx.Tx, conn
 		return &ConnectionCommitError{Outcome: outcome, Cause: err}
 	}
 	committed = true
+	*input = conn
 	return nil
+}
+
+// A transaction waiting behind a scheduler must check references in a
+// subsequent READ COMMITTED statement. Never keep a DB lock during HTTP.
+func (r *Repository) importReferenced(ctx context.Context, user, workspace, accountID, siteID, keyID string) (bool, error) {
+	if user == "" || workspace == "" || siteID == "" {
+		return false, requestError(ErrorRequest)
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err = followAccountLock(ctx, tx, RealConnection{WorkspaceAdminAccountID: workspace, AdminAccountID: accountID}); err != nil {
+		return false, err
+	}
+	var used bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2
+ AND (($3<>'' AND admin_account_id=$3) OR ($5<>'' AND upstream_site_id=$4 AND upstream_key_id=$5)))`,
+		user, workspace, accountID, siteID, keyID).Scan(&used)
+	return used, err
+}
+
+// The caller holds the workspace state and account locks. Keep the binding,
+// encrypted value, verification timestamps and history in place. A previously
+// managed import (even if switched back to existing) is never a new winner.
+func takeOverRegistration(ctx context.Context, tx pgx.Tx, conn *RealConnection) error {
+	var created time.Time
+	err := tx.QueryRow(ctx, `UPDATE real_connections r SET
+ admin_account_name=$8,own_group_ids=$9::jsonb,own_group_names=$10::jsonb,group_type=$11,
+ provisioning_mode=$12,upstream_platform=$13,admin_platform=$14,pricing_mapping_enabled=$15,
+ operation_id=$7,upstream_group_name=$16,upstream_group_id=$6
+ WHERE user_id=$1 AND workspace_admin_account_id=$2 AND admin_account_id=$3 AND admin_platform IN ('','sub2api')
+ AND upstream_site_id=$4 AND upstream_key_id=$5 AND status IN ('active','') AND provisioning_mode='existing'
+ AND operation_id='' AND upstream_platform IN ('',$13) AND upstream_state<>'key_deleted'
+ AND EXISTS(SELECT 1 FROM real_connection_changes ch WHERE ch.user_id=$1 AND ch.workspace_admin_account_id=$2
+ AND ch.connection_id=r.id AND ch.admin_account_id=$3 AND ch.kind='auto_registered')
+ AND NOT EXISTS(SELECT 1 FROM real_connections other WHERE other.user_id=$1 AND other.workspace_admin_account_id=$2
+ AND other.id<>r.id AND ((other.admin_platform IN ('','sub2api') AND other.admin_account_id=$3)
+ OR (other.status IN ('','active') AND other.upstream_site_id=$4 AND other.upstream_group_id=$6)))
+ RETURNING id,created_at`, conn.UserID, conn.WorkspaceAdminAccountID, conn.AdminAccountID, conn.UpstreamSiteID, conn.UpstreamKeyID, conn.UpstreamGroupID, conn.OperationID, conn.AdminAccountName, conn.OwnGroupIDs, conn.OwnGroupNames, conn.GroupType, conn.ProvisioningMode, conn.UpstreamPlatform, conn.AdminPlatform, conn.PricingMappingEnabled, conn.UpstreamGroupName).Scan(&conn.ID, &created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return requestError(ErrorConnectionExists)
+	}
+	if err == nil {
+		conn.CreatedAt = created.UTC().Format(time.RFC3339Nano)
+	}
+	return err
 }
 
 func insertRealConnection(ctx context.Context, tx pgx.Tx, conn RealConnection, boxes ...*secretbox.Box) error {

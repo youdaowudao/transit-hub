@@ -127,7 +127,7 @@ func (s *Service) Remove(ctx context.Context, userID, id string) (SiteRemovalRes
 		s.mu.Unlock()
 		s.restoreSite(restoreCtx, id, &original)
 		if originalSnapshot != nil {
-			_ = s.keyUsageStore().SaveKeyUsageSnapshot(restoreCtx, id, *originalSnapshot)
+			_, _ = s.keyUsageStore().SaveKeyUsageSnapshot(restoreCtx, id, *originalSnapshot)
 		}
 	}
 	if err := s.cache.Delete(localCtx, id, userID); err != nil {

@@ -144,14 +144,14 @@ func (r *Repository) ApplySiteSnapshot(ctx context.Context, userID, workspaceID,
 	if err = validateSnapshotGroups(metrics.Groups); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT id,group_id,group_name,type,multiplier,created_at FROM group_rate_snapshots WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 ORDER BY created_at DESC,id DESC FOR UPDATE`, userID, workspaceID, siteID)
+	rows, err := tx.Query(ctx, `SELECT id,group_id,group_name,type,multiplier,created_at,end_reason FROM group_rate_snapshots WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 ORDER BY created_at DESC,id DESC FOR UPDATE`, userID, workspaceID, siteID)
 	if err != nil {
 		return err
 	}
 	var history []snapshotRecord
 	for rows.Next() {
 		var v snapshotRecord
-		if err = rows.Scan(&v.ID, &v.GroupID, &v.GroupName, &v.Type, &v.Multiplier, &v.CreatedAt); err != nil {
+		if err = rows.Scan(&v.ID, &v.GroupID, &v.GroupName, &v.Type, &v.Multiplier, &v.CreatedAt, &v.EndReason); err != nil {
 			rows.Close()
 			return err
 		}
@@ -224,17 +224,28 @@ func (r *Repository) ApplySiteSnapshot(ctx context.Context, userID, workspaceID,
 		return err
 	}
 	now := time.UnixMilli(lastSyncedAt)
+	end := func(v snapshotRecord, reason string) error {
+		if v.EndReason != "" {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `UPDATE group_rate_snapshots SET deleted=true,end_reason=$5,ended_at=$6
+      WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 AND id=$4`, userID, workspaceID, siteID, v.ID, reason, now)
+		return err
+	}
 	for _, g := range resolved {
 		key := snapshotKey(g.ID, g.Name)
+		previous, exists := latest[key]
+		delete(latest, key)
 		if snapshotMode(g) == "auto" {
-			if _, err = tx.Exec(ctx, `DELETE FROM group_rate_snapshots WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 AND ((group_id<>'' AND $4<>'' AND group_id=$4) OR ((group_id='' OR $4='') AND group_name=$5))`, userID, workspaceID, siteID, g.ID, g.Name); err != nil {
-				return err
+			if exists {
+				if err = end(previous, "auto"); err != nil {
+					return err
+				}
 			}
 			continue
 		}
-		previous, exists := latest[key]
-		if exists && previous.Multiplier == *g.Multiplier {
-			if _, err = tx.Exec(ctx, `UPDATE group_rate_snapshots SET last_seen_at=$5,site_name=$6,group_name=$7,deleted=false WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 AND id=$4`, userID, workspaceID, siteID, previous.ID, now, siteName, g.Name); err != nil {
+		if exists && previous.EndReason == "" && previous.Multiplier == *g.Multiplier {
+			if _, err = tx.Exec(ctx, `UPDATE group_rate_snapshots SET last_seen_at=$5,site_name=$6,group_name=$7 WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 AND id=$4`, userID, workspaceID, siteID, previous.ID, now, siteName, g.Name); err != nil {
 				return err
 			}
 			continue
@@ -258,19 +269,10 @@ func (r *Repository) ApplySiteSnapshot(ctx context.Context, userID, workspaceID,
 		}
 	}
 	if allowCleanup {
-		ids, names := []string{}, []string{}
-		for _, g := range resolved {
-			if snapshotMode(g) != "fixed" {
-				continue
+		for _, previous := range latest {
+			if err = end(previous, "deleted"); err != nil {
+				return err
 			}
-			if g.ID != "" {
-				ids = append(ids, g.ID)
-			} else {
-				names = append(names, g.Name)
-			}
-		}
-		if _, err = tx.Exec(ctx, `DELETE FROM group_rate_snapshots WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3 AND NOT ((group_id<>'' AND group_id=ANY($4::text[])) OR (group_id='' AND group_name=ANY($5::text[])))`, userID, workspaceID, siteID, ids, names); err != nil {
-			return err
 		}
 	}
 	if err = tx.Commit(ctx); err != nil {

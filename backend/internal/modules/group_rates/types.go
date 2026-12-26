@@ -122,6 +122,7 @@ type snapshotRecord struct {
 	Mapped             bool
 	PricingMapped      bool
 	Deleted            bool
+	EndReason          string
 	Multiplier         float64
 	RechargeRate       float64
 	CreatedAt          time.Time

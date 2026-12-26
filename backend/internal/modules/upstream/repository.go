@@ -14,10 +14,9 @@ import (
 )
 
 type Repository struct {
-	box                      *secretbox.Box
-	db                       *pgxpool.Pool
-	rateNoticeWriter         rateNoticeWriter
-	rateNoticeKeyAssignments RateNoticeKeyAssignmentReader
+	box              *secretbox.Box
+	db               *pgxpool.Pool
+	rateNoticeWriter rateNoticeWriter
 }
 
 func NewRepository(db *pgxpool.Pool, boxes ...*secretbox.Box) *Repository {

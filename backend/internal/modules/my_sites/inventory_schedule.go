@@ -80,17 +80,22 @@ func registrationKey(scope workspacescope.Scope, day string) string {
 // InventorySchedule keeps minute collection separate from serial dispatch. It
 // holds only slots observed by the running service, never historical backlog.
 // The backend DB remains the sole source of the configuration and connection state.
+func (s *InventorySchedule) SetSyncWatchdog(check func(context.Context, workspacescope.Scope) error) {
+	s.watchSync = check
+}
+
 type InventorySchedule struct {
-	configs  accountCheckConfigReader
-	markers  accountCheckMarkers
-	check    func(context.Context, workspacescope.Scope, bool, string) (ScopedCheckResult, error)
-	register func(context.Context, workspacescope.Scope) (*upstream.NewAPIGroupRegistrationSummary, string, string)
-	now      func() time.Time
-	mu       sync.Mutex
-	queue    []scheduledAccountCheck
-	wake     chan struct{}
-	cancel   context.CancelFunc
-	done     chan struct{}
+	watchSync func(context.Context, workspacescope.Scope) error
+	configs   accountCheckConfigReader
+	markers   accountCheckMarkers
+	check     func(context.Context, workspacescope.Scope, bool, string) (ScopedCheckResult, error)
+	register  func(context.Context, workspacescope.Scope) (*upstream.NewAPIGroupRegistrationSummary, string, string)
+	now       func() time.Time
+	mu        sync.Mutex
+	queue     []scheduledAccountCheck
+	wake      chan struct{}
+	cancel    context.CancelFunc
+	done      chan struct{}
 }
 
 func NewInventorySchedule(configs *settings.Service, sites *Service, redisClient *redis.Client) *InventorySchedule {
@@ -117,6 +122,9 @@ func (s *InventorySchedule) collect(ctx context.Context, minute time.Time) {
 	at := minute.Format("15:04")
 	var due []scheduledAccountCheck
 	for _, item := range items {
+		if s.watchSync != nil && s.watchSync(ctx, item.Scope) != nil {
+			log.Print("[main-account-check] 未能检查最近主站同步结果")
+		}
 		if item.ConfigError != "" || !item.Config.Enabled {
 			continue
 		}
@@ -216,6 +224,7 @@ func (s *InventorySchedule) run(ctx context.Context, job scheduledAccountCheck) 
 
 func (s *InventorySchedule) runAccountCheck(ctx context.Context, job scheduledAccountCheck, started time.Time) settings.MainAccountCheckRecord {
 	record := settings.MainAccountCheckRecord{ScheduledAt: job.scheduled, StartedAt: started}
+
 	result, checkErr := s.check(ctx, job.scope, false, "")
 	finished := s.now()
 	record.FinishedAt = &finished

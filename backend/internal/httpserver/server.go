@@ -62,12 +62,14 @@ type Server struct {
 	vipService                     *vip.Service
 	reportsService                 *reports.Service
 	mainAccountCheckSchedule       *my_sites.InventorySchedule
+	mainAccountSyncSchedule        *my_sites.MainAccountSyncSchedule
 	chanshuiService                *chanshui.Service
 	aiCallService                  *ai_call.Service
 	signupRiskService              *signup_risk.Service
 	upstreamService                interface {
 		StopSiteSyncRetries()
 		ShutdownGroupCostSampling(context.Context) error
+		ShutdownKeyUsage(context.Context) error
 	}
 }
 
@@ -191,9 +193,11 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	runStorageStartup(cfg, adminAccountsService.EnsureSchema)
 	notificationsRepository := notifications.NewRepository(db)
 	runStorageStartup(cfg, notificationsRepository.EnsureSchema)
+	runStorageStartup(cfg, mySitesService.BackfillRateNotices)
 	upstreamRepository.SetRateNoticeWriter(notificationsRepository)
 	notificationService := notifications.NewService(notificationsRepository)
 	mySitesService.SetCleanupNoticeWriter(notificationService)
+	upstreamService.SetKeyFollower(mySitesService)
 	notifications.RegisterRoutes(server.mux, notificationService)
 	signupRiskService := signup_risk.NewService(notificationsRepository, mySitesService, platformService)
 	server.signupRiskService = signupRiskService
@@ -248,7 +252,6 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 	connHealthService.SetNoticePublisher(notificationService)
 	runStorageStartup(cfg, connHealthService.EnsureSchema)
 	connHealthService.SetAdminAccountResolver(adminAccountsService)
-	upstreamRepository.SetRateNoticeKeyAssignmentReader(connHealthService)
 	connHealthService.SetUpstreamSyncCoordinator(upstreamService)
 	if !cfg.APIOnly {
 		upstreamService.SetSiteLoginSuccessCallback(connHealthService.NotifySiteLoginSucceeded)
@@ -339,9 +342,14 @@ func New(cfg config.Config, db *pgxpool.Pool, redisClient *redis.Client) *Server
 
 	settings.RegisterRoutes(server.mux, settingsService)
 	mainAccountCheckSchedule := my_sites.NewInventorySchedule(settingsService, mySitesService, redisClient)
+	syncSchedule := my_sites.NewMainAccountSyncSchedule(settingsService, mySitesService, redisClient)
+	settings.RegisterMainAccountSyncRoutes(server.mux, settingsService, syncSchedule)
+	mainAccountCheckSchedule.SetSyncWatchdog(syncSchedule.CheckSyncSilence)
 	settings.RegisterMainAccountCheckRoutes(server.mux, settingsService, mainAccountCheckSchedule)
 	settings.RegisterNewAPIGroupRegistrationRoutes(server.mux, settingsService, mainAccountCheckSchedule)
 	if !cfg.APIOnly {
+		syncSchedule.Start()
+		server.mainAccountSyncSchedule = syncSchedule
 		mainAccountCheckSchedule.Start()
 		server.mainAccountCheckSchedule = mainAccountCheckSchedule
 	}
@@ -579,6 +587,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.upstreamService.StopSiteSyncRetries()
 	}
 	var shutdownErrors []error
+	if s.upstreamService != nil {
+		if err := s.upstreamService.ShutdownKeyUsage(ctx); err != nil {
+			shutdownErrors = append(shutdownErrors, err)
+		}
+	}
+	if s.mainAccountSyncSchedule != nil {
+		if err := s.mainAccountSyncSchedule.Shutdown(ctx); err != nil {
+			shutdownErrors = append(shutdownErrors, err)
+		}
+	}
 	if s.mainAccountCheckSchedule != nil {
 		if err := s.mainAccountCheckSchedule.Shutdown(ctx); err != nil {
 			shutdownErrors = append(shutdownErrors, err)

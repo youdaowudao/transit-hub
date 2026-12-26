@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,11 +125,18 @@ func (s *Service) AISiteCatalog(ctx context.Context, user, workspace string) ([]
 }
 
 type AIKeyCatalogBinding struct {
-	ConnectionID string `json:"connectionId"`
-	AccountID    string `json:"accountId"`
-	AccountName  string `json:"accountName,omitempty"`
-	SiteID       string `json:"-"`
-	KeyID        string `json:"-"`
+	OwnGroupIDs   []string   `json:"ownGroupIds,omitempty"`
+	OwnGroupNames []string   `json:"ownGroupNames,omitempty"`
+	GroupID       string     `json:"groupId,omitempty"`
+	State         string     `json:"state,omitempty"`
+	Reason        string     `json:"reason,omitempty"`
+	VerifiedAt    *time.Time `json:"verifiedAt,omitempty"`
+	LastChange    *time.Time `json:"lastChange,omitempty"`
+	ConnectionID  string     `json:"connectionId"`
+	AccountID     string     `json:"accountId"`
+	AccountName   string     `json:"accountName,omitempty"`
+	SiteID        string     `json:"-"`
+	KeyID         string     `json:"-"`
 }
 type AIKeyCatalogItem struct {
 	KeyID            string                `json:"keyId,omitempty"`
@@ -136,6 +144,7 @@ type AIKeyCatalogItem struct {
 	Name             string                `json:"name,omitempty"`
 	GroupName        string                `json:"groupName,omitempty"`
 	Merged           bool                  `json:"merged"`
+	UsageUnavailable bool                  `json:"usageUnavailable,omitempty"`
 	RawAmount        float64               `json:"rawAmount"`
 	AccountingAmount float64               `json:"accountingAmount"`
 	Bindings         []AIKeyCatalogBinding `json:"bindings,omitempty"`
@@ -149,7 +158,9 @@ type AIKeyCatalogSite struct {
 }
 
 func (r *Repository) AIKeyCatalogBindings(ctx context.Context, user, workspace string, sites []string) ([]AIKeyCatalogBinding, error) {
-	rows, err := r.db.Query(ctx, `SELECT id,admin_account_id,admin_account_name,upstream_site_id,upstream_key_id FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND upstream_site_id=ANY($3) AND (status='' OR status='active') ORDER BY id`, user, workspace, sites)
+	rows, err := r.db.Query(ctx, `SELECT id,admin_account_id,admin_account_name,upstream_site_id,upstream_key_id,own_group_ids,own_group_names,upstream_group_id,upstream_state,upstream_verified_at,upstream_reason,
+ (SELECT max(detected_at) FROM real_connection_changes c WHERE c.user_id=$1 AND c.workspace_admin_account_id=$2 AND c.connection_id=real_connections.id)
+ FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND upstream_site_id=ANY($3) AND (status='' OR status='active') ORDER BY id`, user, workspace, sites)
 	if err != nil {
 		return nil, err
 	}
@@ -157,14 +168,22 @@ func (r *Repository) AIKeyCatalogBindings(ctx context.Context, user, workspace s
 	var result []AIKeyCatalogBinding
 	for rows.Next() {
 		var row AIKeyCatalogBinding
-		if err := rows.Scan(&row.ConnectionID, &row.AccountID, &row.AccountName, &row.SiteID, &row.KeyID); err != nil {
+		if err := rows.Scan(&row.ConnectionID, &row.AccountID, &row.AccountName, &row.SiteID, &row.KeyID, &row.OwnGroupIDs, &row.OwnGroupNames, &row.GroupID, &row.State, &row.VerifiedAt, &row.Reason, &row.LastChange); err != nil {
 			return nil, err
 		}
 		if !SafeAIBusinessID(row.ConnectionID) || !SafeAIBusinessID(row.AccountID) {
 			continue
 		}
+		if !SafeAIBusinessLabel(row.Reason) {
+			row.Reason = ""
+		}
 		if !SafeAIBusinessLabel(row.AccountName) {
 			row.AccountName = ""
+		}
+		row.OwnGroupNames = slices.DeleteFunc(row.OwnGroupNames, func(n string) bool { return !SafeAIBusinessLabel(n) })
+		row.OwnGroupIDs = slices.DeleteFunc(row.OwnGroupIDs, func(id string) bool { return !SafeAIBusinessID(id) })
+		if !SafeAIBusinessLabel(row.GroupID) {
+			row.GroupID = ""
 		}
 		result = append(result, row)
 	}
@@ -180,29 +199,39 @@ func (s *Service) AIKeyCatalog(ctx context.Context, user, workspace string, site
 	}
 	ids := []string{}
 	for _, site := range sites {
-		if site.Enabled {
-			ids = append(ids, site.ID)
-		}
+		ids = append(ids, site.ID)
 	}
 	bindings, err := reader.AIKeyCatalogBindings(ctx, user, workspace, ids)
 	if err != nil {
 		return nil, err
 	}
-	byKey := map[string][]AIKeyCatalogBinding{}
+
+	bySite := map[string][]AIKeyCatalogBinding{}
 	for _, row := range bindings {
-		byKey[row.SiteID+"\x00"+row.KeyID] = append(byKey[row.SiteID+"\x00"+row.KeyID], row)
+		bySite[row.SiteID] = append(bySite[row.SiteID], row)
+
 	}
 	result := []AIKeyCatalogSite{}
 	store := s.keyUsageStore()
 	for _, site := range sites {
 		part := AIKeyCatalogSite{SiteID: site.ID, Status: "no_data", Items: []AIKeyCatalogItem{}}
+		if !site.Enabled || site.Status != StatusConnected {
+			for i := range bySite[site.ID] {
+				b := &bySite[site.ID][i]
+				b.State = "unchecked"
+				b.Reason = "站点连接异常，请检查登录后重新采集"
+				if !site.Enabled {
+					b.Reason = "站点已停用，本轮未核对"
+				}
+			}
+		}
 		if !site.Enabled {
 			part.Status = "disabled"
-			result = append(result, part)
+			result = append(result, withMissingBindings(part, bySite[site.ID]))
 			continue
 		}
-		if store == nil || site.Status == StatusConnecting {
-			result = append(result, part)
+		if store == nil || site.Status != StatusConnected {
+			result = append(result, withMissingBindings(part, bySite[site.ID]))
 			continue
 		}
 		snapshot, err := store.GetKeyUsageSnapshot(ctx, site.ID)
@@ -210,7 +239,7 @@ func (s *Service) AIKeyCatalog(ctx context.Context, user, workspace string, site
 			return nil, err
 		}
 		if snapshot == nil || !snapshot.Complete || snapshot.BusinessDate != s.keyUsageDate() || snapshot.Timezone != businesstime.Timezone {
-			result = append(result, part)
+			result = append(result, withMissingBindings(part, bySite[site.ID]))
 			continue
 		}
 		part.Status = "ok"
@@ -218,6 +247,17 @@ func (s *Service) AIKeyCatalog(ctx context.Context, user, workspace string, site
 		part.CollectedAt = &snapshot.CollectedAt
 		if snapshot.FailureAt != nil {
 			part.Status = "retained"
+			for i := range bySite[site.ID] {
+				b := &bySite[site.ID][i]
+				if b.State == "verified" {
+					b.State = "unchecked"
+					b.Reason = "本轮采集失败，显示上一次完整数据"
+				}
+			}
+		}
+		byKey := map[string][]AIKeyCatalogBinding{}
+		for _, row := range bySite[site.ID] {
+			byKey[row.KeyID] = append(byKey[row.KeyID], row)
 		}
 		for _, stat := range snapshot.Items {
 			row := AIKeyCatalogItem{Merged: stat.Merged, RawAmount: stat.TodayAmount, AccountingAmount: stat.TodayAmount * site.RechargeRate}
@@ -229,7 +269,7 @@ func (s *Service) AIKeyCatalog(ctx context.Context, user, workspace string, site
 					continue
 				}
 				row.KeyIDs = append(row.KeyIDs, id)
-				row.Bindings = append(row.Bindings, byKey[site.ID+"\x00"+id]...)
+				row.Bindings = append(row.Bindings, byKey[id]...)
 			}
 			if billingPositiveID(stat.KeyID) != "" {
 				row.KeyID = stat.KeyID
@@ -249,9 +289,44 @@ func (s *Service) AIKeyCatalog(ctx context.Context, user, workspace string, site
 			}
 			part.Items = append(part.Items, row)
 		}
-		result = append(result, part)
+		result = append(result, withMissingBindings(part, bySite[site.ID]))
 	}
 	return result, nil
+}
+
+// Missing usage is not zero spend. Preserve the binding independently of the snapshot.
+func withMissingBindings(part AIKeyCatalogSite, bindings []AIKeyCatalogBinding) AIKeyCatalogSite {
+	seen := map[string]bool{}
+	for _, item := range part.Items {
+		for _, b := range item.Bindings {
+			seen[b.ConnectionID] = true
+		}
+	}
+	for _, b := range bindings {
+		if seen[b.ConnectionID] {
+			continue
+		}
+		if b.State != "key_deleted" && b.State != "group_unavailable" {
+			b.State = "unchecked"
+			switch part.Status {
+			case "disabled":
+				b.Reason = "站点已停用，本轮未核对"
+			case "retained":
+				b.Reason = "本轮采集失败，保留上次核实时间"
+			default:
+				if b.Reason == "" {
+					b.Reason = "本轮无法确认该编号的用量和分组"
+				}
+			}
+		}
+		item := AIKeyCatalogItem{UsageUnavailable: true, Bindings: []AIKeyCatalogBinding{b}}
+		if billingPositiveID(b.KeyID) != "" {
+			item.KeyID = b.KeyID
+			item.KeyIDs = []string{b.KeyID}
+		}
+		part.Items = append(part.Items, item)
+	}
+	return part
 }
 
 type AICostDailyItem struct {

@@ -158,7 +158,7 @@ func TestHomeCostStageARemovalRollbackPreservesOriginalSnapshot(t *testing.T) {
 	original.FailureReason = ErrorRateLimited
 	failedAt := now.Add(time.Second)
 	original.FailureAt = &failedAt
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, original); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, original); err != nil {
 		t.Fatal(err)
 	}
 	svc := NewService(nil, &homeCostRemovalRepo{failure: errors.New("fixture delete rejected")}, nil, cache)
@@ -206,7 +206,7 @@ func TestHomeCostStageARemovalDuringCollectionNeverResurrectsSnapshot(t *testing
 			site := newTestSite("one", "user", "workspace", 1, &Session{Platform: PlatformSub2API, BaseURL: server.URL, AccessToken: "fixture"})
 			site.Metrics.TodayConsumeDate = businesstime.DateAt(now)
 			cache := newKeySnapshotTestCache(site)
-			_ = cache.SaveKeyUsageSnapshot(t.Context(), site.ID, fixtureKeySnapshot(now.Add(-time.Minute), 3))
+			_, _ = cache.SaveKeyUsageSnapshot(t.Context(), site.ID, fixtureKeySnapshot(now.Add(-time.Minute), 3))
 			platform := NewPlatformService(NewHTTPClient(server.Client()))
 			platform.now = func() time.Time { return now }
 			svc := NewService(platform, nil, nil, cache)

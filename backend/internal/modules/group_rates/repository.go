@@ -119,7 +119,9 @@ func (r *Repository) EnsureSchema(ctx context.Context) error {
 	}
 	// 已删除标记：上游同步时分组消失，将最新快照标记为 deleted，后续不再为其生成新快照。
 	if _, err := r.db.Exec(ctx, `
-		ALTER TABLE group_rate_snapshots ADD COLUMN IF NOT EXISTS deleted boolean NOT NULL DEFAULT false
+		ALTER TABLE group_rate_snapshots ADD COLUMN IF NOT EXISTS deleted boolean NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS end_reason text NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS ended_at timestamptz
 	`); err != nil {
 		return err
 	}
@@ -263,7 +265,7 @@ func (r *Repository) List(ctx context.Context, userID string, adminAccountID str
 				snapshots.platform,
 				snapshots.type,
 				snapshots.multiplier,
-				snapshots.deleted,
+				snapshots.deleted, snapshots.end_reason,
 				COALESCE(sites.recharge_rate, 1) AS recharge_rate,
 				snapshots.created_at,
 				COALESCE(snapshots.last_seen_at, snapshots.created_at) AS last_seen_at,
@@ -285,7 +287,7 @@ func (r *Repository) List(ctx context.Context, userID string, adminAccountID str
 				platform,
 				type,
 				multiplier,
-				deleted,
+				deleted,end_reason,
 				recharge_rate,
 				created_at,
 				last_seen_at,
@@ -293,7 +295,7 @@ func (r *Repository) List(ctx context.Context, userID string, adminAccountID str
 					PARTITION BY user_id, site_key, group_key
 					ORDER BY created_at DESC, id DESC
 				) AS row_number,
-				LEAD(multiplier) OVER (
+				LEAD(CASE WHEN end_reason='' THEN multiplier END) OVER (
 					PARTITION BY user_id, site_key, group_key
 					ORDER BY created_at DESC, id DESC
 				) AS previous_multiplier
@@ -301,7 +303,7 @@ func (r *Repository) List(ctx context.Context, userID string, adminAccountID str
 		), latest AS (
 			SELECT id, user_id, site_id, site_name, group_id, group_name, platform, type, multiplier, deleted, recharge_rate, created_at, last_seen_at, previous_multiplier
 			FROM ranked
-			WHERE row_number = 1 AND NOT deleted
+			WHERE row_number = 1 AND (NOT deleted OR end_reason='deleted')
 		), mapped AS (
 			SELECT latest.*, (
 				EXISTS (
@@ -416,7 +418,7 @@ func (r *Repository) ListDistinctGroupNames(ctx context.Context, userID string, 
 				snapshots.group_name,
 				snapshots.platform,
 				snapshots.type,
-				snapshots.deleted,
+				snapshots.deleted, snapshots.end_reason,
 				snapshots.created_at,
 				snapshots.id,
 				COALESCE(sites.base_url, snapshots.site_id) AS site_key,
@@ -485,7 +487,7 @@ func (r *Repository) History(ctx context.Context, userID string, adminAccountID 
 		 SELECT *,row_number() OVER(PARTITION BY CASE WHEN group_id<>'' THEN 'id:'||group_id ELSE 'name:'||group_name END ORDER BY created_at DESC,id DESC) AS rank
 		 FROM group_rate_snapshots WHERE user_id=$1 AND admin_account_id=$2 AND site_id=$3
 		), current AS (
-		 SELECT * FROM ranked WHERE rank=1 AND NOT deleted AND (group_id=$4 OR (group_id='' AND group_name=$4))
+		 SELECT * FROM ranked WHERE rank=1 AND (NOT deleted OR end_reason='deleted') AND (group_id=$4 OR (group_id='' AND group_name=$4))
 		), chosen AS (SELECT * FROM current WHERE (SELECT count(*) FROM current)=1)
 		SELECT
 			group_rate_snapshots.id,
@@ -501,7 +503,7 @@ func (r *Repository) History(ctx context.Context, userID string, adminAccountID 
 			COALESCE(upstream_sites.recharge_rate, 1) AS recharge_rate,
 			group_rate_snapshots.created_at,
 			COALESCE(group_rate_snapshots.last_seen_at, group_rate_snapshots.created_at) AS last_seen_at,
-			LEAD(group_rate_snapshots.multiplier) OVER (ORDER BY group_rate_snapshots.created_at DESC, group_rate_snapshots.id DESC) AS previous_multiplier
+			LEAD(CASE WHEN group_rate_snapshots.end_reason='' THEN group_rate_snapshots.multiplier END) OVER (ORDER BY group_rate_snapshots.created_at DESC, group_rate_snapshots.id DESC) AS previous_multiplier
 		FROM group_rate_snapshots
 		LEFT JOIN upstream_sites
 			ON upstream_sites.user_id = group_rate_snapshots.user_id
@@ -608,7 +610,7 @@ func (r *Repository) facets(ctx context.Context, userID string, adminAccountID s
 				COALESCE(NULLIF(snapshots.group_id, ''), snapshots.group_name) AS group_key,
 				snapshots.platform,
 				snapshots.type,
-				snapshots.deleted,
+				snapshots.deleted, snapshots.end_reason,
 				snapshots.created_at,
 				snapshots.id,
 				COALESCE(sites.base_url, snapshots.site_id) AS site_key
@@ -652,7 +654,7 @@ func (r *Repository) statusCounts(ctx context.Context, userID string, adminAccou
 				snapshots.group_name,
 				snapshots.platform,
 				snapshots.type,
-				snapshots.deleted,
+				snapshots.deleted, snapshots.end_reason,
 				snapshots.created_at,
 				COALESCE(sites.base_url, snapshots.site_id) AS site_key,
 				COALESCE(NULLIF(snapshots.group_id, ''), snapshots.group_name) AS group_key
@@ -668,7 +670,7 @@ func (r *Repository) statusCounts(ctx context.Context, userID string, adminAccou
 			) AS row_number
 			FROM enriched
 		), latest AS (
-			SELECT * FROM ranked WHERE row_number = 1 AND NOT deleted
+			SELECT * FROM ranked WHERE row_number = 1 AND (NOT deleted OR end_reason='deleted')
 		), mapped AS (
 			SELECT latest.*, (
 				EXISTS (

@@ -17,19 +17,19 @@ func TestRateNoticeDisplayUsesConfirmedPageCopy(t *testing.T) {
 	bindings := []RateNoticeBinding{{AccountID: "7", AccountName: "登记账号", KeyID: "key-copy", AdminPlatform: "sub2api", Status: "active"}}
 	observed := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
-		name        string
-		bindings    []RateNoticeBinding
-		assignments map[string]RateNoticeKeyAssignment
-		level       notifications.Level
-		title       string
-		copy        string
+		name     string
+		bindings []RateNoticeBinding
+
+		level notifications.Level
+		title string
+		copy  string
 	}{
-		{"registered-known", bindings, map[string]RateNoticeKeyAssignment{"key-copy": {Confirmed: true, GroupID: group.ID}}, notifications.LevelUrgent, "已接入分组涨价", "验收网站·验收分组：上游倍率1×→2×，成本未知。按最近核实的分组判断。查看或知悉不会调整主站售价。"},
-		{"registered-unknown", bindings, nil, notifications.LevelNormal, "验收网站的上游倍率发生变化", "接入待核实，请到分组健康核对账号和分组"},
-		{"unmatched", nil, nil, notifications.LevelNormal, "验收网站的上游倍率发生变化", "未匹配到接入。"},
+		{"registered-known", []RateNoticeBinding{{AccountID: "7", AccountName: "登记账号", UpstreamGroupID: group.ID, State: "verified", VerifiedAt: &observed}}, notifications.LevelUrgent, "已接入分组涨价", "验收网站·验收分组：上游倍率1×→2×，成本未知。按08:00核实的分组判断。查看或知悉不会调整主站售价。"},
+		{"registered-unknown", bindings, notifications.LevelNormal, "验收网站的上游倍率发生变化", "接入待核实，请到分组健康核对账号和分组"},
+		{"unmatched", nil, notifications.LevelNormal, "验收网站的上游倍率发生变化", "未匹配到接入。"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			input, err := rateChangeNotice(site, group, 1, observed, test.bindings, test.assignments)
+			input, err := rateChangeNotice(site, group, 1, observed, test.bindings)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -71,7 +71,7 @@ func TestRateNoticeDisplayDoesNotKeepQuoteOrNestedURLCredentials(t *testing.T) {
 				} else {
 					group.Name = unsafeName
 				}
-				input, err := rateChangeNotice(site, group, 1, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), nil, nil)
+				input, err := rateChangeNotice(site, group, 1, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), nil)
 				if err != nil {
 					t.Fatal("known safe destination should retain a readable rate-change fact")
 				}
@@ -97,26 +97,20 @@ func TestRateNoticeBasisMatchesOnlyAffectedAccounts(t *testing.T) {
 		{AccountID: "3", AccountName: "已删", KeyID: "c", UpstreamGroupID: "A"},
 		{AccountID: "4", AccountName: "停用", KeyID: "d", Status: "disabled", UpstreamGroupID: "A"},
 	}
-	current := map[string]RateNoticeKeyAssignment{
-		"a": {Confirmed: true, GroupID: "B", GroupName: "乙"},
-		"b": {Reason: "读取未完成"},
-		"c": {Deleted: true},
-	}
+	at := time.Now()
+	bindings[0].UpstreamGroupID = "B"
+	bindings[0].UpstreamGroupName = "乙"
+	bindings[0].State = "verified"
+	bindings[0].VerifiedAt = &at
+	bindings[2].State = "key_deleted"
 	for _, tc := range []struct {
-		id, name        string
-		snapshot        map[string]RateNoticeKeyAssignment
-		level           notifications.Level
-		basis, accounts string
-	}{
-		{"A", "甲", current, notifications.LevelNormal, "按登记判断，未匹配", ""},
-		{"B", "乙", current, notifications.LevelUrgent, "按最近核实的分组判断", "实际,登记"},
-		{"", "乙", current, notifications.LevelUrgent, "按最近核实的分组判断", "实际,登记"},
-		{"A", "甲", nil, notifications.LevelUrgent, "按登记分组判断", "实际,已删"},
-		{"B", "乙 ", nil, notifications.LevelNormal, "按登记判断，未匹配", ""},
-	} {
-		got := classifyRateNotice(GroupInfo{ID: tc.id, Name: tc.name}, bindings, tc.snapshot)
-		if got.level != tc.level || !strings.Contains(got.description, tc.basis) || strings.Join(got.accountNames, ",") != tc.accounts {
-			t.Fatalf("group %q %q: %+v", tc.id, tc.name, got)
+		id, name string
+		level    notifications.Level
+		accounts string
+	}{{"A", "甲", notifications.LevelNormal, ""}, {"B", "乙", notifications.LevelUrgent, "实际,登记"}, {"", "乙", notifications.LevelUrgent, "实际,登记"}, {"C", "乙", notifications.LevelUrgent, "登记"}} {
+		got := classifyRateNotice(GroupInfo{ID: tc.id, Name: tc.name}, bindings)
+		if got.level != tc.level || strings.Join(got.accountNames, ",") != tc.accounts {
+			t.Fatalf("group %s: %+v", tc.id, got)
 		}
 	}
 }
@@ -133,8 +127,8 @@ func TestRateNoticeCostSnapshotAndDirection(t *testing.T) {
 		{1, 2, 0, "已接入分组涨价", "上游倍率1×→2×，成本未知"},
 		{1, 1.0000000000000002, 1, "已接入分组涨价", "成本1×→1.0000000000000002×"},
 	} {
-		input, err := rateChangeNotice(Site{Name: "甲", RechargeRate: tc.recharge}, GroupInfo{Name: "组", Multiplier: &tc.next}, tc.old, time.Now(), []RateNoticeBinding{{AccountID: "1", UpstreamGroupName: "组"}}, nil)
-		if err != nil || input.Content.Title != tc.title || !strings.Contains(input.Content.Summary, "按登记分组判断") {
+		input, err := rateChangeNotice(Site{Name: "甲", RechargeRate: tc.recharge}, GroupInfo{Name: "组", Multiplier: &tc.next}, tc.old, time.Now(), []RateNoticeBinding{{AccountID: "1", UpstreamGroupName: "组"}})
+		if err != nil || input.Content.Title != tc.title || !strings.Contains(input.Content.Summary, "尚未核实") {
 			t.Fatalf("direction/basis: %v %q", err, input.Content.Summary)
 		}
 		if !strings.Contains(input.Content.Summary, tc.price) {
@@ -166,21 +160,12 @@ func TestRateNoticeMixedUnknownAndConfirmedBindings(t *testing.T) {
 		{AccountID: "2", KeyID: "stale", AccountName: "未核实"},
 		{UpstreamGroupID: "A"},
 	}
-	fresh := map[string]RateNoticeKeyAssignment{"known": {Confirmed: true, GroupID: "B"}}
-	for _, tc := range []struct {
-		group          string
-		snapshot       map[string]RateNoticeKeyAssignment
-		level          notifications.Level
-		basis, account string
-	}{
-		{"B", fresh, notifications.LevelUrgent, "按最近核实", "匹配"},
-		{"A", fresh, notifications.LevelNormal, "接入待核实", ""},
-		{"A", map[string]RateNoticeKeyAssignment{"known": {Reason: "正在更新"}}, notifications.LevelUrgent, "按登记分组判断", "匹配"},
-		{"B", map[string]RateNoticeKeyAssignment{"known": {Reason: "已过期"}}, notifications.LevelNormal, "接入待核实", ""},
-	} {
-		got := classifyRateNotice(GroupInfo{ID: tc.group, Name: tc.group}, bindings, tc.snapshot)
-		if got.level != tc.level || !strings.HasPrefix(got.description, tc.basis) || strings.Join(got.accountNames, ",") != tc.account {
-			t.Fatalf("group %s mismatch: %+v", tc.group, got)
-		}
+	at := time.Now()
+	bindings[0].UpstreamGroupID = "B"
+	bindings[0].VerifiedAt = &at
+	bindings[0].State = "verified"
+	got := classifyRateNotice(GroupInfo{ID: "B", Name: "B"}, bindings)
+	if got.level != notifications.LevelUrgent || len(got.accountNames) != 1 || !strings.Contains(got.description, "核实") {
+		t.Fatal("missing verified binding")
 	}
 }

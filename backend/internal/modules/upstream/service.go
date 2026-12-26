@@ -72,6 +72,7 @@ type SiteReferenceChecker interface {
 // 站点运行时状态缓存在 Redis（通过 SiteCache），PostgreSQL 负责持久化。
 // 当系统设置开启了数据刷新频率时，定时器按配置的间隔自动同步各站点。
 type Service struct {
+	keyFollower             KeyFollower
 	platformService         *PlatformService
 	snapshotWriter          SnapshotWriter
 	repository              SiteRepository
@@ -94,6 +95,7 @@ type Service struct {
 	activeBillReads       map[*TodayNetConsume]string // Pending page reads only, guarded by mu.
 	syncRetries           sync.Map                    // site ID -> *siteSyncRetry; contents are guarded by mu.
 	syncRetriesClosed     bool
+	keyUsageClosed        bool
 	keyUsageFlights       map[string]*keyUsageFlight
 	keyUsageChanged       chan struct{}
 	keyUsageFinished      map[string]time.Time
@@ -105,6 +107,8 @@ type Service struct {
 	// 由系统设置模块注入，用于余额预警和倍率变更检测。
 	AfterSync func(ctx context.Context, userID, adminAccountID, siteID, siteName string, oldMetrics, newMetrics Metrics, oldStatus, newStatus Status)
 }
+
+func (s *Service) SetKeyFollower(f KeyFollower) { s.keyFollower = f }
 
 func (s *Service) SetAdminAccountResolver(accounts AdminAccountResolver) {
 	s.accounts = accounts
@@ -1436,6 +1440,9 @@ func (s *Service) runSyncFlight(id string, flight *syncFlight) {
 		if err == nil && response.Status == StatusConnected &&
 			(response.Metrics.TodayConsumeStatus != "unreadable" || KnownUpstreamCodeErrorKey(response.Metrics.TodayConsumeUpstreamCode) == "") {
 			if site, readErr := s.cache.Get(context.Background(), id); readErr == nil && site != nil {
+				if reflect.DeepEqual(site.LastSyncedAt, response.LastSyncedAt) {
+					site.Metrics.GroupSnapshotAudit = response.Metrics.GroupSnapshotAudit
+				}
 				s.enqueueKeyUsageCollection(*site)
 			}
 		}

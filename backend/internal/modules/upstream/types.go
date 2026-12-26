@@ -545,6 +545,7 @@ type Sub2APIUserBalanceHistory struct {
 
 // KeyUsageTodayStat 是平台层返回的单个 key 今日消费统计（上游平台原始金额，未乘以站点 rechargeRate）。
 type KeyUsageTodayStat struct {
+	GroupID     string `json:",omitempty"`
 	KeyIDs      []string
 	Merged      bool
 	KeyID       string

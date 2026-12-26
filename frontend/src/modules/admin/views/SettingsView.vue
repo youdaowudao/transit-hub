@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import EmailTemplatesPanel from '../components/settings/EmailTemplatesPanel.vue'
 import DailyReportPanel from '../components/settings/DailyReportPanel.vue'
 import NewAPIGroupRegistrationSettings from '../components/settings/NewAPIGroupRegistrationSettings.vue'
+import MainAccountSyncSettings from '../components/settings/MainAccountSyncSettings.vue'
 import MainAccountCheckSettings from '../components/settings/MainAccountCheckSettings.vue'
 import { saveStrategyWithDailyReport } from '../api/reports'
 import type { DailyReportBot, DailyReportScope } from '../types/reports'
@@ -1302,6 +1303,7 @@ onBeforeUnmount(() => {
           </p>
 
           <MainAccountCheckSettings v-if="reportScope && notificationAccount?.platform === 'sub2api'" :scope="reportScope" :switching="notificationSwitching" />
+          <MainAccountSyncSettings v-if="reportScope && notificationAccount?.platform === 'sub2api'" :scope="reportScope" :switching="notificationSwitching" />
           <fieldset :disabled="!reportScope || !savedReportStrategy || !channelsLoaded || notificationSwitching" class="space-y-5">
           <!-- Card 1: Data Refresh -->
           <div class="rounded-2xl border border-border/50 bg-card shadow-sm overflow-hidden">

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/redis/go-redis/v9"
 	"log"
 	"math"
 	"reflect"
@@ -93,6 +94,8 @@ type BotNotifier interface {
 // Service 负责分组映射的查询与保存，以及真实对接的编排。
 // 供仪表盘分组弹窗和分组倍率页面复用。
 type Service struct {
+	followConfig              mainSyncSettings
+	followStore               *redis.Client
 	repository                StateRepository
 	connRepository            RealConnectionRepository
 	platformService           *upstream.PlatformService
@@ -156,7 +159,6 @@ func NewService(repository StateRepository, platformService *upstream.PlatformSe
 
 func (s *Service) EnsureSchema(ctx context.Context) error {
 	if repo, ok := s.repository.(*Repository); ok {
-		s.connRepository = repo
 		return repo.EnsureSchema(ctx)
 	}
 	return nil
@@ -768,7 +770,7 @@ func (s *Service) listUpstreamKeysForWorkspace(ctx context.Context, userID strin
 		}
 	}
 	if err != nil {
-		log.Printf("[list-upstream-keys] 获取上游 key 列表失败 site=%s platform=%s err=%v", upstreamSite.Name, session.Platform, err)
+		log.Printf("[list-upstream-keys] 上游编号列表读取失败 platform=%s", session.Platform)
 		return nil, err
 	}
 	if session.Platform == upstream.PlatformSub2API {

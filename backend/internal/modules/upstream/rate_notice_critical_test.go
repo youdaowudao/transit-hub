@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS group_rate_snapshots(user_id text NOT NULL,admin_acco
 CREATE TABLE IF NOT EXISTS real_connections (
  id text PRIMARY KEY, user_id text NOT NULL, workspace_admin_account_id text NOT NULL,
  upstream_site_id text NOT NULL, admin_account_id text NOT NULL, admin_account_name text NOT NULL,
- upstream_group_id text NOT NULL DEFAULT '', upstream_group_name text NOT NULL DEFAULT '',
+ upstream_group_id text NOT NULL DEFAULT '', upstream_group_name text NOT NULL DEFAULT '',upstream_state text NOT NULL DEFAULT '',upstream_verified_at timestamptz,
  upstream_key_id text NOT NULL, status text NOT NULL DEFAULT 'active', admin_platform text NOT NULL DEFAULT 'sub2api'
 );
 CREATE TABLE IF NOT EXISTS site_notifications (
@@ -536,57 +536,30 @@ func TestRateNoticeCriticalLateGroupsAndNilConfigurationKeepObservationPostgres(
 	rateNoticeCriticalCount(t, pool, 1)
 }
 
-type rateNoticeCriticalAssignments struct {
-	value RateNoticeKeyAssignment
-	calls int
-}
-
-func (r *rateNoticeCriticalAssignments) PeekKeyAssignments(user, workspace, site string, platform Platform, bindings []RateNoticeBinding) map[string]RateNoticeKeyAssignment {
-	r.calls++
-	if user != "user" || workspace != "workspace" || site != "site" || platform != PlatformSub2API {
-		return nil
-	}
-	return map[string]RateNoticeKeyAssignment{"key-1": r.value}
-}
-
-func TestRateNoticeCriticalCurrentAssignmentWinsOverHistoricalConnectionGroupPostgres(t *testing.T) {
+func TestRateNoticeCriticalVerifiedRowsDriveAssignmentPostgres(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		assignment RateNoticeKeyAssignment
-		level      int
-		matched    string
-	}{
-		{"当前匹配", RateNoticeKeyAssignment{Confirmed: true, GroupID: "1", GroupName: "a", ConfirmedAt: time.Now()}, 4, "1"},
-		{"当前已知其他组", RateNoticeKeyAssignment{Confirmed: true, GroupID: "2", GroupName: "其他组", ConfirmedAt: time.Now()}, 1, "0"},
-		{"已删Key未解绑", RateNoticeKeyAssignment{Deleted: true, Reason: "关联Key已确认删除且仍保留原关联，请核查并解绑"}, 1, "0"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+		group, state string
+		level        int
+		matched      string
+	}{{"1", "verified", 4, "1"}, {"2", "verified", 1, "0"}, {"1", "key_deleted", 1, "0"}, {"1", "group_unavailable", 1, "0"}} {
+		t.Run(tc.group+tc.state, func(t *testing.T) {
 			pool := rateNoticeCriticalPool(t)
 			sample := &rateNoticeCriticalSample{rate: 1, status: 200, name: "a"}
 			svc, _ := rateNoticeCriticalService(t, pool, sample)
-			reader := &rateNoticeCriticalAssignments{value: tc.assignment}
-			svc.repository.(*Repository).SetRateNoticeKeyAssignmentReader(reader)
-			if _, err := pool.Exec(t.Context(), `INSERT INTO real_connections(id,user_id,workspace_admin_account_id,upstream_site_id,admin_account_id,admin_account_name,upstream_key_id,status,upstream_group_id) VALUES('f1','user','workspace','site','7','同一登记账号','key-1','active','1'),('f2','user','workspace','site','7','同一登记账号','key-1','','1')`); err != nil {
-				t.Fatal("当前归属夹具失败")
+			_, err := pool.Exec(t.Context(), `INSERT INTO real_connections(id,user_id,workspace_admin_account_id,upstream_site_id,admin_account_id,admin_account_name,upstream_key_id,status,upstream_group_id,upstream_state,upstream_verified_at)
+   VALUES('f1','user','workspace','site','7','同一接入账号','fixture-1','active',$1,$2,now()),('f2','user','workspace','site','7','同一接入账号','fixture-1','',$1,$2,now())`, tc.group, tc.state)
+			if err != nil {
+				t.Fatal(err)
 			}
 			rateNoticeCriticalSync(t, svc)
-			if reader.calls != 0 {
-				t.Fatal("首次起点不应读取分类缓存")
-			}
 			sample.rate = 2
+			rateNoticeCriticalSync(t, svc)
 			rateNoticeCriticalSync(t, svc)
 			rateNoticeCriticalCount(t, pool, 1)
 			var level int
-			if err := pool.QueryRow(t.Context(), `SELECT level FROM site_notifications`).Scan(&level); err != nil || level != tc.level {
-				t.Fatal("当前Key归属分类未应用")
-			}
 			var count string
-			if err := pool.QueryRow(t.Context(), `SELECT detail->>'value' FROM site_notifications, jsonb_array_elements(content->'details') detail WHERE detail->>'label'='已登记主站账号数量'`).Scan(&count); err != nil || count != tc.matched {
-				t.Fatal("命中主站账号未按账号去重，或误计未命中项")
-			}
-			rateNoticeCriticalSync(t, svc)
-			if reader.calls != 1 {
-				t.Fatal("本站无变化同步不应再读取分类缓存")
+			if err := pool.QueryRow(t.Context(), `SELECT level,detail->>'value' FROM site_notifications,jsonb_array_elements(content->'details') detail WHERE detail->>'label'='已登记主站账号数量'`).Scan(&level, &count); err != nil || level != tc.level || count != tc.matched {
+				t.Errorf("核实分组后通知等级=%d 账号数=%s 期望 %d %s err=%v", level, count, tc.level, tc.matched, err)
 			}
 		})
 	}
@@ -650,7 +623,7 @@ func TestRateNoticeCriticalComparisonAndBindingErrorsRetainKnownCausePostgres(t 
 			if permission {
 				// 本机测试用户可能为superuser，REVOKE不能模拟实际拒绝。
 				// 隔离视图在原SELECT位置抛出真实42501，无需修改数据库角色。
-				if _, err := pool.Exec(t.Context(), `CREATE FUNCTION blocked_bindings_fixture() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '42501' USING MESSAGE='fixture-raw-secret-do-not-display',DETAIL='password=fixture-raw-secret-do-not-display'; END $$; ALTER TABLE real_connections RENAME TO real_connections_fixture; CREATE VIEW real_connections AS SELECT 'fixture'::text AS id,'user'::text AS user_id,'workspace'::text AS workspace_admin_account_id,'site'::text AS upstream_site_id,'7'::text AS admin_account_id,'登记夹具'::text AS admin_account_name,'key-1'::text AS upstream_key_id,'1'::text AS upstream_group_id,'a'::text AS upstream_group_name,blocked_bindings_fixture() AS status,'sub2api'::text AS admin_platform`); err != nil {
+				if _, err := pool.Exec(t.Context(), `CREATE FUNCTION blocked_bindings_fixture() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '42501' USING MESSAGE='fixture-raw-secret-do-not-display',DETAIL='password=fixture-raw-secret-do-not-display'; END $$; ALTER TABLE real_connections RENAME TO real_connections_fixture; CREATE VIEW real_connections AS SELECT 'fixture'::text AS id,'user'::text AS user_id,'workspace'::text AS workspace_admin_account_id,'site'::text AS upstream_site_id,'7'::text AS admin_account_id,'登记夹具'::text AS admin_account_name,'key-1'::text AS upstream_key_id,'1'::text AS upstream_group_id,'a'::text AS upstream_group_name,''::text AS upstream_state,NULL::timestamptz AS upstream_verified_at,blocked_bindings_fixture() AS status,'sub2api'::text AS admin_platform`); err != nil {
 					t.Fatal("隔离登记读取权限夹具失败")
 				}
 			} else if _, err := pool.Exec(t.Context(), `ALTER TABLE upstream_rate_notice_baselines RENAME TO rate_notice_baselines_fixture`); err != nil {

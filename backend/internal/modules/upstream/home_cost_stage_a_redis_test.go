@@ -234,7 +234,8 @@ func (h *keyUsageRedisNamespace) unblock() { h.releaseOnce.Do(func() { close(h.r
 // baseline tests executable and let the TTL/current-cost business assertions fail.
 func saveHomeCostRedisSnapshot(cache *RedisSiteCache, ctx context.Context, id string, value KeyUsageSnapshot) error {
 	if store, ok := any(cache).(KeyUsageSnapshotStore); ok {
-		return store.SaveKeyUsageSnapshot(ctx, id, value)
+		_, err := store.SaveKeyUsageSnapshot(ctx, id, value)
+		return err
 	}
 	return nil
 }

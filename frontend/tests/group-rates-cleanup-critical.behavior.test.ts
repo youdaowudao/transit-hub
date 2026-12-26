@@ -34,11 +34,16 @@ beforeEach(() => {
 afterEach(() => { for (const w of wrappers.splice(0)) w.unmount(); vi.unstubAllGlobals(); document.body.innerHTML = '' })
 
 describe('cleanup critical maintenance contract', () => {
-  it('shows only three rate tabs and explains preserved history', async () => {
+  it('includes a deleted tab for retained history', async () => {
     const w = await open()
-    expect(w.findAll('[role="tab"]')).toHaveLength(3)
-    expect(w.findAll('[role="tab"]').map(x => x.text()).join(' ')).not.toContain('已删除')
+    expect(w.findAll('[role="tab"]')).toHaveLength(4)
+    expect(w.findAll('[role="tab"]').map(x => x.text()).join(' ')).toContain('已删除')
     expect(w.text()).toContain('上次成功读取的可用分组倍率')
+    await click(w, '已删除')
+    expect(w.findAll('[role="tab"]').find(x => x.text().includes('已删除'))!.attributes('aria-selected')).toBe('true')
+    expect(h.calls.some(x => x.path.includes('/group-rates?') && x.path.includes('status=deleted'))).toBe(true)
+    await click(w, '全部')
+    expect(w.findAll('[role="tab"]').find(x => x.text().includes('全部'))!.attributes('aria-selected')).toBe('true')
   })
   it('loads maintenance locally and shows duplicates without inventing rates or checking main site', async () => {
     const w = await open()
@@ -75,6 +80,6 @@ describe('cleanup critical maintenance contract', () => {
     expect(w.text()).toContain('已有对接暂时无法读取')
     expect(w.text()).toContain('测试读取连接被中断')
     expect(w.text()).toContain('重试')
-    expect(w.findAll('[role="tab"]')).toHaveLength(3)
+    expect(w.findAll('[role="tab"]')).toHaveLength(4)
   })
 })

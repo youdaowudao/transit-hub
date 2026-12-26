@@ -26,7 +26,7 @@ func additionalSnapshotSource(t *testing.T, pool *pgxpool.Pool, groups []Snapsho
 	}
 	return at, version
 }
-func TestCleanupAdditionalPartialAutoOnlyClearsConfirmedIdentityPostgres(t *testing.T) {
+func TestCleanupAdditionalPartialAutoOnlyEndsConfirmedIdentityPostgres(t *testing.T) {
 	pool, s := cleanupFixture(t)
 	for _, v := range []struct {
 		id, group string
@@ -39,8 +39,8 @@ func TestCleanupAdditionalPartialAutoOnlyClearsConfirmedIdentityPostgres(t *test
 	if err := cleanupApply(t.Context(), s, groups, at, version, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := cleanupIDs(t, pool, "site-a"); got != "absent-new,absent-old" {
-		t.Fatalf("positive auto must only clear returned identity: %s", got)
+	if got := cleanupIDs(t, pool, "site-a"); got != "absent-new,absent-old,auto-new,auto-old" {
+		t.Fatalf("positive auto must preserve all identities: %s", got)
 	}
 	groups = []SnapshotGroup{cleanupGroup("auto", "auto", 3)}
 	at, version = additionalSnapshotSource(t, pool, groups)
@@ -48,7 +48,7 @@ func TestCleanupAdditionalPartialAutoOnlyClearsConfirmedIdentityPostgres(t *test
 		t.Fatal(err)
 	}
 	history, err := s.History(t.Context(), "user-a", "workspace-a", "site-a", "auto", "")
-	if err != nil || len(history) != 1 || history[0].Delta != nil {
+	if err != nil || len(history) != 3 || history[0].Delta != nil {
 		t.Fatalf("fixed after auto must start first sample: %+v %v", history, err)
 	}
 }
@@ -92,8 +92,8 @@ func TestCleanupAdditionalSameNameReplacementKeepsDistinctIDPostgres(t *testing.
 		t.Fatal(err)
 	}
 	old, err := s.History(t.Context(), "user-a", "workspace-a", "site-a", "1", "")
-	if err != nil || len(old) != 0 {
-		t.Fatal("different ID old history remains")
+	if err != nil || len(old) != 1 || !old[0].Deleted {
+		t.Fatal("new identity must not hide deleted group history")
 	}
 	newHistory, err := s.History(t.Context(), "user-a", "workspace-a", "site-a", "2", "")
 	if err != nil || len(newHistory) != 1 || newHistory[0].Type == "old-user-type" || newHistory[0].Delta != nil {

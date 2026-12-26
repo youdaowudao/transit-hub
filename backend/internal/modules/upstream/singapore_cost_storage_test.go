@@ -61,7 +61,7 @@ ALTER TABLE admin_accounts ADD COLUMN IF NOT EXISTS platform text NOT NULL DEFAU
 CREATE TABLE IF NOT EXISTS real_connections (
  id text PRIMARY KEY, user_id text NOT NULL, workspace_admin_account_id text NOT NULL,
  upstream_site_id text NOT NULL, admin_account_id text NOT NULL, admin_account_name text NOT NULL,
- upstream_group_id text NOT NULL DEFAULT '', upstream_group_name text NOT NULL DEFAULT '',
+ upstream_group_id text NOT NULL DEFAULT '', upstream_group_name text NOT NULL DEFAULT '',upstream_state text NOT NULL DEFAULT '',upstream_verified_at timestamptz,
  upstream_key_id text NOT NULL, status text NOT NULL DEFAULT 'active', admin_platform text NOT NULL DEFAULT 'sub2api'
 );`); err != nil {
 		t.Fatal("isolated site notification dependencies failed")
@@ -171,11 +171,11 @@ func TestSingaporeCostRedisProofRetentionAndSnapshotOrder(t *testing.T) {
 	}
 	old := fixtureKeySnapshot(now, 9)
 	old.Timezone = ""
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, old); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, old); err != nil {
 		t.Fatal(err)
 	}
 	failure := KeyUsageSnapshot{BusinessDate: old.BusinessDate, AttemptStartedAt: now.Add(time.Minute), FailureReason: "独立总额读取失败", Items: []KeyUsageTodayStat{}}
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, failure); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, failure); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := cache.GetKeyUsageSnapshot(t.Context(), site.ID)
@@ -184,18 +184,18 @@ func TestSingaporeCostRedisProofRetentionAndSnapshotOrder(t *testing.T) {
 	}
 	valid := fixtureKeySnapshot(now.Add(2*time.Minute), 3)
 	valid.Timezone = businesstime.Timezone
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, valid); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, valid); err != nil {
 		t.Fatal(err)
 	}
 	failure.AttemptStartedAt = now.Add(3 * time.Minute)
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, failure); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, failure); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err = cache.GetKeyUsageSnapshot(t.Context(), site.ID)
 	if err != nil || snapshot == nil || !snapshot.Complete || snapshot.Timezone != businesstime.Timezone || snapshot.Items[0].TodayAmount != 3 {
 		t.Fatal("certified same-day snapshot was not retained")
 	}
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, old); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, old); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := cache.GetKeyUsageSnapshot(t.Context(), site.ID)

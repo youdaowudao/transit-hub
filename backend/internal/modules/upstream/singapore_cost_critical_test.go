@@ -241,7 +241,7 @@ func TestSingaporeCostCriticalOldSnapshotCannotConfirm(t *testing.T) {
 	cache := newKeySnapshotTestCache(site)
 	// 本用例故意是旧记录，不复用可随迁移新增证明的通用fixture。
 	amount := 9.0
-	_ = cache.SaveKeyUsageSnapshot(t.Context(), site.ID, KeyUsageSnapshot{BusinessDate: businesstime.DateAt(now), StartedAt: now, AttemptStartedAt: now, CollectedAt: now, ConsumeDate: businesstime.DateAt(now), SyncedRawCost: &amount, CollectedRawCost: &amount, Complete: true, Items: []KeyUsageTodayStat{{KeyID: "1", TodayAmount: amount}}})
+	_, _ = cache.SaveKeyUsageSnapshot(t.Context(), site.ID, KeyUsageSnapshot{BusinessDate: businesstime.DateAt(now), StartedAt: now, AttemptStartedAt: now, CollectedAt: now, ConsumeDate: businesstime.DateAt(now), SyncedRawCost: &amount, CollectedRawCost: &amount, Complete: true, Items: []KeyUsageTodayStat{{KeyID: "1", TodayAmount: amount}}})
 	svc := NewService(nil, nil, nil, cache)
 	svc.now = func() time.Time { return now }
 	r, err := svc.CachedKeyUsageForDate(t.Context(), "user", "workspace", businesstime.DateAt(now))
@@ -863,7 +863,7 @@ func TestSingaporeCostCriticalKnownRefusalCannotPublishLate(t *testing.T) {
 			amount := 3.0
 			goodAt := now.Add(-time.Second)
 			good := KeyUsageSnapshot{BusinessDate: businesstime.DateAt(now), StartedAt: goodAt, AttemptStartedAt: goodAt, CollectedAt: goodAt, ConsumeDate: businesstime.DateAt(now), Timezone: businesstime.Timezone, Complete: true, SyncedRawCost: &amount, CollectedRawCost: &amount, Items: []KeyUsageTodayStat{{KeyID: "1", TodayAmount: 3}}}
-			if err := cache.SaveKeyUsageSnapshot(t.Context(), original.ID, good); err != nil {
+			if _, err := cache.SaveKeyUsageSnapshot(t.Context(), original.ID, good); err != nil {
 				t.Fatal(err)
 			}
 			svc := NewService(nil, nil, nil, cache)

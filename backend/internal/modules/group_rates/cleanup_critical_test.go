@@ -106,7 +106,7 @@ func cleanupRetained(t *testing.T, pool *pgxpool.Pool) string {
 	return value
 }
 
-func TestCleanupCriticalRemovesAllHistoryAndPreservesOtherObjectsPostgres(t *testing.T) {
+func TestCleanupCriticalRetainsHistoryAndPreservesOtherObjectsPostgres(t *testing.T) {
 	pool, s := cleanupFixture(t)
 	cleanupSeed(t, pool, "gone-old", "site-a", "gone", "gone", "openai", 1, -3, false)
 	cleanupSeed(t, pool, "gone-latest", "site-a", "gone", "gone", "openai", 2, -2, true)
@@ -120,8 +120,8 @@ func TestCleanupCriticalRemovesAllHistoryAndPreservesOtherObjectsPostgres(t *tes
 	if err := cleanupApply(context.Background(), s, groups, stamp, version, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := cleanupIDs(t, pool, "site-a"); got != "valid-latest,valid-old" {
-		t.Fatalf("all disappeared history must be physically removed, got %s", got)
+	if got := cleanupIDs(t, pool, "site-a"); got != "gone-latest,gone-old,valid-latest,valid-old" {
+		t.Fatalf("all disappeared history must be preserved, got %s", got)
 	}
 	if cleanupIDs(t, pool, "site-b") != "other-site" || cleanupIDs(t, pool, "site-c") != "other-workspace" {
 		t.Fatal("cleanup escaped actual site/workspace")
@@ -130,8 +130,8 @@ func TestCleanupCriticalRemovesAllHistoryAndPreservesOtherObjectsPostgres(t *tes
 		t.Fatal("cleanup changed connection/mapping/independent records")
 	}
 	history, err := s.History(context.Background(), "user-a", "workspace-a", "site-a", "gone", "")
-	if err != nil || len(history) != 0 {
-		t.Fatalf("cleared history reappeared: rows=%d err=%v", len(history), err)
+	if err != nil || len(history) != 2 || !history[0].Deleted {
+		t.Fatalf("deleted history unavailable: rows=%d err=%v", len(history), err)
 	}
 	valid, err := s.History(context.Background(), "user-a", "workspace-a", "site-a", "live", "")
 	if err != nil || len(valid) != 2 || valid[0].Delta == nil || *valid[0].Delta != 1 {
@@ -168,8 +168,9 @@ func TestCleanupCriticalEmptyAndPartialSiteBoundariesPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := "old"
-			if allow {
-				want = ""
+			var ended bool
+			if err := pool.QueryRow(t.Context(), "SELECT deleted FROM group_rate_snapshots WHERE id='old'").Scan(&ended); err != nil || ended != allow {
+				t.Fatalf("absent identity deleted=%v want=%v err=%v", ended, allow, err)
 			}
 			if got := cleanupIDs(t, pool, "site-a"); got != want {
 				t.Fatalf("partial/complete empty history=%q want=%q", got, want)
@@ -267,7 +268,7 @@ func TestCleanupCriticalDeletedClientsAndHistoryAreEmptyPostgres(t *testing.T) {
 	}
 }
 
-func TestCleanupCriticalAutoOnlyClearsConfirmedReturnedIdentityPostgres(t *testing.T) {
+func TestCleanupCriticalAutoPreservesConfirmedReturnedIdentityPostgres(t *testing.T) {
 	pool, s := cleanupFixture(t)
 	cleanupSeed(t, pool, "auto-old", "site-a", "auto", "auto", "grok", 2, -2, false)
 	cleanupSeed(t, pool, "auto-new", "site-a", "auto", "auto", "grok", 3, -1, false)
@@ -277,8 +278,8 @@ func TestCleanupCriticalAutoOnlyClearsConfirmedReturnedIdentityPostgres(t *testi
 	if err := cleanupApply(context.Background(), s, groups, stamp, version, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := cleanupIDs(t, pool, "site-a"); got != "not-returned" {
-		t.Fatalf("confirmed auto should only clear its fixed history: %s", got)
+	if got := cleanupIDs(t, pool, "site-a"); got != "auto-new,auto-old,not-returned" {
+		t.Fatalf("auto and unrelated history must be retained: %s", got)
 	}
 	groups = []SnapshotGroup{cleanupGroup("auto", "auto", 1)}
 	stamp, version = cleanupSource(t, pool, groups)
@@ -286,7 +287,7 @@ func TestCleanupCriticalAutoOnlyClearsConfirmedReturnedIdentityPostgres(t *testi
 		t.Fatal(err)
 	}
 	history, err := s.History(context.Background(), "user-a", "workspace-a", "site-a", "auto", "")
-	if err != nil || len(history) != 1 || history[0].Delta != nil {
+	if err != nil || len(history) != 3 || history[0].Delta != nil {
 		t.Fatalf("fixed after auto must start fresh without fabricated decline: rows=%d err=%v", len(history), err)
 	}
 }

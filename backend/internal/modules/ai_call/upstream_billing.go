@@ -106,9 +106,11 @@ func (r priceBindingRepository) billingBindings(ctx context.Context, owner chans
 }
 
 type billingResult struct {
-	Index int    `json:"targetIndex"`
-	Type  string `json:"type,omitempty"`
+	KeyChanges []keySwitch `json:"keyChanges,omitempty"`
+	Index      int         `json:"targetIndex"`
+	Type       string      `json:"type,omitempty"`
 	upstream.AIBillingSummary
+	Timeline    []followPoint              `json:"timeline,omitempty"`
 	History     []group_rates.AIHistoryRow `json:"history,omitempty"`
 	Pagination  *billingPagination         `json:"pagination,omitempty"`
 	HistoryNote string                     `json:"historyNote,omitempty"`
@@ -169,6 +171,16 @@ func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner ch
 		return billingBinding{}, false, errors.New("读取已登记账号绑定失败，请检查调度站数据库")
 	}
 	if explicitBinding {
+		if len(rows) == 0 && target.AccountID != "" {
+			if reasons, ok := u.sessions.(interface {
+				AccountMappingReason(context.Context, string, string, string) string
+			}); ok {
+				if reason := reasons.AccountMappingReason(ctx, owner.UserID, owner.WorkspaceID, target.AccountID); reason != "" {
+					return billingBinding{}, false, errors.New(reason)
+				}
+			}
+			return billingBinding{}, false, errors.New("这个账号尚未登记，请核对请求记录和上游登录状态")
+		}
 		if len(rows) != 1 || rows[0].SiteID == "" {
 			return billingBinding{}, false, errors.New("所选账号无法唯一定位上游站点和 Key，请使用准确连接编号")
 		}
@@ -179,22 +191,8 @@ func (u *upstreamReadService) resolveBillingTarget(ctx context.Context, owner ch
 		if mode != "rate_history" && binding.KeyID == "" {
 			return billingBinding{}, false, errors.New("所选账号没有可确认的上游 Key 业务编号，无法精确查询该账号的用量")
 		}
-		if mode != "rate_history" && binding.GroupID == "" && binding.GroupName == "" {
-			return billingBinding{}, false, errors.New("所选账号没有可确认的上游分组，请核对绑定后查询账号用量")
-		}
-		if mode == "rate_history" && (target.GroupID != "" && target.GroupID != binding.GroupID ||
-			target.GroupName != "" && target.GroupName != binding.GroupName) {
-			return billingBinding{}, false, errors.New("指定历史分组与所选账号登记的分组不一致，请使用准确站点及分组查询")
-		}
 		target.SiteID, target.KeyID = binding.SiteID, binding.KeyID
 		target.ConnectionID, target.AccountID, target.AccountName = "", "", ""
-		if mode == "rate_history" && target.GroupID == "" && target.GroupName == "" {
-			if binding.GroupID != "" {
-				target.GroupID = binding.GroupID
-			} else {
-				target.GroupName = binding.GroupName
-			}
-		}
 		return binding, binding.KeyID != "", nil
 	}
 	// An explicit numeric Key ID can match several registrations of the same
@@ -213,6 +211,7 @@ type billingResolvedSelector struct {
 }
 
 type billingJob struct {
+	switches         []keySwitch
 	mode             string
 	target           billingTarget
 	binding          billingBinding
@@ -319,7 +318,7 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			continue
 		}
 		if mode == "rate_history" {
-			if (target.GroupID == "") == (target.GroupName == "") ||
+			if (target.GroupID == "" && target.GroupName == "" && !accountSelection) || target.GroupID != "" && target.GroupName != "" ||
 				target.GroupID != "" && !upstream.SafeAIBusinessID(target.GroupID) && !upstream.SafeAIBusinessLabel(target.GroupID) ||
 				target.GroupName != "" && !upstream.SafeAIBusinessLabel(target.GroupName) {
 				set(billingProblem("invalid_input", "请指定准确分组编号或唯一旧分组业务名称", false))
@@ -364,6 +363,15 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 			continue
 		}
 		job := &billingJob{mode: mode, target: target, binding: binding, knownKey: knownKey, accountSelection: accountSelection, window: window, asOf: now, indices: []int{index}}
+		if accountSelection && mode != "rate_history" {
+			if repo, ok := u.bindings.(priceBindingRepository); ok {
+				job.switches, err = repo.keySwitches(ctx, owner, job)
+				if err != nil {
+					set(billingProblem("storage_error", "读取换 Key 记录失败，请稍后重试", true))
+					continue
+				}
+			}
+		}
 		jobsByKey[key] = job
 		siteJobs[target.SiteID] = append(siteJobs[target.SiteID], job)
 	}
@@ -420,10 +428,14 @@ func (u *upstreamReadService) billingTargets(ctx context.Context, owner chanshui
 						result = projectBillingRecords(job.mode, query.Kind, records[i])
 					}
 					if job.accountSelection && result.SiteID != "" {
+						result.KeyChanges = job.switches
+						if len(result.KeyChanges) > 0 {
+							result.KeyIdentityNote += "查询时间内曾更换上游 Key，请用原站点和旧编号另查更换前的用量。"
+						}
 						if result.KeyIdentityNote != "" {
 							result.KeyIdentityNote += "。"
 						}
-						result.KeyIdentityNote += "按已登记的上游站、Key 和组查询；多个主站账号共享同一 Key/组时，账单总额不能归属其中单个账号"
+						result.KeyIdentityNote += "按当前对接的上游站点和 Key 查询。多个主站账号共用同一 Key 时，账单总额无法单独归属其中一个账号"
 					}
 					for _, index := range job.indices {
 						byIndex[index] = append(byIndex[index], result)
@@ -458,9 +470,6 @@ func billingQueries(mode string, job *billingJob, reserve func(int) bool) []upst
 			KeyName: target.KeyName, BindingID: job.binding.ID, KnownKey: job.knownKey,
 			Stream: target.Stream, RequestType: target.RequestType, BillingMode: target.BillingMode,
 			BillingType: target.BillingType, Window: job.window, AsOf: job.asOf,
-		}
-		if job.accountSelection {
-			query.BindingGroupID, query.BindingGroupName = job.binding.GroupID, job.binding.GroupName
 		}
 		preferNative := mode == "summary" && kind == "consumption" && target.RequestID == "" && target.UpstreamRequestID == "" && target.RecordID == "" &&
 			target.ModelContains == "" && target.StatusCode == nil && target.ErrorCategory == "" && !target.BoundedTimeFilter &&
@@ -562,6 +571,13 @@ func projectBillingRecords(mode, kind string, source upstream.AIBillingRecords) 
 func (u *upstreamReadService) readBillingHistory(ctx context.Context, owner chanshui.Owner, job *billingJob) billingResult {
 	if u.rateHistory == nil {
 		return billingProblem("not_supported", "当前实例未提供分组倍率历史读取能力", false)
+	}
+	if job.accountSelection {
+		reader, ok := u.bindings.(followHistoryReader)
+		if !ok {
+			return billingProblem("not_supported", "该工作区无法读取账号对接记录", false)
+		}
+		return u.accountHistory(ctx, owner, job, reader)
 	}
 	page, err := u.rateHistory.AIHistory(ctx, owner.UserID, owner.WorkspaceID, group_rates.AIHistoryQuery{
 		SiteID: job.target.SiteID, GroupID: job.target.GroupID, GroupName: job.target.GroupName,

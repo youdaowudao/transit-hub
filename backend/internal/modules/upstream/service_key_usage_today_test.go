@@ -120,9 +120,9 @@ func TestServiceKeyUsageToday_WorkspaceIsolation(t *testing.T) {
 	cache.add(newTestSite("site-b", "user-1", "acc-2", 2, &Session{Platform: PlatformSub2API, BaseURL: serverB.URL, AccessToken: "token"}))
 
 	snapshotsitea := fixtureKeySnapshot(now, 10)
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), "site-a", snapshotsitea)
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), "site-a", snapshotsitea)
 	snapshotsiteb := fixtureKeySnapshot(now, 20)
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), "site-b", snapshotsiteb)
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), "site-b", snapshotsiteb)
 	svc := NewService(NewPlatformService(NewHTTPClient(http.DefaultClient)), nil, nil, cache)
 	svc.now = func() time.Time { return now }
 	svc.SetAdminAccountResolver(&fakeAccountResolver{current: map[string]string{"user-1": "acc-1"}})
@@ -189,7 +189,7 @@ func TestServiceKeyUsageToday_FiltersZeroCostAndAppliesRechargeRate(t *testing.T
 
 	snapshot := fixtureKeySnapshot(now, 33.3)
 	snapshot.Items = []KeyUsageTodayStat{{KeyID: "1", KeyIDs: []string{"1"}, KeyName: "zero-cost-key", GroupName: "vip", TodayAmount: 0}, {KeyID: "2", KeyIDs: []string{"2"}, KeyName: "prod-key", GroupName: "vip", TodayAmount: 33.3}}
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), "site-a", snapshot)
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), "site-a", snapshot)
 	svc := NewService(NewPlatformService(NewHTTPClient(http.DefaultClient)), nil, nil, cache)
 	svc.now = func() time.Time { return now }
 	svc.SetAdminAccountResolver(&fakeAccountResolver{current: map[string]string{"user-1": "acc-1"}})
@@ -248,7 +248,7 @@ func TestServiceKeyUsageToday_PartialFailureKeepsSuccessfulItems(t *testing.T) {
 	cache.add(newTestSite("site-failure", "user-1", "acc-1", 2, &Session{Platform: PlatformSub2API, BaseURL: failingServer.URL, AccessToken: "token"}))
 
 	snapshotsitesuccess := fixtureKeySnapshot(now, 10)
-	_ = cache.SaveKeyUsageSnapshot(context.Background(), "site-success", snapshotsitesuccess)
+	_, _ = cache.SaveKeyUsageSnapshot(context.Background(), "site-success", snapshotsitesuccess)
 	svc := NewService(NewPlatformService(NewHTTPClient(http.DefaultClient)), nil, nil, cache)
 	svc.now = func() time.Time { return now }
 	svc.SetAdminAccountResolver(&fakeAccountResolver{current: map[string]string{"user-1": "acc-1"}})

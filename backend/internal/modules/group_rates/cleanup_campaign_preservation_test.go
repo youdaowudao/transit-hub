@@ -67,8 +67,8 @@ func TestCleanupCampaignRecoveryTargetsPreservedPostgres(t *testing.T) {
 	if len(afterItems) != 1 || afterItems[0].OriginalMultiplier == nil || *afterItems[0].OriginalMultiplier != original || afterItems[0].ApplyStatus != campaigns.ItemApplied {
 		t.Fatal("existing recovery target lost its original rate or execution state")
 	}
-	if history, err := service.History(ctx, "user-a", "workspace-a", "site-a", "gone", ""); err != nil || len(history) != 0 {
-		t.Fatalf("campaign preservation must not recreate obsolete rate history: %v", err)
+	if history, err := service.History(ctx, "user-a", "workspace-a", "site-a", "gone", ""); err != nil || len(history) != 1 || !history[0].Deleted || history[0].ID != "gone-history" {
+		t.Fatalf("deleted history must remain available without reactivating the group: %v", err)
 	}
 	if names, err := service.ListGroupNames(ctx, "user-a", "workspace-a", "", "gone-type", ""); err != nil || len(names) != 0 {
 		t.Fatalf("new type selection included the cleared group: %v %v", names, err)

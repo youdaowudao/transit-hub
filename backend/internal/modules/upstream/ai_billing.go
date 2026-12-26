@@ -95,7 +95,6 @@ func SafeAIKeyBusinessName(value, bindingID string) bool {
 type AIBillingSummaryQuery struct {
 	SiteID, Group, Model, KeyID, KeyName, BindingID string
 	GroupID, GroupName                              string
-	BindingGroupID, BindingGroupName                string
 	KnownKey                                        bool
 	Stream                                          *bool
 	RequestType, BillingMode                        string
@@ -503,21 +502,9 @@ func (s *Service) prepareBillingSummary(ctx context.Context, site *Site, q AIBil
 		}
 		q.Group = selectedGroup
 	}
-	if otherGroup != "" && (site.Platform == PlatformNewAPI && otherGroup != q.BindingGroupID ||
-		site.Platform == PlatformSub2API && otherGroup != q.BindingGroupName) {
+	if otherGroup != "" {
 		billingFailure(result, "not_supported", "请使用本站原生分组筛选（NewAPI 分组名称、Sub2API 数字编号）", false)
 		return ctx, "", nil, false
-	}
-	if q.BindingGroupID != "" || q.BindingGroupName != "" {
-		group := q.BindingGroupName
-		if site.Platform == PlatformSub2API {
-			group = q.BindingGroupID
-		}
-		if group == "" || q.Group != "" && q.Group != group {
-			billingFailure(result, "not_mapped", "指定分组与该账号已登记的上游分组不一致，请核对绑定或直接查询明确的上游分组", false)
-			return ctx, "", nil, false
-		}
-		q.Group = group
 	}
 	now := time.Now().UTC()
 	if !q.AsOf.IsZero() && q.AsOf.Before(now) {

@@ -26,12 +26,12 @@ func TestAIUpstreamBillingRecordsUseExistingPermission(t *testing.T) {
 	priceEnable(t, mux)
 	w := request(mux, http.MethodPost, path, body, fixtureIP, false)
 	if w.Code != http.StatusOK || len(fixture.recordQueries) != 1 || !strings.Contains(w.Body.String(), `"actual_cost":0.125`) ||
-		!strings.Contains(w.Body.String(), `"nextPage":3`) || !strings.Contains(w.Body.String(), `"matched_records":1`) || !strings.Contains(w.Body.String(), "共享同一 Key/组") {
+		!strings.Contains(w.Body.String(), `"nextPage":3`) || !strings.Contains(w.Body.String(), `"matched_records":1`) || !strings.Contains(w.Body.String(), "共用同一 Key") {
 		t.Fatalf("已授权账单查询未返回安全记录或续页：%d %s", w.Code, w.Body.String())
 	}
 	q := fixture.recordQueries[0]
-	if q.SiteID != "site" || q.KeyID != "22" || q.BindingGroupID != "125" || q.RequestID != "fixture-request" || q.Page != 2 {
-		t.Fatal("主站账号关联的站点/Key/分组或请求号丢失")
+	if q.SiteID != "site" || q.KeyID != "22" || q.GroupID != "" || q.GroupName != "" || q.Group != "" || q.RequestID != "fixture-request" || q.Page != 2 {
+		t.Fatal("主站账号关联的站点/Key、请求号或分组范围有误")
 	}
 	bad := request(mux, http.MethodPost, path, `{"queries":[{"id":"query","type":"usage","view":"records","filters":{"targets":[{"siteId":"site","keyword":{"field":"key","value":"synthetic-secret"}}]}}]}`, fixtureIP, false)
 	if bad.Code != 200 || len(fixture.recordQueries) != 1 || strings.Contains(bad.Body.String(), "synthetic-secret") {
@@ -125,6 +125,15 @@ func (f *billingFixture) AIHistory(_ context.Context, user, workspace string, q 
 	return group_rates.AIHistoryPage{Page: q.Page, PageSize: q.PageSize, Items: []group_rates.AIHistoryRow{{ID: "rate-one", SiteID: "site", GroupID: "125", GroupName: "GPT UltraFast", Multiplier: 0.2, FirstRecordedAt: time.Now()}}}, nil
 }
 
+func (f *billingFixture) followTimeline(ctx context.Context, owner chanshui.Owner, job *billingJob) ([]followPoint, error) {
+	page, err := f.AIHistory(ctx, owner.UserID, owner.WorkspaceID, group_rates.AIHistoryQuery{SiteID: job.binding.SiteID, GroupID: job.binding.GroupID, Page: job.target.Page, PageSize: job.target.PageSize})
+	if err != nil || len(page.Items) == 0 {
+		return nil, err
+	}
+	item := page.Items[0]
+	return []followPoint{{Kind: "rate_changed", SiteID: item.SiteID, GroupID: item.GroupID, GroupName: item.GroupName, Multiplier: &item.Multiplier, DetectedAt: item.FirstRecordedAt}}, nil
+}
+
 func TestAIUpstreamBillingBatchCatalogAndHistory(t *testing.T) {
 	f := &billingFixture{priceFixture: newPriceFixture(upstream.PlatformSub2API)}
 	s, store, mux := fixturePriceService(f.priceFixture)
@@ -177,8 +186,8 @@ func TestAIBillingBatchReusesBusinessBindingAcrossFilters(t *testing.T) {
 		t.Fatalf("same business identity was resolved %d times (site %d times)", f.bindingReads, f.siteReads)
 	}
 	for _, q := range f.recordQueries {
-		if q.SiteID != "site" || q.KeyID != "22" || q.BindingGroupID != "125" {
-			t.Fatal("numeric key or group binding lost")
+		if q.SiteID != "site" || q.KeyID != "22" || q.GroupID != "" || q.GroupName != "" || q.Group != "" {
+			t.Fatal("account query must use only the registered Key ID")
 		}
 	}
 	if f.recordQueries[0].RequestID != "first-request" || f.recordQueries[1].RequestID != "second-request" {

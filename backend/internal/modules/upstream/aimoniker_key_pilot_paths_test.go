@@ -176,7 +176,7 @@ func TestAimonikerPilotFirstMinuteKeepsPreviousDayOutOfToday(t *testing.T) {
 	prior := fixtureKeySnapshot(midnight.Add(-time.Hour), 4)
 	oldCutoff := midnight.Add(-2 * time.Hour)
 	prior.CoverageEnd = &oldCutoff
-	if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, prior); err != nil {
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, prior); err != nil {
 		t.Fatal(err)
 	}
 	svc := NewService(platform, nil, nil, cache)
@@ -256,7 +256,7 @@ func TestAimonikerPilotStopsOnRedirectRateLimitAndSimilarTotals(t *testing.T) {
 			prior := fixtureKeySnapshot(now.Add(-time.Hour), 7)
 			priorCutoff := prior.StartedAt.Add(-time.Minute)
 			prior.CoverageEnd = &priorCutoff
-			if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, prior); err != nil {
+			if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, prior); err != nil {
 				t.Fatal(err)
 			}
 			svc := NewService(platform, nil, nil, cache)
@@ -441,7 +441,7 @@ func TestAimonikerPilotRejectsResultsForChangedSiteAndNewerAttempts(t *testing.T
 							}
 						case "newer attempt finished":
 							newer := fixtureKeySnapshot(now.Add(time.Second), 8)
-							if err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, newer); err != nil {
+							if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, newer); err != nil {
 								t.Fatal(err)
 							}
 						case "clock crossed midnight":

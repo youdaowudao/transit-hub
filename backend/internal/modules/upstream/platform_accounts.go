@@ -22,24 +22,26 @@ import (
 // 数值/布尔字段一律用指针，nil 表示上游未提供，由前端决定展示 "-" 还是隐藏，避免把
 // 「上游没给」误当成「值为 0」。
 type AdminGroupAccountInfo struct {
-	ModelMapping map[string]string `json:"-"`
-	ModelMappingKnown bool `json:"-"`
-	OpenAIPassthrough bool `json:"-"`
-	ID             string     // sub2api account id / new-api channel id
-	Name           string     // 账号或渠道名称
-	Platform       string     // 上游平台标识（openai / anthropic / ...），可能为空
-	Type           string     // sub2api 账号类型 / new-api channel 类型（数值转字符串）
-	Status         string     // 状态（字符串或数值转字符串）
-	ErrorMessage   string     `json:"-"` // Sub2API 主站运行错误原因；只保留脱敏后的短文本
-	Priority       *int       // 优先级
-	Concurrency    *int       // 并发（sub2api）
-	RateMultiplier *float64   // Sub2API admin 转发账号记录自身的 rate_multiplier，不代表上游 API Key 所属分组倍率。
-	LoadFactor     *int       // 负载因子（sub2api）
-	Weight         *int       // 权重（仅 new-api channel 有；sub2api 为 nil）
-	Models         string     // 模型列表（new-api channel.models 等）
-	GroupIDs       []string   // 所属分组 ID/名称列表
-	Schedulable    *bool      // 是否可调度（sub2api）
-	UpdatedAt      *time.Time // 上游账号记录最后更新时间；用于区分本地用户动作与后续主站直接修改
+	ModelMapping      map[string]string `json:"-"`
+	ModelMappingKnown bool              `json:"-"`
+	OpenAIPassthrough bool              `json:"-"`
+	ID                string            // sub2api account id / new-api channel id
+	Name              string            // 账号或渠道名称
+	Platform          string            // 上游平台标识（openai / anthropic / ...），可能为空
+	Type              string            // sub2api 账号类型 / new-api channel 类型（数值转字符串）
+	Status            string            // 状态（字符串或数值转字符串）
+	ErrorMessage      string            `json:"-"` // Sub2API 主站运行错误原因；只保留脱敏后的短文本
+	Priority          *int              // 优先级
+	Concurrency       *int              // 并发（sub2api）
+	RateMultiplier    *float64          // Sub2API admin 转发账号记录自身的 rate_multiplier，不代表上游 API Key 所属分组倍率。
+	LoadFactor        *int              // 负载因子（sub2api）
+	Weight            *int              // 权重（仅 new-api channel 有；sub2api 为 nil）
+	Models            string            // 模型列表（new-api channel.models 等）
+	GroupIDsInvalid   bool              `json:"-"`
+	GroupIDs          []string          // 所属分组 ID/名称列表
+	LastUsedAt        *time.Time
+	Schedulable       *bool      // 是否可调度（sub2api）
+	UpdatedAt         *time.Time // 上游账号记录最后更新时间；用于区分本地用户动作与后续主站直接修改
 	// BaseURL 是账号/渠道转发到的上游地址：new-api 取 channel.base_url；sub2api 取账号列表里的
 	// credentials 地址字段。列表不提供地址时留空，探活时仍先读取单账号导出资料。
 	// 这里只保存地址，凭据中的任何密钥字段都不会进入本结构。
@@ -104,6 +106,7 @@ func (s *PlatformService) listSub2APIAdminAccountsContext(ctx context.Context, s
 	const pageSize = 100
 	const maxPages = 100
 	authOptions := adminAuthOptions(session)
+	authOptions.NoRedirect = true
 	authOptions.PreserveJSONNumbers = preserveStatus
 	accounts := make([]AdminGroupAccountInfo, 0)
 	seenAccountIDs := make(map[string]struct{})
@@ -139,6 +142,9 @@ func (s *PlatformService) listSub2APIAdminAccountsContext(ctx context.Context, s
 				return nil, newRequestError(ErrorInvalidResponse, PlatformSub2API)
 			}
 			account := parseSub2APIAccount(record)
+			if preserveStatus {
+				account.GroupIDs, account.GroupIDsInvalid = inventoryAccountGroups(record["group_ids"])
+			}
 			if status, ok := record["status"].(rawSub2APIAccountStatusNumber); ok {
 				account.Status = string(status)
 			}
@@ -167,6 +173,24 @@ func (s *PlatformService) listSub2APIAdminAccountsContext(ctx context.Context, s
 }
 
 type rawSub2APIAccountStatusNumber string
+
+func inventoryAccountGroups(value any) ([]string, bool) {
+	items, ok := value.([]any)
+	if !ok {
+		return nil, true
+	}
+	ids := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, raw := range items {
+		id, valid := strictSub2APIInventoryID(raw)
+		if !valid || seen[id] {
+			return nil, true
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids, false
+}
 
 func restoreAccountJSONNumbers(value any) (any, bool) {
 	switch typed := value.(type) {
@@ -273,6 +297,7 @@ func (s *PlatformService) listSub2APIGroupAccountsContext(ctx context.Context, s
 			}
 			seenAccountIDs[accountID] = struct{}{}
 			account := parseSub2APIAccount(record)
+
 			account.ID = accountID
 			accounts = append(accounts, account)
 		}
@@ -363,8 +388,15 @@ func sub2APIAccountPageItemsWithStatus(value any, preserveStatus bool) ([]any, b
 				}
 				// Restore ordinary number semantics before comparing compatibility
 				// copies and passing metadata to the shared account parser.
+				// Inventory IDs must reach strictSub2APIInventoryID in their original
+				// spelling. Float conversion can round fractional IDs to integers.
+				groups, present := account["group_ids"]
+				delete(account, "group_ids")
 				if _, valid := restoreAccountJSONNumbers(account); !valid {
 					return nil, false
+				}
+				if present {
+					account["group_ids"] = groups
 				}
 			}
 		}
@@ -438,6 +470,7 @@ func parseSub2APIAccount(record map[string]any) AdminGroupAccountInfo {
 		LoadFactor:     firstInt(record, []string{"load_factor", "loadFactor"}),
 		GroupIDs:       parseGroupIDList(record),
 		Schedulable:    firstBoolValue(record, []string{"schedulable"}),
+		LastUsedAt:     parseFlexibleTime(record["last_used_at"]),
 		UpdatedAt:      parseFlexibleTime(firstAny(record, []string{"updated_at", "updatedAt"})),
 	}
 	account.ModelMapping, account.ModelMappingKnown = parseSub2APIModelMapping(record)

@@ -13,7 +13,7 @@ import { formatDateTime as formatSnapshotTime } from '../utils/dashboard'
 import { useGroupRates } from '../composables/useGroupRates'
 import { useAdminAccounts } from '../composables/useAdminAccounts'
 import { accountInventorySummary, confirmedMissingConnectionIds, healthNavigationHelp, missingCheckSummary } from '../composables/useMainAccountInventoryCheck'
-import type { GroupRate, GroupRateHistoryRow } from '../types/groupRates'
+import type { GroupRate, GroupRateStatusFilter, GroupRateHistoryRow } from '../types/groupRates'
 import type { ConnectionMainSiteGroups, MainSiteGroupMutationResult, OwnGroupRate, AdminResourceOption, ConnectionCapabilities, ImportAccountSettings, ImportConfiguration, ImportDiagnostic, ImportFailure, MySiteMapping, MySiteMappingOwnGroupOption, RealConnectRequest, RealConnectResponse, RealConnection, ConnectionNeedingAttention, ExpectedRealConnection, ScopedCheckIssue, ScopedCheckRequest, ScopedCheckResult, ScopedGroupRef, UpstreamKeyItem } from '../types/mySites'
 import type { ImportApiError } from '../api/mySites'
 import { LEGACY_NEW_API_CHANNEL_SUGGESTIONS, NEW_API_CHANNEL_TYPES } from '../types/mySites'
@@ -1166,14 +1166,14 @@ const checkThenLoadRates = async () => {
 }
 
 const filteredRates = computed(() => {
-  if (serverSupportsStatusFilters.value) return rates.value.filter(rate => !rate.deleted)
+  if (serverSupportsStatusFilters.value) return rates.value.filter(rate => rate.deleted === (statusFilter.value === 'deleted'))
 
   const filtered = rates.value.filter(rate => {
     const typeMatch = !typeFilter.value || rate.type === typeFilter.value
     const platformMatch = !platformFilter.value || rate.platform === platformFilter.value
     const siteMatch = !siteFilter.value || rate.siteId === siteFilter.value
 
-    if (statusFilter.value === 'deleted') return false
+    if (statusFilter.value === 'deleted') return rate.deleted && typeMatch && platformMatch && siteMatch
 
     if (rate.deleted) return false
 
@@ -1216,7 +1216,7 @@ watch(searchQuery, (value) => {
     applyPendingSearch()
   }, 300)
 })
-const hasAnyRateData = computed(() => ['all', 'mapped', 'unmapped'].some(key => statusCounts.value[key as 'all' | 'mapped' | 'unmapped'] > 0))
+const hasAnyRateData = computed(() => ['all', 'mapped', 'unmapped', 'deleted'].some(key => statusCounts.value[key as keyof typeof statusCounts.value] > 0))
 const hasActiveRateFilters = computed(() => Boolean(
   searchQuery.value.trim() ||
   typeFilter.value ||
@@ -1735,7 +1735,7 @@ const goToPage = async (target: number) => {
   await loadLocalPage()
 }
 
-const handleStatusChange = async (status: 'all' | 'mapped' | 'unmapped') => {
+const handleStatusChange = async (status: GroupRateStatusFilter) => {
   if (status === statusFilter.value || isLoading.value) return
   clearRateHighlight()
   statusFilter.value = status
@@ -2371,7 +2371,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
 
     <div class="flex max-w-full w-fit shrink-0 items-center gap-1 overflow-x-auto rounded-lg border border-border/50 bg-surface p-1" role="tablist" :aria-label="t('admin.menu.groupRates')">
       <button
-        v-for="tab in (['all', 'mapped', 'unmapped'] as const)"
+        v-for="tab in (['all', 'mapped', 'unmapped', 'deleted'] as const)"
         :key="tab"
         type="button"
         role="tab"

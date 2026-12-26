@@ -66,7 +66,11 @@ func (s *Service) checkReusableAccountFree(ctx context.Context, user, workspace,
 	if s.connRepository == nil {
 		return importInvalid(ErrorRequest, "Hub 无法读取已有对接，请查看 Hub 后端记录。")
 	}
-	connections, err := s.connRepository.ListRealConnections(ctx, user, workspace)
+	read := s.connRepository.ListRealConnections
+	if r, ok := s.connRepository.(*Repository); ok {
+		read = r.ListRealConnectionMetadata
+	}
+	connections, err := read(ctx, user, workspace)
 	if err != nil {
 		return importInvalid(ErrorRequest, "Hub 未能确认主站账号的已有对接，请刷新对接列表并查看 Hub 后端读取记录。")
 	}
@@ -409,7 +413,13 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		}
 		observed = latest
 	}
-	if err = guard(ctx); err != nil {
+	// Once the remote change is confirmed, a new scheduler registration can
+	// describe that exact change. Resolve it under the transaction's account lock.
+	finalGuard := guard
+	if _, pg := s.connRepository.(*Repository); pg {
+		finalGuard = func(ctx context.Context) error { return s.verifyReuseSource(ctx, user, workspace, c, req, sourceURL) }
+	}
+	if err = finalGuard(ctx); err != nil {
 		return RealConnectResponse{}, pending(err, ErrorImportPersistenceFailed, "persistence", "local", "保存关联前的核对未通过。账号和 Key 保留，关联未保存，请核对已有资源。")
 	}
 	ids, names, err := s.resolveAdminGroups(ctx, c.state, importedGroupIDs(observed))
@@ -427,10 +437,13 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		return RealConnectResponse{}, pending(err, ErrorImportPersistenceFailed, "persistence", "local", "上游分组未能确认，关联未保存。账号和 Key 保留，请刷新并核对已有资源。")
 	}
 	conn := RealConnection{ID: connID, UserID: user, WorkspaceAdminAccountID: workspace, UpstreamSiteID: req.UpstreamSiteID, UpstreamGroupID: req.UpstreamGroupID, UpstreamGroupName: group.Name, UpstreamKeyID: credential.ID, UpstreamKey: credential.Key, AdminAccountID: observed.ID, AdminAccountName: observed.Name, OwnGroupIDs: ids, OwnGroupNames: names, GroupType: observed.Platform, ProvisioningMode: req.provisioningMode(), Status: ConnectionStatusActive, UpstreamPlatform: string(c.upstreamSession.Platform), AdminPlatform: string(c.state.Session.Platform), PricingMappingEnabled: addToPricingMapping(req.AddToPricingMapping), OperationID: operationID, CreatedAt: time.Now().Format(time.RFC3339)}
-	if err = s.persistImportedConnection(ctx, conn); err != nil {
+	if err = s.persistImportedConnection(ctx, &conn); err != nil {
 		f := importFailure(ErrorImportPersistencePending, "persistence", "local", "retained", http.StatusConflict, err)
 		f.AdminResourceID, f.UpstreamKeyID, f.UpstreamResourceName = observed.ID, credential.ID, resourceName
 		f.Diagnostics[0] = newImportDiagnostic("persistence", "local", f.Message, err, "本地关联保存未确认；已有主站账号和 Key 保留，请核对本地对接及主站实际凭据后，使用已有资源绑定，不要重复新建")
+		if errors.Is(err, requestError(ErrorConnectionExists)) {
+			f.Diagnostics[0].Detail = "该账号或目标分组已有不同的对接，已保留账号和 Key，请核对已登记的上游站点和 Key 编号。"
+		}
 		return RealConnectResponse{}, f
 	}
 	configuration := configurationSummary(observed, "current")
@@ -501,6 +514,32 @@ func (s *Service) cleanupCreatedKeyOnly(ctx context.Context, c connectionContext
 	f.Cleanup, f.RetryAllowed, f.StatusCode = "not_needed", true, http.StatusBadGateway
 	f.AdminResourceID, f.UpstreamKeyID, f.UpstreamResourceName = "", "", ""
 }
+
+// Provisioning can race a committed registration even before readback
+// finishes. Include unresolved records. Never load credentials to check ownership.
+func (s *Service) retainBoundImport(ctx context.Context, c connectionContext, accountID, keyID string, f *ImportFailure) bool {
+	repo, ok := s.connRepository.(*Repository)
+	if !ok {
+		return false
+	}
+	used, err := repo.importReferenced(ctx, c.state.UserID, c.adminAccountID, accountID, c.upstreamSite.ID, keyID)
+	if err == nil && !used {
+		return false
+	}
+	detail := "主站账号或上游 Key 已有对接引用，已保留远端资源，请先核对已有登记。"
+	if err != nil {
+		detail = "未能确认账号或上游 Key 是否已有对接引用，已保留远端资源，请核对对接列表。"
+	}
+	f.Cleanup, f.RetryAllowed, f.StatusCode = "retained", false, http.StatusConflict
+	diagnostic := newImportDiagnostic("persistence", "local", ErrorConnectionExists, nil, detail)
+	if f.Stage == "persistence" && len(f.Diagnostics) > 0 {
+		f.Diagnostics[0] = diagnostic
+	} else {
+		f.Diagnostics = append(f.Diagnostics, diagnostic)
+	}
+	return true
+}
+
 func (s *Service) compensateCreatedAccount(ctx context.Context, user string, c connectionContext, req RealConnectRequest, accountID, keyID string, f *ImportFailure) {
 	if !req.reusesKey() {
 		s.compensateImport(ctx, user, c, accountID, keyID, f)
@@ -508,6 +547,9 @@ func (s *Service) compensateCreatedAccount(ctx context.Context, user string, c c
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	if s.retainBoundImport(cleanupCtx, c, accountID, "", f) {
+		return
+	}
 	if err := s.safeDeleteAdminResource(cleanupCtx, user, c.adminAccountID, c.state.Session, accountID, "compensate_delete"); err != nil {
 		f.Diagnostics = append(f.Diagnostics, newImportDiagnostic("account_cleanup", "main", "admin.mySites.errors.compensationPendingVerification", err, "本次新建账号未确认清理；已有 Key 保留，请在主站核对账号后使用已有资源绑定"))
 		f.Message = "admin.mySites.errors.compensationPendingVerification"

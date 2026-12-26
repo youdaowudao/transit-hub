@@ -55,6 +55,8 @@ func TestWorkspaceDeleteStatementsCoverAllWorkspaceTables(t *testing.T) {
 		"dashboard_account_batches",
 		"dashboard_upstream_key_daily_costs",
 		"dashboard_upstream_key_cost_runs",
+		"connection_follow_failures",
+		"real_connection_changes",
 		"real_connections",
 		"dashboard_daily_stats",
 		"dashboard_balance_filter",
@@ -80,7 +82,7 @@ func TestWorkspaceDeleteStatementsCoverAllWorkspaceTables(t *testing.T) {
 			t.Fatalf("%s delete is not scoped by user_id: %s", table, sql)
 		}
 		workspaceColumn := "admin_account_id = $2"
-		if table == "real_connections" {
+		if table == "real_connections" || table == "connection_follow_failures" || table == "real_connection_changes" {
 			workspaceColumn = "workspace_admin_account_id = $2"
 		}
 		if !strings.Contains(sql, workspaceColumn) {
@@ -105,7 +107,7 @@ func TestLegacyWorkspaceDescriptorsCoverDeleteTables(t *testing.T) {
 			t.Fatalf("legacy workspace descriptor missing for delete table %s", stmt.Name)
 		}
 		wantColumn := "admin_account_id"
-		if stmt.Name == "real_connections" {
+		if stmt.Name == "real_connections" || stmt.Name == "connection_follow_failures" || stmt.Name == "real_connection_changes" {
 			wantColumn = "workspace_admin_account_id"
 		}
 		if column != wantColumn {

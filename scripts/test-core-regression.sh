@@ -67,7 +67,7 @@ run_connection_health_gate() {
   fi
 
   run_step "AI upstream permission, scope and price evidence regression" \
-    bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/ai_call ./internal/modules/upstream -run 'TestAI' -count=1"
+    bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/ai_call ./internal/modules/upstream -run 'TestAI|TestConnectionFollow' -count=1"
 
   run_step "frontend AI permission and upstream price setting behavior" \
     bash -c "cd '$ROOT_DIR/frontend' && npm run test -- ai-call.behavior.test.ts ai-main-query.behavior.test.ts ai-price-settings.behavior.test.ts"
@@ -82,7 +82,7 @@ run_connection_health_gate() {
     bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/connection_health -run 'Test.*(Priority|Scheduler|Refresh|Sync|Regression|Protocol|ActionCheckpoint|ActionDiagnostics|ActionDispatch|RuntimeLease|ProbeModelC43|MessagesC41|MessagesC42|ModelControl|StageA|TaskA|TierSort|ManualSettings|TaskB|ManagedGroup|ProbeDiagnostics|ProbeErrorClassification|ProbeErrorState)' -count=1"
 
   run_step "backend New API group metadata guarded registration race tests" \
-    bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/my_sites ./internal/modules/upstream ./internal/modules/connection_health -run '^TestNewAPIGroup' -count=1"
+    bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/my_sites ./internal/modules/upstream ./internal/modules/connection_health -run '^TestNewAPIGroup|^TestConnectionFollow' -count=1"
 
   run_step "backend upstream task B concurrency race tests" \
     bash -c "cd '$ROOT_DIR/backend' && go test -race ./internal/modules/upstream -run 'TestTaskBConcurrency' -count=1"
@@ -147,7 +147,7 @@ run_globalization_gate() {
     bash -c "cd '$ROOT_DIR/frontend' && npm run test -- locale-configuration.test.ts globalization-amount.behavior.test.ts globalization-time-input.behavior.test.ts notification-recipients.behavior.test.ts user-last-used.test.ts dashboard-cost-entrypoints.behavior.test.ts account-cost-workspace.behavior.test.ts account-cost-management-red.behavior.test.ts revenue-discount-rules.behavior.test.ts gift-ledger.behavior.test.ts gift-ledger-request.behavior.test.ts cost-workspace-layout.behavior.test.ts dashboard-cost-review-regressions.behavior.test.ts home-cost-snapshot.behavior.test.ts home-cost-margin-quality.behavior.test.ts dashboard-provisional-trend.test.ts dashboard-profit-margin.test.ts"
 
   run_step "frontend group rates import and retained behavior regression tests" \
-    bash -c "cd '$ROOT_DIR/frontend' && npm run test -- main-account-inventory.behavior.test.ts group-rates-account-consumption.behavior.test.ts group-rates-import-domestic.behavior.test.ts group-rates-import-settings.behavior.test.ts group-rates-missing-connection.behavior.test.ts group-rates-scoped-critical.behavior.test.ts group-rates-scoped-additional.behavior.test.ts group-rates-scoped-api.additional.test.ts group-rates-cleanup-critical.behavior.test.ts group-associations-cleanup-critical.behavior.test.ts group-rates-maintenance.additional.behavior.test.ts group-rates-maintenance-api.additional.test.ts group-rates-maintenance-dialog-critical.behavior.test.ts group-associations-cleanup.additional.behavior.test.ts upstream-group-rates-warning.behavior.test.ts connection-health-group-rates-warning.behavior.test.ts connection-health-bound-site-rate-status.behavior.test.ts group-rates-type-edge-space.behavior.test.ts group-rates-sales-columns.behavior.test.ts group-rates-main-site-groups.behavior.test.ts my-sites-api.test.ts"
+    bash -c "cd '$ROOT_DIR/frontend' && npm run test -- main-account-sync.behavior.test.ts main-account-inventory.behavior.test.ts group-rates-account-consumption.behavior.test.ts group-rates-import-domestic.behavior.test.ts group-rates-import-settings.behavior.test.ts group-rates-missing-connection.behavior.test.ts group-rates-scoped-critical.behavior.test.ts group-rates-scoped-additional.behavior.test.ts group-rates-scoped-api.additional.test.ts group-rates-cleanup-critical.behavior.test.ts group-associations-cleanup-critical.behavior.test.ts group-rates-maintenance.additional.behavior.test.ts group-rates-maintenance-api.additional.test.ts group-rates-maintenance-dialog-critical.behavior.test.ts group-associations-cleanup.additional.behavior.test.ts upstream-group-rates-warning.behavior.test.ts connection-health-group-rates-warning.behavior.test.ts connection-health-bound-site-rate-status.behavior.test.ts group-rates-type-edge-space.behavior.test.ts group-rates-sales-columns.behavior.test.ts group-rates-main-site-groups.behavior.test.ts my-sites-api.test.ts"
 }
 
 case "$MODE" in

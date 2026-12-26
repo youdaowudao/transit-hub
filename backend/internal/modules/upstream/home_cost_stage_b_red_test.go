@@ -113,7 +113,7 @@ func TestHomeCostStageBCostUnreadableKeepsConnectionAndSkipsKnownRefusalCollecti
 				site.Metrics = Metrics{TodayConsume: MetricValue{Value: &amount, Display: "3.00"}, TodayConsumeTimezone: businesstime.Timezone, TodayConsumeDate: businesstime.DateAt(oldAt), TodayConsumeAt: &oldAt}
 				cache := newKeySnapshotTestCache(site)
 				if hadSnapshot {
-					_ = cache.SaveKeyUsageSnapshot(t.Context(), site.ID, fixtureKeySnapshot(now.Add(-time.Minute), 3))
+					_, _ = cache.SaveKeyUsageSnapshot(t.Context(), site.ID, fixtureKeySnapshot(now.Add(-time.Minute), 3))
 					<-cache.writes
 				}
 				platform := NewPlatformService(NewHTTPClient(server.Client()))

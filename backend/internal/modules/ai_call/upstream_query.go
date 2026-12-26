@@ -49,7 +49,7 @@ type upstreamBatch struct {
 }
 
 var upstreamViews = map[string][]string{
-	"catalog":     {"sites", "keys", "capabilities"},
+	"catalog":     {"sites", "keys", "changes", "capabilities"},
 	"price":       {"models"},
 	"usage":       {"summary", "records", "request", "record", "breakdown"},
 	"performance": {"site"},
@@ -239,9 +239,14 @@ func (b *upstreamBatch) execute(ctx context.Context, item mainQueryItem) mainQue
 			return failure("invalid", "能力目录不接受筛选条件")
 		}
 		return emit("local_capabilities", map[string]any{
-			"views":         upstreamViews,
-			"siteSelection": []string{"siteIds", "siteNames", "allSites"},
+			"views":                   upstreamViews,
+			"catalogKeyBindingFields": []string{"accountName", "ownGroupIds", "ownGroupNames", "groupId", "state", "reason", "verifiedAt", "lastChange"},
+			"usageByAccount":          "按当前 Key 查询，keyChanges 提供查询时段内更换前的站点、Key 业务编号和发现时间。",
+			"rateHistoryByAccount":    "按主站账号读取 timeline，包括对接分组变化和前后倍率历史。",
+			"siteSelection":           []string{"siteIds", "siteNames", "allSites"},
 			"filters": map[string][]string{
+				"catalog/keys":     {"accountId", "siteIds", "siteNames", "allSites"},
+				"catalog/changes":  {"accountId", "siteId", "kind", "startDate", "endDate", "page", "pageSize"},
 				"catalog/sites":    {"platform", "status", "enabled", "groupName"},
 				"price/models":     {"groupIds", "groupNames", "models", "mainGroupId", "includeHistory", "historyStartDate", "historyEndDate", "page", "pageSize"},
 				"usage/summary":    {"targets", "startDate", "endDate", "groupId", "groupName", "model"},
@@ -282,18 +287,39 @@ func (b *upstreamBatch) execute(ctx context.Context, item mainQueryItem) mainQue
 			selected = append(selected, site)
 		}
 		return emit("local_site_catalog", selected)
+	case "catalog/changes":
+		value, err := b.changes(ctx, item)
+		if err != nil {
+			return failure("invalid", "请核对工作区、账号、站点和时间范围后重试")
+		}
+		return emit("local_connection_changes", value)
 	case "catalog/keys":
-		var f siteSelection
-		if decodeUpstreamFilters(item, &f) != nil {
+		var f struct {
+			siteSelection
+			AccountID string `json:"accountId"`
+		}
+		if decodeUpstreamFilters(item, &f) != nil || f.AccountID != "" && !upstream.SafeAIBusinessID(f.AccountID) {
 			return failure("invalid", "Key 目录筛选参数无效")
 		}
-		sites, err := b.resolveSites(ctx, f, false)
+		if f.AccountID != "" && len(f.SiteIDs) == 0 && len(f.SiteNames) == 0 {
+			f.AllSites = true
+		}
+		sites, err := b.resolveSites(ctx, f.siteSelection, false)
 		if err != nil {
 			return failure("invalid", err.Error())
 		}
 		items, err := reader.AIKeyCatalog(ctx, b.owner.UserID, b.owner.WorkspaceID, sites)
 		if err != nil {
 			return failure("storage_error", "读取已保存的 Key 用量目录失败")
+		}
+		if f.AccountID != "" {
+			for i := range items {
+				for j := range items[i].Items {
+					entry := &items[i].Items[j]
+					entry.Bindings = slices.DeleteFunc(entry.Bindings, func(b upstream.AIKeyCatalogBinding) bool { return b.AccountID != f.AccountID })
+				}
+				items[i].Items = slices.DeleteFunc(items[i].Items, func(v upstream.AIKeyCatalogItem) bool { return len(v.Bindings) == 0 })
+			}
 		}
 		return emit("local_key_usage", items)
 	case "price/models":

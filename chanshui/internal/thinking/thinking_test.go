@@ -259,15 +259,30 @@ func TestCheckSignedModelMatchKeepsFullScore(t *testing.T) {
 		first:  Metrics{Status: 200, ThinkLen: 10, SigLen: len(original), ThinkingText: "x", Signature: original},
 		replay: replay,
 	}
-	v, err := Check(context.Background(), fc, "claude-opus-4-8")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v.SignedModel != "claude-opus-4-8" || v.SignedModelMatch == nil || !*v.SignedModelMatch {
-		t.Fatalf("signed model state = %q / %v", v.SignedModel, v.SignedModelMatch)
-	}
-	if v.Score != 10 || v.MaxScore != 10 || !v.Pass {
-		t.Fatalf("score = %d/%d pass=%v, want 10/10 true", v.Score, v.MaxScore, v.Pass)
+	for _, model := range []string{
+		"claude-opus-4-8",
+		"anthropic/[vip]claude-opus-4-8",
+		"anthropic/[vip]claude-opus-4-8[1m]",
+		"anthropic/[vip]claude-opus-4-8-discount[1m]",
+		"anthropic/[vip]claude-sonnet-4-8[1m]",
+	} {
+		t.Run(model, func(t *testing.T) {
+			v, err := Check(context.Background(), fc, model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantMatch := model != "anthropic/[vip]claude-sonnet-4-8[1m]"
+			if v.SignedModel != "claude-opus-4-8" || v.SignedModelMatch == nil || *v.SignedModelMatch != wantMatch {
+				t.Errorf("signed model = %q, match=%v, want %v", v.SignedModel, v.SignedModelMatch, wantMatch)
+			}
+			wantScore := 10
+			if !wantMatch {
+				wantScore = 8
+			}
+			if v.Score != wantScore || v.MaxScore != 10 || v.Pass != wantMatch {
+				t.Errorf("score = %d/%d pass=%v, want %d/10 %v", v.Score, v.MaxScore, v.Pass, wantScore, wantMatch)
+			}
+		})
 	}
 }
 
@@ -333,6 +348,38 @@ func TestCheckWithSeedReusesQuestionSignature(t *testing.T) {
 	}
 	if !strings.Contains(v.Reason, "复用 Q6 的签名") {
 		t.Fatalf("reason = %q", v.Reason)
+	}
+}
+
+func TestCheckWithSeedPreservesPriorSystemOnReplay(t *testing.T) {
+	const wantSystem = "禁止使用任何工具。最终答案单独一行。"
+	fc := &fakeCaller{replay: func(req CallRequest) (Metrics, error) {
+		if req.System != wantSystem {
+			return Metrics{Status: 400, Err: "messages.1.content.0: Invalid `signature` in `thinking` block"}, nil
+		}
+		return validReplay(req)
+	}}
+	v, err := CheckWithSeed(context.Background(), fc, "claude-opus-5-6", Seed{
+		ID: "Q6", Prompt: "candy question", System: wantSystem,
+		Metrics: Metrics{Status: 200, ThinkingText: "summary", Signature: testValidSig, Answer: "21"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.Pass || !v.OriginalReplay || !v.TamperRejected || v.Score != 10 {
+		t.Fatalf("expected 10/10 pass when Seed.System is preserved on prefix-bound 5.6 replay, got %+v", v)
+	}
+	replayCount := 0
+	for _, req := range fc.calls {
+		if req.Replay != nil {
+			replayCount++
+			if req.System != wantSystem {
+				t.Fatalf("replay call missing Seed.System: got %q want %q", req.System, wantSystem)
+			}
+		}
+	}
+	if replayCount != 2 {
+		t.Fatalf("replayCount = %d, want 2", replayCount)
 	}
 }
 
@@ -747,5 +794,120 @@ func TestCheckZeroesScoreOnSyntheticTamperShim(t *testing.T) {
 				t.Fatalf("synthetic tamper shim must set SigForged and zero score: %+v", v)
 			}
 		})
+	}
+}
+
+func TestIsSyntheticTamperShimTruncatedDetailZeroFPAndShortShimAntiEvasion(t *testing.T) {
+	tempWithReqID := "上游不接受当前模型或接口路径（HTTP 400）\nHTTP 400 invalid_request_error This model rejected a sampling parameter. Check temperature, top_p and top_k and remove unsupported fields. (request id: 20261223011639258930123)"
+
+	// Negative (0 FP on live path): verbose honest relay 400 carrying trailing
+	// "(request id: ...)" (preserved by safeDetail even when >380 runes) must pass 12/12.
+	honestPreserved := "上游不接受当前工具调用参数，已停止重复发送相同参数（HTTP 400）\nHTTP 400 invalid_request_error Claude could not verify a previous thinking signature. Preserve the model, tools and full history. Concatenate all signature_delta fragments in order for each block. If the history is incomplete, start a new conversation with a text summary only. (request id: 20261223011639258930123)"
+	if reason, forged := IsSyntheticTamperShim(honestPreserved, tempWithReqID); forged {
+		t.Fatalf("honest verbose 400 with preserved request id must not trigger synthetic shim, got %q", reason)
+	}
+
+	fc := &fakeCaller{
+		first: Metrics{Status: 200, ThinkLen: 400, SigLen: len(testValidSig), ThinkingText: "step by step", Signature: testValidSig},
+		replay: func(req CallRequest) (Metrics, error) {
+			if req.Temperature != nil {
+				return Metrics{Status: 400, Err: tempWithReqID}, nil
+			}
+			if req.Replay != nil && req.Replay.Signature == testValidSig {
+				return Metrics{Status: 200, Answer: "I'm Claude, made by Anthropic."}, nil
+			}
+			return Metrics{Status: 400, Err: honestPreserved}, nil
+		},
+	}
+	v, err := Check(context.Background(), fc, "claude-opus-5-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.SigForged || !v.Pass || v.Score != 12 || !v.TamperRejected {
+		t.Fatalf("honest verbose 400 with request id should pass 12/12, got %+v", v)
+	}
+
+	// Positive (anti-evasion on LIVE path): padded >380-rune synthetic shim
+	// without "(request id: ...)" clipped by safeDetail to 381 runes ending in "…"
+	// MUST STILL BE CAUGHT (regression for live red-team bypass).
+	padded381Shim := "上游不接受当前工具调用参数，已停止重复发送相同参数（HTTP 400）\nHTTP 400 invalid_request_error Claude could not verify a previous thinking signature. Preserve the model, tools and full history. Concatenate all signature_delta fragments in order for each block. If the history is incomplete, start a new conversation with a text summary only. Please remove the prefill and resend the complete request including every signed thinking block exactl…"
+	if _, forged := IsSyntheticTamperShim(padded381Shim, tempWithReqID); !forged {
+		t.Fatalf("live padded 381-rune synthetic shim without request id must be caught")
+	}
+	// Even under legacy rescore flag, a 381-rune padded shim is NOT a legacy 281-rune clip.
+	if _, forged := IsSyntheticTamperShimWithLegacyTrunc(padded381Shim, tempWithReqID, true); !forged {
+		t.Fatalf("381-rune padded shim must be caught even with legacy 280-rune rescore flag")
+	}
+
+	// Positive (anti-evasion on LIVE path): crafted 281-rune shim ending in "…"
+	// without request id MUST STILL BE CAUGHT on live traffic, while legacy
+	// pre-v0.1.172 rescore exempts exact 281-rune clips.
+	legacy281Trunc := "上游不接受当前工具调用参数，已停止重复发送相同参数（HTTP 400）\nHTTP 400 invalid_request_error Claude could not verify a previous thinking signature. Preserve the model, tools and full history. Concatenate all signature_delta fragments in order for each block. If the history is incomplete, start a new conversation with a text summary only. (r…"
+	if _, forged := IsSyntheticTamperShim(legacy281Trunc, tempWithReqID); !forged {
+		t.Fatalf("live path must not exempt 281-rune ellipsis string without request id")
+	}
+	if reason, forged := IsSyntheticTamperShimWithLegacyTrunc(legacy281Trunc, tempWithReqID, true); forged {
+		t.Fatalf("legacy pre-v0.1.172 281-rune truncated honest 400 must be exempted in rescore, got %q", reason)
+	}
+
+	// Positive (anti-evasion): a short synthetic shim manually appending "…"
+	// (<280 runes) must still trigger wrapper-split detection.
+	shortShimWithEllipsis := "上游拒绝请求参数，请核对模型及接口兼容性（HTTP 400）\nHTTP 400 invalid_request_error thinking signature verifier unavailable…"
+	if _, forged := IsSyntheticTamperShim(shortShimWithEllipsis, tempWithReqID); !forged {
+		t.Fatalf("short synthetic shim ending with ellipsis must still be caught")
+	}
+
+	// Positive (Rule 2 priority): confirmed synthetic suffix still triggers
+	// even if the message is 281 runes and ends with "…" under legacy rescore.
+	longRule2 := "HTTP 400 invalid_request_error Invalid `signature` in `thinking` block. Return the original signed block unchanged. " + strings.Repeat("x", 164) + "…"
+	if _, forged := IsSyntheticTamperShimWithLegacyTrunc(longRule2, tempWithReqID, true); !forged {
+		t.Fatalf("Rule 2 synthetic suffix must still be caught even at 281 runes")
+	}
+}
+
+func TestReconcileSyntheticTamperShim(t *testing.T) {
+	truncatedHonest := "上游不接受当前工具调用参数，已停止重复发送相同参数（HTTP 400）\nHTTP 400 invalid_request_error Claude could not verify a previous thinking signature. Preserve the model, tools and full history. Concatenate all signature_delta fragments in order for each block. If the history is incomplete, start a new conversation with a text summary only. (r…"
+	tempWithReqID := "上游不接受当前模型或接口路径（HTTP 400）\nHTTP 400 invalid_request_error This model rejected a sampling parameter. Check temperature, top_p and top_k and remove unsupported fields. (request id: 20261223011639258930123)"
+
+	vHonest := Verdict{
+		MaxScore:            12,
+		ThinkLen:            570,
+		ThinkingText:        "step by step",
+		SignaturePresent:    true,
+		Signature:           testValidSig,
+		SigLen:              len(testValidSig),
+		SigClass:            "标准信封（无时间戳，密文 320 字节）",
+		SigFieldCount:       5,
+		Source:              "Q6",
+		OriginalReplay:      true,
+		SelfReport:          "I'm Claude, an AI assistant made by Anthropic.",
+		FamilyConsistent:    true,
+		TamperStatus:        400,
+		TamperError:         truncatedHonest,
+		TemperatureRejected: true,
+		TemperatureError:    tempWithReqID,
+		SigForged:           true,
+		SigForgeReason:      syntheticWrapperSplitReason,
+	}
+	if !ReconcileSyntheticTamperShim(&vHonest) {
+		t.Fatalf("expected truncated honest verdict to reconcile")
+	}
+	if vHonest.SigForged || vHonest.SigForgeReason != "" || vHonest.Score != 12 || !vHonest.Pass || !vHonest.TamperRejected || vHonest.AwSB == nil {
+		t.Fatalf("unexpected reconciled honest verdict: %+v", vHonest)
+	}
+
+	// Real short synthetic shim must remain untouched.
+	vRealShim := vHonest
+	vRealShim.SigForged = true
+	vRealShim.SigForgeReason = syntheticWrapperSplitReason
+	vRealShim.Score = 0
+	vRealShim.Pass = false
+	vRealShim.TamperRejected = false
+	vRealShim.TamperError = "上游拒绝请求参数，请核对模型及接口兼容性（HTTP 400）\nHTTP 400 invalid_request_error thinking signature verifier unavailable"
+	if ReconcileSyntheticTamperShim(&vRealShim) {
+		t.Fatalf("real short synthetic shim must not reconcile")
+	}
+	if !vRealShim.SigForged || vRealShim.Score != 0 {
+		t.Fatalf("real short shim state mutated: %+v", vRealShim)
 	}
 }

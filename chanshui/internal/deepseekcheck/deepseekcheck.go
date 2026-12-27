@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
 // RawResponse mirrors gateway.ChatRawResult so deepseekcheck stays decoupled
@@ -112,10 +114,7 @@ func isOfficialToolCallID(id string) (bool, string) {
 // deviation rather than a hard failure so future official rollouts never cause
 // false negatives on genuine keys.
 func expectedFingerprint(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.Index(m, "/"); i >= 0 {
-		m = m[i+1:]
-	}
+	m := integrity.BaseModelName(model)
 	switch {
 	case m == "deepseek-v4-pro" || strings.HasPrefix(m, "deepseek-v4-pro-"):
 		return "d400d062347a13495558bb956f2a0a0c"
@@ -440,7 +439,9 @@ func isRateLimit400(status int, body []byte, errText string) bool {
 	for _, kw := range []string{
 		"rate limit", "rate_limit", "too many requests", "concurrency",
 		"concurrent", "quota", "overloaded", "server is busy",
-		"限流", "并发", "请求过于频繁", "配额",
+		"no available account", "no available channel", "no available upstream",
+		"no available provider", "no available node",
+		"限流", "并发", "请求过于频繁", "配额", "无可用账号", "无可用渠道", "暂无可用",
 	} {
 		if strings.Contains(lower, kw) {
 			return true

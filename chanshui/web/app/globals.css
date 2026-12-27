@@ -3504,6 +3504,11 @@ input[type="password"]::-webkit-credentials-auto-fill-button {
   gap: 14px;
   margin-top: 18px;
 }
+.form-bottom .protocol-notice {
+  margin: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
 .detect-extras {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

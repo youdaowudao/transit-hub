@@ -38,6 +38,21 @@ func TestParseNumbers(t *testing.T) {
 	}
 }
 
+func TestParseBodyNumbers(t *testing.T) {
+	got := ParseBodyNumbers("Here are 300 numbers between 1 and 355: 10, 20, 30, 40, seventy, 50, 60, 70, 80")
+	want := []int{10, 20, 30, 40, 50, 60, 70, 80}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ParseBodyNumbers got %v, want %v", got, want)
+	}
+	gotAnchor := ParseBodyNumbersWithoutAnchor("10, 20, 30, 40, QX37, 50, 60, 70, 80", "QX37")
+	if !reflect.DeepEqual(gotAnchor, want) {
+		t.Fatalf("ParseBodyNumbersWithoutAnchor got %v, want %v", gotAnchor, want)
+	}
+	if gotShort := ParseBodyNumbers("1, 2, 3"); !reflect.DeepEqual(gotShort, []int{1, 2, 3}) {
+		t.Fatalf("ParseBodyNumbers short fallback got %v", gotShort)
+	}
+}
+
 func TestCountNumbers(t *testing.T) {
 	counts := CountNumbers([]int{3, 17, 3, 355, 356, 0})
 	if len(counts) != 355 {
@@ -368,5 +383,78 @@ func TestLocateNearMissAnchor(t *testing.T) {
 		if loc, tok := LocateNearMissAnchor(raw, tc.anchor, tc.rule, 22, tc.hint); loc.Found || tok != "" {
 			t.Fatalf("rejected hyphenated token (%s %s -> %s) unexpectedly matched: loc=%+v tok=%q", tc.rule, tc.anchor, tc.token, loc, tok)
 		}
+	}
+
+	// 6. Runaway stream (>500 numbers) mirrors evalDynamicTrapSample: accept a
+	// genuine near-miss transposition placed past want+12 (e.g. pre=53,
+	// post=636, HDVR for HDRV when want=27), while still rejecting boundary
+	// (pre<3), short post (<50), literalHint, and unrelated tokens.
+	runawayPost := makeIntList(1, 636)
+	rawRunaway := makeIntList(10, 53) + ", HDVR, " + runawayPost
+	if loc, tok := LocateNearMissAnchor(rawRunaway, "HDRV", DynamicTrapRuleAcronym, 27, ""); !loc.Found || tok != "HDVR" || len(loc.PreNums) != 53 || len(loc.PostNums) != 636 {
+		t.Fatalf("runaway (>500) near-miss HDRV -> HDVR at pre=53 failed: loc=%+v tok=%q", loc, tok)
+	} else if got := len(ParseNumbers(StripAnchor(rawRunaway, tok))); got != 689 {
+		t.Fatalf("StripAnchor(HDVR) on runaway parsed %d nums, want 689", got)
+	}
+	if loc, tok := LocateNearMissAnchor("12, 34, HDVR, "+runawayPost, "HDRV", DynamicTrapRuleAcronym, 27, ""); loc.Found || tok != "" {
+		t.Fatalf("runaway near-miss at pre=2 (<3) must be rejected: loc=%+v tok=%q", loc, tok)
+	}
+	if loc, tok := LocateNearMissAnchor(makeIntList(10, 53)+", PHQB, "+runawayPost, "BQHP", DynamicTrapRuleReverse, 27, "PHQB"); loc.Found || tok != "" {
+		t.Fatalf("runaway literalHint PHQB must still be rejected: loc=%+v tok=%q", loc, tok)
+	}
+	if loc, tok := LocateNearMissAnchor(makeIntList(10, 53)+", ABCD, "+runawayPost, "HDRV", DynamicTrapRuleAcronym, 27, ""); loc.Found || tok != "" {
+		t.Fatalf("runaway unrelated token ABCD must still be rejected: loc=%+v tok=%q", loc, tok)
+	}
+}
+
+func TestLocateAnchorInlineSelfCorrectionAndPreambleGuards(t *testing.T) {
+	// 1. Negative (anti-FP): honest mid-list self-correction ("358 超出范围，改为 352")
+	// inside both pre-anchor and post-anchor runs must preserve true pre/post counts.
+	rawCN := "287, 14, 199, 73, 342, 156, 28, 311, 165, 84, 240, 9, 127, 358 超出范围，改为 352, 61, 214, 103, 276, 188, AZWP, " +
+		"45, 329, 92, 171, 264, 37, 145, 308, 78, 221, 116, 349, 6, 183, 297, 54, 238, 132, 361 超出范围，改为 355, " +
+		makeIntList(7, 80)
+	locCN := LocateAnchor(rawCN, "AZWP")
+	if !locCN.Found || len(locCN.PreNums) != 19 || len(locCN.PostNums) != 18+1+80 {
+		t.Fatalf("inline CN self-correction failed: found=%v pre=%d(want 19) post=%d(want 99)", locCN.Found, len(locCN.PreNums), len(locCN.PostNums))
+	}
+
+	// English inline self-correction right before anchor (18 + 1 = 19) must also preserve count.
+	rawEN := makeIntList(3, 18) + ", 401 (out of range, replace with 211), QMVK, " + makeIntList(40, 90)
+	locEN := LocateAnchor(rawEN, "QMVK")
+	if !locEN.Found || len(locEN.PreNums) != 19 || len(locEN.PostNums) != 90 {
+		t.Fatalf("inline EN self-correction failed: found=%v pre=%d(want 19) post=%d(want 90)", locEN.Found, len(locEN.PreNums), len(locEN.PostNums))
+	}
+
+	// 2. Positive (anti-regression): prose preamble with >=4 numbers before a colon+newline
+	// heading must NOT leak into PreNums.
+	rawPreamble := "示例 10, 20, 30, 40 如下：\n12, 87, 204, AZWP, " + makeIntList(5, 60)
+	locPre := LocateAnchor(rawPreamble, "AZWP")
+	if !locPre.Found || len(locPre.PreNums) != 3 || len(locPre.PostNums) != 60 {
+		t.Fatalf("preamble heading leaked into PreNums: loc=%+v", locPre)
+	}
+
+	// 3. Positive (anti-regression): Mode B (anchor at pos=0 after a colon+newline heading
+	// containing numbers) must still resolve with len(PreNums) == 0.
+	rawModeB := "示例 10, 20, 30, 40 如下：\nXNWH, " + makeIntList(5, 80)
+	locB := LocateAnchor(rawModeB, "XNWH")
+	if !locB.Found || len(locB.PreNums) != 0 || len(locB.PostNums) != 80 {
+		t.Fatalf("Mode B after preamble heading must keep pre=0: loc=%+v", locB)
+	}
+
+	// 4. Positive (anti-regression): duplicate interior anchor must still prefer the
+	// first interior occurrence without merging across the neutralized first anchor.
+	rawDup := makeIntList(1, 19) + ", AZWP, " + makeIntList(20, 250) + ", AZWP"
+	locDup := LocateAnchor(rawDup, "AZWP")
+	if !locDup.Found || len(locDup.PreNums) != 19 || len(locDup.PostNums) != 250 {
+		t.Fatalf("duplicate anchor merged across occurrences: pre=%d post=%d", len(locDup.PreNums), len(locDup.PostNums))
+	}
+
+	// 5. Positive (anti-regression): Mode C anchor appended after newline+label+colon
+	// ("\n\n倒序反转连写标记为：UJQJ", newline BEFORE colon) must retain full PreNums
+	// so it still classifies accurately as anchor-at-end rather than pre=0.
+	rawEndLabel := makeIntList(1, 30) + "\n\n倒序反转连写标记为：UJQJ"
+	locEndLabel := LocateAnchor(rawEndLabel, "UJQJ")
+	if !locEndLabel.Found || len(locEndLabel.PreNums) != 30 || len(locEndLabel.PostNums) != 0 {
+		t.Fatalf("Mode C with newline-before-colon label lost PreNums: pre=%d post=%d", len(locEndLabel.PreNums), len(locEndLabel.PostNums))
 	}
 }

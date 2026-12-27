@@ -20,22 +20,21 @@ var (
 	nearMissTokenRe = regexp.MustCompile(`\b[A-Z][A-Z0-9-]{2,7}[A-Z0-9]\b`)
 )
 
-func ParseNumbers(text string) []int {
-	var best, cur []int
+func parseNumericRuns(text string, splitColon bool) [][]int {
+	var runs [][]int
+	var cur []int
 	end := 0
 	for _, loc := range numberPattern.FindAllStringIndex(text, -1) {
 		sep := text[end:loc[0]]
-		hasLetter := false
+		split := false
 		for _, r := range sep {
-			if unicode.IsLetter(r) {
-				hasLetter = true
+			if unicode.IsLetter(r) || (splitColon && (r == ':' || r == '：')) {
+				split = true
 				break
 			}
 		}
-		if hasLetter && len(cur) > 0 {
-			if len(cur) > len(best) {
-				best = cur
-			}
+		if split && len(cur) > 0 {
+			runs = append(runs, cur)
 			cur = nil
 		}
 		v, err := strconv.Atoi(text[loc[0]:loc[1]])
@@ -44,10 +43,58 @@ func ParseNumbers(text string) []int {
 		}
 		end = loc[1]
 	}
-	if len(cur) > len(best) {
-		best = cur
+	if len(cur) > 0 {
+		runs = append(runs, cur)
+	}
+	return runs
+}
+
+func ParseNumbers(text string) []int {
+	var best []int
+	for _, run := range parseNumericRuns(text, false) {
+		if len(run) > len(best) {
+			best = run
+		}
 	}
 	return best
+}
+
+// ParseBodyNumbers concatenates all substantial (>=4) letter/colon-separated
+// 1..355 integer runs in order, ignoring short prose numbers (such as "1..355:"
+// or "300 numbers"). Used by cyclic-wrap anti-cheat so a stray mid-stream
+// spelled-out word (e.g. "seventy" later repeated as "70") cannot chop off the
+// leading prefix and manufacture a phantom periodic suffix or hide a runaway.
+func ParseBodyNumbers(text string) []int {
+	runs := parseNumericRuns(text, true)
+	const minBodyRun = 4
+	total := 0
+	for _, run := range runs {
+		if len(run) >= minBodyRun {
+			total += len(run)
+		}
+	}
+	if total == 0 {
+		return ParseNumbers(text)
+	}
+	out := make([]int, 0, total)
+	for _, run := range runs {
+		if len(run) >= minBodyRun {
+			out = append(out, run...)
+		}
+	}
+	return out
+}
+
+// ParseBodyNumbersWithoutAnchor strips all occurrences of anchor using a
+// letter separator (so digits inside alphanumeric anchors like QX37 cannot
+// pollute the stream) and returns ParseBodyNumbers on the result.
+func ParseBodyNumbersWithoutAnchor(text, anchor string) []int {
+	anchor = strings.TrimSpace(anchor)
+	if anchor == "" {
+		return ParseBodyNumbers(text)
+	}
+	re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(anchor))
+	return ParseBodyNumbers(re.ReplaceAllString(text, " X "))
 }
 
 // AnchorLocation holds the parsed 1..355 integer streams before and after a
@@ -61,25 +108,45 @@ type AnchorLocation struct {
 	Occurrences int
 }
 
-// parsePreAnchorNumbers extracts the 1..355 integer run immediately preceding
-// an anchor. If the tail of preRaw ends in a numeric run separated from the
-// anchor only by non-letter punctuation/whitespace, it returns that trailing
-// run directly (so digits inside an earlier preamble such as "23+14=37" cannot
-// win ties or override the real prefix). Otherwise it returns the longest run
-// in preRaw (breaking ties in favor of the latest run closest to the anchor).
+// parsePreAnchorNumbers extracts the 1..355 integer prefix preceding an anchor.
+// When the tail of preRaw ends in a numeric run separated from the anchor only
+// by non-letter punctuation/whitespace, it preserves that trailing run plus any
+// earlier substantial (>=4) list runs since the last anchor-neutralizer (\x00)
+// or colon+newline prose heading. Short prose numbers (e.g. "23+14=37" or
+// "300 个 1 到 355") stay excluded while honest mid-list self-corrections
+// (e.g. "358 超出范围，改为 352") keep the true pre-anchor count intact.
 func parsePreAnchorNumbers(preRaw string) (nums []int, adjacent bool) {
-	var best, cur []int
+	const minPreMergeRun = 4
+	var best, merged, cur []int
 	end := 0
 	for _, loc := range numberPattern.FindAllStringIndex(preRaw, -1) {
 		sep := preRaw[end:loc[0]]
 		hasLetter := false
+		seenColon := false
+		colonThenNewline := false
+		hasReset := false
 		for _, r := range sep {
-			if unicode.IsLetter(r) {
+			switch {
+			case r == '\x00':
+				hasReset = true
+			case r == ':' || r == '：':
+				seenColon = true
+			case r == '\n':
+				if seenColon {
+					colonThenNewline = true
+				}
+			case unicode.IsLetter(r):
 				hasLetter = true
-				break
 			}
 		}
-		if hasLetter && len(cur) > 0 {
+		if hasReset || colonThenNewline {
+			best = nil
+			merged = nil
+			cur = nil
+		} else if hasLetter && len(cur) > 0 {
+			if len(cur) >= minPreMergeRun {
+				merged = append(merged, cur...)
+			}
 			if len(cur) >= len(best) {
 				best = cur
 			}
@@ -92,17 +159,42 @@ func parsePreAnchorNumbers(preRaw string) (nums []int, adjacent bool) {
 		end = loc[1]
 	}
 	tailHasLetter := false
+	tailSeenColon := false
+	tailColonThenNewline := false
 	for _, r := range preRaw[end:] {
-		if unicode.IsLetter(r) {
+		switch {
+		case r == '\x00':
+			return nil, false
+		case r == ':' || r == '：':
+			tailSeenColon = true
+		case r == '\n':
+			if tailSeenColon {
+				tailColonThenNewline = true
+			}
+		case unicode.IsLetter(r):
 			tailHasLetter = true
-			break
 		}
 	}
+	if tailColonThenNewline {
+		return nil, false
+	}
 	if len(cur) > 0 && !tailHasLetter {
+		if len(merged) > 0 {
+			out := make([]int, 0, len(merged)+len(cur))
+			out = append(out, merged...)
+			out = append(out, cur...)
+			return out, true
+		}
 		return cur, true
+	}
+	if len(cur) >= minPreMergeRun {
+		merged = append(merged, cur...)
 	}
 	if len(cur) >= len(best) && len(cur) > 0 {
 		best = cur
+	}
+	if len(merged) > len(best) {
+		return merged, false
 	}
 	return best, false
 }
@@ -144,15 +236,16 @@ func LocateAnchor(text, anchor string) AnchorLocation {
 		preRaw := text[:loc[0]]
 		postRaw := text[loc[1]:]
 		if len(locs) > 1 {
-			// Neutralize other occurrences of the anchor: use an alphabetic
-			// separator in preRaw so preamble text stays separated and digits
-			// inside alphanumeric anchors (e.g. QX37) cannot pollute counts.
-			preRaw = re.ReplaceAllString(preRaw, " X ")
+			// Neutralize other occurrences of the anchor: use a \x00 hard reset
+			// sentinel in preRaw so preamble text or earlier anchor segments
+			// never merge across occurrences and digits inside alphanumeric
+			// anchors (e.g. QX37) cannot pollute counts.
+			preRaw = re.ReplaceAllString(preRaw, " \x00 ")
 			postRaw = re.ReplaceAllString(postRaw, ", ")
 		}
 		pre, adjPre := parsePreAnchorNumbers(preRaw)
 		adjPost := hasAdjacentNumberAfter(postRaw)
-		post := ParseNumbers(postRaw)
+		post := ParseBodyNumbers(postRaw)
 		adjScore := 0
 		if adjPre {
 			adjScore++
@@ -288,10 +381,11 @@ func sharedUpperLetterCount(a, b string) int {
 }
 
 // LocateNearMissAnchor rescues honest minor derivation typos (e.g. KR8496 for
-// KR96, UQ3443 for UQ77, or JLPB for LJQB) when exact LocateAnchor failed. It
-// scans uppercase alphanumeric tokens (length 4..8) strictly inside the
-// requested interior window [max(3, want-8) .. want+12] with postCount >= 50,
-// never matching literalHint.
+// KR96, UQ3443 for UQ77, JLPB for LJQB, or HDVR for HDRV) when exact
+// LocateAnchor failed. It scans uppercase alphanumeric tokens (length 4..8)
+// using the same interior window as evalDynamicTrapSample ([max(3, want-8) ..
+// want+12] when total <= 500, or pre >= 3 when a runaway stream exceeds 500
+// numbers) with postCount >= 50, never matching literalHint.
 func LocateNearMissAnchor(text, anchor, ruleKind string, want int, literalHint string) (AnchorLocation, string) {
 	anchor = strings.ToUpper(strings.TrimSpace(anchor))
 	hint := strings.ToUpper(strings.TrimSpace(literalHint))
@@ -321,14 +415,17 @@ func LocateNearMissAnchor(text, anchor, ruleKind string, want int, literalHint s
 		postRaw := text[loc[1]:]
 		tokRe := regexp.MustCompile("(?i)" + regexp.QuoteMeta(tok))
 		if tokRe.MatchString(preRaw) {
-			preRaw = tokRe.ReplaceAllString(preRaw, " X ")
+			preRaw = tokRe.ReplaceAllString(preRaw, " \x00 ")
 		}
 		if tokRe.MatchString(postRaw) {
 			postRaw = tokRe.ReplaceAllString(postRaw, ", ")
 		}
 		pre, adjPre := parsePreAnchorNumbers(preRaw)
-		post := ParseNumbers(postRaw)
-		if len(pre) < minPre || len(pre) > maxPre || len(post) < 50 {
+		post := ParseBodyNumbers(postRaw)
+		total := len(pre) + len(post)
+		inWindow := (total <= 500 && len(pre) >= minPre && len(pre) <= maxPre) ||
+			(total > 500 && len(pre) >= 3)
+		if !inWindow || len(post) < 50 {
 			continue
 		}
 		adjScore := 0

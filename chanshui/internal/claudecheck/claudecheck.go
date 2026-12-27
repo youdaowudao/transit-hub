@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 	"github.com/kiss-kedaya/chanshui/internal/polygen"
 )
 
@@ -219,7 +220,7 @@ func binding(ctx context.Context, c Caller, model string, opts Options, timeoutS
 	return check
 }
 
-// preservedThinkingModels lists the 7 official Anthropic models that enforce
+// preservedThinkingModels lists the official Anthropic models that enforce
 // preserved-thinking prefix checks under thinking-binding-controls-2026-08-01.
 // Other thinking-capable models document returning "input_transformations": [].
 var preservedThinkingModels = []string{
@@ -227,6 +228,8 @@ var preservedThinkingModels = []string{
 	"mythos-5-2",
 	"fable-5-1",
 	"mythos-5-1",
+	"opus-5-6",
+	"sonnet-5-6",
 	"opus-5-5",
 	"sonnet-5-5",
 	"haiku-5-5",
@@ -263,10 +266,7 @@ func isCompactUnsupported(errText string) bool {
 }
 
 func isLegacyCompactTokenizer(model string) bool {
-	id := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndexByte(id, '/'); i >= 0 {
-		id = id[i+1:]
-	}
+	id := integrity.BaseModelName(model)
 	norm := strings.ReplaceAll(id, ".", "-")
 	if strings.HasPrefix(norm, "claude-2") ||
 		strings.HasPrefix(norm, "claude-3") ||

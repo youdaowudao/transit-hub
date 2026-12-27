@@ -79,7 +79,12 @@ function unqualifiedModel(model: string): string {
     m = m.slice(end + 1).trim();
   }
   const slash = m.lastIndexOf("/");
-  if (slash >= 0) m = m.slice(slash + 1);
+  if (slash >= 0) m = m.slice(slash + 1).trim();
+  while (m.startsWith("[")) {
+    const end = m.indexOf("]");
+    if (end <= 0 || end + 1 >= m.length) break;
+    m = m.slice(end + 1).trim();
+  }
   return m;
 }
 
@@ -96,11 +101,16 @@ const ROUTING_VARIANT_SUFFIXES = [
   ":floor",
   ":free",
   "-free",
+  ":discount",
+  "-discount",
   "-minimal",
   "-medium",
   "-xhigh",
   "-high",
   "-low",
+  "-abliterated",
+  "-uncensored",
+  "-unc",
 ];
 
 function stripRoutingVariantSuffix(model: string): string {
@@ -109,9 +119,19 @@ function stripRoutingVariantSuffix(model: string): string {
     let stripped = false;
     for (const suffix of ROUTING_VARIANT_SUFFIXES) {
       if (m.endsWith(suffix) && m.length > suffix.length) {
-        m = m.slice(0, -suffix.length);
+        m = m.slice(0, -suffix.length).trim();
         stripped = true;
         break;
+      }
+    }
+    if (!stripped && m.endsWith("]")) {
+      const open = m.lastIndexOf("[");
+      if (open > 0) {
+        const trimmed = m.slice(0, open).trim();
+        if (trimmed) {
+          m = trimmed;
+          stripped = true;
+        }
       }
     }
     if (!stripped) return m;
@@ -126,8 +146,44 @@ export function nativeDetectionProtocol(model: string): "openai" | "anthropic" |
   return "auto";
 }
 
-export function modelFamily(model: string): string {
+// Mirror the author's raw identity and protocol checks for the pre-submit notice.
+// A retry only runs the failed probes from the original report.
+export function additionalAuditEndpoints(
+  model: string,
+  protocol: string,
+  { preset, retryIds, baseURL }: { preset?: string; retryIds?: string[]; baseURL?: string } = {},
+): string[] {
   const m = unqualifiedModel(model);
+  const primary = !protocol || protocol === "auto" ? nativeDetectionProtocol(model) : protocol;
+  const runs = (id: string) => !retryIds || retryIds.includes(id);
+  const paths: string[] = [];
+  if (m.startsWith("claude-")) {
+    if (primary !== "anthropic" && ["thinking", "identity_signals", "claude_deep", "cache_force"].some(runs)) {
+      paths.push("/v1/messages");
+    }
+    if (runs("thinking")) paths.push("/v1/messages/count_tokens");
+  }
+  const identityChat = /^(gpt-[56]|gemini-[34])/.test(m) && runs("identity_signals");
+  const kimiChat = /^(kimi|moonshot[-.])/.test(m) && runs("kimi_kvv");
+  const deepseek = m.startsWith("deepseek");
+  // Go's url.Parse decodes the path without resolving dot segments. The URL
+  // constructor would discard those segments before the detector sees them.
+  const rawPath = baseURL?.trim().match(/^https?:\/\/[^/?#]+(\/[^?#]*)?/i)?.[1] || "";
+  const path = rawPath.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const anthropicPath = path.toLowerCase().split("/").includes("anthropic");
+  const deepseekChat = deepseek && primary !== "anthropic" && !anthropicPath && runs("deepseek_official");
+  if (primary !== "chat" && primary !== "auto" && (identityChat || kimiChat || deepseekChat)) {
+    paths.push("/v1/chat/completions");
+  }
+  if (primary === "anthropic" && /^(gpt-(4o|4\.1|4\.5|5|6)|o[134]|codex-)/.test(m) && runs("gpt_official")) {
+    paths.push("/v1/responses");
+  }
+  if (deepseek && (deepseekChat || (preset !== "fast" && runs("web")))) paths.push("/v1/tools/search");
+  return paths;
+}
+
+export function modelFamily(model: string): string {
+  const m = stripRoutingVariantSuffix(unqualifiedModel(model));
   if (m.startsWith("claude")) return "claude";
   if (m.startsWith("gpt") || m.startsWith("codex") || /^o[134](?:[.-]|$)/.test(m) || m.includes("chatgpt")) return "gpt";
   if (m.startsWith("gemini")) return "gemini";
@@ -183,7 +239,7 @@ export function requiresVisionAccuracy(model: string): boolean {
 
 export function isFlagshipGPTReasoning(model: string): boolean {
   if (!requiresVisionAccuracy(model) || modelFamily(model) !== "gpt") return false;
-  const m = unqualifiedModel(model || "");
+  const m = stripRoutingVariantSuffix(unqualifiedModel(model || ""));
   return !/-(?:mini|nano|chat|instant|lite|flash)(?:-|$)/.test(m);
 }
 
@@ -285,12 +341,16 @@ export function fingerprintState(
   requested: string,
   family: string,
   topModel = "",
-  opts: { behavioral?: boolean; prob?: number } = {},
+  opts: { behavioral?: boolean; prob?: number; uncalibrated?: boolean } = {},
 ): FingerprintState {
   // Behavioral attribution has no numeric baseline, so it never judges a model.
   if (opts.behavioral) return "match";
   const differs = claimDiffers(requested, family, topModel);
   if (!differs) return "match";
+  // Single-provider local reference baselines inherit the upstream library's
+  // softmax temperature without cross-provider recalibration and explicitly
+  // disclaim standalone identity proof.
+  if (opts.uncalibrated) return "suspicious";
   return (opts.prob ?? 0) >= 0.999 ? "fake" : "suspicious";
 }
 
@@ -302,6 +362,7 @@ export function resolveFingerprintState(
   return fingerprintState(model || "", f.family || "", f.top_model || "", {
     behavioral: f.basis === "behavioral",
     prob: f.top_prob,
+    uncalibrated: f.reference?.calibration === "inherited_candidate_weights_not_recalibrated",
   });
 }
 
@@ -690,8 +751,8 @@ export function effectiveInjection(inj: DetectVerdict["injection"]): EffectiveIn
     if (sorted.length >= 2 && pMax.n > pMin.n) {
       const slope = (pMax.total - pMin.total) / (pMax.n - pMin.n);
       const intercept = Math.round(pMin.total - slope * pMin.n);
-      if (slope > 0 && slope <= 1.2 && intercept > 0) {
-        visible = intercept;
+      if (slope > 0 && slope <= 1.2) {
+        if (intercept > 0) visible = intercept;
         fitted = true;
       }
     }

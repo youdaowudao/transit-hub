@@ -8,11 +8,13 @@ import Icon from "@/components/Icon";
 export default function RetryFailedBar({
   reportId,
   failedCount,
+  auditPaths,
   onRetried,
   placement = "banner",
 }: {
   reportId: string;
   failedCount: number;
+  auditPaths: string[];
   onRetried: () => void;
   placement?: "banner" | "timeline";
 }) {
@@ -51,6 +53,11 @@ export default function RetryFailedBar({
             {tr("复用已完成结果，仅补跑请求失败的探针，避免整单重复消耗 token")}
           </span>
           <span className="muted">使用该报告的原账号检测，不修改主站。</span>
+          {auditPaths.length > 0 && (
+            <span className="muted">
+              {tr("专项检测还可能调用 {paths}。请确认账号支持这些接口，额外请求可能计费。", { paths: auditPaths.join(", ") })}
+            </span>
+          )}
         </div>
         <button
           type="button"

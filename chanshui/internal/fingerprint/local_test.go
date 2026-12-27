@@ -51,11 +51,23 @@ func TestNumericModelRelayPrefixesAndVariants(t *testing.T) {
 		{"deepseek/deepseek-v4.1-flash-1214-free", "deepseek-v4.1-flash-1214"},
 		{"deepseek/deepseek-v4.1-flash-1214:free", "deepseek-v4.1-flash-1214"},
 		{"deepseek-v4.1-flash-free", "deepseek-v4.1-flash"},
+		{"deepseek-v4.1-flash-abliterated", "deepseek-v4.1-flash"},
+		{"deepseek-v4.1-flash-1214-unc", "deepseek-v4.1-flash-1214"},
+		{"deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214"},
+		{"deepseek-v4.1-flash-1017-uncensored", "deepseek-v4.1-flash-1017"},
 		{"claude-opus-5-5-high", "claude-opus-5.5"},
 		{"claude-opus-5-5-thinking:free", "claude-opus-5.5"},
+		{"anthropic/claude-opus-5-5-discount", "claude-opus-5.5"},
+		{"claude-opus-5-5:discount", "claude-opus-5.5"},
+		{"claude-opus-5-5[1m]", "claude-opus-5.5"},
+		{"[codex] gpt-6.3-astra  [不补]", "gpt-6.3-astra"},
+		{"[薄][次]gemini-4-neon[0.1]", "gemini-4-neon"},
 		{"[官逆]gemini-4-argon-high", "gemini-4-argon"},
 		{"gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"},
 		{"openai/gpt-6.3-astra:nitro", "gpt-6.3-astra"},
+		{"openai/[vip]gpt-6.3-astra", "gpt-6.3-astra"},
+		{"[relay]openai/[vip]gpt-6.3-astra-discount[1m]", "gpt-6.3-astra"},
+		{"anthropic/[vip]claude-opus-5-5[1m]", "claude-opus-5.5"},
 	}
 	for _, tc := range cases {
 		m := b.NumericModel(tc.query)

@@ -284,6 +284,24 @@ test("ResultCards renders .fp-claim-band, pill tags, .force-cache-rows, and tran
   assert.match(html, /Upstream returned no cache reads; inconclusive\./);
 });
 
+test("ResultCards shows completed Claude checks for a tagged provider model", () => {
+  const ResultCards = loadWithMockedI18n("../components/ResultCards.tsx").default;
+  const verdict = {
+    protocol: "anthropic",
+    thinking: {
+      pass: true, score: 10, max_score: 10, reason: "",
+      strictness: [{ name: "temperature", title: "温度范围", status: 400, pass: true }],
+    },
+    claude_deep: { checks: [], note: "" },
+    force_cache: { steps: [], conclusion: "", note: "" },
+  };
+  for (const model of ["claude-sonnet-5-6", "anthropic/[vip]claude-sonnet-5-6"]) {
+    const html = renderToStaticMarkup(React.createElement(ResultCards, { model, verdict, loading: false }));
+    const cards = ["thinking", "strictness", "deep", "forcecache"];
+    assert.deepEqual(cards.filter((id) => html.includes('id="card-' + id + '"')), cards, model);
+  }
+});
+
 test("ConversationPanel renders interactive chain, auto-selected break inspector, scroll hint, and en translation", () => {
   const ConversationPanel = loadWithMockedI18n("../components/ConversationPanel.tsx", "en").default;
   const html = renderToStaticMarkup(
@@ -807,4 +825,36 @@ test("ResultCards renders GPTOfficialCard with channel_mode badge, new structura
     React.createElement(ResultCardsEn, { verdict: reconciledLegacy, model: "gpt-5.4", loading: false }),
   );
   assert.doesNotMatch(legacyEn, /[\u4e00-\u9fff]/, "English reconciled legacy GPTOfficialCard must not leak Chinese");
+});
+
+test("ResultCards survives null Go slices on cancelled/timeout reports (force_cache.steps=null, etc.)", () => {
+  const ResultCardsZh = loadWithMockedI18n("../components/ResultCards.tsx", "zh").default;
+  const ResultCardsEn = loadWithMockedI18n("../components/ResultCards.tsx", "en").default;
+  const nullableVerdict = {
+    protocol: "anthropic",
+    integrity: { score: 80, coverage: 100, available_weight: 80, applicable_weight: 80, status: "complete", reason: "", signals: null },
+    iq: { score: 0, max: 100, paper_max: 100, complete: false, note: "", per_question: null },
+    knowledge: { status: "unknown", correct: 0, total: 0, label: "知识≈未知", reason: "", rows: null },
+    cache: { pass: null, protocol: "messages", reason: "", samples: null },
+    force_cache: {
+      steps: null,
+      conclusion: "",
+      note: "每步换唯一 nonce",
+      error: "上游响应超时；已尝试 1 次\nPost \"https://*****.***/v1/messages\": context deadline exceeded",
+    },
+  };
+  const zhHtml = renderToStaticMarkup(
+    React.createElement(ResultCardsZh, { verdict: nullableVerdict, model: "claude-fable-5-2", loading: false }),
+  );
+  assert.match(zhHtml, /id="card-forcecache"/);
+  assert.match(zhHtml, /上游响应超时/);
+  assert.doesNotMatch(zhHtml, /force-cache-rows/);
+
+  const enHtml = renderToStaticMarkup(
+    React.createElement(ResultCardsEn, { verdict: nullableVerdict, model: "claude-fable-5-2", loading: false }),
+  );
+  assert.match(enHtml, /id="card-forcecache"/);
+  assert.match(enHtml, /Forced cache audit/);
+  assert.match(enHtml, /error-box error-fold/);
+  assert.doesNotMatch(enHtml, /force-cache-rows/);
 });

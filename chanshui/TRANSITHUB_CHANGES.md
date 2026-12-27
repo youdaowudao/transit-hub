@@ -1,24 +1,33 @@
-# TransitHub 对作者 v0.1.159 的补丁
+# TransitHub 对作者 v0.1.189 的补丁
 
-基线是 `UPSTREAM_VERSION` 的发布标签和提交号；不要用作者 `VERSION` 文件推算版本。以后更新时，从新发布标签重新导出作者代码，逐条移植下表并重跑验收；表中行号为本版参考，不是新版本定位依据。旧 TransitHub 自建执行、重试、成绩和指纹库不要搬回。
+基线是 `UPSTREAM_VERSION` 的发布标签和提交号；不要用作者 `VERSION` 文件推算版本。以后更新时，从新发布标签重新导出作者代码，逐条移植下表并重跑验收；表中列出对应文件和适配用途。旧 TransitHub 自建执行、重试、成绩和指纹库不要搬回。
 
 | 编号 | 文件与位置 | 保留的差异 |
 |---|---|---|
-| P1 | `internal/knowledge/ladder.go:4`、`cutoff.go:419`、`anchors_fixture_test.go:9` | 27 道现有 TransitHub 生效题，含可识别的正确/错误词；弗吉尼亚州长选举沿用固定首问 ID `mamdani`。原测试仍用作者题表；评分器不改。 |
-| P2 | `internal/api/handlers.go:85,402`、`transport.go:213,236`、`internal/gateway/client.go:178`、`claudecode.go:269`、`models.go:19` | 检测、失败项重试、模型列表支持 Anthropic Bearer；缺省仍发 `x-api-key`。 |
-| P3 | `internal/api/handlers.go:424,518,782`、`web/app/page.tsx:67,1144` | 提交、重试默认 32，最多 64；不改全局请求上限。 |
-| P4 | `main.go:31`、`internal/api/handlers.go:232` | 新增 `-detect-rate`（默认 10）；TransitHub 传 60，同时在跑的每来源上限仍为 3。 |
-| P5 | `internal/api/bank_sync.go:175` | 成功检查（含已是最新）记录在作者 SQLite `runtime_state` 表，7 天内不再检查。失败不记；数值库先写，分词器仍尽力更新。 |
-| P6 | `internal/knowledge/market_trap.go:112,122`、`internal/api/handlers.go:277` | 成功行情快照只保存一条，同一个 UTC 昨日跨重启复用；保留作者验证、合并和失败冷却。 |
+| P1 | `internal/knowledge/ladder.go`、`cutoff.go`、`anchors_fixture_test.go` | 27 道现有 TransitHub 生效题，含可识别的正确/错误词；弗吉尼亚州长选举沿用固定首问 ID `mamdani`。原测试仍用作者题表；评分器不改。 |
+| P2 | `internal/api/handlers.go`、`transport.go`、`internal/gateway/client.go`、`claudecode.go`、`models.go` | 检测、失败项重试、模型列表支持 Anthropic Bearer；缺省仍发 `x-api-key`。 |
+| P3 | `internal/api/handlers.go`、`web/app/page.tsx` | 提交、重试默认 32，最多 64；不改全局请求上限。 |
+| P4 | `main.go`、`internal/api/handlers.go` | 新增 `-detect-rate`（默认 10）；TransitHub 传 60，同时在跑的每来源上限仍为 3。 |
+| P5 | `internal/api/bank_sync.go` | 成功检查（含已是最新）记录在作者 SQLite `runtime_state` 表，7 天内不再检查。失败不记；数值库先写，分词器仍尽力更新。 |
+| P6 | `internal/knowledge/market_trap.go`、`internal/api/handlers.go` | 成功行情快照只保存一条，同一个 UTC 昨日跨重启复用；保留作者验证、合并和失败冷却。 |
 | P7 | `web/components/ReportShare.tsx`、`ScoreHero.tsx`、`ResultCards.tsx`、`web/app/history/page.tsx`、`web/lib/i18n-rows-report.ts` | 删除报告内复制外链、战报、证书、核验链接、二维码、徽章。保留复制 ID、导出 JSON、站点备注；备注的六语说明只提历史列表。证书和其他库不动。 |
-| P8 | `web/next.config.mjs:5`、`web/app/layout.tsx:12,48`、`web/public/manifest.webmanifest:5`、`web/components/ResultCards.tsx:40,744` | 构建为 `/chanshui` 路径；保留 Next 导航和运行时报告图片、manifest 图标。 |
-| P9 | `web/components/Sidebar.tsx:236`、`UPSTREAM_VERSION:2` | 页面显示构建时注入的作者标签。 |
-| P10 | `main.go:26`、`internal/api/seal.go:329`、`web/lib/seal.ts:81` | 仅程序显式传 `-allow-plain` 才允许不加密提交；作者加密格式仍可用。HTTP 页面缺少 `crypto.subtle` 时发明文。 |
-| P11 | `web/components/TopBar.tsx:11`、`SiteOverview.tsx:74`、`web/public/sitemap.xml`、TransitHub 后端 `/chanshui` 挂载 | 删除公开 API 文档入口和 `web/app/docs` 页面；调度站不转发作者 `/api/v1` 及其子路径，也不提供 `/docs*`、`/admin*`。作者的 API 处理函数不动。 |
+| P8 | `web/next.config.mjs`、`web/app/layout.tsx`、`web/public/manifest.webmanifest`、`web/components/ResultCards.tsx` | 构建为 `/chanshui` 路径；保留 Next 导航和运行时报告图片、manifest 图标。 |
+| P9 | `web/components/Sidebar.tsx`、`UPSTREAM_VERSION` | 页面显示构建时注入的作者标签。 |
+| P10 | `main.go`、`internal/api/seal.go`、`web/lib/seal.ts` | 仅程序显式传 `-allow-plain` 才允许不加密提交；作者加密格式仍可用。HTTP 页面缺少 `crypto.subtle` 时发明文。 |
+| P11 | `web/components/TopBar.tsx`、`SiteOverview.tsx`、`web/public/sitemap.xml`、TransitHub 后端 `/chanshui` 挂载 | 删除公开 API 文档入口和 `web/app/docs` 页面；调度站不转发作者 `/api/v1` 及其子路径，也不提供 `/docs*`、`/admin*`。作者的 API 处理函数不动。 |
+| P12 | `internal/gateway/retry.go`、`internal/identity/identity.go`、`internal/api/run.go`、`internal/api/pelican.go`、`internal/knowledge/cutoff.go`、Hub 的 `detection_options.go` | 供应商路径前后都可能有方括号标签。检测程序用作者的 `integrity.StripModelPrefixes` 识别协议、模型专项、身份、输出预算和知识边界，Hub 的默认协议按相同顺序识别。发送给上游的模型名称保留原样，显式协议优先。 |
+
+P12 补充。`integrity.BaseModelName` 组合作者的前缀和路由后缀处理，供签名比对、用量标定、Claude 缓存与压缩、GPT 推理检查、DeepSeek 参考指纹、画图预算及旗舰型号判断使用。Kimi 代际识别和用量探针保留显式 thinking 标记。身份探针、分词器另有冒号别名处理。报告卡片复用 `modelFamily`，网页旗舰型号判断同步处理后缀。
+
+P13 检测表单及重试提示。保留作者跨协议专项，`web/lib/report-view.ts` 的 `additionalAuditEndpoints` 根据型号、接口、账号地址路径、检测方案和重试项列出可能额外访问的接口。首页单账号、批量检测和历史页重试按钮前显示接口和计费提示。仅测识图与推理时隐藏提示。相关文件为 `web/app/page.tsx`、`web/app/history/page.tsx`、`web/components/RetryFailedBar.tsx`、`web/lib/i18n-rows.ts` 和 `web/app/globals.css`。
+
+P12 的模型家族识别在 Go 和网页端均使用带前后缀处理的基础型号，确保带标签的 o 系列按 GPT 家族检测。用量判断区分显式开启和关闭思考。P13 对账号路径先解码，再按完整路径段判断 Anthropic 兼容接口。
+
+P14 失败项重试。`internal/api/handlers.go` 从原任务选中的失败探针恢复 Claude 深度体检和强制缓存开关，沿用调度站原有重试请求。成功项目保留原结果，重试再次失败时可继续重试。
 
 P11 的作者测试差异：用户要求直接删除公开接口说明页，且 TransitHub 的 `docs/` 忽略规则本就使源码不在干净检出中。随页删除 `web/tests/docs-page.test.cjs`，并只从 `ux-upgrades.test.cjs`、`seo-contract.test.cjs` 移除或反转该页的断言；不保留说明页夹具。首页 `SiteOverview` 的卡片、FAQ 及同条六语文案只保留密钥隐私与 30 天报告说明；`llms.txt` 不再链接作者站 OpenAPI。根布局的 JSON-LD 也不再列出公开接口。没有为这次文案收窄删减原有测试断言。
 
-为通过 `git diff --check` 去掉 `report-view.test.cjs` 末尾空行。
+为通过 `git diff --check` 去掉 `report-view.test.cjs` 末尾空行。P1 的作者测试题表已同步 v0.1.189，生产题表保留 27 道。新版按作者规则复核知识边界。
 
 ## 一键升级兼容（V3.2.53）
 

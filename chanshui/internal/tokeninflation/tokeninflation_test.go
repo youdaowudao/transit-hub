@@ -32,6 +32,33 @@ func TestEstimateTokensDeepSeekHeuristic(t *testing.T) {
 	}
 }
 
+func TestTaggedModelEffortAndReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		model     string
+		effort    string
+		reasoning bool
+	}{
+		{"openai/[vip]o3[1m]", "low", true},
+		{"anthropic/[vip]claude-sonnet-4-5[1m]", "", false},
+		{"claude-sonnet-4-5-thinking", "", true},
+		{"anthropic/[vip]claude-sonnet-4-5-no-thinking[1m]", "", false},
+		{"claude-sonnet-4-5-non-thinking", "", false},
+		{"claude-sonnet-4-5-nothinking", "", false},
+		{"anthropic/[vip]claude-sonnet-4-5[no-thinking]", "", false},
+		{"anthropic/[vip]claude-sonnet-4-5[non-thinking]", "", false},
+		{"anthropic/[vip]claude-sonnet-4-5[nothinking]", "", false},
+		{"anthropic/[vip]claude-sonnet-4-5[thinking]", "", true},
+		{"kimi-k2-thinking[1m]", "", true},
+	} {
+		if got := initialEffortForModel(tc.model); got != tc.effort {
+			t.Errorf("initialEffortForModel(%q) = %q, want %q", tc.model, got, tc.effort)
+		}
+		if got := isReasoningCapableModel(tc.model); got != tc.reasoning {
+			t.Errorf("isReasoningCapableModel(%q) = %t, want %t", tc.model, got, tc.reasoning)
+		}
+	}
+}
+
 func TestCalibrateFamilyRates(t *testing.T) {
 	cases := []struct {
 		model      string
@@ -39,6 +66,10 @@ func TestCalibrateFamilyRates(t *testing.T) {
 		wantRate   float64
 	}{
 		{"gpt-6.3-astra", "gpt", 0.178},
+		{"openai/[vip]gpt-6.3-astra", "gpt", 0.178},
+		{"anthropic/[vip]claude-sonnet-4-5", "claude_legacy", 0.200},
+		{"anthropic/[vip]claude-sonnet-4-5[1m]", "claude_legacy", 0.200},
+		{"[fast]anthropic/[vip]claude-sonnet-5-6", "claude_new", 0.331},
 		{"openai/gpt-6.2-sol", "gpt", 0.178},
 		{"o3-mini", "gpt", 0.178},
 		{"codex-mini-latest", "gpt", 0.178},
@@ -888,12 +919,29 @@ func TestRunSilentNonSplitState3(t *testing.T) {
 			{roundIdx: 2, answerText: "OK"},
 			{roundIdx: 3, answerText: "OK"},
 		}
-		summarizeV2(&res, records, "gpt-6.2-sol", rateGPT, false)
-		if res.PayloadStatus != "normal" {
-			t.Fatalf("payload_status = %q, want normal", res.PayloadStatus)
-		}
-		if res.EchoStatus != "elevated" || res.Status != "elevated" {
-			t.Fatalf("slow silent reasoning model: echo=%q status=%q, want elevated (reason=%s)", res.EchoStatus, res.Status, res.Reason)
+		for _, tc := range []struct {
+			model string
+			rate  float64
+			want  string
+		}{
+			{"gpt-6.2-sol", rateGPT, "elevated"},
+			{"o3", rateGPT, "elevated"},
+			{"openai/[vip]o3[1m]", rateGPT, "elevated"},
+			{"claude-sonnet-4-5", rateClaudeLegacy, "inflated"},
+			{"anthropic/[vip]claude-sonnet-4-5[1m]", rateClaudeLegacy, "inflated"},
+			{"anthropic/[vip]claude-sonnet-4-5-no-thinking[1m]", rateClaudeLegacy, "inflated"},
+			{"anthropic/[vip]claude-sonnet-4-5[no-thinking]", rateClaudeLegacy, "inflated"},
+			{"anthropic/[vip]claude-sonnet-4-5[non-thinking][1m]", rateClaudeLegacy, "inflated"},
+			{"anthropic/[vip]claude-sonnet-4-5[nothinking]", rateClaudeLegacy, "inflated"},
+			{"anthropic/[vip]claude-sonnet-4-5[thinking]", rateClaudeLegacy, "elevated"},
+			{"anthropic/[vip]claude-sonnet-4-5-thinking[1m]", rateClaudeLegacy, "elevated"},
+		} {
+			got := res
+			got.Rounds = append([]Round(nil), res.Rounds...)
+			summarizeV2(&got, records, tc.model, tc.rate, false)
+			if got.PayloadStatus != "normal" || got.EchoStatus != tc.want || got.Status != tc.want {
+				t.Errorf("%s: payload=%q echo=%q status=%q, want normal, %s, %s", tc.model, got.PayloadStatus, got.EchoStatus, got.Status, tc.want, tc.want)
+			}
 		}
 	})
 }

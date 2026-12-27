@@ -7,30 +7,15 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
 const RetryCount = 3
 
 // IsClaude gates Anthropic-only configuration and visible reasoning evidence.
-func modelWithoutProvider(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	// 剥离中转渠道方括号前缀（如 [kiro]claude-haiku-5-5-thinking、[ent-0.1]gemini-4-argon）。
-	for strings.HasPrefix(m, "[") {
-		end := strings.IndexByte(m, ']')
-		if end <= 0 || end+1 >= len(m) {
-			break
-		}
-		m = strings.TrimSpace(m[end+1:])
-	}
-	// 供应商前缀（deepseek-ai/、openai/、anthropic/、Pro/moonshotai/）不参与协议判断。
-	if i := strings.LastIndexByte(m, '/'); i >= 0 {
-		m = m[i+1:]
-	}
-	return m
-}
-
 func IsClaude(model string) bool {
-	return strings.HasPrefix(modelWithoutProvider(model), "claude-")
+	return strings.HasPrefix(integrity.StripModelPrefixes(model), "claude-")
 }
 
 // ClaudeMinCacheTokens returns the official Anthropic minimum prompt-caching
@@ -40,7 +25,8 @@ func IsClaude(model string) bool {
 //   - 1024: Opus 4.8, Sonnet 5 (exact, not 5.5), Sonnet 4.6/4.5/4, Opus 4.1/4, legacy 3.*
 //   - 512:  Fable 5*, Mythos 5*, Opus 5/5.5, Sonnet 5.5, Haiku 5.5 (default for 5+)
 func ClaudeMinCacheTokens(model string) int {
-	m := strings.ReplaceAll(modelWithoutProvider(model), ".", "-")
+	name := integrity.BaseModelName(model)
+	m := strings.ReplaceAll(name, ".", "-")
 	switch {
 	case strings.Contains(m, "opus-4-6"), strings.Contains(m, "4-6-opus"),
 		strings.Contains(m, "opus-4-5"), strings.Contains(m, "4-5-opus"),
@@ -94,8 +80,10 @@ func ClaudeRejectsForcedTool(model string) bool {
 	if !IsClaude(model) {
 		return false
 	}
-	m := strings.ReplaceAll(modelWithoutProvider(model), ".", "-")
+	m := strings.ReplaceAll(integrity.StripModelPrefixes(model), ".", "-")
 	for _, tok := range []string{
+		"opus-5-6", "5-6-opus",
+		"sonnet-5-6", "5-6-sonnet",
 		"opus-5-5", "5-5-opus",
 		"sonnet-5-5", "5-5-sonnet",
 		"fable-5-1", "5-1-fable",
@@ -126,20 +114,20 @@ func containsModelToken(m, tok string) bool {
 // IsDeepSeek gates DeepSeek's default-on thinking. reasoning_effort=none is
 // the one value that produced an answer without burning max_tokens.
 func IsDeepSeek(model string) bool {
-	return strings.HasPrefix(modelWithoutProvider(model), "deepseek")
+	return strings.HasPrefix(integrity.StripModelPrefixes(model), "deepseek")
 }
 
 // IsKimi matches Kimi / Moonshot model names (including multi-segment provider
 // prefixes such as Pro/moonshotai/Kimi-K2.5 or accounts/fireworks/models/kimi-k3).
 func IsKimi(model string) bool {
-	m := modelWithoutProvider(model)
+	m := integrity.StripModelPrefixes(model)
 	return strings.HasPrefix(m, "kimi") || strings.HasPrefix(m, "moonshot-") || strings.HasPrefix(m, "moonshot.")
 }
 
 // IsGPTCacheModel reports whether model belongs to the OpenAI/Codex families
 // that support the 1,024-token prompt-caching threshold.
 func IsGPTCacheModel(model string) bool {
-	m := modelWithoutProvider(model)
+	m := integrity.StripModelPrefixes(model)
 	for _, prefix := range []string{"gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "gpt-6", "o1", "o3", "o4", "codex-"} {
 		if strings.HasPrefix(m, prefix) {
 			return true
@@ -149,8 +137,8 @@ func IsGPTCacheModel(model string) bool {
 }
 
 func Protocol(model string) string {
-	m := modelWithoutProvider(model)
-	if IsClaude(m) {
+	m := integrity.StripModelPrefixes(model)
+	if strings.HasPrefix(m, "claude-") {
 		return "messages"
 	}
 	if strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "codex-") || m == "codex" {
@@ -170,6 +158,7 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 	effortUsed := ""
 	effortFallback := false
 	triedEnabledThinking := false
+	triedNoneEffort := false
 	autoEffort := q.Effort == "" && !q.SuppressDefaultEffort && c.DefaultEffort != ""
 	if autoEffort {
 		q.Effort = c.DefaultEffort
@@ -216,6 +205,12 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		if (m.Status == 400 || m.Status == 403) && (IsClaudeCodeClientGateText(m.Err) || IsCodexClientGateText(m.Err)) {
 			break
 		}
+		if isStreamSizeLimitError(m.Err) {
+			break
+		}
+		if m.Status == 0 && (isNonRetryableTransportError(m.Err) || (err != nil && isNonRetryableTransportError(err.Error()))) {
+			break
+		}
 		adapted := false
 		lowerErr := strings.ToLower(m.Err)
 		isParamErr := m.Status == 400 || m.Status == 422
@@ -247,6 +242,15 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 				adapted = true
 			}
 		}
+		// OpenAI /v1/chat/completions rejects legacy max_tokens on reasoning and
+		// GPT-5/6 models with HTTP 400 ("Unsupported parameter: 'max_tokens' is
+		// not supported with this model. Use 'max_completion_tokens' instead.").
+		// Switch to max_completion_tokens on the same chat path before dropping
+		// ForceTool or Effort.
+		if !adapted && isParamErr && protocol == "chat" && q.MaxTokens > 0 && !q.useMaxCompletionTokens && isMaxTokensToCompletionRejectionError(lowerErr) {
+			q.useMaxCompletionTokens = true
+			adapted = true
+		}
 		// Drop prompt_cache_key once if an OpenAI-compatible proxy rejects
 		// prompt_cache_key (or unknown/unrecognized non-tool/effort fields) on
 		// /v1/responses.
@@ -259,6 +263,19 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 		// keeping the probe on native /v1/responses instead of downgrading to chat.
 		if !adapted && isParamErr && protocol == "responses" && q.WebSearch && !q.suppressWebSearchInclude && isWebSearchIncludeRejectionError(lowerErr) {
 			q.suppressWebSearchInclude = true
+			adapted = true
+		}
+		// OpenAI /v1/chat/completions rejects function tools on reasoning models
+		// (e.g. gpt-6.2-astra / gpt-6.3-astra) unless reasoning_effort is
+		// explicitly set to "none" ("Function tools with reasoning_effort are
+		// not supported ... set reasoning_effort to 'none'"). Dropping the
+		// parameter leaves the model's non-none default active and keeps
+		// returning HTTP 400, so retry once with reasoning_effort="none" while
+		// preserving ForceTool.
+		if !adapted && isParamErr && protocol == "chat" && len(q.Tools) > 0 && !triedNoneEffort && q.Effort != "none" && isChatToolsReasoningEffortNoneRequiredError(lowerErr) {
+			triedNoneEffort = true
+			q.Effort = "none"
+			effortFallback = true
 			adapted = true
 		}
 		// Drop Effort on the current protocol when the 400/422 explicitly
@@ -364,6 +381,16 @@ func PermanentRequestError(status int) bool {
 	return status >= 400 && status < 500 && status != 408 && status != 409 && status != 425 && status != 429
 }
 
+// isNonRetryableTransportError identifies deterministic local outbound security
+// blocks (SSRF guard / redirect block) that fail at transport layer (status 0)
+// and must never sleep-retry or amplify DNS lookups.
+func isNonRetryableTransportError(errText string) bool {
+	lower := strings.ToLower(errText)
+	return strings.Contains(lower, "不允许访问本地、内网或保留地址") ||
+		strings.Contains(lower, "目标地址不可用于公网检测") ||
+		strings.Contains(lower, "redirect blocked")
+}
+
 func requiresStream(reason string) bool {
 	lower := strings.ToLower(reason)
 	if strings.Contains(reason, "只支持流式") || strings.Contains(reason, "仅支持流式") ||
@@ -394,6 +421,38 @@ func isPromptCacheKeyRejectionError(lower string) bool {
 	return false
 }
 
+// isMaxTokensToCompletionRejectionError reports whether a 400/422 error on
+// /v1/chat/completions explicitly rejects max_tokens in favor of
+// max_completion_tokens (official OpenAI o-series and GPT-5/6 behavior).
+// Numeric range rejections (e.g. "max_tokens must be <= 8192") return false
+// so callers that shrink budgets (like pelican) handle them without wasting a retry.
+func isMaxTokensToCompletionRejectionError(lower string) bool {
+	if strings.Contains(lower, "max_completion_tokens") {
+		return strings.Contains(lower, "max_tokens") ||
+			strings.Contains(lower, "use 'max_completion_tokens'") ||
+			strings.Contains(lower, `use "max_completion_tokens"`) ||
+			strings.Contains(lower, "use max_completion_tokens") ||
+			strings.Contains(lower, "instead")
+	}
+	if !strings.Contains(lower, "max_tokens") {
+		return false
+	}
+	for _, kw := range []string{
+		"unsupported parameter",
+		"not supported",
+		"does not support",
+		"unsupported",
+		"unrecognized",
+		"unknown parameter",
+		"unknown field",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // isWebSearchIncludeRejectionError reports whether a 400/422 error explicitly
 // rejects include=["web_search_call.action.sources"] on /v1/responses.
 func isWebSearchIncludeRejectionError(lower string) bool {
@@ -412,6 +471,21 @@ func isWebSearchIncludeRejectionError(lower string) bool {
 		}
 	}
 	return false
+}
+
+// isChatToolsReasoningEffortNoneRequiredError reports whether a 400/422 error
+// on /v1/chat/completions with function tools explicitly instructs setting
+// reasoning_effort to "none" (official OpenAI GPT-5/6 chat completions rule).
+func isChatToolsReasoningEffortNoneRequiredError(lower string) bool {
+	if !strings.Contains(lower, "reasoning_effort") {
+		return false
+	}
+	return strings.Contains(lower, "reasoning_effort to 'none'") ||
+		strings.Contains(lower, `reasoning_effort to "none"`) ||
+		strings.Contains(lower, "reasoning_effort='none'") ||
+		strings.Contains(lower, `reasoning_effort="none"`) ||
+		strings.Contains(lower, "reasoning_effort=none") ||
+		(strings.Contains(lower, "function tools") && strings.Contains(lower, "none"))
 }
 
 // isEffortRejectionError reports whether a 400/422 error explicitly rejects
@@ -525,6 +599,8 @@ func FriendlyError(status int, reason string, attempts int) string {
 
 var secretDetail = regexp.MustCompile(`(?i)sk-[A-Za-z0-9_-]{8,}|bearer\s+\S+|api[_-]?key["'\s:=]+\S+`)
 
+const safeDetailMaxRunes = 380
+
 func safeDetail(reason string) string {
 	text := strings.Join(strings.Fields(strings.TrimSpace(reason)), " ")
 	if text == "" {
@@ -532,8 +608,36 @@ func safeDetail(reason string) string {
 	}
 	text = Redact(secretDetail.ReplaceAllString(text, "[已隐藏]"))
 	runes := []rune(text)
-	if len(runes) > 280 {
-		text = string(runes[:280]) + "…"
+	if len(runes) <= safeDetailMaxRunes {
+		return text
 	}
-	return text
+	// Preserve a trailing relay "(request id: ...)" suffix when truncating
+	// verbose upstream errors so downstream wrapper-split checks and operators
+	// do not lose the request ID.
+	if suffix := trailingRequestIDSuffix(text); suffix != "" {
+		sRunes := []rune(suffix)
+		prefixMax := safeDetailMaxRunes - len(sRunes) - 2
+		if prefixMax > 0 && prefixMax < len(runes)-len(sRunes) {
+			return strings.TrimRight(string(runes[:prefixMax]), " ") + "… " + suffix
+		}
+	}
+	return string(runes[:safeDetailMaxRunes]) + "…"
+}
+
+func trailingRequestIDSuffix(text string) string {
+	lower := strings.ToLower(text)
+	idx := strings.LastIndex(lower, "(request id:")
+	if idx < 0 {
+		return ""
+	}
+	tail := strings.TrimSpace(text[idx:])
+	closeIdx := strings.IndexByte(tail, ')')
+	if closeIdx < 0 || len([]rune(tail[closeIdx+1:])) > 48 {
+		return ""
+	}
+	suffix := tail[:closeIdx+1]
+	if len([]rune(suffix)) > 80 {
+		return ""
+	}
+	return suffix
 }

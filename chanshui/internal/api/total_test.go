@@ -719,6 +719,9 @@ func TestFinishQuestionDeterministicJudgeOnlyNoSelfGradeOracle(t *testing.T) {
 }
 
 func TestGPTEffortClampedZeroesOfficialPartAndFlagshipIQCollapseAlerts(t *testing.T) {
+	if isFlagshipGPTReasoning("openai/[vip]gpt-6-mini[1m]") {
+		t.Error("tagged mini model must not trigger the flagship IQ alert")
+	}
 	baseGPT := func(gptOfficial map[string]any, iqScore int) Verdict {
 		return Verdict{
 			Fingerprint: map[string]any{

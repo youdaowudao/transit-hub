@@ -15,6 +15,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/history"
 	"github.com/kiss-kedaya/chanshui/internal/pelican"
 	"github.com/kiss-kedaya/chanshui/internal/stealthsession"
+	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
 
 const (
@@ -39,6 +40,9 @@ var (
 	// Reports produced before v0.1.122 went live never fired a confirmation
 	// trap when trap-1 merely contained the anchor.
 	legacySingleTrapCutoff = "2026-12-14T21:30:00Z"
+	// Reports produced before v0.1.172 went live truncated verbose upstream
+	// errors at 280 runes in safeDetail without preserving "(request id: ...)".
+	legacySafeDetailCutoff = "2026-12-23T01:40:00Z"
 )
 
 var pelicanBindingFlagCodes = map[string]bool{
@@ -445,6 +449,11 @@ func (r *rescorer) rescoreRow(ctx context.Context, row history.RescoreRow) (hist
 	// decrypted thinking tokens and T3A dropped T1's thinking block.
 	stealthChanged := reconcileStealthVerdict(&v)
 
+	// Thinking: reconcile pre-v0.1.172 wrapper-split false-positive sig_forged
+	// rows where legacy 280-rune safeDetail chopped trailing "(request id: ...)".
+	legacySafeDetailEra := row.CreatedAt != "" && row.CreatedAt < legacySafeDetailCutoff
+	thinkingChanged := legacySafeDetailEra && reconcileThinkingVerdict(&v)
+
 	// L1: cross-report replay pool, earlier reports only.
 	var replayHit *history.FingerprintReplayHit
 	if samples := extractFingerprintSamplesFromVerdict(v.Fingerprint); len(samples) > 0 {
@@ -453,7 +462,9 @@ func (r *rescorer) rescoreRow(ctx context.Context, row history.RescoreRow) (hist
 		}
 	}
 
-	acOpts := antiCheatOptions{}
+	acOpts := antiCheatOptions{
+		legacyTruncatedTamperErr: legacySafeDetailEra,
+	}
 	if r.opts.LegacySingleTrap && row.CreatedAt != "" && row.CreatedAt < legacySingleTrapCutoff {
 		acOpts.legacySingleTrap = true
 	}
@@ -530,9 +541,9 @@ func (r *rescorer) rescoreRow(ctx context.Context, row history.RescoreRow) (hist
 	writeScore := false
 	switch r.opts.Mode {
 	case RescoreModeFull:
-		writeScore = acChanged || newTotal.Score != oldScore
+		writeScore = acChanged || thinkingChanged || newTotal.Score != oldScore
 	default:
-		writeScore = acChanged
+		writeScore = acChanged || thinkingChanged
 	}
 	flaggedAC := oldACPtr
 	if writeScore {
@@ -548,7 +559,7 @@ func (r *rescorer) rescoreRow(ctx context.Context, row history.RescoreRow) (hist
 		diff.PelicanChange = append(diff.PelicanChange, "artwork_sync")
 	}
 
-	if !writeScore && !fpChanged && !stealthChanged && len(pelChanges) == 0 && !pelSyncNeeded {
+	if !writeScore && !fpChanged && !stealthChanged && !thinkingChanged && len(pelChanges) == 0 && !pelSyncNeeded {
 		diff.Decision = "unchanged"
 		diff.NewScore = diff.OldScore
 		return history.RescoreUpdate{}, diff
@@ -568,6 +579,9 @@ func (r *rescorer) rescoreRow(ctx context.Context, row history.RescoreRow) (hist
 	}
 	if stealthChanged {
 		setKey("stealth_session", v.Stealth)
+	}
+	if thinkingChanged {
+		setKey("thinking", v.Thinking)
 	}
 	if len(pelChanges) > 0 {
 		setKey("pelican", v.Pelican)
@@ -1010,5 +1024,25 @@ func reconcileStealthVerdict(v *Verdict) bool {
 		}
 	}
 	v.Stealth = st
+	return true
+}
+
+func reconcileThinkingVerdict(v *Verdict) bool {
+	if v == nil || v.Thinking == nil {
+		return false
+	}
+	th, ok := decodeInto[thinking.Verdict](v.Thinking)
+	if !ok || !thinking.ReconcileSyntheticTamperShim(&th) {
+		return false
+	}
+	raw, err := json.Marshal(th)
+	if err != nil {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	v.Thinking = m
 	return true
 }

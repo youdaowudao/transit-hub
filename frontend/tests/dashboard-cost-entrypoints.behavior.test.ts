@@ -227,7 +227,12 @@ describe('Dashboard cost entrypoint behavior', () => {
   })
   // 原断言：利润区显示读取时间“截至 11:04”。新规则：读取时间随这次结果显示，同时逐组显示营收、分摊成本、利润和毛利率。
   it('D2 group profit shows this read\'s collection time and each group\'s revenue, cost, profit and margin', async () => {
-    harness.getGroupProfitToday.mockResolvedValue(profitResponse())
+    const response = profitResponse()
+    const group = response.groups[0]
+    group.accounts[0].cost = 36
+    group.accounts.push({ accountId: '11', accountName: '账号十一', revenue: 40, cost: 24 })
+    group.otherRevenue = 0
+    harness.getGroupProfitToday.mockResolvedValue(response)
     const wrapper = await mountDashboard()
     expect(wrapper.get('[data-testid="dashboard-group-chart"] [data-mode="profit"]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.text()).toContain('11:04')

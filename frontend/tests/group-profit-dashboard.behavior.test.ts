@@ -275,10 +275,10 @@ describe('group profit table on the dashboard', () => {
       { accountId: '3', accountName: '略高于线', revenue: 100, cost: 45.99 },
       { accountId: '4', accountName: '负营收', revenue: -5, cost: 4 },
       { accountId: '5', accountName: '零营收', revenue: 0, cost: 5 },
-      { accountId: '6', accountName: '完整成本', revenue: 207.75, cost: 0 },
+      { accountId: '6', accountName: '完整成本', revenue: 307.75, cost: 36 },
     ]
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({
-      groups: [{ groupId: '1', groupName: '分组一', revenue: 502.75, cost: 180.99, profit: 321.76, otherRevenue: 0, accounts }],
+      groups: [{ groupId: '1', groupName: '分组一', revenue: 602.75, cost: 216.99, profit: 385.76, otherRevenue: 0, accounts }],
     }))
     const wrapper = await mountDashboard()
     await wrapper.get('[data-group-id="1"] button').trigger('click')
@@ -289,7 +289,7 @@ describe('group profit table on the dashboard', () => {
       ['略高于线', '100.00', '45.99', '54.01', '54.0%'],
       ['负营收', '-5.00', '4.00', '-9.00', '—'],
       ['零营收', '0.00', '5.00', '-5.00', '—'],
-      ['完整成本', '207.75', '0.00', '207.75', '100.0%'],
+      ['完整成本', '307.75', '36.00', '271.75', '88.3%'],
     ])
     expect(rows.map(row => row.classes().includes('text-destructive'))).toEqual([true, true, false, true, true, false])
     const group = wrapper.get('[data-group-id="1"]')

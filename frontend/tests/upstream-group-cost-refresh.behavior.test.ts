@@ -151,6 +151,21 @@ describe('可用分组毛利气泡', () => {
     expect(h.navigate).toHaveBeenCalledWith(expect.objectContaining({ name: 'AdminConnectionHealth', query: expect.objectContaining({ focusGroupId: 'sale-1', focusAccountIds: 'a,b' }) }))
   })
 
+  it('在上游分组气泡里区分估算毛利和待核成本', async () => {
+    h.cached.mockReturnValue({ groupProfit: {
+      ...profit(),
+      groups: [
+        { groupId: 'sale-1', revenue: 100, profit: 32.1, cost: 67.9, otherRevenue: 0, accounts: [{ revenue: 100, cost: 67.9, estimated: true }] },
+        { groupId: 'sale-2', revenue: 100, profit: 90, cost: 10, otherRevenue: 80, accounts: [{ revenue: 20, cost: 10 }] },
+      ],
+    } })
+    const view = await mountView(); await open(view)
+    const text = await show(view)
+    expect(text).toContain('全组今日估算 32.10%')
+    expect(text).toContain('全组今日成本待核')
+    expect(text).not.toContain('全组今日 90.00%')
+  })
+
   it('键盘、鼠标和触屏共用一个气泡，Esc 先关气泡，候选只试同平台启用组', async () => {
     const view = await mountView(); await open(view)
     await card(view).trigger('focus')

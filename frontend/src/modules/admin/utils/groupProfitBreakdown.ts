@@ -28,6 +28,8 @@ export interface GroupProfitRow {
   accounts: GroupProfitAccountRow[]
   flaggedAccountCount: number
   otherRevenue: number
+  pending: boolean
+  estimated: boolean
 }
 
 export type GroupProfitBarKind = 'group' | 'others'
@@ -36,6 +38,7 @@ export interface GroupProfitBar {
   kind: GroupProfitBarKind
   name: string
   value: number
+  provisional?: boolean
   /** 只有分组柱有营收、成本；tooltip 显示营收、分摊成本、利润。 */
   revenue?: number
   cost?: number
@@ -57,6 +60,7 @@ const ISSUE_ORDER: GroupProfitIssueKind[] = [
   'cost_without_usage',
   'site_unsplittable',
   'site_cost_missing',
+  'group_cost_pending',
   'merged_key_unsplittable',
   'share_estimated',
   'multi_key_pool',
@@ -93,15 +97,18 @@ export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupP
       const revenue = finite(group.revenue) ? group.revenue : 0
       const cost = finite(group.cost) ? group.cost : 0
       const profit = finite(group.profit) ? group.profit : revenue - cost
-      const margin = profitMargin(profit, revenue)
+      const otherRevenue = finite(group.otherRevenue) ? group.otherRevenue : 0
+      const pending = Math.abs(otherRevenue) > 1e-9
+      const estimated = (group.accounts ?? []).some(account => account.estimated)
+      const margin = pending ? null : profitMargin(profit, revenue)
       const accounts = (group.accounts ?? []).map(account => {
         const accountProfit = account.revenue - account.cost
         const accountMargin = profitMargin(accountProfit, account.revenue)
         // 用毛利率原始差值比较，去掉浮点尾差。
-        const lowMargin = margin !== null && accountMargin !== null
+        const lowMargin = !estimated && margin !== null && accountMargin !== null
           && Number((margin - accountMargin).toFixed(10)) >= LOW_ACCOUNT_MARGIN_GAP
         const largerAmount = Math.max(Math.abs(account.revenue), Math.abs(account.cost))
-        const flagged = (lowMargin || account.revenue < 0 || accountProfit < 0)
+        const flagged = !account.estimated && (lowMargin || account.revenue < 0 || accountProfit < 0)
           && largerAmount > accountAlertMinimum
           && formatAmount(largerAmount) !== formatAmount(accountAlertMinimum)
         return { ...account, profit: accountProfit, margin: accountMargin, flagged }
@@ -115,7 +122,9 @@ export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupP
         margin,
         accounts,
         flaggedAccountCount: accounts.filter(account => account.flagged).length,
-        otherRevenue: finite(group.otherRevenue) ? group.otherRevenue : 0,
+        otherRevenue,
+        pending,
+        estimated,
       }
     })
   const ungrouped = allRows.find(row => row.groupId === '0')
@@ -124,14 +133,20 @@ export const buildGroupProfitView = (response: GroupProfitTodayResponse): GroupP
     .sort((a, b) => b.row.profit - a.row.profit || a.index - b.index)
     .map(({ row }) => row)
 
+  const chartLabel = (name: string, pending: boolean, estimated: boolean) => {
+    if (pending) return `${name}（${t('admin.dashboard.groups.profit.pending')}）`
+    if (estimated) return `${name}（${t('admin.dashboard.groups.profit.estimated')}）`
+    return name
+  }
   const bars: GroupProfitBar[] = rows.slice(0, GROUP_PROFIT_CHART_TOP).map((row) => ({
-    kind: 'group', name: row.groupName, value: row.profit, revenue: row.revenue, cost: row.cost,
+    kind: 'group', name: chartLabel(row.groupName, row.pending, row.estimated),
+    value: row.profit, revenue: row.revenue, cost: row.cost, provisional: row.pending || row.estimated,
   }))
   const rest = rows.slice(GROUP_PROFIT_CHART_TOP)
   if (rest.length > 0) {
     bars.push({
       kind: 'others',
-      name: t('admin.dashboard.groups.othersBar'),
+      name: chartLabel(t('admin.dashboard.groups.othersBar'), rest.some(row => row.pending), rest.some(row => row.estimated)),
       value: rest.reduce((sum, row) => sum + row.profit, 0),
       revenue: rest.reduce((sum, row) => sum + row.revenue, 0),
       cost: rest.reduce((sum, row) => sum + row.cost, 0),

@@ -904,7 +904,7 @@ const groupChartOption = computed<EChartsCoreOption>(() => {
       name: label,
       type: 'bar',
       data: bars.map(bar => {
-        const color = bar.kind === 'others' ? theme.muted : bar.value < 0 && profitMode ? theme.destructive : theme.primary
+        const color = bar.kind === 'others' || bar.provisional ? theme.muted : bar.value < 0 && profitMode ? theme.destructive : theme.primary
         return {
           value: bar.value,
           itemStyle: { color, borderRadius: bar.value < 0 ? [4, 0, 0, 4] : [0, 4, 4, 0] },

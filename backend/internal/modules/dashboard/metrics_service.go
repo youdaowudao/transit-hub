@@ -555,10 +555,11 @@ const (
 // siteCostUse 是首页“今日成本”汇总时，每个站点实际计入的金额。分组利润用它得到每个站点的成本。
 // Amount 已乘充值比例，与计入首页合计的金额相同；缺失和未计入的站点没有金额。
 type siteCostUse struct {
-	SiteID   string
-	SiteName string
-	Amount   *float64
-	State    string
+	SiteID    string
+	SiteName  string
+	Amount    *float64
+	State     string
+	aimoniker *upstream.Response
 }
 
 // summarizeCachedUpstreamCostsBySiteAt 与 summarizeCachedUpstreamCostsWithHistoryAt 的汇总逻辑完全相同，

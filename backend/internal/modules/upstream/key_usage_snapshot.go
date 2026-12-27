@@ -15,6 +15,13 @@ import (
 
 const keyUsageCollectionTimeout = 45 * time.Second
 
+func keyUsageTimeout(platform Platform, baseURL string) time.Duration {
+	if platform == PlatformNewAPI && IsAimonikerKeyUsageOrigin(baseURL) {
+		return aimonikerTimeout
+	}
+	return keyUsageCollectionTimeout
+}
+
 type keyUsageFlight struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -192,7 +199,7 @@ func (s *Service) collectKeyUsageSnapshotContext(lifetime context.Context, site 
 	startedAt := s.keyUsageNow()
 	date := businesstime.DateAt(startedAt)
 	value := KeyUsageSnapshot{BusinessDate: date, StartedAt: startedAt, AttemptStartedAt: startedAt, ConsumeDate: site.Metrics.TodayConsumeDate, Items: []KeyUsageTodayStat{}}
-	ctx, cancel := context.WithTimeout(lifetime, keyUsageCollectionTimeout)
+	ctx, cancel := context.WithTimeout(lifetime, keyUsageTimeout(site.Platform, site.BaseURL))
 	defer cancel()
 	if s.isSiteDeleted(site.ID) {
 		return
@@ -215,12 +222,12 @@ func (s *Service) collectKeyUsageSnapshotContext(lifetime context.Context, site 
 		value.SyncedRawCost = site.Metrics.TodayConsume.Value
 	}
 	pilot := err == nil && site.Platform == PlatformNewAPI && session.Platform == PlatformNewAPI &&
-		isAimonikerKeyUsageOrigin(site.BaseURL) && isAimonikerKeyUsageOrigin(session.BaseURL) && s.keyUsageDate() == date
+		IsAimonikerKeyUsageOrigin(site.BaseURL) && IsAimonikerKeyUsageOrigin(session.BaseURL) && s.keyUsageDate() == date
 	if err == nil {
 		var total float64
 		var coverageEnd *time.Time
 		if pilot {
-			value.Items, total, coverageEnd, err = s.platformService.fetchAimonikerKeyCollection(ctx, session, site.Metrics.Groups, date, startedAt)
+			value.Items, total, coverageEnd, err = s.platformService.fetchAimonikerKeyCollection(ctx, session, site.Metrics.Groups, date, startedAt, &value.AttemptKeyGroups)
 		} else {
 			value.Items, total, _, err = s.platformService.fetchDatedKeyCollection(ctx, session, site.Metrics.Groups, date)
 		}
@@ -290,7 +297,7 @@ func (s *Service) publishFollowSnapshot(site Site, value KeyUsageSnapshot, sessi
 	if !reflect.DeepEqual(current.Session, &session) && (sessionPersisted || !reflect.DeepEqual(current.Session, site.Session)) {
 		return false
 	}
-	// Persistence gets an independent bounded context after the 45s attempt finishes.
+	// Persistence gets an independent bounded context after the collection finishes.
 	wrote, saveErr := s.keyUsageStore().SaveKeyUsageSnapshot(saveCtx, site.ID, value)
 	if saveErr != nil {
 		log.Printf("[upstream] 逐Key快照写入失败 site=%s", site.ID)
@@ -363,6 +370,7 @@ func (s *Service) CachedKeyUsageForDate(ctx context.Context, userID, adminAccoun
 			continue
 		}
 		item := KeyUsageSiteResult{SiteID: site.ID, SiteName: site.Name, Platform: site.Platform, RechargeRate: site.RechargeRate, Status: "missing", Items: []KeyUsageTodayItem{}}
+		item.collectionTimeout = keyUsageTimeout(site.Platform, site.BaseURL)
 		store := s.keyUsageStore()
 		var snapshot *KeyUsageSnapshot
 		if store != nil {
@@ -376,6 +384,9 @@ func (s *Service) CachedKeyUsageForDate(ctx context.Context, userID, adminAccoun
 			if snapshot.Complete && snapshot.Timezone != businesstime.Timezone {
 				item.Error = oldSingaporeCostMessage
 			}
+		}
+		if site.Status != StatusConnecting && site.Session != nil && snapshot != nil && snapshot.BusinessDate == date {
+			item.AttemptKeyGroups = snapshot.AttemptKeyGroups
 		}
 		if site.Status != StatusConnecting && site.Session != nil && snapshot != nil && snapshot.BusinessDate == date && snapshot.Timezone == businesstime.Timezone {
 			item.Timezone = snapshot.Timezone
@@ -432,20 +443,22 @@ func (s *Service) SyncAndCollectKeyUsage(ctx context.Context, userID, adminAccou
 		success[result.SiteID] = result.Status == "success"
 		syncFailures[result.SiteID] = result.ErrorDetail
 	}
-	waitIDs := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if success[id] && s.keyUsageStore() != nil {
-			waitIDs = append(waitIDs, id)
+	// Build the entire wait list before workers can update success on failure.
+	waitSites := make([]*KeyUsageSiteResult, 0, len(before.Sites))
+	for i := range before.Sites {
+		site := &before.Sites[i]
+		if success[site.SiteID] && s.keyUsageStore() != nil {
+			waitSites = append(waitSites, site)
 		}
 	}
 	var waitGroup sync.WaitGroup
 	var waitMu sync.Mutex
 	var waitErr error
-	for _, id := range waitIDs {
+	for _, site := range waitSites {
 		waitGroup.Add(1)
-		go func(id string) {
+		go func(id string, timeout time.Duration) {
 			defer waitGroup.Done()
-			waitCtx, cancel := context.WithTimeout(ctx, keyUsageCollectionTimeout)
+			waitCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			for {
 				s.mu.Lock()
@@ -480,7 +493,7 @@ func (s *Service) SyncAndCollectKeyUsage(ctx context.Context, userID, adminAccou
 				case <-changed:
 				}
 			}
-		}(id)
+		}(site.SiteID, site.collectionTimeout)
 	}
 	waitGroup.Wait()
 	if waitErr != nil {

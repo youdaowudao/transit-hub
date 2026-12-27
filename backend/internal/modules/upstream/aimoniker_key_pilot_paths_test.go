@@ -39,6 +39,86 @@ func aimonikerFixtureDirectory(firstID, count, total int, merge bool) map[string
 	return map[string]any{"data": map[string]any{"total": total, "items": items}}
 }
 
+func TestAimonikerFifteenKeysPublishOneCutoff(t *testing.T) {
+	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
+	var mu sync.Mutex
+	var names []string
+	var totals int
+	platform := singaporeCostPlatform(t, now, func(req *http.Request) (int, any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if req.URL.Path == "/api/token/" {
+			return http.StatusOK, aimonikerFixtureDirectory(1, 15, 15, false)
+		}
+		q := req.URL.Query()
+		if req.URL.Path != "/api/log/self/stat" || q.Get("end_timestamp") != strconv.FormatInt(now.Unix()-60, 10) {
+			return http.StatusOK, map[string]any{"success": false, "message": "unexpected window"}
+		}
+		if name := q.Get("token_name"); name != "" {
+			names = append(names, name)
+			return http.StatusOK, map[string]any{"data": map[string]any{"quota": 100}}
+		}
+		totals++
+		return http.StatusOK, map[string]any{"data": map[string]any{"quota": 1500}}
+	})
+	site := aimonikerFixtureSite(aimonikerFixtureURL, aimonikerFixtureURL, "")
+	cache := newKeySnapshotTestCache(site)
+	svc := NewService(platform, nil, nil, cache)
+	svc.now = func() time.Time { return now }
+	svc.collectKeyUsageSnapshot(*site)
+	got, err := svc.CachedKeyUsageForDate(t.Context(), site.UserID, site.AdminAccountID, "")
+	if err != nil || len(got.Sites) != 1 {
+		t.Fatalf("读取今日明细失败 %v", err)
+	}
+	snapshot := got.Sites[0]
+	if !snapshot.Complete || snapshot.Status != "ok" || len(snapshot.Items) != 15 || snapshot.CoverageEnd == nil ||
+		snapshot.CoverageEnd.Unix() != now.Unix()-60 || snapshot.CollectedRawCost == nil || *snapshot.CollectedRawCost != 15 {
+		t.Fatalf("15 项没有形成完整明细，状态 %s，项数 %d，原因 %s", snapshot.Status, len(snapshot.Items), snapshot.Error)
+	}
+	if totals != 2 || len(names) != 15 {
+		t.Fatalf("全部批次只能读两次总额和 15 项明细，实际 %d / %d", totals, len(names))
+	}
+	for i, name := range names {
+		if name != "key-"+strconv.Itoa(i+1) {
+			t.Fatalf("第 %d 项未按目录顺序读取", i+1)
+		}
+	}
+}
+
+func TestAimonikerSecondBatchFailureRetainsOnlyPreviousAmounts(t *testing.T) {
+	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
+	var calls int
+	platform := singaporeCostPlatform(t, now, func(req *http.Request) (int, any) {
+		if req.URL.Path == "/api/token/" {
+			return http.StatusOK, aimonikerFixtureDirectory(1, 15, 15, false)
+		}
+		calls++
+		if calls == 13 {
+			return http.StatusTooManyRequests, map[string]any{"message": "rate limited"}
+		}
+		return http.StatusOK, map[string]any{"data": map[string]any{"quota": 100}}
+	})
+	site := aimonikerFixtureSite(aimonikerFixtureURL, aimonikerFixtureURL, "")
+	cache := newKeySnapshotTestCache(site)
+	prior := fixtureKeySnapshot(now.Add(-time.Hour), 7)
+	prior.AttemptKeyGroups = map[string]string{"1": "old"}
+	if _, err := cache.SaveKeyUsageSnapshot(t.Context(), site.ID, prior); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(platform, nil, nil, cache)
+	svc.now = func() time.Time { return now }
+	svc.collectKeyUsageSnapshot(*site)
+	got, err := svc.CachedKeyUsageForDate(t.Context(), site.UserID, site.AdminAccountID, "")
+	if err != nil || len(got.Sites) != 1 {
+		t.Fatalf("读取今日明细失败 %v", err)
+	}
+	retained := got.Sites[0]
+	if calls != 13 || retained.Status != "retained" || len(retained.Items) != 1 || retained.Items[0].TodayAmount != 7 ||
+		len(retained.AttemptKeyGroups) != 15 || retained.AttemptKeyGroups["1"] != "stable" {
+		t.Fatalf("第二批失败时不能发布部分金额，实际请求 %d，状态 %s，项数 %d", calls, retained.Status, len(retained.Items))
+	}
+}
+
 func TestAimonikerPilotScopeAndLegacyDirectoryReuse(t *testing.T) {
 	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
 	date := businesstime.DateAt(now)
@@ -69,7 +149,8 @@ func TestAimonikerPilotScopeAndLegacyDirectoryReuse(t *testing.T) {
 		{name: "non HTTPS", savedURL: "http://aimoniker.top", sessionURL: aimonikerFixtureURL, count: 1, total: 1, wantPrefix: []string{"total", "page1", "key-1", "total"}, wantStats: 1, wantSnapshot: true},
 		{name: "host suffix", savedURL: aimonikerFixtureURL + ".invalid", sessionURL: aimonikerFixtureURL, count: 1, total: 1, wantPrefix: []string{"total", "page1", "key-1", "total"}, wantStats: 1, wantSnapshot: true},
 		{name: "11 distinct statistics enter pilot", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 11, total: 11, failTotal: true, pilot: true, wantPrefix: []string{"page1", "total"}},
-		{name: "12 distinct statistics", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 12, total: 12, wantPrefix: []string{"page1", "total"}, wantStats: 12, wantSnapshot: true},
+		{name: "12 distinct statistics enter the fixed window", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 12, total: 12, pilot: true, failTotal: true, wantPrefix: []string{"page1", "total"}},
+		{name: "23 distinct statistics exceed two batches", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 23, total: 23, wantPrefix: []string{"page1", "total"}, wantStats: 23, wantSnapshot: true},
 		{name: "second page after legacy total", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 100, total: 101, merge: true, wantPrefix: []string{"page1", "total", "page2", "merged", "total"}, wantStats: 1, wantSnapshot: true},
 		{name: "no second page if legacy total fails", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 100, total: 101, failTotal: true, wantPrefix: []string{"page1", "total"}},
 		{name: "incomplete first page", savedURL: aimonikerFixtureURL, sessionURL: aimonikerFixtureURL, count: 1, total: 2, wantPrefix: []string{"page1"}},
@@ -147,10 +228,10 @@ func TestAimonikerPilotScopeAndLegacyDirectoryReuse(t *testing.T) {
 			if len(calls) < len(tc.wantPrefix) || !reflect.DeepEqual(calls[:len(tc.wantPrefix)], tc.wantPrefix) || statsCalls != tc.wantStats {
 				t.Fatalf("calls=%v, want prefix %v, statistics=%d want %d", calls, tc.wantPrefix, statsCalls, tc.wantStats)
 			}
-			if tc.wantStats == 12 && (len(calls) != 15 || calls[len(calls)-1] != "total") {
+			if tc.wantStats == 23 && (len(calls) != 26 || calls[len(calls)-1] != "total") {
 				t.Fatalf("oversized directory must be read once between totals: %v", calls)
 			}
-			if tc.wantStats != 12 && len(calls) != len(tc.wantPrefix) {
+			if tc.wantStats != 23 && len(calls) != len(tc.wantPrefix) {
 				t.Fatalf("unexpected calls: %v", calls)
 			}
 		})
@@ -272,6 +353,9 @@ func TestAimonikerPilotStopsOnRedirectRateLimitAndSimilarTotals(t *testing.T) {
 				retained.CoverageEnd == nil || !retained.CoverageEnd.Equal(priorCutoff) || !strings.Contains(retained.Error, tc.cause) || strings.Contains(retained.Error, "fixture") {
 				t.Fatalf("calls=%d redirected=%d site=%+v, want unchanged amount with cause %q", calls, followed, retained, tc.cause)
 			}
+			if tc.failAt == 1 && retained.AttemptKeyGroups != nil || tc.failAt > 1 && retained.AttemptKeyGroups["1"] != "stable" {
+				t.Fatal("失败后仅能使用本轮已经完整读取的目录")
+			}
 		})
 	}
 }
@@ -313,7 +397,7 @@ func TestAimonikerPilotPacesActualWritesAfterDelayedConnection(t *testing.T) {
 	platform := NewPlatformService(client)
 	ctx, cancel := context.WithTimeout(t.Context(), keyUsageCollectionTimeout)
 	defer cancel()
-	items, total, coverage, err := platform.fetchAimonikerKeyCollection(ctx, *site.Session, nil, businesstime.DateAt(now), now)
+	items, total, coverage, err := platform.fetchAimonikerKeyCollection(ctx, *site.Session, nil, businesstime.DateAt(now), now, &map[string]string{})
 	if err != nil || len(items) != 2 || total != 1 || coverage == nil {
 		t.Fatalf("collection=%+v total=%v cutoff=%v err=%v", items, total, coverage, err)
 	}
@@ -382,7 +466,7 @@ func TestAimonikerPilotBoundedReadAndCancellation(t *testing.T) {
 			})})
 			platform := NewPlatformService(client)
 			site := aimonikerFixtureSite(aimonikerFixtureURL, aimonikerFixtureURL, "")
-			items, total, coverage, err := platform.fetchAimonikerKeyCollection(ctx, *site.Session, nil, businesstime.DateAt(now), now)
+			items, total, coverage, err := platform.fetchAimonikerKeyCollection(ctx, *site.Session, nil, businesstime.DateAt(now), now, &map[string]string{})
 			if mode == "twenty second request limit" {
 				if err != nil || len(items) != 1 || total != 1 || coverage == nil || calls != 4 {
 					t.Fatalf("valid bounded collection: items=%+v cutoff=%v err=%v calls=%d", items, coverage, err, calls)

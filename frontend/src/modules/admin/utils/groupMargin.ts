@@ -49,7 +49,7 @@ const percent = (margin: number) => (margin * 100).toFixed(2) + '%'
 export const buildMarginPreview = (
   site: UpstreamSite, group: UpstreamGroupInfo, state: GroupCardState,
   health: AdminGroupHealth[], healthReady: boolean, connected: AdminGroupHealth[],
-  incomplete: boolean, margins?: ReadonlyMap<string, number | null>, healthError?: string,
+  incomplete: boolean, margins?: ReadonlyMap<string, { margin: number | null; pending: boolean; estimated: boolean }>, healthError?: string,
 ) => {
   const auto = group.multiplierMode === 'auto' || (site.platform === 'newapi' && group.name.toLowerCase() === 'auto')
   const cost = auto || group.multiplierMode === 'unknown' ? null : calculateEffectiveCostMultiplier(group.multiplier, site.rechargeRate)
@@ -61,7 +61,10 @@ export const buildMarginPreview = (
       id: sale.id, name: sale.name, stopped: sale.status !== 'active',
       price: price != null && Number.isFinite(price) && price > 0 ? '售价 ' + price + '×' : '售价不可用，请核对主站售价',
       estimate: auto ? '自动倍率无法按固定价格试算' : cost == null ? '成本未知，请同步本站倍率' : estimate == null ? '' : '预估 ' + percent(estimate),
-      actual: !margins ? '今日尚未读取' : actual == null ? '今日暂无可比营收' : '全组今日 ' + percent(actual),
+      actual: !margins ? '今日尚未读取'
+        : actual?.pending ? '全组今日成本待核'
+        : actual?.margin == null ? '今日暂无可比营收'
+        : (actual.estimated ? '全组今日估算 ' : '全组今日 ') + percent(actual.margin),
     }
   }
   const sections: { name: string; rows: ReturnType<typeof row>[] }[] = []

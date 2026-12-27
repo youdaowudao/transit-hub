@@ -570,21 +570,23 @@ type KeyUsageTodayItem struct {
 }
 
 type KeyUsageSiteResult struct {
-	Timezone         string `json:"timezone,omitempty"`
-	Status           string
-	StartedAt        time.Time
-	CollectedAt      *time.Time
-	CoverageEnd      *time.Time
-	SyncedRawCost    *float64
-	CollectedRawCost *float64
-	ConsumeDate      string
-	SiteID           string
-	SiteName         string
-	Platform         Platform
-	RechargeRate     float64
-	Complete         bool
-	Error            string
-	Items            []KeyUsageTodayItem
+	collectionTimeout time.Duration
+	AttemptKeyGroups  map[string]string `json:"-"`
+	Timezone          string            `json:"timezone,omitempty"`
+	Status            string
+	StartedAt         time.Time
+	CollectedAt       *time.Time
+	CoverageEnd       *time.Time
+	SyncedRawCost     *float64
+	CollectedRawCost  *float64
+	ConsumeDate       string
+	SiteID            string
+	SiteName          string
+	Platform          Platform
+	RechargeRate      float64
+	Complete          bool
+	Error             string
+	Items             []KeyUsageTodayItem
 }
 
 type KeyUsageForDateResult struct {

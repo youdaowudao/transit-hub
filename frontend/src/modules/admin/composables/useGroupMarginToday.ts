@@ -16,7 +16,7 @@ export const useGroupMarginToday = (workspace: Ref<string>, active: Ref<boolean>
     const { rows, issues } = buildGroupProfitView(source.value)
     return {
       time: groupCostObservedTime(source.value.collectedAt).slice(11, 16),
-      margins: new Map(rows.map(row => [row.groupId, row.margin])),
+      margins: new Map(rows.map(row => [row.groupId, row])),
       hasIssues: issues.length > 0,
     }
   })

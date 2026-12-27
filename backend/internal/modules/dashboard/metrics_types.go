@@ -301,13 +301,14 @@ type GroupProfitAccount struct {
 	AccountName string  `json:"accountName"`
 	Revenue     float64 `json:"revenue"`
 	Cost        float64 `json:"cost"`
+	Estimated   bool    `json:"estimated,omitempty"`
 }
 
 // GroupProfitIssue 是需要用户处理或知晓的登记问题，页面按 Kind 显示对应的白话文字（SPEC 6.1 的 T10–T17a）。
 type GroupProfitIssue struct {
 	// Kind: unlinked_key_cost | duplicate_connection | duplicate_connection_same_group |
 	// cost_without_usage | share_estimated | site_unsplittable | site_cost_missing |
-	// merged_key_unsplittable | multi_key_pool
+	// merged_key_unsplittable | multi_key_pool | group_cost_pending
 	Kind            string   `json:"kind"`
 	SiteName        string   `json:"siteName,omitempty"`
 	KeyName         string   `json:"keyName,omitempty"`

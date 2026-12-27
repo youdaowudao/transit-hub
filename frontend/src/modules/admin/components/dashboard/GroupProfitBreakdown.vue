@@ -192,18 +192,23 @@ const groupProfitSum = computed(() => (props.view?.rows ?? []).reduce((sum, row)
                       <ChevronRight v-else class="mt-0.5 h-4 w-4 shrink-0" />
                       <span class="break-all">
                         {{ row.groupName }}
+                        <span v-if="row.pending" class="ml-1 text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.pending') }}</span>
+                        <span v-else-if="row.estimated" class="ml-1 text-xs text-muted-foreground">{{ t('admin.dashboard.groups.profit.estimated') }}</span>
                         <span v-if="row.flaggedAccountCount" class="block text-xs">{{ t('admin.dashboard.groups.profit.flaggedCount', { count: row.flaggedAccountCount }) }}</span>
                       </span>
                     </button>
                   </td>
                   <td class="px-2 py-2 text-right tabular-nums">{{ formatAmount(row.revenue) }}</td>
                   <td class="px-2 py-2 text-right tabular-nums">{{ formatAmount(row.cost) }}</td>
-                  <td class="px-2 py-2 text-right font-semibold tabular-nums" :class="signedClass(row.profit)">{{ formatAmount(row.profit) }}</td>
+                  <td class="px-2 py-2 text-right font-semibold tabular-nums" :class="row.pending || row.estimated ? 'text-foreground' : signedClass(row.profit)">{{ formatAmount(row.profit) }}</td>
                   <td class="py-2 pl-2 text-right tabular-nums">{{ percentLabel(row.margin) }}</td>
                 </tr>
                 <template v-if="isExpanded(row.groupId)">
                   <tr v-for="account in row.accounts" :key="`${row.groupId}-${account.accountId}`" class="border-b border-border/30 text-xs" :class="account.flagged ? 'bg-destructive/5 text-destructive' : 'bg-muted/20'" data-testid="group-profit-account">
-                    <td class="break-all py-1.5 pl-6 pr-2" :class="{ 'text-muted-foreground': !account.flagged }">{{ account.accountName }}</td>
+                    <td class="break-all py-1.5 pl-6 pr-2" :class="{ 'text-muted-foreground': !account.flagged }">
+                      {{ account.accountName }}
+                      <span v-if="account.estimated" class="ml-1">{{ t('admin.dashboard.groups.profit.estimated') }}</span>
+                    </td>
                     <td class="px-2 py-1.5 text-right tabular-nums">{{ formatAmount(account.revenue) }}</td>
                     <td class="px-2 py-1.5 text-right tabular-nums">{{ formatAmount(account.cost) }}</td>
                     <td class="px-2 py-1.5 text-right tabular-nums">{{ formatAmount(account.profit) }}</td>

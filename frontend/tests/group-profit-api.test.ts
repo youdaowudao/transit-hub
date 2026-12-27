@@ -27,6 +27,13 @@ beforeEach(() => { vi.useFakeTimers(); vi.mocked(handleAuthExpired).mockClear() 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('getGroupProfitToday', () => {
+  it('accepts estimated account costs and pending group fees', async () => {
+    const response = profitResponse({ issues: [{ kind: 'group_cost_pending', amount: 0.87, siteName: 'aimoniker' }] })
+    response.groups[0].accounts[0].estimated = true
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(200, response)))
+    expect(await getGroupProfitToday()).toEqual(response)
+  })
+
   it('returns the response and sends an authorised GET to the group profit endpoint', async () => {
     const response = profitResponse()
     const fetchMock = vi.fn(async () => jsonResponse(200, response))
@@ -73,6 +80,7 @@ describe('getGroupProfitToday', () => {
     ['a null entry in issues', { ...profitResponse(), issues: [null, { kind: 'site_cost_missing' }] }],
     ['an issue whose list field is not an array', { ...profitResponse(), issues: [{ kind: 'cost_without_usage', sites: '站点甲' }] }],
     ['an account row without amounts', { ...profitResponse(), groups: [{ groupId: '1', groupName: '甲', revenue: 1, cost: 0, profit: 1, otherRevenue: 1, accounts: [{ accountId: '9' }] }] }],
+    ['a non-boolean estimate flag', { ...profitResponse(), groups: [{ ...profitResponse().groups[0], accounts: [{ ...profitResponse().groups[0].accounts[0], estimated: 'false' }] }] }],
     ['a checkable reconciliation with a missing item', { ...profitResponse(), reconciliation: { ...profitResponse().reconciliation, discount: null } }],
     ['a checkable reconciliation without matched', { ...profitResponse(), reconciliation: { ...profitResponse().reconciliation, matched: undefined } }],
   ])('treats %s in a 200 reply as an unrecognised server reply instead of a success', async (_name, body) => {

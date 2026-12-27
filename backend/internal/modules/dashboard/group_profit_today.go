@@ -218,6 +218,11 @@ func (s *MetricsService) realGroupProfitToday(ctx context.Context, userID, admin
 
 	// 1. 站点成本与比例来源。
 	_, _, perSite := summarizeCachedUpstreamCostsBySiteAt(sites, date, s.maxStaleness(), nil, s.currentTime())
+	for i := range sites {
+		if sites[i].Platform == upstream.PlatformNewAPI && upstream.IsAimonikerKeyUsageOrigin(sites[i].BaseURL) {
+			perSite[i].aimoniker = &sites[i]
+		}
+	}
 	shares, needHistory := chooseKeyShares(perSite, snapshot, date, nil)
 	historyFailedSites := map[string]struct{}{}
 	if len(needHistory) > 0 {
@@ -404,7 +409,7 @@ func (s *MetricsService) assembleGroupProfit(adminAccountID, date string, groups
 			if name == "" {
 				name = "账号 " + row.AccountID
 			}
-			group.Accounts = append(group.Accounts, GroupProfitAccount{AccountID: row.AccountID, AccountName: name, Revenue: row.Revenue, Cost: row.Cost})
+			group.Accounts = append(group.Accounts, GroupProfitAccount{AccountID: row.AccountID, AccountName: name, Revenue: row.Revenue, Cost: row.Cost, Estimated: row.Estimated})
 		}
 	}
 	items := make([]GroupProfitItem, 0, len(order))

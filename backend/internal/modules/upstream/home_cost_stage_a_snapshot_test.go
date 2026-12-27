@@ -334,6 +334,51 @@ func TestHomeCostStageACollectionRequestsShare45SecondDeadline(t *testing.T) {
 	}
 }
 
+type failingRefreshSnapshotCache struct {
+	*keySnapshotTestCache
+	reads   atomic.Int32
+	failure error
+}
+
+func (c *failingRefreshSnapshotCache) GetKeyUsageSnapshot(ctx context.Context, id string) (*KeyUsageSnapshot, error) {
+	if c.reads.Add(1) > 2 {
+		return nil, c.failure
+	}
+	return c.keySnapshotTestCache.GetKeyUsageSnapshot(ctx, id)
+}
+
+func TestHomeCostStageATwoSiteRefreshSnapshotReadFailure(t *testing.T) {
+	now := time.Date(2031, 2, 3, 4, 5, 6, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			writeJSON(w, map[string]any{"data": map[string]any{"balance": 10}})
+		case "/api/v1/usage/dashboard/stats", "/api/v1/usage/stats":
+			writeJSON(w, map[string]any{"data": map[string]any{"today_actual_cost": 3, "total_actual_cost": 3}})
+		case "/api/v1/groups/available", "/api/v1/groups/rates":
+			writeJSON(w, map[string]any{"data": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	session := &Session{Platform: PlatformSub2API, BaseURL: server.URL, AccessToken: "fixture"}
+	first := newTestSite("one", "user", "workspace", 1, session)
+	second := newTestSite("two", "user", "workspace", 1, session)
+	cache := &failingRefreshSnapshotCache{keySnapshotTestCache: newKeySnapshotTestCache(first, second), failure: errors.New("snapshot read failed")}
+	platform := NewPlatformService(NewHTTPClient(server.Client()))
+	platform.now = func() time.Time { return now }
+	svc := NewService(platform, nil, nil, cache)
+	svc.now = func() time.Time { return now }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	defer svc.ShutdownKeyUsage(ctx)
+	_, err := svc.SyncAndCollectKeyUsage(ctx, "user", "workspace", businesstime.DateAt(now), now.Add(-time.Minute))
+	if !errors.Is(err, cache.failure) || cache.reads.Load() != 4 {
+		t.Fatalf("两站首次读取及同步后的新快照读取次数 %d，错误 %v", cache.reads.Load(), err)
+	}
+}
+
 type keyUsageRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f keyUsageRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

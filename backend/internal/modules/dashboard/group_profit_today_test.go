@@ -112,6 +112,206 @@ func profitConn(site, key, account, accountName string) my_sites.RealConnection 
 	}
 }
 
+func aimonikerProfitFixture() *profitFixture {
+	const total = 69.464178
+	f := newProfitFixture([]profitSite{{ID: "s", Cost: total, Items: []upstream.KeyUsageTodayItem{
+		{KeyID: "9031", GroupName: "codex-smart-cheap", TodayAmount: 0.714272},
+		{KeyID: "11652", GroupName: "gemini-ultra-vip", TodayAmount: 6.549758},
+	}}}, []my_sites.RealConnection{
+		conn("s", "9031", "545", "codex-smart-cheap", "codex-smart-cheap"),
+		conn("s", "11652", "641", "gemini-ultra-vip", "gemini-ultra-vip"),
+	})
+	site := &f.upstreams.cachedSites[0]
+	site.Platform = upstream.PlatformNewAPI
+	site.BaseURL = "https://aimoniker.top"
+	site.Name = "aimoniker"
+	at := f.now.Add(-2 * time.Minute)
+	for name, amount := range map[string]float64{"codex-smart-cheap": 0.871638, "gemini-ultra-vip": 68.59254} {
+		site.Metrics.Groups = append(site.Metrics.Groups, upstream.GroupInfo{
+			ID: name, Name: name, CostObservedAt: &at, CostMode: upstream.GroupCostModeExact,
+			CostSource: upstream.GroupCostSourceSummary, CostComplete: true, TodayCost: ptrFloat64(amount),
+			SiteReportedCost: ptrFloat64(total), GroupAttributedCost: ptrFloat64(total), UnattributedCost: ptrFloat64(0),
+		})
+	}
+	snapshot := &f.upstreams.result.Sites[0]
+	snapshot.Status = "retained"
+	snapshot.AttemptKeyGroups = map[string]string{"9031": "codex-smart-cheap", "11652": "gemini-ultra-vip"}
+	snapshot.CollectedRawCost = ptrFloat64(7.26403)
+	old := f.now.Add(-5 * time.Hour)
+	snapshot.CollectedAt = &old
+	f.platform.accountGroupStats = map[string][]upstream.AccountGroupStat{
+		"545": {{GroupID: "15", ActualCost: 1.961205264, StandardCost: 21.7911696}},
+		"641": {{GroupID: "16", ActualCost: 80, StandardCost: 80}},
+	}
+	f.liveRow(81.961205264, total, total, 0, 12.497027264, "exact")
+	return f
+}
+
+func TestGroupProfitAimonikerUsesBalancedGroupAmounts(t *testing.T) {
+	f := aimonikerProfitFixture()
+	response := f.run(t)
+	group := profitGroup(t, response, "15")
+	if !approx(group.Cost, 0.871638) || !approx(group.Profit, 1.089567264) || !approx(profitGroup(t, response, "16").Cost, 68.59254) ||
+		len(group.Accounts) != 1 || !group.Accounts[0].Estimated {
+		t.Fatalf("0.04x 成本 %.9f，毛利 %.9f，另一组成本 %.9f", group.Cost, group.Profit, profitGroup(t, response, "16").Cost)
+	}
+	if !approx(response.AttributedCost, 69.464178) || !approx(*response.Reconciliation.UnassignedCost, 0) ||
+		len(profitIssues(response, issueShareEstimated)) != 0 || len(f.platform.matrixRanges) != 1 {
+		t.Fatalf("总成本或来源异常 %+v", response)
+	}
+}
+
+func TestGroupProfitAimonikerDirectKeyAmountsStopAtCutoff(t *testing.T) {
+	f := aimonikerProfitFixture()
+	f.upstreams.cachedSites[0].Metrics.Groups = nil
+	snapshot := &f.upstreams.result.Sites[0]
+	snapshot.Status = "ok"
+	snapshot.RechargeRate = 1
+	cutoff := f.now.Add(-time.Minute)
+	snapshot.CoverageEnd = &cutoff
+	snapshot.Items[0].TodayAmount = 0.871638
+	snapshot.Items[1].TodayAmount = 68
+	snapshot.CollectedRawCost = ptrFloat64(68.871638)
+	response := f.run(t)
+	group := profitGroup(t, response, "15")
+	if !approx(group.Cost, 0.871638) || !approx(*response.Reconciliation.UnassignedCost, -0.59254) ||
+		len(group.Accounts) != 1 || !group.Accounts[0].Estimated || len(profitIssues(response, issueGroupCostPending)) != 1 {
+		t.Fatalf("截止时间之后的费用被分配或未标注 %+v", response)
+	}
+	snapshot.CollectedRawCost = ptrFloat64(60)
+	if response := f.run(t); response.AttributedCost != 0 {
+		t.Fatalf("未核平的逐 Key 金额被分配 %+v", response)
+	}
+}
+
+func TestGroupProfitAimonikerCompleteKeyDetailsMustAgreeByGroup(t *testing.T) {
+	f := aimonikerProfitFixture()
+	snapshot := &f.upstreams.result.Sites[0]
+	snapshot.Status = "ok"
+	snapshot.RechargeRate = 1
+	cutoff := f.now.Add(-time.Minute)
+	snapshot.CoverageEnd = &cutoff
+	snapshot.Items[0].TodayAmount = 0.871638
+	snapshot.Items[1].TodayAmount = 68.59254
+	snapshot.CollectedRawCost = ptrFloat64(69.464178)
+	snapshot.AttemptKeyGroups["other"] = "codex-smart-cheap"
+	snapshot.Items = append(snapshot.Items, upstream.KeyUsageTodayItem{KeyID: "other", GroupName: "codex-smart-cheap"})
+	group := profitGroup(t, f.run(t), "15")
+	if !approx(group.Cost, 0.871638) || len(group.Accounts) != 1 || group.Accounts[0].Estimated {
+		t.Fatalf("完整逐 Key 明细与分组核平后仍未使用 %+v", group)
+	}
+	snapshot.Items[0].TodayAmount += 1
+	snapshot.Items[1].TodayAmount -= 1
+	response := f.run(t)
+	if !approx(response.AttributedCost, 68.59254) || profitGroup(t, response, "15").Cost != 0 {
+		t.Fatalf("不能只按站点总额相等认定各组核平 %+v", response)
+	}
+}
+
+func TestGroupProfitAimonikerPendingDoesNotProducePartialAccountProfit(t *testing.T) {
+	for _, scenario := range []string{"同组多把 Key", "截止后新增消费", "同名合并成员仍登记旧组", "同组候选仍登记旧组"} {
+		t.Run(scenario, func(t *testing.T) {
+			checkAimonikerPendingAccount(t, scenario)
+		})
+	}
+}
+
+func checkAimonikerPendingAccount(t *testing.T, scenario string) {
+	t.Helper()
+	f := aimonikerProfitFixture()
+	links := f.service.realConnections.(fakeRealConnectionReader)
+	if scenario == "截止后新增消费" || scenario == "同名合并成员仍登记旧组" {
+		f.upstreams.cachedSites[0].Metrics.Groups = nil
+		snapshot := &f.upstreams.result.Sites[0]
+		snapshot.Status = "ok"
+		snapshot.RechargeRate = 1
+		at := f.now.Add(-time.Minute)
+		snapshot.CoverageEnd = &at
+		snapshot.Items[1].TodayAmount = 68.59254
+		if scenario == "截止后新增消费" {
+			snapshot.Items[0].TodayAmount = 0
+			snapshot.CollectedRawCost = ptrFloat64(68.59254)
+		} else {
+			snapshot.Items[0] = mergedItem("同名", 0.871638, "new", "9031")
+			snapshot.Items[0].GroupName = "codex-smart-cheap"
+			snapshot.CollectedRawCost = ptrFloat64(69.464178)
+		}
+	} else {
+		f.upstreams.result.Sites[0].AttemptKeyGroups["new"] = "codex-smart-cheap"
+	}
+	if scenario == "同名合并成员仍登记旧组" || scenario == "同组候选仍登记旧组" {
+		links.connections[0] = conn("s", "9031", "545", "old", "old")
+	}
+	f.upstreams.cachedSites = append(f.upstreams.cachedSites, upstream.Response{
+		ID: "b", Name: "其他站", Status: upstream.StatusConnected, RechargeRate: 1,
+		Metrics: f.upstreams.cachedSites[0].Metrics,
+	})
+	f.upstreams.cachedSites[1].Metrics.TodayConsume.Value = ptrFloat64(2)
+	f.upstreams.result.Sites = append(f.upstreams.result.Sites, upstream.KeyUsageSiteResult{
+		SiteID: "b", ConsumeDate: f.date, Timezone: businesstime.Timezone, Status: "ok", Complete: true,
+		Items: []upstream.KeyUsageTodayItem{{KeyID: "b1", TodayAmount: 2}},
+	})
+	links.connections = append(links.connections, profitConn("b", "b1", "545", "账号545"))
+	f.service.realConnections = links
+	f.liveRow(81.961205264, 71.464178, 71.464178, 0, 10.497027264, "exact")
+	response := f.run(t)
+	group := profitGroup(t, response, "15")
+	if len(group.Accounts) != 0 || !approx(group.OtherRevenue, 1.961205264) ||
+		!approx(response.AttributedCost, 68.59254) || !approx(*response.Reconciliation.UnassignedCost, -2.871638) {
+		t.Fatalf("同一账号的另一把 Key 单独得到了全部营收 %+v", response)
+	}
+}
+
+func TestGroupProfitAimonikerDoesNotGuessMissingCosts(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*profitFixture)
+		want   float64
+	}{
+		{"同组两把 Key", func(f *profitFixture) {
+			s := &f.upstreams.result.Sites[0]
+			s.AttemptKeyGroups["other"] = "codex-smart-cheap"
+		}, 68.59254},
+		{"旧明细没有新目录", func(f *profitFixture) {
+			f.upstreams.result.Sites[0].AttemptKeyGroups = nil
+		}, 0},
+		{"目录里有未知分组", func(f *profitFixture) {
+			f.upstreams.result.Sites[0].AttemptKeyGroups["other"] = ""
+		}, 0},
+		{"原 Key 已移组", func(f *profitFixture) {
+			f.upstreams.result.Sites[0].AttemptKeyGroups["9031"] = "new-group"
+		}, 68.59254},
+		{"分组采集时间不同", func(f *profitFixture) {
+			at := f.now.Add(-time.Minute)
+			f.upstreams.cachedSites[0].Metrics.Groups[0].CostObservedAt = &at
+		}, 0},
+		{"站点总额已变化", func(f *profitFixture) {
+			f.upstreams.cachedSites[0].Metrics.TodayConsume.Value = ptrFloat64(72)
+			f.liveRow(81.961205264, 72, 72, 0, 9.961205264, "exact")
+		}, 0},
+		{"某组缺失", func(f *profitFixture) {
+			f.upstreams.cachedSites[0].Metrics.Groups[0].TodayCost = nil
+		}, 0},
+		{"跨日", func(f *profitFixture) {
+			at := f.now.Add(-24 * time.Hour)
+			for i := range f.upstreams.cachedSites[0].Metrics.Groups {
+				f.upstreams.cachedSites[0].Metrics.Groups[i].CostObservedAt = &at
+			}
+		}, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := aimonikerProfitFixture()
+			test.change(f)
+			response := f.run(t)
+			if !approx(response.AttributedCost, test.want) || !approx(profitGroup(t, response, "15").Cost, 0) ||
+				!approx(*response.Reconciliation.UnassignedCost, test.want-*f.repo.latestSnapshot.TodayPurchase) ||
+				len(response.Issues) == 0 {
+				t.Fatalf("错误分配或缺少待核提醒 %+v", response)
+			}
+		})
+	}
+}
+
 // 逐组金额：站点成本 100 全部来自 Key k1，登记在账号 10；账号 10 在分组 1、2 各有用量，
 // 按标准价 30:10 分摊，所以分组 1 分到 75、分组 2 分到 25。
 func TestGroupProfitTodayPerGroupAmountsAndIdentity(t *testing.T) {

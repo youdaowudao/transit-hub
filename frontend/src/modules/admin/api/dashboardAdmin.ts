@@ -543,9 +543,10 @@ export interface GroupProfitAccount {
   accountName: string
   revenue: number
   cost: number
+  estimated?: boolean
 }
 
-/** 分组利润表的一行：营收是主站这个分组今天的全部实收，成本是按标准价比例分摊的上游 Key 成本。 */
+/** 分组利润表的一行，成本为已分到该组的上游费用。 */
 export interface GroupProfitItem {
   groupId: string
   groupName: string
@@ -579,6 +580,7 @@ export type GroupProfitIssueKind =
   | 'duplicate_connection_same_group'
   | 'cost_without_usage'
   | 'share_estimated'
+  | 'group_cost_pending'
   | 'site_unsplittable'
   | 'site_cost_missing'
   | 'merged_key_unsplittable'
@@ -587,7 +589,7 @@ export type GroupProfitIssueKind =
 /** 页面认识的全部提醒类型；响应里出现这之外的类型时，不显示翻译键，整次按“无法识别”处理。 */
 export const GROUP_PROFIT_ISSUE_KINDS: readonly GroupProfitIssueKind[] = [
   'unlinked_key_cost', 'duplicate_connection', 'duplicate_connection_same_group', 'cost_without_usage', 'share_estimated',
-  'site_unsplittable', 'site_cost_missing', 'merged_key_unsplittable', 'multi_key_pool',
+  'site_unsplittable', 'site_cost_missing', 'merged_key_unsplittable', 'multi_key_pool', 'group_cost_pending',
 ]
 
 /** 需要用户处理或知晓的登记问题；页面按 kind 显示对应的白话文字。 */
@@ -676,7 +678,9 @@ const isGroupProfitResponse = (value: unknown): value is GroupProfitTodayRespons
   return response.groups.every((group) => (
     !!group && typeof group.groupId === 'string' && typeof group.groupName === 'string' && isFiniteNumber(group.revenue) && isFiniteNumber(group.cost) && isFiniteNumber(group.profit)
     && Array.isArray(group.accounts) && isFiniteNumber(group.otherRevenue)
-    && group.accounts.every((account) => !!account && typeof account.accountId === 'string' && typeof account.accountName === 'string' && isFiniteNumber(account.revenue) && isFiniteNumber(account.cost))
+    && group.accounts.every((account) => !!account && typeof account.accountId === 'string' && typeof account.accountName === 'string'
+      && isFiniteNumber(account.revenue) && isFiniteNumber(account.cost)
+      && (account.estimated === undefined || typeof account.estimated === 'boolean'))
   ))
 }
 

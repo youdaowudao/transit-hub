@@ -181,7 +181,7 @@ describe('group profit table on the dashboard', () => {
     expect(revenue.attributes('aria-pressed')).toBe('false')
     expect(chart()).toHaveLength(1)
     expect(chart()[0].props('accessibleLabel')).toBe(t('admin.dashboard.groups.chartAriaProfit'))
-    expect(chart()[0].props('option').yAxis.data).toEqual(['利润分组'])
+    expect(chart()[0].props('option').yAxis.data).toEqual(['利润分组（待核）'])
     expect(chart()[0].props('option').xAxis.axisLabel.formatter(-0.02)).toBe('-0.02')
     expect(chart()[0].props('option').xAxis.axisLabel.formatter(0.03)).toBe('0.03')
     expect(panel.text()).not.toContain('前三分组营收占比')
@@ -200,7 +200,7 @@ describe('group profit table on the dashboard', () => {
     await profit.trigger('click')
     expect(profit.attributes('aria-pressed')).toBe('true')
     expect(chart()).toHaveLength(1)
-    expect(chart()[0].props('option').yAxis.data).toEqual(['利润分组'])
+    expect(chart()[0].props('option').yAxis.data).toEqual(['利润分组（待核）'])
     expect(harness.getGroupProfitToday).toHaveBeenCalledTimes(1)
     expect(harness.getGroupUsageToday).toHaveBeenCalledTimes(1)
   })
@@ -212,7 +212,8 @@ describe('group profit table on the dashboard', () => {
     const second = wrapper.get('[data-group-id="2"]').text()
     expect(second).toContain('分组二')
     expect(second).toContain('40.00')
-    expect(second).toContain('100.0%')
+    expect(second).toContain('待核')
+    expect(second).not.toContain('100.0%')
     expect(wrapper.get('[data-testid="group-profit-table"]').text()).toContain('分摊成本')
     expect(wrapper.text()).not.toContain('未纳入分组利润核算')
   })
@@ -235,6 +236,38 @@ describe('group profit table on the dashboard', () => {
     expect(wrapper.find('[data-testid="group-profit-account"]').exists()).toBe(false)
   })
 
+  it('does not flag estimated costs or compare an account to revenue without a cost', async () => {
+    harness.getGroupProfitToday.mockResolvedValue(profitResponse({
+      issues: [profitIssue({ kind: 'group_cost_pending', siteName: 'aimoniker', amount: 68.59254, reason: '上游分组有多把 Key' })],
+      groups: [
+        {
+          groupId: '1', groupName: '特惠', revenue: 1.961205264, cost: 6.830411954, profit: -4.86920669,
+          otherRevenue: 0, accounts: [
+            { accountId: '10', accountName: '估算账号', revenue: 1.961205264, cost: 6.830411954, estimated: true },
+          ],
+        },
+        {
+          groupId: '2', groupName: 'Astra', revenue: 140.723192523, cost: 9.808822468, profit: 130.914370055,
+          otherRevenue: 114.326774198, accounts: [
+            { accountId: '11', accountName: '已分配账号', revenue: 24.213664524, cost: 8.889774861 },
+            { accountId: '12', accountName: '另一账号', revenue: 2.182753801, cost: 0.919047607 },
+          ],
+        },
+      ],
+    }))
+    const wrapper = await mountDashboard()
+    await wrapper.get('[data-testid="group-profit-toggle-all"]').trigger('click')
+    const rows = wrapper.findAll('[data-testid="group-profit-account"]')
+    expect(rows).toHaveLength(3)
+    expect(rows.every(row => !row.classes().includes('text-destructive'))).toBe(true)
+    expect(wrapper.get('[data-group-id="1"]').text()).toContain('估算')
+    expect(rows.find(row => row.text().includes('估算账号'))?.text()).toContain('估算账号 估算')
+    expect(wrapper.get('[data-group-id="1"] td:nth-child(4)').classes()).not.toContain('text-destructive')
+    expect(wrapper.get('[data-issue-kind="group_cost_pending"]').text()).toContain('68.59')
+    expect(wrapper.get('[data-group-id="2"]').text()).toContain('待核')
+    expect(wrapper.get('[data-group-id="2"] td:last-child').text()).toBe('—')
+  })
+
   it('shows account profit and margin, highlighting a margin at least ten points below its group and negative amounts', async () => {
     const accounts = [
       { accountId: '1', accountName: '偏低', revenue: 100, cost: 80 },
@@ -242,9 +275,10 @@ describe('group profit table on the dashboard', () => {
       { accountId: '3', accountName: '略高于线', revenue: 100, cost: 45.99 },
       { accountId: '4', accountName: '负营收', revenue: -5, cost: 4 },
       { accountId: '5', accountName: '零营收', revenue: 0, cost: 5 },
+      { accountId: '6', accountName: '完整成本', revenue: 307.75, cost: 36 },
     ]
     harness.getGroupProfitToday.mockResolvedValue(profitResponse({
-      groups: [{ groupId: '1', groupName: '分组一', revenue: 502.75, cost: 180.99, profit: 321.76, otherRevenue: 207.75, accounts }],
+      groups: [{ groupId: '1', groupName: '分组一', revenue: 602.75, cost: 216.99, profit: 385.76, otherRevenue: 0, accounts }],
     }))
     const wrapper = await mountDashboard()
     await wrapper.get('[data-group-id="1"] button').trigger('click')
@@ -255,8 +289,9 @@ describe('group profit table on the dashboard', () => {
       ['略高于线', '100.00', '45.99', '54.01', '54.0%'],
       ['负营收', '-5.00', '4.00', '-9.00', '—'],
       ['零营收', '0.00', '5.00', '-5.00', '—'],
+      ['完整成本', '307.75', '36.00', '271.75', '88.3%'],
     ])
-    expect(rows.map(row => row.classes().includes('text-destructive'))).toEqual([true, true, false, true, true])
+    expect(rows.map(row => row.classes().includes('text-destructive'))).toEqual([true, true, false, true, true, false])
     const group = wrapper.get('[data-group-id="1"]')
     expect(group.get('button').classes()).toContain('text-destructive')
     expect(group.get('button').text()).toContain('4 个账号需关注')
@@ -408,7 +443,8 @@ describe('group profit table on the dashboard', () => {
     await ungrouped.get('button[aria-expanded="false"]').trigger('click')
     const cells = ungrouped.get('[data-testid="group-profit-account"]').findAll('td')
     expect(cells.map(cell => cell.text())).toEqual(['无分组账号', '20.00', '16.00', '4.00', '20.0%'])
-    expect(ungrouped.get('[data-testid="group-profit-account"]').classes()).toContain('text-destructive')
+    expect(ungrouped.text()).toContain('待核')
+    expect(ungrouped.get('[data-testid="group-profit-account"]').classes()).not.toContain('text-destructive')
   })
 
   it('shows the known fee as part of other costs and keeps the server total', async () => {

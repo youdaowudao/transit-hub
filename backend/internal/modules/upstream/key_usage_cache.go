@@ -28,6 +28,8 @@ type KeyUsageSnapshot struct {
 	FailureReason    string
 	FailureAt        *time.Time
 	Items            []KeyUsageTodayStat
+	// Only the latest validated directory, independently of the last successful amounts.
+	AttemptKeyGroups map[string]string `json:",omitempty"`
 }
 
 type KeyUsageSnapshotStore interface {
@@ -70,6 +72,7 @@ func newerKeyUsageSnapshot(previous *KeyUsageSnapshot, value KeyUsageSnapshot) (
 			retained.FailureReason = value.FailureReason
 			retained.FailureAt = value.FailureAt
 			retained.AttemptStartedAt = value.AttemptStartedAt
+			retained.AttemptKeyGroups = value.AttemptKeyGroups
 			return retained, true
 		}
 	}

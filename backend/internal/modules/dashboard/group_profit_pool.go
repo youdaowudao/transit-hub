@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,8 +14,8 @@ import (
 
 // 分组利润的成本分摊（纯函数，不读取任何外部数据）。
 //
-// 1. chooseKeyShares：每个有成本的站点，选一个来源作为“各 Key 的成本比例”。
-// 2. siteKeyCosts：站点当天总成本 × 各 Key 的比例，得到每把 Key 的成本。
+// 1. chooseKeyShares：选择各 Key 的比例，或 aimoniker 已核对的分组、逐 Key 金额。
+// 2. siteKeyCosts：按比例分摊站点总成本，或直接采用可核对的金额。
 // 3. buildCostPools：把共用同一把 Key 的账号连成成本池。
 // 4. allocatePool：池内成本按各账号、各分组在主站的标准价比例分摊。
 
@@ -24,6 +25,7 @@ const (
 	shareSourceToday    = 1
 	shareSourceRetained = 2
 	shareSourceHistory  = 3
+	shareSourceGroup    = 4
 )
 
 // 提醒种类，与 SPEC 5.3、PLAN A5 一致。
@@ -37,12 +39,14 @@ const (
 	issueSiteCostMissing    = "site_cost_missing"               // T13c
 	issueMergedUnsplittable = "merged_key_unsplittable"         // T16
 	issueMultiKeyPool       = "multi_key_pool"                  // T17a
+	issueGroupCostPending   = "group_cost_pending"
 )
 
 // shareItem 是比例来源里的一项：一把 Key，或一组同名合并的 Key。
 type shareItem struct {
 	KeyID     string
 	KeyName   string
+	GroupName string
 	MemberIDs []string // 仅今日快照里的合并项有，至少 2 个成员
 	Merged    bool
 	Weight    float64
@@ -70,7 +74,7 @@ func shareFromSnapshot(site upstream.KeyUsageSiteResult, kind int) shareSource {
 		if weight < 0 {
 			weight = 0
 		}
-		entry := shareItem{KeyID: strings.TrimSpace(item.KeyID), KeyName: strings.TrimSpace(item.KeyName), Merged: item.Merged, Weight: weight}
+		entry := shareItem{KeyID: strings.TrimSpace(item.KeyID), KeyName: strings.TrimSpace(item.KeyName), GroupName: strings.TrimSpace(item.GroupName), Merged: item.Merged, Weight: weight}
 		if item.Merged {
 			for _, id := range item.KeyIDs {
 				if id = strings.TrimSpace(id); id != "" {
@@ -112,6 +116,10 @@ func chooseKeyShares(sites []siteCostUse, snapshot upstream.KeyUsageForDateResul
 	}
 	for _, site := range sites {
 		if site.Amount == nil || *site.Amount <= 0 {
+			continue
+		}
+		if site.aimoniker != nil {
+			shares[site.SiteID] = aimonikerGroupSource(site, snapshotSites[site.SiteID], snapshot.BusinessDate, date)
 			continue
 		}
 		if snap, ok := snapshotSites[site.SiteID]; ok && snapshotSiteUsable(snap, snapshot.BusinessDate, date) {
@@ -197,6 +205,7 @@ type keyCost struct {
 	KeyName   string
 	MemberIDs []string // 合并项的成员；普通 Key 为空
 	Amount    float64
+	Estimated bool
 }
 
 func (k keyCost) label() string {
@@ -207,19 +216,21 @@ func (k keyCost) label() string {
 	return k.SiteName + " / " + name
 }
 
-// unknownSite 是成本未知的站点：站点在首页缺失（T13c），或者三个来源都不可用（T13b）。
-// 登记在这个站点上的 Key 把账号连起来，所在的池整个不分配。
+// unknownSite 表示整站或其中一把 Key 的成本无法确认。相连的账号所在成本池暂不分配。
 type unknownSite struct {
 	SiteID   string
 	SiteName string
+	KeyID    string // 为空时整站未知，否则只排除这把 Key 连接的成本池。
 }
 
 // unassignedCost 是没有分到任何 Key 的站点成本，最终进入“没分到分组的上游成本”。
 type unassignedCost struct {
-	SiteName string
-	KeyName  string
-	Amount   float64
-	Reason   string
+	SiteName  string
+	KeyName   string
+	GroupName string
+	KeyIDs    []string
+	Amount    float64
+	Reason    string
 }
 
 func formatShareBasis(source shareSource) string {
@@ -281,13 +292,51 @@ func siteKeyCosts(sites []siteCostUse, shares map[string]shareSource, connection
 			continue
 		}
 		source := shares[site.SiteID]
+		if site.aimoniker != nil {
+			direct, pending := aimonikerKeyCosts(site, source, connections)
+			costs = append(costs, direct...)
+			for _, item := range pending {
+				unassigned = append(unassigned, item)
+				issue := GroupProfitIssue{Kind: issueGroupCostPending, SiteName: site.SiteName, Amount: item.Amount, Reason: item.Reason}
+				if item.GroupName != "" {
+					issue.UpstreamGroups = []string{item.GroupName}
+				}
+				issues = append(issues, issue)
+				// 不能让另一把 Key 独自承担该账号的全部营收。
+				if !source.usable() {
+					unknown = append(unknown, unknownSite{SiteID: site.SiteID, SiteName: site.SiteName})
+					continue
+				}
+				if len(item.KeyIDs) == 0 && item.GroupName == "" {
+					// 截止后的差额可能落在当时为零的 Key 上。已有金额的 Key 标注估算，
+					// 其余 Key 不能让同账号其他站点的成本被当作完整费用。
+					known := make(map[string]bool, len(direct))
+					for _, cost := range direct {
+						known[cost.KeyID] = true
+					}
+					for _, connection := range connections {
+						if connection.SiteID == site.SiteID && !known[connection.KeyID] {
+							unknown = append(unknown, unknownSite{SiteID: site.SiteID, SiteName: site.SiteName, KeyID: connection.KeyID})
+						}
+					}
+					continue
+				}
+				for _, connection := range connections {
+					if connection.SiteID == site.SiteID && (slices.Contains(item.KeyIDs, connection.KeyID) || connection.UpstreamGroup == item.GroupName) {
+						unknown = append(unknown, unknownSite{SiteID: site.SiteID, SiteName: site.SiteName, KeyID: connection.KeyID})
+					}
+				}
+			}
+			continue
+		}
 		if !source.usable() {
 			unknown = append(unknown, unknownSite{SiteID: site.SiteID, SiteName: site.SiteName})
 			unassigned = append(unassigned, unassignedCost{SiteName: site.SiteName, Amount: *site.Amount, Reason: "没有可用的各 Key 比例"})
 			issues = append(issues, GroupProfitIssue{Kind: issueSiteUnsplittable, SiteName: site.SiteName, Amount: *site.Amount})
 			continue
 		}
-		if source.Kind == shareSourceRetained || source.Kind == shareSourceHistory {
+		estimated := source.Kind == shareSourceRetained || source.Kind == shareSourceHistory
+		if estimated {
 			issues = append(issues, GroupProfitIssue{Kind: issueShareEstimated, SiteName: site.SiteName, Basis: formatShareBasis(source)})
 		}
 		for _, item := range source.Items {
@@ -296,11 +345,11 @@ func siteKeyCosts(sites []siteCostUse, shares map[string]shareSource, connection
 				continue
 			}
 			if !item.Merged {
-				costs = append(costs, keyCost{SiteID: site.SiteID, SiteName: site.SiteName, KeyID: item.KeyID, KeyName: item.KeyName, Amount: amount})
+				costs = append(costs, keyCost{SiteID: site.SiteID, SiteName: site.SiteName, KeyID: item.KeyID, KeyName: item.KeyName, Amount: amount, Estimated: estimated})
 				continue
 			}
 			if mergedMembersShareOneAccount(site.SiteID, item.MemberIDs, accountsByKey) {
-				costs = append(costs, keyCost{SiteID: site.SiteID, SiteName: site.SiteName, KeyID: item.KeyID, KeyName: item.KeyName, MemberIDs: item.MemberIDs, Amount: amount})
+				costs = append(costs, keyCost{SiteID: site.SiteID, SiteName: site.SiteName, KeyID: item.KeyID, KeyName: item.KeyName, MemberIDs: item.MemberIDs, Amount: amount, Estimated: estimated})
 				continue
 			}
 			unassigned = append(unassigned, unassignedCost{SiteName: site.SiteName, KeyName: item.KeyName, Amount: amount, Reason: "同名 Key 分不清"})
@@ -333,6 +382,7 @@ type costPool struct {
 	Keys      []keyCost
 	Accounts  []string // 账号 ID，已排序
 	Cost      float64
+	Estimated bool
 	Excluded  bool // 池里有成本未知的 Key：整个池不分配
 	AccountOf map[string]string
 }
@@ -465,22 +515,24 @@ func buildCostPools(connections []poolConnection, costs []keyCost, unknown []unk
 		}
 	}
 	unknownSites := make(map[string]struct{}, len(unknown))
+	unknownKeys := make(map[string]struct{})
 	for _, site := range unknown {
+		if site.KeyID != "" {
+			unknownKeys[poolKeyRef(site.SiteID, site.KeyID)] = struct{}{}
+			continue
+		}
 		unknownSites[site.SiteID] = struct{}{}
 	}
 	excludedRoots := make(map[string]struct{})
 	unknownAccounts := make(map[string]struct{})
-	for k := range duplicates {
-		if _, ok := unknownSites[k.site]; !ok {
-			continue
-		}
-		unknownAccounts[k.account] = struct{}{}
-	}
-	// 成本未知站点上登记的 Key：把它的账号连起来，并把这些账号所在的池标为排除。
+	// 成本未知的 Key 把它的账号连起来，并排除这些账号所在的池。
 	for _, connection := range connections {
-		if _, ok := unknownSites[connection.SiteID]; !ok {
+		_, siteMissing := unknownSites[connection.SiteID]
+		_, keyMissing := unknownKeys[poolKeyRef(connection.SiteID, connection.KeyID)]
+		if !siteMissing && !keyMissing {
 			continue
 		}
+		unknownAccounts[connection.AccountID] = struct{}{}
 		keyNode := "unknown\x00" + poolKeyRef(connection.SiteID, connection.KeyID)
 		uf.union(keyNode, "acct\x00"+connection.AccountID)
 	}
@@ -505,6 +557,7 @@ func buildCostPools(connections []poolConnection, costs []keyCost, unknown []unk
 		}
 		pool.Keys = append(pool.Keys, cost)
 		pool.Cost += cost.Amount
+		pool.Estimated = pool.Estimated || cost.Estimated || len(cost.MemberIDs) > 1
 	}
 	accountSeen := make(map[string]struct{})
 	var accountIDs []string
@@ -618,6 +671,7 @@ type allocRow struct {
 	GroupName string
 	Revenue   float64 // 这个账号在这个分组的实收（actual_cost）
 	Cost      float64
+	Estimated bool
 }
 
 // allocatePool 按 SPEC 5.1.3 第 6 步分摊：S 为池内所有“账号 × 分组”的标准价合计。
@@ -654,6 +708,7 @@ func allocatePool(pool *costPool, stats map[string][]upstream.AccountGroupStat) 
 			rows = append(rows, allocRow{
 				AccountID: account, GroupID: stat.GroupID, GroupName: stat.GroupName,
 				Revenue: stat.ActualCost, Cost: pool.Cost * stat.StandardCost / total,
+				Estimated: pool.Estimated || len(pool.Keys) > 1 || len(pool.Accounts) > 1,
 			})
 		}
 	}

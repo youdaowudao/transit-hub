@@ -5,10 +5,21 @@ import type { GroupProfitIssueKind } from '@/modules/admin/api/dashboardAdmin'
 import { profitIssue, profitResponse } from './fixtures/groupProfit'
 
 const group = (id: string, revenue: number, cost: number, name = `分组${id}`) => ({
-  groupId: id, groupName: name, revenue, cost, profit: revenue - cost, accounts: [], otherRevenue: revenue,
+  groupId: id, groupName: name, revenue, cost, profit: revenue - cost,
+  accounts: [{ accountId: id, accountName: name, revenue, cost }], otherRevenue: 0,
 })
 
 describe('buildGroupProfitView', () => {
+  it('shows the aimoniker amount and labels its estimated allocation without a low-margin alert', () => {
+    const item = group('15', 1.961205264, 0.871638)
+    const view = buildGroupProfitView(profitResponse({
+      groups: [{ ...item, accounts: [{ ...item.accounts[0], estimated: true }] }],
+    }))
+    expect(view.rows[0].margin).toBeCloseTo(0.5556, 4)
+    expect(view.rows[0].accounts[0].flagged).toBe(false)
+    expect(view.bars[0]).toMatchObject({ name: '分组15（估算）', provisional: true })
+  })
+
   it('sorts groups by profit, keeping the backend order for ties, and computes margin from revenue', () => {
     const view = buildGroupProfitView(profitResponse({ groups: [group('a', 10, 0), group('b', 100, 20), group('c', 10, 0), group('d', 0, 5)] }))
     expect(view.rows.map(row => row.groupId)).toEqual(['b', 'a', 'c', 'd'])

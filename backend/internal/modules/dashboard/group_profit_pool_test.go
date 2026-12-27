@@ -545,7 +545,14 @@ func TestPoolMultiKeyIssueCountsMergedMembers(t *testing.T) {
 					connections = append(connections, conn("s", id, "7", "u", "U"))
 				}
 			}
-			_, _, _, issues := runAllocation(t, sites, snap, nil, connections)
+			_, _, pools, issues := runAllocation(t, sites, snap, nil, connections)
+			if len(pools) != 1 {
+				t.Fatalf("成本池数量 %d", len(pools))
+			}
+			rows, issue := allocatePool(pools[0], map[string][]upstream.AccountGroupStat{"7": {stat("g", 30, 30)}})
+			if issue != nil || len(rows) != 1 || !rows[0].Estimated {
+				t.Fatalf("同名合并项必须标记估算，实际 %+v", rows)
+			}
 			var multi []GroupProfitIssue
 			for _, issue := range issues {
 				if issue.Kind == issueMultiKeyPool {

@@ -11,13 +11,14 @@ import (
 )
 
 const (
-	aimonikerKeyLimit    = 11
+	aimonikerBatchSize   = 11
 	aimonikerKeyInterval = 3500 * time.Millisecond
+	aimonikerTimeout     = 2 * keyUsageCollectionTimeout
 )
 
 var errAimonikerKeyStatisticsPending = errors.New("上游还在统计今天各 Key 的费用")
 
-func isAimonikerKeyUsageOrigin(baseURL string) bool {
+func IsAimonikerKeyUsageOrigin(baseURL string) bool {
 	u, err := url.Parse(baseURL)
 	return err == nil && u.Scheme == "https" && u.User == nil && !u.ForceQuery && u.RawQuery == "" && !strings.Contains(baseURL, "#") &&
 		(strings.EqualFold(u.Host, "aimoniker.top") || strings.EqualFold(u.Host, "aimoniker.top:443"))
@@ -43,7 +44,8 @@ func (s *PlatformService) requestNewAPIKeyPilotJSON(ctx context.Context, endpoin
 	return response, err
 }
 
-func (s *PlatformService) fetchAimonikerKeyCollection(ctx context.Context, session Session, groups []GroupInfo, date string, startedAt time.Time) ([]KeyUsageTodayStat, float64, *time.Time, error) {
+func (s *PlatformService) fetchAimonikerKeyCollection(ctx context.Context, session Session, groups []GroupInfo, date string, startedAt time.Time, attemptGroups *map[string]string) ([]KeyUsageTodayStat, float64, *time.Time, error) {
+	firstDeadline := time.Now().Add(keyUsageCollectionTimeout)
 	if !session.IsAuthenticated() {
 		return nil, 0, nil, newRequestError(ErrorAuth, PlatformNewAPI)
 	}
@@ -55,9 +57,23 @@ func (s *PlatformService) fetchAimonikerKeyCollection(ctx context.Context, sessi
 	if err := directory.appendPage(response.Payload); err != nil {
 		return nil, 0, nil, err
 	}
-	if !directory.complete || len(directory.records) > aimonikerKeyLimit {
+	if directory.complete {
+		byID := make(map[string]string)
+		for _, record := range directory.records {
+			for _, id := range record.ids {
+				byID[id] = record.groupName
+			}
+		}
+		*attemptGroups = byID
+	}
+	if !directory.complete || len(directory.records) > 2*aimonikerBatchSize {
 		items, total, _, err := s.fetchDatedKeyCollectionWithDirectory(ctx, session, groups, date, directory)
 		return items, total, nil, err
+	}
+	if len(directory.records) <= aimonikerBatchSize {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, firstDeadline)
+		defer cancel()
 	}
 
 	start, _, err := businessDayUnixBounds(date)
@@ -68,7 +84,8 @@ func (s *PlatformService) fetchAimonikerKeyCollection(ctx context.Context, sessi
 	if end < start {
 		return nil, 0, nil, datedCostError(PlatformNewAPI, "metrics", "今天开始尚不足一分钟，暂没有可核对的逐 Key 费用")
 	}
-	if err := waitForAimonikerKeyRequest(ctx, time.Time{}, len(directory.records)); err != nil {
+	firstBatch := min(aimonikerBatchSize, len(directory.records))
+	if err := waitForAimonikerKeyRequest(ctx, time.Time{}, firstBatch); err != nil {
 		return nil, 0, nil, err
 	}
 	a, _, err := s.fetchAccountCost(ctx, session, date, nil, &end)
@@ -77,16 +94,23 @@ func (s *PlatformService) fetchAimonikerKeyCollection(ctx context.Context, sessi
 	}
 	var nextKey time.Time
 	items := make([]KeyUsageTodayStat, 0, len(directory.records))
-	for i, record := range directory.records {
-		if err := waitForAimonikerKeyRequest(ctx, nextKey, len(directory.records)-i); err != nil {
-			return nil, 0, nil, err
+	for offset := 0; offset < len(directory.records); offset += aimonikerBatchSize {
+		batch := directory.records[offset:min(offset+aimonikerBatchSize, len(directory.records))]
+		batchCtx, cancel := context.WithTimeout(ctx, keyUsageCollectionTimeout)
+		for i, record := range batch {
+			if err := waitForAimonikerKeyRequest(batchCtx, nextKey, len(batch)-i); err != nil {
+				cancel()
+				return nil, 0, nil, err
+			}
+			item, wroteAt, err := s.fetchAimonikerKeyStat(batchCtx, session, record, start, end)
+			if err != nil {
+				cancel()
+				return nil, 0, nil, err
+			}
+			items = append(items, item)
+			nextKey = wroteAt.Add(aimonikerKeyInterval)
 		}
-		item, wroteAt, err := s.fetchAimonikerKeyStat(ctx, session, record, start, end)
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		items = append(items, item)
-		nextKey = wroteAt.Add(aimonikerKeyInterval)
+		cancel()
 	}
 	b, _, err := s.fetchAccountCost(ctx, session, date, nil, &end)
 	if err != nil {

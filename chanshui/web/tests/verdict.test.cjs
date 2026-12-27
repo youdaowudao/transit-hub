@@ -393,6 +393,77 @@ test("massive billed Claude injection overrides stale 0-injection reports and ma
   assert.equal(hidden144.state, "no");
 });
 
+test("effectiveInjection clamps non-positive linear-fit intercept to 0 without falling back to 0.27 slope", () => {
+  const effectiveInjection = (...args) => plain(scope.exports.effectiveInjection(...args));
+  const cleanTechDoc = {
+    mode: "cache_threshold",
+    nominal: 1024,
+    threshold: 1024,
+    inj: 0,
+    score: 10,
+    max_score: 10,
+    reliable: true,
+    note: "Claude 按缓存首写阈值反推：首写 1024 token，名义门槛 1024，隐藏 0。",
+    points: [
+      { n: 2226, input: 836, total: 836 },
+      { n: 2731, input: 9, write: 1024, total: 1033 },
+      { n: 4431, input: 9, write: 1660, total: 1669 },
+    ],
+  };
+
+  // Real slope 0.3778, intercept -5 -> clean zero injection; must NOT fall back to 0.27 (~215).
+  const effNeg = effectiveInjection(cleanTechDoc);
+  assert.equal(effNeg.visible, false);
+  assert.equal(effNeg.overridden, false);
+  assert.equal(effNeg.inj, 0);
+  assert.equal(effNeg.score, 10);
+
+  const totalClean = plain(scope.exports.presentedTotal(
+    100,
+    [part("fingerprint", 21, 21), part("injection", 15, 15)],
+    "match",
+    undefined,
+    effNeg,
+  ));
+  assert.equal(totalClean.score, 100);
+
+  const zeroChipClean = chip(
+    channelChips({
+      ...deep(ck("hi_usage", true), ck("injection", true)),
+      injection: cleanTechDoc,
+    }),
+    "zero",
+  );
+  assert.equal(zeroChipClean.value, "是");
+  assert.equal(zeroChipClean.state, "ok");
+
+  // Exact zero intercept also stays clean.
+  const effZero = effectiveInjection({
+    ...cleanTechDoc,
+    points: [
+      { n: 2000, input: 760, total: 760 },
+      { n: 4000, input: 9, write: 1511, total: 1520 },
+    ],
+  });
+  assert.equal(effZero.visible, false);
+  assert.equal(effZero.overridden, false);
+  assert.equal(effZero.inj, 0);
+  assert.equal(effZero.score, 10);
+
+  // Genuine visible injection on stale cache_threshold still overrides cleanly.
+  const effReal = effectiveInjection({
+    ...cleanTechDoc,
+    points: [
+      { n: 2226, input: 1236, total: 1236 },
+      { n: 4431, input: 9, write: 2060, total: 2069 },
+    ],
+  });
+  assert.equal(effReal.visible, true);
+  assert.equal(effReal.overridden, true);
+  assert.equal(effReal.score, 8);
+  assert.ok(effReal.inj >= 390 && effReal.inj <= 400, `unexpected effReal.inj=${effReal.inj}`);
+});
+
 test("legacy DeepSeek prompt_cache_miss reports recover two-point fit instead of unreliable sample", () => {
   const effectiveInjection = (...args) => plain(scope.exports.effectiveInjection(...args));
   const eff = effectiveInjection({
@@ -887,6 +958,8 @@ test("relay bracket prefixes and -thinking suffixes normalize identically to Go"
   assert.equal(modelFamily("[ent-0.1]gemini-4-argon"), "gemini");
   assert.equal(modelFamily("[kiro]claude-haiku-5-5-thinking"), "claude");
   assert.equal(modelFamily("[vt-0.2]openai/codex-mini"), "gpt");
+  assert.equal(modelFamily("openai/[vip]o3[1m]"), "gpt");
+  assert.equal(modelFamily("openai/[vip]o1:free"), "gpt");
   assert.equal(modelFamily("deepseek-v4-1-flash-1017"), "deepseek");
   assert.equal(canonModel("[kiro]claude-haiku-5-5-thinking"), "claudehaiku55");
   assert.equal(canonModel("[kiro]claude-haiku-5-5-nothinking"), "claudehaiku55");
@@ -909,9 +982,114 @@ test("relay bracket prefixes and -thinking suffixes normalize identically to Go"
   assert.equal(fingerprintState("deepseek/deepseek-v4.1-flash-1214-free", "deepseek", "deepseek-v4.1-flash-1017", { prob: 0.9995 }), "fake");
   assert.equal(fingerprintState("deepseek/deepseek-v4.1-flash-1214-free", "qwen", "qwen4-max", { prob: 0.9995 }), "fake");
   assert.equal(fingerprintState("claude-opus-5-5:free", "claude", "claude-opus-5", { prob: 0.9995 }), "fake");
+  // Open-weight refusal-ablation / uncensored fine-tune suffixes preserve base numeric distribution
+  assert.equal(canonModel("deepseek-v4.1-flash-abliterated"), "deepseekv41flash");
+  assert.equal(canonModel("deepseek-v4.1-flash-1214-unc"), "deepseekv41flash1214");
+  assert.equal(canonModel("deepseek-v4.1-flash-1214-uncensored"), "deepseekv41flash1214");
+  assert.equal(canonModel("deepseek/deepseek-v4.1-flash-1214-abliterated:free"), "deepseekv41flash1214");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-abliterated", "deepseek", "deepseek-v4.1-flash-1214", { prob: 0.99989 }), "match");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-1214-unc", "deepseek", "deepseek-v4.1-flash-1214", { prob: 0.9995 }), "match");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-1214-uncensored", "deepseek", "deepseek-v4.1-flash-1214", { prob: 0.9995 }), "match");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-1017-uncensored", "deepseek", "deepseek-v4.1-flash-1017", { prob: 0.9995 }), "match");
+  const reconciledAbliterated = plain(scope.exports.presentedTotal(
+    40,
+    [part("fingerprint", 0, 47), part("vision", 10, 10), part("injection", 17, 17), part("tools", 13, 13)],
+    fingerprintState("deepseek-v4.1-flash-abliterated", "deepseek", "deepseek-v4.1-flash-1214", { prob: 0.99989 }),
+  ));
+  assert.equal(reconciledAbliterated.score, 87);
+  assert.equal(reconciledAbliterated.parts[0].contribution, 47);
+  // Anti-evasion: real version/tier/family/line swaps behind -abliterated / -unc / -uncensored MUST still be caught
+  assert.equal(fingerprintState("deepseek-v4.1-flash-1214-unc", "deepseek", "deepseek-v4.1-flash-1017", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-1214-uncensored", "deepseek", "deepseek-v4.1-flash-0910", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-abliterated", "deepseek", "deepseek-v4-pro", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("deepseek-v4.1-flash-abliterated", "qwen", "qwen4-max", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("claude-opus-5-5-abliterated", "claude", "claude-sonnet-5.5", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("claude-opus-5-5-unc", "claude", "claude-opus-4-6", { prob: 0.9995 }), "fake");
+
+  // Discount billing-tier suffixes & trailing relay bracket tags ([1m], [不补], [0.1])
+  assert.equal(canonModel("anthropic/claude-opus-5-6-discount"), "claudeopus56");
+  assert.equal(canonModel("claude-opus-5-6:discount"), "claudeopus56");
+  assert.equal(canonModel("anthropic/claude-opus-5-6-thinking-discount[1m]"), "claudeopus56");
+  assert.equal(canonModel("claude-opus-5-5[1m]"), "claudeopus55");
+  assert.equal(canonModel("[codex] gpt-6.3-astra  [不补]"), "gpt63astra");
+  assert.equal(canonModel("[薄][次]gemini-4-neon[0.1]"), "gemini4neon");
+  assert.equal(fingerprintState("anthropic/claude-opus-5-6-discount", "claude", "claude-opus-5.6", { prob: 0.999998 }), "match");
+  assert.equal(fingerprintState("claude-opus-5-6:discount", "claude", "claude-opus-5.6", { prob: 0.9999 }), "match");
+  assert.equal(fingerprintState("claude-opus-5-5[1m]", "claude", "claude-opus-5.5", { prob: 0.9999 }), "match");
+  assert.equal(fingerprintState("[codex] gpt-6.3-astra  [不补]", "gpt", "gpt-6.3-astra", { prob: 0.9995 }), "match");
+  assert.equal(fingerprintState("[薄][次]gemini-4-neon[0.1]", "gemini", "gemini-4-neon", { prob: 0.9995 }), "match");
+  const reconciledDiscount = plain(scope.exports.presentedTotal(
+    59,
+    [part("fingerprint", 0, 26), part("vision", 15, 15), part("injection", 15, 15), part("tools", 10, 10), part("web", 5, 5), part("thinking", 7, 9), part("strictness", 3, 6), part("deep", 13, 14)],
+    fingerprintState("anthropic/claude-opus-5-6-discount", "claude", "claude-opus-5.6", { prob: 0.999998 }),
+  ));
+  assert.equal(reconciledDiscount.score, 85);
+  assert.equal(reconciledDiscount.parts[0].contribution, 26);
+  // Anti-evasion: real version/line/family swaps behind -discount / [1m] / [不补] MUST still be caught
+  assert.equal(fingerprintState("anthropic/claude-opus-5-6-discount", "claude", "claude-opus-5.5", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("anthropic/claude-opus-5-6-discount", "claude", "claude-sonnet-5.6", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("anthropic/claude-opus-5-6-discount", "gpt", "gpt-6.3-astra", { prob: 0.9995 }), "fake");
+  assert.equal(fingerprintState("claude-opus-5-5[1m]", "claude", "claude-sonnet-5", { prob: 0.99935 }), "fake");
+  assert.equal(fingerprintState("[codex] gpt-6.3-astra  [不补]", "gpt", "gpt-5.6-luna", { prob: 0.9995 }), "fake");
+
+  // Uncalibrated single-provider local reference baselines must stay "suspicious"
+  // (never red "fake" / zeroed points), while jointly calibrated models still mark "fake".
+  const { resolveFingerprintState, presentedTotal, reportVerdict } = scope.exports;
+  const uncalFP = {
+    basis: "numeric",
+    family: "deepseek",
+    family_name: "DeepSeek",
+    family_prob: 0.9996,
+    top_model: "deepseek-v4.1-flash-1214",
+    top_display: "DeepSeek-V4.1-Flash-1214",
+    top_prob: 0.9996,
+    used_outputs: 3,
+    low_confidence: false,
+    reference: {
+      training_samples: 60,
+      calibration: "inherited_candidate_weights_not_recalibrated",
+    },
+    results: [],
+    note: "",
+    evidence: [],
+  };
+  const uncalState = resolveFingerprintState("gemini-helium", uncalFP);
+  assert.equal(uncalState, "suspicious");
+  const uncalTotal = plain(presentedTotal(
+    50,
+    [part("fingerprint", 0, 50), part("vision", 25, 25), part("tools", 25, 25)],
+    uncalState,
+  ));
+  assert.equal(uncalTotal.score, 100);
+  assert.equal(uncalTotal.parts[0].contribution, 50);
+  const uncalVerdict = reportVerdict({ total: { score: 100, parts: uncalTotal.parts }, fingerprint: uncalFP }, uncalState, "gemini-helium");
+  assert.equal(uncalVerdict.level, "caution");
+  assert.equal(uncalVerdict.findings.some((f) => f.tone === "bad"), false);
+
+  // Positive (anti-bypass): jointly calibrated cross-family model without uncalibrated reference MUST still be "fake".
+  const calFP = {
+    ...uncalFP,
+    top_model: "deepseek-v4-flash",
+    top_display: "DeepSeek-V4-Flash",
+    reference: undefined,
+  };
+  const calState = resolveFingerprintState("gemini-helium", calFP);
+  assert.equal(calState, "fake");
+  const calTotal = plain(presentedTotal(
+    100,
+    [part("fingerprint", 50, 50), part("vision", 25, 25), part("tools", 25, 25)],
+    calState,
+  ));
+  assert.equal(calTotal.score, 50);
+  assert.equal(calTotal.parts[0].contribution, 0);
+  const calVerdict = reportVerdict({ total: { score: 50, parts: calTotal.parts }, fingerprint: calFP }, calState, "gemini-helium");
+  assert.equal(calVerdict.level, "fake");
+  assert.equal(calVerdict.findings.some((f) => f.tone === "bad"), true);
 });
 
 test("flagship Claude 5+ and GPT 6+ vision accuracy weight + OCR/hidden-cheat anti-tamper", () => {
+  assert.equal(scope.exports.isFlagshipGPTReasoning("openai/[vip]gpt-6-mini[1m]"), false);
+  assert.equal(scope.exports.isFlagshipGPTReasoning("openai/[vip]gpt-6.3-astra[1m]"), true);
   const {
     requiresVisionAccuracy,
     detectVisionOCRInjection,

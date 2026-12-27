@@ -2,6 +2,12 @@ package knowledge
 
 import "testing"
 
+func TestTransitHubTaggedModelCutoff(t *testing.T) {
+	if got := expectedMinCutoff("openai/[vip]gpt-6.3-astra"); got != "2025-10-04" {
+		t.Fatalf("tagged GPT cutoff = %q, want 2025-10-04", got)
+	}
+}
+
 func TestTransitHubAnchors(t *testing.T) {
 	authors := Anchors
 	Anchors = transitHubAnchors

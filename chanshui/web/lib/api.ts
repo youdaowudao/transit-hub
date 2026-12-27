@@ -729,6 +729,11 @@ export interface DetectVerdict {
     used_outputs: number;
     requests?: number;
     low_confidence: boolean;
+    reference?: {
+      training_samples?: number;
+      aliases?: string[];
+      calibration?: string;
+    };
     note: string;
     evidence: {
       id: string;
@@ -746,7 +751,7 @@ export interface DetectVerdict {
     error?: string;
   } | null;
   force_cache?: {
-    steps: { key: string; label: string; status: number; input: number; write_5m: number; write_1h: number; read: number }[];
+    steps?: { key: string; label: string; status: number; input: number; write_5m: number; write_1h: number; read: number }[] | null;
     forced?: boolean;
     tier_5m?: boolean;
     tier_1h?: boolean;

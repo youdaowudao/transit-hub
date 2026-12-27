@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
 // RawResponse is the minimal HTTP wire snapshot read by physical identity probes.
@@ -80,27 +82,11 @@ var (
 // NormalizeClaimedModel strips relay prefixes, provider prefixes, -latest/-YYYYMMDD
 // suffixes, and converts dots to dashes ("anthropic/claude-opus-5.5" -> "claude-opus-5-5").
 func NormalizeClaimedModel(model string) string {
-	s := strings.TrimSpace(model)
-	for strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end <= 0 || end+1 >= len(s) {
-			break
-		}
-		s = strings.TrimSpace(s[end+1:])
-	}
-	s = strings.ToLower(s)
-	if i := strings.LastIndexByte(s, '/'); i >= 0 {
-		s = s[i+1:]
-	}
+	s := integrity.StripModelPrefixes(model)
 	if i := strings.IndexByte(s, ':'); i >= 0 {
 		s = s[:i]
 	}
-	for _, suf := range []string{"-nothinking", "-thinking"} {
-		if strings.HasSuffix(s, suf) && len(s) > len(suf) {
-			s = strings.TrimSuffix(s, suf)
-			break
-		}
-	}
+	s = integrity.StripRoutingVariantSuffix(s)
 	s = strings.TrimSuffix(s, "-latest")
 	s = dateSuffixRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, ".", "-")
@@ -109,17 +95,7 @@ func NormalizeClaimedModel(model string) string {
 
 // CanonicalClaudeID converts any Claude model name to "anthropic/claude-<line>-<maj>[.<min>]".
 func CanonicalClaudeID(id string) string {
-	s := strings.ToLower(strings.TrimSpace(id))
-	for strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end <= 0 || end+1 >= len(s) {
-			break
-		}
-		s = strings.TrimSpace(s[end+1:])
-	}
-	if i := strings.LastIndexByte(s, '/'); i >= 0 {
-		s = s[i+1:]
-	}
+	s := integrity.StripModelPrefixes(id)
 	m := canonicalClaudeRe.FindStringSubmatch(s)
 	if len(m) < 3 {
 		return ""

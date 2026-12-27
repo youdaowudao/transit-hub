@@ -149,6 +149,39 @@ test("AuditHero renders site-wide today and total audit counts including API bre
   assert.match(html, /网页 14,617 · API 50,784/);
 });
 
+test("Audit notices follow model-specific probes, explicit protocol and retry scope", () => {
+  const view = appRequire("@/lib/report-view");
+  const additionalAuditEndpoints = (...args) => Array.from(view.additionalAuditEndpoints(...args));
+  const claude = "[group]anthropic/[vip]claude-opus-4-8";
+  const gpt = "openai/[vip]gpt-5.5";
+  const chat = "/v1/chat/completions";
+  assert.deepEqual(additionalAuditEndpoints(claude, "chat"), ["/v1/messages", "/v1/messages/count_tokens"]);
+  assert.deepEqual(additionalAuditEndpoints(claude, ""), ["/v1/messages/count_tokens"]);
+  assert.deepEqual(additionalAuditEndpoints(gpt, "chat"), []);
+  assert.deepEqual(additionalAuditEndpoints(gpt, ""), [chat]);
+  assert.deepEqual(additionalAuditEndpoints(gpt, "anthropic"), [chat, "/v1/responses"]);
+  assert.deepEqual(additionalAuditEndpoints("gpt-4o", "openai"), []);
+  assert.deepEqual(additionalAuditEndpoints("gemini-3-pro", "openai"), [chat]);
+  assert.deepEqual(additionalAuditEndpoints("kimi-k2.5", "anthropic"), [chat]);
+  assert.deepEqual(additionalAuditEndpoints("deepseek-v4", "anthropic"), ["/v1/tools/search"]);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "anthropic", { preset: "fast" }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast" }), ["/v1/tools/search"]);
+  const baseURL = "https://relay.invalid/anthropic";
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL: "https://relay.invalid/%61nthropic" }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL: "https://relay.invalid/%61nthropic/../v1" }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL: "https://relay.invalid/anthropic/%2e%2e/v1" }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL: "https://relay.invalid/v1?target=/anthropic" }), ["/v1/tools/search"]);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL: "https://relay.invalid/v1%2Fanthropic" }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "standard", baseURL }), ["/v1/tools/search"]);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "openai", { preset: "fast", baseURL: "https://relay.invalid/v1/Anthropic/v1" }), []);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "chat", { preset: "fast", baseURL: "https://anthropic.invalid/v1" }), ["/v1/tools/search"]);
+  assert.deepEqual(additionalAuditEndpoints("deepseek/[vip]deepseek-v4", "anthropic", { retryIds: ["web"] }), ["/v1/tools/search"]);
+  assert.deepEqual(additionalAuditEndpoints(claude, "chat", { retryIds: ["identity_signals"] }), ["/v1/messages"]);
+  assert.deepEqual(additionalAuditEndpoints(claude, "chat", { retryIds: ["fingerprint"] }), []);
+  assert.deepEqual(additionalAuditEndpoints(gpt, "openai", { retryIds: ["gpt_official"] }), []);
+});
+
 test("DetectPage renders the Hub account form, native protocol and all three presets", () => {
   const DetectPage = loadComponent("app/page.tsx", {
     "next/navigation": { useRouter: () => ({ push: () => {} }) },

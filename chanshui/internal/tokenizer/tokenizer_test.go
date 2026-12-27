@@ -81,12 +81,22 @@ func TestTokenizerIdentifiesOpenAIAndCatchesSpoof(t *testing.T) {
 	if vGPT.Overhead != 512 {
 		t.Fatalf("expected overhead=512, got %d", vGPT.Overhead)
 	}
+	for _, model := range []string{"openai/[vip]gpt-6.3-astra", "openai/[vip]gpt-6.3-astra-discount[1m]"} {
+		tagged := Run(context.Background(), callerO200k, b, model, Options{Concurrency: 4, MaxProbes: 12})
+		if tagged.Status != "consistent" || tagged.TopClass != "o200k" || tagged.Confidence < 0.95 {
+			t.Errorf("%s status=%s class=%s confidence=%.3f, want consistent o200k", model, tagged.Status, tagged.TopClass, tagged.Confidence)
+		}
+	}
 
 	// Spoofed Claude running DeepSeek-V3 tokenizer must be caught as inconsistent!
 	callerDS := &stubCaller{overhead: 128, counts: classTextCounts(b, "deepseek-v3")}
 	vFakeClaude := Run(context.Background(), callerDS, b, "claude-opus-5-5", Options{Concurrency: 4, MaxProbes: 12})
 	if vFakeClaude.Status != "inconsistent" || vFakeClaude.TopClass != "deepseek-v3" || vFakeClaude.Confidence < 0.95 {
 		t.Fatalf("expected inconsistent deepseek-v3 for spoofed claude-opus-5-5, got %+v", vFakeClaude)
+	}
+	spoof := Run(context.Background(), callerDS, b, "anthropic/[vip]claude-opus-5-5", Options{Concurrency: 4, MaxProbes: 12})
+	if spoof.Status != "inconsistent" || spoof.TopClass != "deepseek-v3" {
+		t.Errorf("tagged Claude status=%s class=%s, want inconsistent deepseek-v3", spoof.Status, spoof.TopClass)
 	}
 
 	// Genuine DeepSeek running deepseek-v3 tokenizer must pass as consistent!

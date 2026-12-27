@@ -40,9 +40,7 @@ func (o *DetectionOptions) normalize() error {
 	return nil
 }
 
-func defaultAuthorProtocol(model string) (protocol string, knownNative bool) {
-	// Mirror gateway.Protocol, including its Messages default for custom model names.
-	m := strings.ToLower(strings.TrimSpace(model))
+func stripRelayTags(m string) string {
 	for strings.HasPrefix(m, "[") {
 		end := strings.IndexByte(m, ']')
 		if end <= 0 || end+1 >= len(m) {
@@ -50,8 +48,15 @@ func defaultAuthorProtocol(model string) (protocol string, knownNative bool) {
 		}
 		m = strings.TrimSpace(m[end+1:])
 	}
+	return m
+}
+
+func defaultAuthorProtocol(model string) (protocol string, knownNative bool) {
+	// Mirror integrity.StripModelPrefixes in the standalone detector. Tags can
+	// precede the provider path, the model name, or both.
+	m := stripRelayTags(strings.ToLower(strings.TrimSpace(model)))
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
-		m = m[i+1:]
+		m = stripRelayTags(strings.TrimSpace(m[i+1:]))
 	}
 	switch {
 	case strings.HasPrefix(m, "claude-"):

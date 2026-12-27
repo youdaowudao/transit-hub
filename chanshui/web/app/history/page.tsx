@@ -12,6 +12,7 @@ import {
   VerifyReportResponse,
 } from "@/lib/api";
 import {
+  additionalAuditEndpoints,
   detectVisionHiddenCheat,
   detectVisionOCRInjection,
   effectiveClaudeDeepChecks,
@@ -995,9 +996,9 @@ function HistoryDetailInner() {
   const isActive = Boolean(data && ["queued", "running"].includes(data.status));
   const abortedReport =
     data && !isActive ? resolveAbortedReport(data.status, data.verdict_json, data.probes) : null;
-  const failedProbesCount = data
-    ? (data.probes || []).filter((p) => p.status === "error" || p.status === "cancelled").length
-    : 0;
+  const failedIds = (data?.probes || []).filter((p) => p.status === "error" || p.status === "cancelled").map((p) => p.id);
+  const failedProbesCount = failedIds.length;
+  const retryPaths = data ? additionalAuditEndpoints(data.model, data.verdict_json?.protocol || "auto", { retryIds: failedIds }) : [];
 
   return (
     <div className="page-shell history-page">
@@ -1137,6 +1138,7 @@ function HistoryDetailInner() {
           key={data.report_id}
           reportId={data.report_id}
           failedCount={failedProbesCount}
+          auditPaths={retryPaths}
           onRetried={triggerReload}
           placement="banner"
         />
@@ -1178,6 +1180,7 @@ function HistoryDetailInner() {
                 key={data.report_id}
                 reportId={data.report_id}
                 failedCount={failedProbesCount}
+                auditPaths={retryPaths}
                 onRetried={triggerReload}
                 placement="timeline"
               />

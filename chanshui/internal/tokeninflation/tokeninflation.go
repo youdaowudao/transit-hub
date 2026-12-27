@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
 const (
@@ -185,14 +186,6 @@ func isCJK(r rune) bool {
 		(r >= 0xFF00 && r <= 0xFFEF)
 }
 
-func stripProvider(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
-		m = m[idx+1:]
-	}
-	return m
-}
-
 func hasPrefixBoundary(s, prefix string) bool {
 	if !strings.HasPrefix(s, prefix) {
 		return false
@@ -257,7 +250,7 @@ func isClaudeLegacy(m string) bool {
 }
 
 func calibrateFamily(model string) (string, float64) {
-	m := stripProvider(model)
+	m := integrity.BaseModelName(model)
 	if strings.HasPrefix(m, "gpt-") ||
 		strings.HasPrefix(m, "chatgpt-") ||
 		strings.HasPrefix(m, "codex-") ||
@@ -279,7 +272,7 @@ func calibrateFamily(model string) (string, float64) {
 }
 
 func initialEffortForModel(model string) string {
-	m := stripProvider(model)
+	m := integrity.BaseModelName(model)
 	if gateway.IsDeepSeek(model) || strings.HasPrefix(m, "deepseek") {
 		return "none"
 	}
@@ -297,7 +290,8 @@ func initialEffortForModel(model string) string {
 }
 
 func isReasoningCapableModel(model string) bool {
-	m := stripProvider(model)
+	qualified := integrity.StripModelPrefixes(model)
+	m := integrity.StripRoutingVariantSuffix(qualified)
 	norm := strings.ReplaceAll(m, ".", "-")
 	if hasPrefixBoundary(norm, "o1") ||
 		hasPrefixBoundary(norm, "o3") ||
@@ -307,7 +301,12 @@ func isReasoningCapableModel(model string) bool {
 		strings.HasPrefix(norm, "codex-") {
 		return true
 	}
-	if strings.Contains(norm, "thinking") || strings.Contains(norm, "reasoner") || strings.Contains(norm, "deepseek-r1") {
+	// Explicit thinking variants can enable reasoning on an otherwise legacy model.
+	thinking := strings.Contains(qualified, "thinking") &&
+		!strings.Contains(qualified, "no-thinking") &&
+		!strings.Contains(qualified, "non-thinking") &&
+		!strings.Contains(qualified, "nothinking")
+	if thinking || strings.Contains(norm, "reasoner") || strings.Contains(norm, "deepseek-r1") {
 		return true
 	}
 	if gateway.IsClaude(model) || strings.HasPrefix(norm, "claude") {

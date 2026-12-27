@@ -243,6 +243,9 @@ func (a thinkAdapter) CallMessages(ctx context.Context, q thinking.CallRequest) 
 		Model: q.Model, MaxTokens: q.MaxTokens, Stream: q.Stream, Effort: q.Effort, Temperature: q.Temperature,
 		StopOnInvalidSignature: q.StopOnInvalidSignature, TimeoutSeconds: a.timeout,
 	}
+	if strings.TrimSpace(q.System) != "" {
+		req.System = []gateway.SystemBlock{{Text: q.System}}
+	}
 	if q.Replay != nil {
 		req.PriorUser = q.Replay.PriorUser
 		req.PriorThinking = q.Replay.ThinkingText
@@ -299,9 +302,38 @@ type dynamicTrapRun struct {
 	attr    fingerprint.Attribution
 }
 
+const uncalibratedReferenceCalibration = "inherited_candidate_weights_not_recalibrated"
+
+func isUncalibratedLocalRef(bank *fingerprint.Bank, modelID string) bool {
+	if bank == nil || modelID == "" {
+		return false
+	}
+	ref := bank.NumericModel(modelID)
+	return ref != nil && ref.ReferenceSamples > 0
+}
+
+func isUncalibratedRefMap(fp map[string]any) bool {
+	if fp == nil {
+		return false
+	}
+	ref, ok := fp["reference"].(map[string]any)
+	if !ok {
+		return false
+	}
+	cal, _ := ref["calibration"].(string)
+	return cal == uncalibratedReferenceCalibration
+}
+
 func evalConfirmedTrapExposure(model, claimedFamily string, outs []fingerprint.Output, bank *fingerprint.Bank, minOutputs int) map[string]any {
 	combined := fingerprint.Attribute(outs, bank)
 	if combined.UsedOutputs < minOutputs {
+		return nil
+	}
+	// Single-provider local reference baselines inherit the upstream library's
+	// softmax temperature without cross-provider recalibration and explicitly
+	// disclaim standalone identity proof. Never allow them to stamp confirmed
+	// red anti-cheat ("fp_dynamic_trap_mismatch") on dynamic trap draws.
+	if isUncalibratedLocalRef(bank, combined.TopModel) {
 		return nil
 	}
 	if integrity.FingerprintState(model, combined.Family, combined.TopModel) != integrity.FingerprintFake {
@@ -356,6 +388,27 @@ func evalConfirmedTrapExposure(model, claimedFamily string, outs []fingerprint.O
 	}
 }
 
+func isLegacyShortOutputGemini(model string) bool {
+	m := integrity.StripModelPrefixes(model)
+	if strings.HasPrefix(m, "gemini-1.") || strings.HasPrefix(m, "gemini-1-") || strings.HasPrefix(m, "gemini-pro") {
+		return true
+	}
+	return strings.HasPrefix(m, "gemini-2.0") && !strings.Contains(m, "thinking")
+}
+
+func isThinkingCapableQwen(model string) bool {
+	m := integrity.StripModelPrefixes(model)
+	return strings.HasPrefix(m, "qwen3") || strings.HasPrefix(m, "qwen-3") ||
+		strings.HasPrefix(m, "qwen4") || strings.HasPrefix(m, "qwen-4")
+}
+
+func isThinkingCapableHunyuan(model string) bool {
+	m := integrity.StripModelPrefixes(model)
+	return strings.HasPrefix(m, "hy4") || strings.HasPrefix(m, "hy-4") ||
+		strings.HasPrefix(m, "hunyuan-4") || strings.HasPrefix(m, "hunyuan-t1") ||
+		strings.HasPrefix(m, "hunyuan-a13b")
+}
+
 func numericProbeMaxTokens(bank *fingerprint.Bank, model string) int {
 	if ref := bank.NumericModel(model); ref != nil && ref.ReferenceSamples > 0 {
 		return 16384
@@ -363,6 +416,18 @@ func numericProbeMaxTokens(bank *fingerprint.Bank, model string) int {
 	switch integrity.ModelFamily(model) {
 	case "deepseek", "kimi", "glm", "minimax":
 		return 16384
+	case "gemini":
+		if !isLegacyShortOutputGemini(model) {
+			return 16384
+		}
+	case "qwen":
+		if isThinkingCapableQwen(model) {
+			return 16384
+		}
+	case "hunyuan":
+		if isThinkingCapableHunyuan(model) {
+			return 16384
+		}
 	}
 	return 4096
 }
@@ -539,11 +604,10 @@ func (s *Server) numericCore(ctx context.Context, g gateway.Client, q Request, e
 			if matched && snapshot.TopProb >= confidenceTarget {
 				break
 			}
-			// Keep sampling up to maxSamples when the top candidate does not
-			// match the claimed model until certainty reaches >= 0.999.
-			if !matched && snapshot.TopProb >= 0.999 {
-				break
-			}
+			// Never early-stop on a mismatched candidate before collecting up to
+			// maxSamples: calibKey caps calibration beta at n=3, so 3-sample
+			// variance can transiently cross 0.999 on genuine channels and
+			// falsely zero the fingerprint score.
 		}
 	}
 	a := fingerprint.Attribute(outs, bank)
@@ -632,7 +696,7 @@ func (s *Server) numericCore(ctx context.Context, g gateway.Client, q Request, e
 		out["dynamic_trap_exposed"] = dynamicTrapExposed
 	}
 	if ref := bank.NumericModel(a.TopModel); ref != nil && ref.ReferenceSamples > 0 {
-		out["reference"] = map[string]any{"training_samples": ref.ReferenceSamples, "aliases": ref.Aliases, "calibration": "inherited_candidate_weights_not_recalibrated"}
+		out["reference"] = map[string]any{"training_samples": ref.ReferenceSamples, "aliases": ref.Aliases, "calibration": uncalibratedReferenceCalibration}
 	}
 	if ctx.Err() != nil {
 		return out, ctx.Err()
@@ -1044,7 +1108,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		job("thinking", func() (any, error) {
 			defer close(thinkingDone)
 			adapter := thinkAdapter{g, q.Timeout}
-			if hasIQ {
+			if hasIQ && !q.Conversation {
 				select {
 				case <-preferredReady:
 				case <-iqDone:
@@ -1196,7 +1260,11 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			}
 			if src, _ := m["source"].(string); src != "" {
 				if answer, ok := t.answers[src]; ok {
-					prior = answer.Prompt
+					if answer.seedPrompt != "" {
+						prior = answer.seedPrompt
+					} else {
+						prior = answer.Prompt
+					}
 				}
 			}
 		}
@@ -1731,6 +1799,9 @@ func isHardDeadHostError(errText string) bool {
 		"server misbehaving",
 		"tls:",
 		"x509:",
+		"不允许访问本地、内网或保留地址",
+		"目标地址不可用于公网检测",
+		"redirect blocked",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -1824,7 +1895,10 @@ func bestQuestionSeed(questions []iq.Question, answers map[string]QuestionResult
 		if id == "" {
 			id = item.ID
 		}
-		prompt := v.Prompt
+		prompt := v.seedPrompt
+		if prompt == "" {
+			prompt = v.Prompt
+		}
 		if prompt == "" {
 			prompt = item.Prompt
 		}
@@ -1833,7 +1907,7 @@ func bestQuestionSeed(questions []iq.Question, answers map[string]QuestionResult
 			thinkLen = utf8.RuneCountInString(v.ThinkingText)
 		}
 		seed = thinking.Seed{
-			ID: id, Prompt: prompt,
+			ID: id, Prompt: prompt, System: v.seedSystem,
 			Metrics: thinking.Metrics{
 				Status: 200, Answer: v.Answer, ThinkingText: v.ThinkingText, Signature: v.Signature,
 				ThinkLen: thinkLen, SigLen: len(v.Signature), Ms: v.Ms,
@@ -1930,7 +2004,9 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 	var history []gateway.ConversationMessage
 	report := conversationReport{Turns: []convTurn{}}
 	prevTotal := 0
+	prevRead := 0
 	prevWrote := false
+	prevPromptCacheMiss := false
 	wroteBefore := false
 	readFields := false
 
@@ -1963,20 +2039,33 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 				// the gateway landed on an account with a different cache.
 				// Exempt retried turns from the upper-bound over-read check because
 				// attempt 1 already wrote this turn's prompt into the same cache.
-				if turn.Read*4 < prevTotal*3 || (!retried && prevWrote && turn.Read*4 > prevTotal*5) {
+				// For implicit paged KV-cache providers (reporting
+				// prompt_cache_hit_tokens + prompt_cache_miss_tokens, e.g. DeepSeek
+				// 512-token 3FS L2 blocks or Kimi 256-token blocks), hitting 100% of
+				// every full page (floor(prevTotal/page)*page) is valid even when
+				// small early prefixes place the page floor below 75%.
+				underRead := turn.Read*4 < prevTotal*3
+				if underRead && m.PromptCacheMissReported && prevPromptCacheMiss && cachecheck.IsPagedPromptCacheHit(turn.Read, prevRead, prevTotal) {
+					underRead = false
+				}
+				overRead := !retried && prevWrote && turn.Read*4 > prevTotal*5
+				if underRead || overRead {
 					turn.Dropped = true
 				}
 			} else if wroteBefore && turn.Read == 0 && turn.Write > 64 {
 				turn.Dropped = true
 			}
 			prevTotal = turn.Read + turn.Write
+			prevRead = turn.Read
 			prevWrote = turn.Write > 64
+			prevPromptCacheMiss = m.PromptCacheMissReported
 			if turn.Write > 64 {
 				wroteBefore = true
 			}
 			readFields = true
 		} else if usable && m.CacheWriteReported && turn.Write > 64 {
 			wroteBefore = true
+			prevPromptCacheMiss = m.PromptCacheMissReported
 		}
 		report.Turns = append(report.Turns, turn)
 	}
@@ -2174,6 +2263,8 @@ func conversationCache(report conversationReport, protocol string) cachecheck.Re
 	return res
 }
 
+const iqSystemPrompt = "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"
+
 // askQuestion runs one IQ or vision item. It is shared so the standalone
 // vision section never forks the judging and self-score path.
 func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, item iq.Question) (QuestionResult, error) {
@@ -2182,6 +2273,7 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		// 题面已经画在图上，再发一遍文字等于把题泄给看不到图的接口。
 		prompt = ""
 	}
+	usedPrompt := prompt
 	// 截断不等于失败：先按已经吐出的正文判分；整段只剩思考或空白时，
 	// 去掉 thinking 与 effort 再要一次短答，别把 8192 全花在推理上。
 	truncated := func(m gateway.Metrics) bool {
@@ -2199,7 +2291,7 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		if item.ID == "vision" {
 			maxTok = 12288
 		}
-		req := gateway.CallRequest{Model: q.Model, Prompt: usePrompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"}}, Thinking: iqThinking(q.Model), MaxTokens: maxTok, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
+		req := gateway.CallRequest{Model: q.Model, Prompt: usePrompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: iqSystemPrompt}}, Thinking: iqThinking(q.Model), MaxTokens: maxTok, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
 			if !noThinkingFallback(m) && strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "") {
 				return fmt.Errorf("empty response")
 			}
@@ -2254,6 +2346,9 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		}
 		if m2, e2 := ask(retryPlain, retryPrompt, retryEffort); e2 == nil && m2.Status == 200 {
 			m, e = m2, nil
+			if retryPrompt != "" {
+				usedPrompt = retryPrompt
+			}
 			if m.Err != "" {
 				e = fmt.Errorf("%s", m.Err)
 			}
@@ -2265,6 +2360,9 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		if strings.TrimSpace(text) == "" && !retryPlain && (e == nil || m.Status == 200) {
 			if m3, e3 := ask(true, retryPrompt, ""); e3 == nil && m3.Status == 200 {
 				m, e = m3, nil
+				if retryPrompt != "" {
+					usedPrompt = retryPrompt
+				}
 				if m.Err != "" {
 					e = fmt.Errorf("%s", m.Err)
 				}
@@ -2284,7 +2382,10 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			e = fmt.Errorf("正文与思考均为空")
 		}
 	}
-	return s.finishQuestion(ctx, g, q, item, m, e, text)
+	res, err := s.finishQuestion(ctx, g, q, item, m, e, text)
+	res.seedPrompt = usedPrompt
+	res.seedSystem = iqSystemPrompt
+	return res, err
 }
 
 // finishQuestion grades one answer and shapes the report row. Shared so the
@@ -2624,10 +2725,11 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 				lowConfidence, _ := m["low_confidence"].(bool)
 				got := integrity.FingerprintFamily(family)
 				prob, _ := m["top_prob"].(float64)
-				// Only a numeric baseline that pins a different model outright may
-				// cost points. Close candidates and thin samples keep the section
-				// whole, so it never scores on guesswork.
-				confirmed := !lowConfidence && integrity.Confirmed(basis, prob) &&
+				// Only a jointly calibrated numeric baseline that pins a different model
+				// outright may cost points. Close candidates, thin samples, and
+				// uncalibrated single-provider local references keep the section whole,
+				// so it never scores on guesswork.
+				confirmed := !lowConfidence && !isUncalibratedRefMap(m) && integrity.Confirmed(basis, prob) &&
 					integrity.FingerprintState(model, family, top) != integrity.FingerprintMatch
 				if used >= 3 && got != "" && got != "unknown" {
 					if confirmed {
@@ -2942,7 +3044,7 @@ func isFlagshipGPTReasoning(model string) bool {
 	if !integrity.RequiresVisionAccuracy(model) || integrity.ModelFamily(model) != "gpt" {
 		return false
 	}
-	lower := strings.ToLower(strings.TrimSpace(model))
+	lower := integrity.BaseModelName(model)
 	for _, light := range []string{"-mini", "-nano", "-chat", "-instant", "-lite", "-flash"} {
 		if strings.HasSuffix(lower, light) || strings.Contains(lower, light+"-") {
 			return false

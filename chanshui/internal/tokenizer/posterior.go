@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/kiss-kedaya/chanshui/internal/integrity"
 )
 
 // Observation is one answered tokenizer probe. Empty Probe marks the baseline
@@ -662,28 +664,11 @@ func ProbingDone(post *PosteriorResult, maxProbes int) bool {
 }
 
 func normalizeClaimModel(model string) string {
-	s := strings.TrimSpace(model)
-	for strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end <= 0 || end+1 >= len(s) {
-			break
-		}
-		s = strings.TrimSpace(s[end+1:])
-	}
-	s = strings.ToLower(s)
-	if i := strings.LastIndexByte(s, '/'); i >= 0 {
-		s = s[i+1:]
-	}
+	s := integrity.StripModelPrefixes(model)
 	if i := strings.IndexByte(s, ':'); i >= 0 {
 		s = s[:i]
 	}
-	for _, suf := range []string{"-nothinking", "-thinking"} {
-		if strings.HasSuffix(s, suf) && len(s) > len(suf) {
-			s = strings.TrimSuffix(s, suf)
-			break
-		}
-	}
-	return strings.TrimSpace(s)
+	return integrity.StripRoutingVariantSuffix(s)
 }
 
 // ExpectedClasses maps a claimed model ID to the tokenizer class(es) it expects.

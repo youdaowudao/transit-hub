@@ -197,6 +197,9 @@ type antiCheatOptions struct {
 	// trap existed: a lone trap-1 that now fails with a tampered/spliced
 	// anchor would have triggered trap-2 under current code.
 	legacySingleTrap bool
+	// legacyTruncatedTamperErr applies only to pre-v0.1.172 historical rescores
+	// where legacy 280-rune safeDetail truncation could chop "(request id: ...)".
+	legacyTruncatedTamperErr bool
 	// telemetry holds zero-cost wire events captured during a live audit run.
 	telemetry []gateway.ProbeCallEvent
 }
@@ -283,7 +286,7 @@ func evaluateAntiCheatCore(v Verdict, model string, replayHit *history.Fingerpri
 		if th.ReplayConfessed || thinking.ConfessesLocalReplay(th.SelfReport) {
 			add("thinking_replay_confession", "thinking", "自述暴露本地回放服务", "续轮自述："+clipAntiCheat(th.SelfReport, 120))
 		}
-		if reason, forged := thinking.IsSyntheticTamperShim(th.TamperError, th.TemperatureError); forged {
+		if reason, forged := thinking.IsSyntheticTamperShimWithLegacyTrunc(th.TamperError, th.TemperatureError, opts.legacyTruncatedTamperErr); forged {
 			add("thinking_shim_forged_400", "thinking", "伪造篡改拒签垫片", reason)
 			if hasSignalCode(signals, "thinking_shim_forged_400") {
 				penalized["strictness"] = true
@@ -1076,14 +1079,42 @@ func checkFingerprintAntiCheat(model string, fp acFingerprint, add func(code, se
 				}
 			}
 		}
+		cyclicNums := nums
+		cyclicFullCount := fullParsedCount
+		if !ev.Trap || ev.Anchor == "" || !te.Loc.Found {
+			bodyNums := fingerprint.ParseBodyNumbers(ev.Answer)
+			if len(bodyNums) > 0 {
+				cyclicNums = bodyNums
+				if len(bodyNums) > cyclicFullCount {
+					cyclicFullCount = len(bodyNums)
+				}
+			}
+		} else if te.Loc.MatchIndex >= 0 {
+			postStart := te.Loc.MatchIndex + len(strings.TrimSpace(ev.Anchor))
+			if postStart <= len(ev.Answer) {
+				postBody := fingerprint.ParseBodyNumbersWithoutAnchor(ev.Answer[postStart:], ev.Anchor)
+				if len(postBody) > 0 {
+					combined := make([]int, 0, len(te.Loc.PreNums)+len(postBody))
+					combined = append(combined, te.Loc.PreNums...)
+					combined = append(combined, postBody...)
+					cyclicNums = combined
+					if len(combined) > cyclicFullCount {
+						cyclicFullCount = len(combined)
+					}
+				}
+			}
+		}
 		if len(nums) > maxAntiCheatSampleNums {
 			nums = nums[:maxAntiCheatSampleNums]
+		}
+		if len(cyclicNums) > maxAntiCheatSampleNums {
+			cyclicNums = cyclicNums[:maxAntiCheatSampleNums]
 		}
 		if parsedCount >= 200 && ev.Ms > 0 && ev.Ms < 300 {
 			ultraFastSamples = append(ultraFastSamples, fmt.Sprintf("%s(%d个数/%dms)", ev.ID, parsedCount, ev.Ms))
 		}
-		if !isCyclicWrapRunaway(fullParsedCount, ev.ExpectedCount) {
-			if period, tailLen, tailDistinct, ok := detectCyclicWrap(nums); ok {
+		if !isCyclicWrapRunaway(cyclicFullCount, ev.ExpectedCount) {
+			if period, tailLen, tailDistinct, ok := detectCyclicWrap(cyclicNums); ok && hasInBudgetCyclicTail(cyclicNums, period, ev.ExpectedCount) {
 				cyclicHits = append(cyclicHits, fmt.Sprintf("%s(周期P=%d,回绕尾长%d/去重%d)", ev.ID, period, tailLen, tailDistinct))
 			}
 		}
@@ -1380,6 +1411,32 @@ func hasSignalCode(signals []AntiCheatSignal, code string) bool {
 // ring-buffer cheaters wrap arr[i%P] specifically to match expected_count.
 func isCyclicWrapRunaway(parsedCount, expectedCount int) bool {
 	return expectedCount > 0 && parsedCount*10 > expectedCount*11
+}
+
+// hasInBudgetCyclicTail reports whether a detected modular wraparound
+// (nums[i] == nums[i%period]) already accumulates at least 12 wrapped elements
+// (>= 10 distinct values) inside the requested expectedCount budget. When
+// expectedCount > 0 and period is at or near expectedCount (e.g. an honest LLM
+// emits 350 integers for expected=347, loses one out-of-range value to P=349,
+// and induction-head copies 19 numbers from line 1 before EOS), the wrap tail
+// only reaches >= 12 by overshooting expectedCount — never static ring-buffer
+// padding sized to reach expectedCount.
+func hasInBudgetCyclicTail(nums []int, period, expectedCount int) bool {
+	if expectedCount <= 0 {
+		return true
+	}
+	limit := len(nums)
+	if expectedCount < limit {
+		limit = expectedCount
+	}
+	if limit-period < 12 {
+		return false
+	}
+	seen := make(map[int]struct{}, limit-period)
+	for _, v := range nums[period:limit] {
+		seen[v] = struct{}{}
+	}
+	return len(seen) >= 10
 }
 
 // detectCyclicWrap detects exact modular wraparound a[i] == a[i%P] where a

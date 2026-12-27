@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,7 +40,217 @@ func hubHandlerTestServer(t *testing.T, rt http.RoundTripper) *Server {
 		queue: make(chan queuedJob, 1), tasks: map[string]*Task{}, activeByIP: map[string]int{},
 		detectLimiter: newSlidingLimiter(defaultDetectRatePerMin, time.Minute),
 		modelsLimiter: newSlidingLimiter(defaultModelsRatePerMin, time.Minute),
+		askLimiter:    newSlidingLimiter(defaultAskRatePerMin, time.Minute),
 		httpClient:    &http.Client{Transport: rt},
+	}
+}
+
+func TestTransitHubTaggedModelProbes(t *testing.T) {
+	for _, tc := range []struct {
+		model    string
+		protocol string
+		probes   []string
+	}{
+		{"anthropic/[vip]claude-sonnet-5-6", "messages", []string{"identity_signals", "thinking", "claude_deep", "cache_force"}},
+		{"openai/[vip]gpt-6.3-astra", "responses", []string{"identity_signals", "gpt_official"}},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			s := hubHandlerTestServer(t, nil)
+			w := post(t, s, "/api/detect", map[string]any{
+				"base_url": "https://gateway.invalid", "key": "fixture-key", "model": tc.model, "preset": "deep",
+			})
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("detect returned %d", w.Code)
+			}
+			job := <-s.queue
+			defer job.task.cancel()
+			client, err := s.client(job.request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := client.ProtocolFor(job.request.Model); got != tc.protocol {
+				t.Errorf("protocol = %s, want %s", got, tc.protocol)
+			}
+			read := httptest.NewRecorder()
+			s.Handler().ServeHTTP(read, httptest.NewRequest("GET", "/api/detect/"+job.task.ID, nil))
+			var report struct {
+				Model  string  `json:"model"`
+				Probes []Probe `json:"probes"`
+			}
+			if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &report) != nil || report.Model != tc.model {
+				t.Fatalf("report returned %d, model %q", read.Code, report.Model)
+			}
+			present := make(map[string]bool)
+			for _, p := range report.Probes {
+				present[p.ID] = true
+			}
+			for _, id := range tc.probes {
+				if !present[id] {
+					t.Errorf("missing probe %s", id)
+				}
+			}
+		})
+	}
+}
+
+func TestTransitHubTaggedModelBudgets(t *testing.T) {
+	s, _, _, _ := testSetup(t)
+	for model, want := range map[string]int{
+		"claude-opus-4-5":                16384,
+		"anthropic/[vip]claude-opus-4-5": 16384,
+		"google/[vip]gemini-2.0-flash":   4096,
+		"alibaba/[vip]qwen4-max":         16384,
+		"tencent/[vip]hy4-preview":       16384,
+	} {
+		if got := numericProbeMaxTokens(s.currentBank(), model); got != want {
+			t.Errorf("numericProbeMaxTokens(%q) = %d, want %d", model, got, want)
+		}
+	}
+}
+
+func TestTransitHubRetryFailedClaudeSpecialists(t *testing.T) {
+	for _, failed := range []string{"cache_force", "claude_deep"} {
+		t.Run(failed, func(t *testing.T) {
+			const model = "anthropic/[vip]claude-opus-4-8[1m]"
+			var calls atomic.Int32
+			fail := failed == "cache_force"
+			s := hubHandlerTestServer(t, hubRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				var body struct{ Model string }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model || r.URL.Path != "/v1/messages" {
+					t.Errorf("unexpected retry request: %s, model %q", r.URL.Path, body.Model)
+				}
+				if fail {
+					return nil, context.DeadlineExceeded
+				}
+				reply := `{"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":8000,"output_tokens":1},"stop_reason":"end_turn"}`
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(reply))}, nil
+			}))
+			w := post(t, s, "/api/detect", Request{BaseURL: "https://gateway.invalid", Key: "fixture", Model: model, Protocol: "chat", Preset: "deep"})
+			if w.Code != http.StatusAccepted {
+				t.Fatal(w.Code)
+			}
+			job := <-s.queue
+			job.task.cancel()
+			id := job.task.ID
+			var created struct {
+				ControlToken string `json:"control_token"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+				t.Fatal(err)
+			}
+			job.task.Status = "partial"
+			for i := range job.task.Probes {
+				p := &job.task.Probes[i]
+				p.Status = "done"
+				if p.ID == failed {
+					p.Status, p.Error = "error", "fixture timeout"
+				}
+			}
+			job.task.Verdict.Timing = &Timing{Runs: 1}
+			job.task.Verdict.ForceCache = map[string]any{"conclusion": "fixture previous result"}
+			job.task.Verdict.ClaudeDeep = map[string]any{"note": "fixture previous result"}
+			if failed == "cache_force" {
+				job.task.Verdict.ForceCache = map[string]any{"error": "fixture timeout"}
+			} else {
+				job.task.Verdict.ClaudeDeep = map[string]any{"checks": []any{}}
+			}
+			s.persist(job.task)
+			delete(s.tasks, id)
+			retry := func() *Task {
+				w := postToken(t, s, "/api/detect/"+id+"/retry", map[string]string{"key": "fixture", "anthropic_auth": "bearer"}, created.ControlToken)
+				if w.Code != http.StatusAccepted {
+					t.Fatal(w.Code)
+				}
+				job := <-s.queue
+				job.task.Status = "running"
+				s.run(job.ctx, job.task, job.request, job.selected)
+				record, err := s.store.GetByReportID(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s.fromRecord(record)
+			}
+			if fail {
+				report := retry()
+				if report.Status != "partial" || calls.Load() != 1 {
+					t.Fatalf("failed retry: status %s, calls %d", report.Status, calls.Load())
+				}
+				for _, p := range report.Probes {
+					if p.ID == failed && (p.Status != "error" || p.Error == "") {
+						t.Fatal("failed probe lost its retryable error")
+					}
+				}
+				fail = false
+				calls.Store(0)
+			}
+			report := retry()
+			if calls.Load() == 0 || report.Status != "done" || report.Verdict.Protocol != "chat" {
+				t.Errorf("calls = %d, status = %s, protocol = %s", calls.Load(), report.Status, report.Verdict.Protocol)
+			}
+			for _, p := range report.Probes {
+				if p.Status != "done" || p.Error != "" {
+					t.Errorf("unexpected persisted probe %s status %s", p.ID, p.Status)
+				}
+			}
+			force, _ := report.Verdict.ForceCache.(map[string]any)
+			deep, _ := report.Verdict.ClaudeDeep.(map[string]any)
+			if failed == "cache_force" {
+				steps, _ := force["steps"].([]any)
+				if len(steps) != 6 || calls.Load() != 6 || force["error"] != nil || deep["note"] != "fixture previous result" {
+					t.Error("force-cache retry did not replace only the failed result")
+				}
+			} else if checks, _ := deep["checks"].([]any); len(checks) == 0 || force["conclusion"] != "fixture previous result" {
+				t.Error("deep retry did not replace only the failed result")
+			}
+		})
+	}
+}
+
+func TestTransitHubTaggedAsk(t *testing.T) {
+	for _, tc := range []struct {
+		model, protocol, path, thinking string
+		budget                          int
+	}{
+		{"anthropic/[vip]claude-sonnet-5-6", "anthropic", "/v1/messages", "disabled", 0},
+		{"anthropic/[vip]claude-sonnet-5-6", "auto", "/v1/messages", "enabled", 1024},
+		{"openai/[vip]gpt-6.3-astra", "auto", "/v1/responses", "", 0},
+		{"openai/[vip]gpt-6.3-astra", "chat", "/v1/chat/completions", "", 0},
+	} {
+		t.Run(tc.protocol+"/"+tc.model, func(t *testing.T) {
+			var calls int
+			s := hubHandlerTestServer(t, hubRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				var body struct {
+					Model    string `json:"model"`
+					Thinking struct {
+						Type   string `json:"type"`
+						Budget int    `json:"budget_tokens"`
+					} `json:"thinking"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				if r.URL.Path != tc.path || body.Model != tc.model || body.Thinking.Type != tc.thinking || body.Thinking.Budget != tc.budget {
+					t.Errorf("path=%s model=%q thinking=%q budget=%d", r.URL.Path, body.Model, body.Thinking.Type, body.Thinking.Budget)
+				}
+				reply := `{"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}`
+				if tc.path == "/v1/responses" {
+					reply = `{"status":"completed","output":[{"content":[{"type":"output_text","text":"OK"}]}]}`
+				} else if tc.path == "/v1/chat/completions" {
+					reply = `{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}`
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(reply))}, nil
+			}))
+			input := map[string]any{"base_url": "https://gateway.invalid", "key": "fixture-key", "model": tc.model, "protocol": tc.protocol, "prompt": "fixture question"}
+			if tc.thinking != "" {
+				input["thinking"] = map[string]any{"type": tc.thinking, "budget_tokens": tc.budget}
+			}
+			w := post(t, s, "/api/ask", input)
+			if w.Code != http.StatusOK || calls != 1 || !strings.Contains(w.Body.String(), "OK") {
+				t.Fatalf("ask returned %d, calls=%d", w.Code, calls)
+			}
+		})
 	}
 }
 

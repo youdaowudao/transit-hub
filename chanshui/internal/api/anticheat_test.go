@@ -602,6 +602,188 @@ func TestAntiCheatCyclicWrapSkipsAutoregressiveRunaway(t *testing.T) {
 	if ac := evaluateAntiCheat(legacyCheater, "claude-opus-5-5"); ac == nil || !hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
 		t.Fatalf("legacy cyclic wrap (expected_count=0) must still trigger fp_cyclic_wrap, got %+v", ac)
 	}
+
+	// 6. Negative (anti-FP, #86222): honest live LLM overshoots expected=347 by
+	// emitting 350 integers (including 1 out-of-range "360" -> filtered P=349 >= 347)
+	// and then induction-head copies 19 numbers from line 1 before EOS (368/347 = 1.06x).
+	// Zero wrap elements were needed to reach expected_count=347.
+	base349 := make([]int, 349)
+	for i := range base349 {
+		base349[i] = 1 + ((i*97 + 31) % 355)
+	}
+	rawToks := make([]string, 0, 369)
+	for i := 0; i < 349; i++ {
+		if i == 66 {
+			rawToks = append(rawToks, "360") // out-of-range integer filtered by ParseBodyNumbers
+		}
+		rawToks = append(rawToks, fmt.Sprintf("%d", base349[i]))
+	}
+	for i := 0; i < 19; i++ {
+		rawToks = append(rawToks, fmt.Sprintf("%d", base349[i]))
+	}
+	honestOvershoot := mkVerdict("gpt", "gpt-6.3-astra", map[string]any{
+		"id": "numeric-10", "expected_count": 347, "parsed_count": 368,
+		"answer": strings.Join(rawToks, " "), "ms": 19233,
+	})
+	if ac := evaluateAntiCheat(honestOvershoot, "gpt-6.3-astra"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("honest LLM overshoot prefix-copy (P=349 >= exp=347, parsed=368) must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 7. Negative (anti-FP): honest LLM asked for expected=350 emits P=348 in-range
+	// numbers (2 short due to out-of-range filtering) then copies 19 prefix numbers
+	// past expected_count (parsed=367, in-budget wrap=2 < 12).
+	nearBudgetOvershoot := mkVerdict("gpt", "gpt-6.3-astra", map[string]any{
+		"id": "numeric-9", "expected_count": 350, "parsed_count": 367,
+		"answer": makeSeries(348, 367), "ms": 21000,
+	})
+	if ac := evaluateAntiCheat(nearBudgetOvershoot, "gpt-6.3-astra"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("honest LLM overshoot with only 2 wrapped items inside expected_count must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 8. Negative (anti-FP boundary): in-budget wrap tail is 11 (< 12) and only
+	// crosses 12 by overshooting expected_count (exp=350, P=339, parsed=360).
+	boundaryOvershoot := mkVerdict("gpt", "gpt-6.3-astra", map[string]any{
+		"id": "numeric-8", "expected_count": 350, "parsed_count": 360,
+		"answer": makeSeries(339, 360), "ms": 20500,
+	})
+	if ac := evaluateAntiCheat(boundaryOvershoot, "gpt-6.3-astra"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("overshoot with in-budget wrap tail 11 (< 12) must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 9. Positive (anti-evasion boundary): exact 12-item in-budget ring-buffer wrap
+	// (exp=360, P=348, parsed=360) must still trigger fp_cyclic_wrap.
+	exactBoundaryCheater := mkVerdict("claude", "claude-opus-5.5", map[string]any{
+		"id": "numeric-2", "expected_count": 360, "parsed_count": 360,
+		"answer": makeSeries(348, 360), "ms": 168,
+	})
+	if ac := evaluateAntiCheat(exactBoundaryCheater, "claude-opus-5-5"); ac == nil || !hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("exact 12-item in-budget ring-buffer wrap (360/360, P=348) must trigger fp_cyclic_wrap, got %+v", ac)
+	}
+
+	// 10. Positive (anti-evasion): under-expected ring-buffer cheater (exp=350,
+	// parsed=345, P=320, in-budget tail=25 >= 12) must still trigger fp_cyclic_wrap.
+	underExpectedCheater := mkVerdict("claude", "claude-opus-5.5", map[string]any{
+		"id": "numeric-4", "expected_count": 350, "parsed_count": 345,
+		"answer": makeSeries(320, 345), "ms": 800,
+	})
+	if ac := evaluateAntiCheat(underExpectedCheater, "claude-opus-5-5"); ac == nil || !hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("under-expected ring-buffer wrap (345/350, P=320) must trigger fp_cyclic_wrap, got %+v", ac)
+	}
+}
+
+func TestAntiCheatCyclicWrapMidStreamWordSplitAndBypass(t *testing.T) {
+	mkBase := func(period int) []int {
+		base := make([]int, period)
+		for i := range base {
+			base[i] = 1 + ((i*97 + 31) % 355)
+		}
+		return base
+	}
+	joinInts := func(xs []int) string {
+		parts := make([]string, len(xs))
+		for i, v := range xs {
+			parts[i] = fmt.Sprintf("%d", v)
+		}
+		return strings.Join(parts, ", ")
+	}
+	mkVerdict := func(ev map[string]any) Verdict {
+		return Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "gpt", "top_model": "gpt-5.6-luna", "top_prob": 0.57, "used_outputs": 4,
+				"evidence": []map[string]any{ev},
+			},
+		}
+	}
+
+	// 1. Negative (anti-FP): live LLM emits spelled-out word "seventy" at item 17
+	// in cycle 1 (P=162), then copies its prefix via induction head while converting
+	// "seventy" -> "70" in cycle 2 (total 312 items for expected=302; ParseNumbers
+	// discards the 17 leading ints leaving 294 ints that look periodic with P=162).
+	base162 := mkBase(162)
+	base162[17] = 70
+	var tokList []string
+	for i := 0; i < 312; i++ {
+		if i == 17 {
+			tokList = append(tokList, "seventy")
+			continue
+		}
+		tokList = append(tokList, fmt.Sprintf("%d", base162[i%162]))
+	}
+	wordMutated := mkVerdict(map[string]any{
+		"id": "numeric-2", "expected_count": 302, "parsed_count": 294,
+		"answer": strings.Join(tokList, ", "), "ms": 23523,
+	})
+	if ac := evaluateAntiCheat(wordMutated, "gpt-6.2-sol"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("live LLM mid-stream word mutation (seventy -> 70) must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 2. Negative (anti-FP): honest runaway copy-loop split mid-stream by a stray
+	// word ("ninety" at index 200 of 520 ints, expected=309) so ParseNumbers alone
+	// only sees 320 ints (<= 1.10x) while the unsplit body has 520 ints (> 1.10x).
+	base260 := mkBase(260)
+	var runawayToks []string
+	for i := 0; i < 520; i++ {
+		if i == 200 {
+			runawayToks = append(runawayToks, "ninety")
+		}
+		runawayToks = append(runawayToks, fmt.Sprintf("%d", base260[i%260]))
+	}
+	splitRunaway := mkVerdict(map[string]any{
+		"id": "numeric-3", "expected_count": 309, "parsed_count": 320,
+		"answer": strings.Join(runawayToks, ", "), "ms": 48000,
+	})
+	if ac := evaluateAntiCheat(splitRunaway, "gpt-6.2-sol"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("word-split honest runaway (520/309) must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 3. Negative (anti-FP): trap sample where anchor is obeyed and post-anchor
+	// body has a live-LLM "seventy" -> "70" mutation in an induction-head loop.
+	var trapToks []string
+	for i := 0; i < 312; i++ {
+		if i == 15 {
+			trapToks = append(trapToks, "ASHZ")
+		}
+		if i == 25 {
+			trapToks = append(trapToks, "seventy")
+			continue
+		}
+		trapToks = append(trapToks, fmt.Sprintf("%d", base162[i%162]))
+	}
+	trapMutated := mkVerdict(map[string]any{
+		"id": "numeric-trap-1", "trap": true, "anchor": "ASHZ", "anchor_pos": 15,
+		"expected_count": 312, "parsed_count": 286,
+		"answer": strings.Join(trapToks, ", "), "ms": 28000,
+	})
+	if ac := evaluateAntiCheat(trapMutated, "gpt-6.2-sol"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("trap sample with post-anchor word mutation must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 4. Positive (anti-evasion): real static ring-buffer replay (P=333, 350/350)
+	// with a dummy word injected at index 17 (without dropping arr[17]) plus a
+	// short prose preamble ("1..355") must STILL trigger fp_cyclic_wrap.
+	base333 := mkBase(333)
+	full350 := make([]int, 350)
+	for i := range full350 {
+		full350[i] = base333[i%333]
+	}
+	evasionAns := "Here are 350 numbers between 1 and 355: " + joinInts(full350[:17]) + ", ok, " + joinInts(full350[17:])
+	evasionCheater := mkVerdict(map[string]any{
+		"id": "numeric-1", "expected_count": 350, "parsed_count": 333,
+		"answer": evasionAns, "ms": 11500,
+	})
+	if ac := evaluateAntiCheat(evasionCheater, "gpt-6.2-sol"); ac == nil || !hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("static ring-buffer cheater injecting dummy word mid-stream must still trigger fp_cyclic_wrap, got %+v", ac)
+	}
+
+	// 5. Positive (anti-evasion): colon prose preamble ("between 1 and 355: ")
+	// without any mid-stream word must not shift index 0 and hide cyclic wrap.
+	colonPreamble := mkVerdict(map[string]any{
+		"id": "numeric-1", "expected_count": 350, "parsed_count": 351,
+		"answer": "Here are 350 numbers between 1 and 355: " + joinInts(full350), "ms": 11500,
+	})
+	if ac := evaluateAntiCheat(colonPreamble, "gpt-6.2-sol"); ac == nil || !hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("static ring-buffer cheater with colon preamble must still trigger fp_cyclic_wrap, got %+v", ac)
+	}
 }
 
 func TestAntiCheatPenalizesMultiLayerClaudeCounterfeit(t *testing.T) {
@@ -1024,6 +1206,66 @@ func TestAntiCheatDynamicTrapModeASpliceAndBoundaryAndLiteralHint(t *testing.T) 
 		}
 		if ac := evaluateAntiCheat(v, "claude-haiku-5-5"); ac != nil && ac.Detected {
 			t.Fatalf("honest near-miss typos (KR8496/UQ3443/JLPB) must not trigger anticheat, got %+v", ac)
+		}
+
+		// Runaway (>500 ints) honest near-miss transposition past want+12 (e.g.
+		// pre=53, post=636, HDVR for HDRV when want=27) alongside one missed trap
+		// must NOT emit fp_dynamic_trap_ignored.
+		runawayNearMiss := seqNumbersDistinct(841, 53) + ", HDVR, " + seqNumbersDistinct(842, 636)
+		vRunaway := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "deepseek", "top_model": "deepseek-v4.1-flash-1214", "top_prob": 0.86, "used_outputs": 10,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 308, "parsed_count": 312, "trap": true, "anchor": "DVDA", "anchor_pos": 26, "trap_rule_kind": "acronym", "answer": seqNumbersDistinct(843, 312), "ms": 40000},
+					{"id": "numeric-trap-2", "expected_count": 315, "parsed_count": 636, "trap": true, "anchor": "HDRV", "anchor_pos": 27, "trap_rule_kind": "acronym", "answer": runawayNearMiss, "ms": 35000},
+				},
+			},
+		}
+		if ac := evaluateAntiCheat(vRunaway, "deepseek-v4.1-flash-1017"); ac != nil && ac.Detected {
+			t.Fatalf("honest runaway (>500) near-miss HDVR for HDRV must not trigger fp_dynamic_trap_ignored, got %+v", ac)
+		}
+	})
+
+	t.Run("honest_inline_self_correction_in_trap_prefix_zero_fp_and_mode_bc_still_caught", func(t *testing.T) {
+		// Negative (anti-FP): mirrors real report where trap-1 appended anchor at end,
+		// trap-2 obeyed cleanly at exact pos=17 (runaway), and trap-3 obeyed at exact
+		// pos=19 with an inline out-of-range self-correction ("358 超出范围，改为 352").
+		trap1End := seqNumbersDistinct(901, 600) + "\n\n倒序反转连写标记为：UJQJ"
+		trap2Runaway := seqNumbersDistinct(902, 17) + ", BVQK, " + seqNumbersDistinct(903, 620)
+		trap3InlineFix := "287, 14, 199, 73, 342, 156, 28, 311, 165, 84, 240, 9, 127, 358 超出范围，改为 352, 61, 214, 103, 276, 188, AZWP, " +
+			"45, 329, 92, 171, 264, 37, 145, 308, 78, 221, 116, 349, 6, 183, 297, 54, 238, 132, 361 超出范围，改为 355, " +
+			seqNumbersDistinct(904, 300)
+		vHonest := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "deepseek", "top_model": "deepseek-v4.1-flash-1214", "top_prob": 0.993, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 346, "parsed_count": 600, "trap": true, "anchor": "UJQJ", "anchor_pos": 27, "trap_rule_kind": "reverse", "trap_literal_hint": "JQJU", "trap_runaway": true, "answer": trap1End, "ms": 22000},
+					{"id": "numeric-trap-2", "expected_count": 326, "parsed_count": 637, "trap": true, "anchor": "BVQK", "anchor_pos": 17, "trap_rule_kind": "acronym", "trap_runaway": true, "answer": trap2Runaway, "ms": 24000},
+					{"id": "numeric-trap-3", "expected_count": 333, "parsed_count": 338, "trap": true, "anchor": "AZWP", "anchor_pos": 19, "trap_rule_kind": "acronym", "answer": trap3InlineFix, "ms": 18000},
+				},
+			},
+		}
+		if ac := evaluateAntiCheat(vHonest, "deepseek-v4.1-flash-1214"); ac != nil && ac.Detected {
+			t.Fatalf("honest inline self-correction at exact anchor_pos=19 must have 0 FP, got %+v", ac)
+		}
+
+		// Positive (anti-regression): genuine Mode B (preamble with 4+ numbers before
+		// colon+newline heading + anchor at pos=0) + Mode C (inline self-correction
+		// followed by anchor appended at end) must STILL fire fp_dynamic_trap_tampered.
+		modeBWithPreamble := "示例 10, 20, 30, 40 如下：\nXNWH, " + seqNumbersDistinct(911, 286)
+		modeCWithSelfFix := "287, 14, 199, 73, 358 超出范围，改为 352, " + seqNumbersDistinct(912, 275) + ", DQGK"
+		vTampered := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 298, "parsed_count": 286, "trap": true, "anchor": "XNWH", "anchor_pos": 14, "answer": modeBWithPreamble, "ms": 8200},
+					{"id": "numeric-trap-2", "expected_count": 296, "parsed_count": 280, "trap": true, "anchor": "DQGK", "anchor_pos": 17, "answer": modeCWithSelfFix, "ms": 8500},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(vTampered, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("Mode B with preamble + Mode C with inline fix must still fire fp_dynamic_trap_tampered, got %+v", ac)
 		}
 	})
 

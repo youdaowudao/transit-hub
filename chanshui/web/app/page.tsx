@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useI18n } from "@/lib/i18n";
-import { reportPath, modelFamily } from "@/lib/report-view";
+import { additionalAuditEndpoints, reportPath, modelFamily, nativeDetectionProtocol } from "@/lib/report-view";
 import {
   AUDIT_PRESETS,
   AuditPreset,
@@ -358,6 +358,18 @@ export default function DetectPage() {
             ? { tone: "warn", text: `已获取 ${accounts.options.length} 个模型。当前输入未在最新名单中。` }
             : { tone: "ok", text: `已获取 ${accounts.options.length} 个模型` };
   const isClaudeModel = modelFamily(model) === "claude";
+  const auditPaths = new Set<string>();
+  if (!iqVisionOnly) {
+    const native = nativeDetectionProtocol(model);
+    const targets = accounts.mode === "batch" ? accounts.chosen : [accounts.targetId];
+    for (const id of targets) {
+      const context = accounts.reads[id]?.context?.expectedContext;
+      const primary = wireProtocol || (native === "auto" ? context?.protocol : native) || "auto";
+      for (const path of additionalAuditEndpoints(model, primary, { preset, baseURL: context?.baseURL })) {
+        auditPaths.add(path);
+      }
+    }
+  }
   const showClaudeOptions = !model.trim() || isClaudeModel;
   const activeClaude = preset === "deep" ? showClaudeOptions : isClaudeModel;
   const customOverrideCount = iqVisionOnly
@@ -471,7 +483,7 @@ export default function DetectPage() {
                 <label htmlFor="protocol">{tr("接口格式")}</label>
                 <Hint
                   label={tr("接口格式说明")}
-                  text={tr("自适应按模型选择协议。Chat使用 /v1/chat/completions；Anthropic原生使用 /v1/messages；OpenAI原生使用 /v1/responses。手动选择不会自动换协议。")}
+                  text={tr("自适应按模型选择接口。Chat 使用 /v1/chat/completions，Anthropic 原生使用 /v1/messages，OpenAI 原生使用 /v1/responses。手动选择控制主请求，专项检测可能调用其他接口。")}
                 />
               </div>
               <Select
@@ -887,6 +899,11 @@ export default function DetectPage() {
             </details>
           </div>
           <div className="form-bottom">
+            {auditPaths.size > 0 && (
+              <p className="muted protocol-notice">
+                {tr("专项检测还可能调用 {paths}。请确认账号支持这些接口，额外请求可能计费。", { paths: [...auditPaths].join(", ") })}
+              </p>
+            )}
             <button
               className="btn-primary detect-button"
               type="submit"

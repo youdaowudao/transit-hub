@@ -19,7 +19,7 @@ var (
 // for which full 20-bar K-line chart accuracy (0..100, weight 15) enters the
 // main channel score instead of connectivity-only (weight 8).
 func RequiresVisionAccuracy(model string) bool {
-	m := StripRoutingVariantSuffix(unqualifiedModel(model))
+	m := BaseModelName(model)
 	if sub := claudeMajorVerRe.FindStringSubmatch(m); len(sub) == 2 {
 		if major, err := strconv.Atoi(sub[1]); err == nil && major >= 5 {
 			return true
@@ -34,7 +34,7 @@ func RequiresVisionAccuracy(model string) bool {
 }
 
 func ModelFamily(model string) string {
-	m := unqualifiedModel(model)
+	m := BaseModelName(model)
 	switch {
 	case strings.HasPrefix(m, "claude"):
 		return "claude"
@@ -117,7 +117,11 @@ func lineName(value string) string {
 	return ""
 }
 
-func unqualifiedModel(model string) string {
+// StripModelPrefixes normalizes a claimed model name for family/capability
+// matching by lowercasing, stripping leading relay bracket tags (e.g.
+// "[量]gpt-6.3-astra", "[ais][按次]claude-opus-5-5"), and stripping any
+// provider/namespace path prefix (e.g. "Pro/openai/o3-mini").
+func StripModelPrefixes(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	// 剥离中转渠道方括号前缀（如 [ent-0.1]gemini-4-argon、[kiro]claude-haiku-5-5-thinking）。
 	for strings.HasPrefix(m, "[") {
@@ -130,9 +134,23 @@ func unqualifiedModel(model string) string {
 	// 网关会把供应商前缀一起带回来（deepseek-ai/DeepSeek-...），
 	// 只比模型本体，否则同样的模型会被当成另一个名字。
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
-		m = m[i+1:]
+		m = strings.TrimSpace(m[i+1:])
+	}
+	// Handle provider-then-bracket forms such as "openai/[vip]gpt-6.3-astra".
+	for strings.HasPrefix(m, "[") {
+		end := strings.IndexByte(m, ']')
+		if end <= 0 || end+1 >= len(m) {
+			break
+		}
+		m = strings.TrimSpace(m[end+1:])
 	}
 	return m
+}
+
+// BaseModelName is for comparing model identities and selecting model-specific
+// baselines. Wire requests and checks of explicit mode markers use the original ID.
+func BaseModelName(model string) string {
+	return StripRoutingVariantSuffix(StripModelPrefixes(model))
 }
 
 var routingVariantSuffixes = []string{
@@ -148,26 +166,42 @@ var routingVariantSuffixes = []string{
 	":floor",
 	":free",
 	"-free",
+	":discount",
+	"-discount",
 	"-minimal",
 	"-medium",
 	"-xhigh",
 	"-high",
 	"-low",
+	"-abliterated",
+	"-uncensored",
+	"-unc",
 }
 
 // StripRoutingVariantSuffix strips well-known aggregator/relay routing,
-// free-tier, thinking-mode, and reasoning-effort suffixes (e.g. ":free",
-// "-free", "-thinking", "-high", ":nitro") without touching real model tier
-// names such as "-pro", "-max", "-lite", "-mini", "-flash", or "-fast".
+// free/discount billing-tier, thinking-mode, reasoning-effort, open-weight
+// refusal-ablation suffixes (e.g. ":free", "-free", "-discount", ":discount",
+// "-thinking", "-high", ":nitro", "-abliterated", "-uncensored", "-unc"),
+// and trailing relay bracket tags (e.g. "[1m]", "[不补]", "[0.1]") without
+// touching real model tier names such as "-pro", "-max", "-lite", "-mini",
+// "-flash", or "-fast".
 func StripRoutingVariantSuffix(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	for {
 		stripped := false
 		for _, suffix := range routingVariantSuffixes {
 			if strings.HasSuffix(m, suffix) && len(m) > len(suffix) {
-				m = strings.TrimSuffix(m, suffix)
+				m = strings.TrimSpace(strings.TrimSuffix(m, suffix))
 				stripped = true
 				break
+			}
+		}
+		if !stripped && strings.HasSuffix(m, "]") {
+			if open := strings.LastIndexByte(m, '['); open > 0 {
+				if trimmed := strings.TrimSpace(m[:open]); trimmed != "" {
+					m = trimmed
+					stripped = true
+				}
 			}
 		}
 		if !stripped {
@@ -177,7 +211,7 @@ func StripRoutingVariantSuffix(model string) string {
 }
 
 func CanonModel(model string) string {
-	model = StripRoutingVariantSuffix(unqualifiedModel(model))
+	model = BaseModelName(model)
 	if strings.EqualFold(strings.TrimSpace(model), "deepseek-flash") {
 		model = "deepseek-v4.1-flash-1214"
 	}

@@ -104,7 +104,9 @@ with sqlite3.connect(sys.argv[1]) as conn:
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.runtime.client = &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}}
+			// The author's truncated-stream retries wait 250, 500 and 1000 ms,
+			// each with up to 25% jitter. Let the author return its final metrics.
+			s.runtime.client = &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{}}
 			defer s.runtime.client.CloseIdleConnections()
 			s.runtime.readyFor = 8 * time.Second
 			targets.protocol, targets.auth, targets.address = "anthropic", "authorization_bearer", upstream.URL
@@ -177,6 +179,7 @@ with sqlite3.connect(sys.argv[1]) as conn:
 				strings.Contains(w.Body.String(), testKey) || messages.Load() <= beforeAsk || unauthorized.Load() != 0 {
 				t.Fatalf("author ask did not preserve the selected credential and upstream rejection: HTTP %d", w.Code)
 			}
+			beforeTruncated := messages.Load()
 			w = request(t, s, "POST", "/ask", AskInput{DetectInput: input, Prompt: "fixture truncated stream"})
 			var truncated struct {
 				Status int
@@ -185,6 +188,9 @@ with sqlite3.connect(sys.argv[1]) as conn:
 			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &truncated) != nil || truncated.Status != 200 ||
 				!strings.Contains(truncated.Err, "中断") || strings.Contains(w.Body.String(), testKey) {
 				t.Fatalf("author truncated stream outcome missing: HTTP %d", w.Code)
+			}
+			if calls := messages.Load() - beforeTruncated; calls != 4 {
+				t.Fatalf("truncated stream made %d upstream calls, want 1 initial call and 3 retries", calls)
 			}
 		}()
 	}

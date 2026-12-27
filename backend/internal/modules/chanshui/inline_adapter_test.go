@@ -121,3 +121,52 @@ func TestNativeDefaultPreservesNonNativeGroupProtocol(t *testing.T) {
 		}
 	}
 }
+
+func TestTaggedModelProtocolAtHubEntrypoints(t *testing.T) {
+	s, author, targets := fixture(t)
+	targets.auth = "authorization_bearer"
+	var sent struct {
+		Model         string       `json:"model"`
+		Protocol      string       `json:"protocol"`
+		AnthropicAuth string       `json:"anthropic_auth"`
+		Thinking      *AskThinking `json:"thinking"`
+	}
+	author.fn = func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Fatal(err)
+		}
+		if r.URL.Path == "/api/ask" {
+			return fakeResponse(200, `{"Status":200,"Answer":"fixture"}`)
+		}
+		return fakeResponse(202, `{"report_id":"`+testReportID+`"}`)
+	}
+	const gpt = "openai/[vip]gpt-6.3-astra"
+	const claude = "anthropic/[vip]claude-sonnet-5-6"
+	input := startInput()
+	input.Model = claude
+	w := request(t, s, "POST", "/ask", AskInput{DetectInput: input, Prompt: "fixture", Thinking: &AskThinking{Type: "disabled"}})
+	if w.Code != 200 || sent.Model != claude || sent.Protocol != "anthropic" || sent.AnthropicAuth != "bearer" || sent.Thinking == nil || sent.Thinking.Type != "disabled" {
+		t.Errorf("Claude ask: HTTP %d, model=%q, protocol=%q, thinking=%v", w.Code, sent.Model, sent.Protocol, sent.Thinking)
+	}
+	for _, tc := range []struct{ model, selected, want string }{
+		{gpt, "", "openai"}, {claude, "", "anthropic"},
+		{gpt, "chat", "chat"}, {gpt, "auto", "auto"},
+		{"[flow]openai/[vip][fast]GPT-6.3-Astra", "", "openai"},
+		{"vendor/[vip]custom-model", "", "chat"},
+	} {
+		input.Model, input.Protocol = tc.model, tc.selected
+		w = request(t, s, "POST", "/detect", input)
+		if w.Code != 202 || sent.Model != tc.model || sent.Protocol != tc.want {
+			t.Errorf("detect %q: HTTP %d, model=%q, protocol=%q, want %q", tc.model, w.Code, sent.Model, sent.Protocol, tc.want)
+		}
+	}
+	s.targets = &aiTargetFixture{fakeTargets: targets}
+	if _, err := s.SubmitAI(t.Context(), testOwner, AIDetectionInput{AccountID: "637", GroupID: "group-a", Model: gpt}, nil); err != nil || sent.Model != gpt || sent.Protocol != "openai" {
+		t.Errorf("AI: model=%q, protocol=%q, err=%v", sent.Model, sent.Protocol, err)
+	}
+	s.targets = &batchTargets{fakeTargets: targets, reads: make(chan string, 1)}
+	batch := &Batch{owner: testOwner, GroupID: "group-a", Model: gpt, Preset: "deep"}
+	if _, err := s.submitBatchItem(batch, "A"); err != nil || sent.Model != gpt || sent.Protocol != "openai" {
+		t.Errorf("batch: model=%q, protocol=%q, err=%v", sent.Model, sent.Protocol, err)
+	}
+}

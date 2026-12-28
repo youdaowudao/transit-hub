@@ -100,6 +100,32 @@ const groupWrites = () => h.calls.filter(c => c.path.includes('/main-site-groups
 const groupCheckbox = (w: VueWrapper, name: string) => editor(w).findAll('label').find(l => l.text().includes(name))!.get('input[type="checkbox"]');
 const mutationResult = (outcome: string, message = '主站分组没有修改') => ({ workspaceAdminAccountId: 'ws-scoped', outcome, message, detail: '主站返回的具体原因', next: '请核对后重试', mainSiteGroups: [] });
 
+it('unlinks exactly the selected account with a shared Key and an identity guard', async () => {
+    h.connections.push({ ...conn('102','1','分组甲'), provisioningMode: 'managed', upstreamKeyId: h.connections[0].upstreamKeyId })
+    const w = await open()
+    const second=row(w).get('[data-connection-id="102"]')
+    await second.findAll('button').find(b=>b.text().includes('取消对接'))!.trigger('click')
+    await flushPromises()
+    expect(editor(w).text()).toContain('其他主站账号也在使用')
+    expect(editor(w).find('[value="full"]').exists()).toBe(false)
+    await editor(w).findAll('button').at(-1)!.trigger('click')
+    await flushPromises()
+    expect(h.calls.find(c=>c.path.includes('/real-disconnect'))?.body).toMatchObject({
+        connectionId:'102', mode:'unlink', expectedConnection: {id:'102',adminAccountId:'102',workspaceAdminAccountId:'ws-scoped'}
+    })
+})
+it('lists same-group accounts independently and selects the second registration', async () => {
+    h.connections.push({ ...conn('102', '1', '分组甲'), provisioningMode: 'managed', adminAccountName: '第二账号' })
+    const w = await open()
+    expect(row(w).text()).toContain('第二账号')
+    expect(row(w).text()).toContain('添加对接')
+    const actions = row(w).findAll('button').filter(b => b.text().trim() === '修改主站分组')
+    expect(actions).toHaveLength(2)
+    await actions[1].trigger('click')
+    await flushPromises()
+    expect(groupReads()[0].path).toContain('/102/main-site-groups')
+})
+
 describe('main-site groups entry and read behavior', () => {
     it('V1 managed active Sub2API has a secondary action before the unchanged disconnect action', async () => {
         const w = await open(); const buttons = row(w).findAll('button').map(b => b.text().trim());

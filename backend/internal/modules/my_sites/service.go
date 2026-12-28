@@ -869,6 +869,11 @@ func (s *Service) ListRealConnections(ctx context.Context, userID string) ([]Rea
 		}
 		connections[i] = publicRealConnection(connections[i])
 	}
+	if r, ok := s.connRepository.(*Repository); ok {
+		if err = r.protectUnlinkedKeys(ctx, userID, adminAccountID, connections); err != nil {
+			return nil, err
+		}
+	}
 	return connections, nil
 }
 

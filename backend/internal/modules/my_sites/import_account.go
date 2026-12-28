@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -209,7 +210,7 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 	}
 	req.normalizeReuse()
 	if state.Session.Platform != upstream.PlatformSub2API {
-		if req.AccountSettings != nil || req.reusesKey() || req.AdminGroupID != "" || req.reusesAccount() || req.ReplaceAdminCredential {
+		if req.VerifyByRequest || req.AccountSettings != nil || req.reusesKey() || req.AdminGroupID != "" || req.reusesAccount() || req.ReplaceAdminCredential {
 			return RealConnectResponse{}, importValidationFailure(requestError(ErrorImportSettingsUnsupported))
 		}
 		response, err := s.realConnectLegacy(ctx, userID, req, workspace, state)
@@ -230,9 +231,22 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "已有主站账号必须选择分组和账号，不能同时提交新建账号设置；请重新检查导入选项"))
 	}
 
+	if req.VerifyByRequest && (!req.reusesAccount() || req.reusesKey() || req.ReplaceAdminCredential || req.ChannelType != 0 || strings.TrimSpace(req.OperationID) == "") {
+		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "按请求号登记只需选择已有主站账号和目标分组，请关闭后重新选择。"))
+	}
 	operationID, err := normalizeOperationID(req.OperationID)
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "本次操作编号长度超过 128 字节，请关闭并重新打开导入窗口"))
+	}
+	// A replay of a Key-based import must never count as a verified bill.
+	const proofPrefix = "request:"
+	if req.VerifyByRequest {
+		if len(operationID)+len(proofPrefix) > 128 {
+			return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "操作编号过长，请重新打开登记窗口。"))
+		}
+		operationID = proofPrefix + operationID
+	} else if strings.HasPrefix(operationID, proofPrefix) {
+		return RealConnectResponse{}, importValidationFailure(importInvalid(ErrorRequest, "本次操作编号已用于按请求号登记，请重新打开窗口。"))
 	}
 	release, err := s.tryBeginConnectionCreation(userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, operationID)
 	if err != nil {
@@ -246,22 +260,33 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 		return RealConnectResponse{}, failure
 	}
 	if existing != nil {
-		if existing.UserID != userID || existing.WorkspaceAdminAccountID != workspace || existing.UpstreamSiteID != req.UpstreamSiteID || existing.UpstreamGroupID != req.UpstreamGroupID || (existing.ProvisioningMode != req.provisioningMode() && !(existing.ProvisioningMode == "" && req.provisioningMode() == ProvisioningModeManaged)) || existing.Status == ConnectionStatusMissing || (req.reusesKey() && existing.UpstreamKeyID != req.UpstreamKeyID) || (req.reusesAccount() && existing.AdminAccountID != req.AdminResourceID) {
+		proofChanged := req.VerifyByRequest && (existing.Status != ConnectionStatusActive ||
+			!slices.Contains(existing.OwnGroupIDs, req.AdminGroupID) || !strings.EqualFold(existing.GroupType, req.GroupType) ||
+			existing.PricingMappingEnabled != (req.AddToPricingMapping != nil && *req.AddToPricingMapping))
+		if existing.UserID != userID || existing.WorkspaceAdminAccountID != workspace || proofChanged || existing.UpstreamSiteID != req.UpstreamSiteID || existing.UpstreamGroupID != req.UpstreamGroupID || (existing.ProvisioningMode != req.provisioningMode() && !(existing.ProvisioningMode == "" && req.provisioningMode() == ProvisioningModeManaged)) || existing.Status == ConnectionStatusMissing || (req.reusesKey() && existing.UpstreamKeyID != req.UpstreamKeyID) || (req.reusesAccount() && existing.AdminAccountID != req.AdminResourceID) {
 			failure := importFailure(ErrorRequest, "validation", "local", "retained", http.StatusConflict, importInvalid(ErrorRequest, "本次操作编号对应的已有对接与当前请求不符或已经失效，请先核对已有记录。"))
 			return RealConnectResponse{}, failure
 		}
+		if req.VerifyByRequest {
+			return verifiedResponse(*existing), nil
+		}
 		return s.replayImportedConnection(ctx, state, *existing), nil
+	}
+	if req.VerifyByRequest {
+		return s.registerByRequest(ctx, userID, workspace, state.Session, req, operationID)
 	}
 	connectionCtx, err := s.prepareImportConnectionContext(ctx, userID, workspace, state, req)
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(err)
 	}
+	// Keep the preflight before any remote mutation. The target can have
+	// multiple accounts, but unresolved historical records still need checking.
+	if err = s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
+		return RealConnectResponse{}, importDuplicateTargetFailure(err)
+	}
 	sourceBaseURL, sourcePlatform := connectionCtx.upstreamSite.BaseURL, connectionCtx.upstreamSite.Platform
 	sourceImportURL := connectionCtx.upstreamSite.ImportBaseURL()
 	if req.reusesAccount() {
-		if err := s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
-			return RealConnectResponse{}, importDuplicateTargetFailure(err)
-		}
 		connID, resourceName, err := s.importConnectionIdentity(connectionCtx)
 		if err != nil {
 			return RealConnectResponse{}, err
@@ -282,9 +307,6 @@ func (s *Service) realConnectManagedForWorkspace(ctx context.Context, userID, wo
 	numericIDs, err := stringsToInts(ids)
 	if err != nil {
 		return RealConnectResponse{}, importValidationFailure(requestError(ErrorRequest))
-	}
-	if err = s.rejectDuplicateTarget(ctx, userID, workspace, req.UpstreamSiteID, req.UpstreamGroupID, connectionCtx.groupName, true); err != nil {
-		return RealConnectResponse{}, importDuplicateTargetFailure(err)
 	}
 	connID, resourceName, err := s.importConnectionIdentity(connectionCtx)
 	if err != nil {

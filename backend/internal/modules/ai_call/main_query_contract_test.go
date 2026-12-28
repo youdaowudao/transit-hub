@@ -72,6 +72,11 @@ func TestAIMainSourceDTOContract(t *testing.T) {
 			}
 			if name == "attempt" {
 				input["kind"] = "retry"
+				input["stream_output"] = mainObject{"data_index": json.Number("5"), "first_event": "synthetic-private-event", "written": mainObject{"text": true}}
+				observed := mainGet(project(input), "stream_output")
+				if mainGet(observed, "data_index") == nil || mainGet(mainGet(observed, "written"), "text") != true || mainGet(observed, "first_event") != nil {
+					t.Fatal("stream diagnostics must expose counters and flags alone")
+				}
 			}
 			if _, ok := input["upstream_errors"]; ok {
 				input["upstream_errors"] = "[]"

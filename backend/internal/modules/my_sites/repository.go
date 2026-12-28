@@ -367,16 +367,15 @@ func commitPricingConnection(ctx context.Context, tx pgx.Tx, input *RealConnecti
 			return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: fmt.Errorf("save real connection: workspace state not found")}
 		}
 		if conn.AdminPlatform == string(upstream.PlatformSub2API) && (conn.UpstreamGroupID != "" || conn.AdminAccountID != "") {
-			// Reusing an account requires it to be free even of missing records.
-			// For new accounts keep historical manual multi-group imports intact.
+			// The account owns the registration. A site, group or Key may be
+			// shared. New remote accounts can race the automatic registrar.
 			var exists bool
 			err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM real_connections
- WHERE user_id=$1 AND workspace_admin_account_id=$2 AND (
- ($3<>'' AND admin_account_id=$3 AND admin_platform IN ('','sub2api') AND
- ($6::boolean OR (status IN ('active','') AND EXISTS (
-   SELECT 1 FROM real_connection_changes c WHERE c.user_id=$1 AND c.workspace_admin_account_id=$2
-   AND c.admin_account_id=$3 AND c.connection_id=real_connections.id AND c.kind='auto_registered')))) OR
- (status IN ('active','') AND $5<>'' AND upstream_site_id=$4 AND upstream_group_id=$5)))`, conn.UserID, conn.WorkspaceAdminAccountID, conn.AdminAccountID, conn.UpstreamSiteID, conn.UpstreamGroupID, conn.ProvisioningMode == ProvisioningModeManagedKey || conn.ProvisioningMode == ProvisioningModeExisting).Scan(&exists)
+ WHERE user_id=$1 AND workspace_admin_account_id=$2 AND admin_account_id=$3 AND admin_platform IN ('','sub2api')
+ AND ($4::boolean OR (status IN ('active','') AND (upstream_site_id=$5 AND upstream_group_id=$6 OR EXISTS (
+    SELECT 1 FROM real_connection_changes c WHERE c.user_id=$1 AND c.workspace_admin_account_id=$2
+    AND c.admin_account_id=$3 AND c.connection_id=real_connections.id AND c.kind='auto_registered')))))`,
+				conn.UserID, conn.WorkspaceAdminAccountID, conn.AdminAccountID, conn.ProvisioningMode == ProvisioningModeManagedKey || conn.ProvisioningMode == ProvisioningModeExisting, conn.UpstreamSiteID, conn.UpstreamGroupID).Scan(&exists)
 			if err != nil {
 				return &ConnectionCommitError{Outcome: CommitConfirmedNotCommitted, Cause: err}
 			}
@@ -451,8 +450,7 @@ func takeOverRegistration(ctx context.Context, tx pgx.Tx, conn *RealConnection) 
  AND EXISTS(SELECT 1 FROM real_connection_changes ch WHERE ch.user_id=$1 AND ch.workspace_admin_account_id=$2
  AND ch.connection_id=r.id AND ch.admin_account_id=$3 AND ch.kind='auto_registered')
  AND NOT EXISTS(SELECT 1 FROM real_connections other WHERE other.user_id=$1 AND other.workspace_admin_account_id=$2
- AND other.id<>r.id AND ((other.admin_platform IN ('','sub2api') AND other.admin_account_id=$3)
- OR (other.status IN ('','active') AND other.upstream_site_id=$4 AND other.upstream_group_id=$6)))
+ AND other.id<>r.id AND other.admin_platform IN ('','sub2api') AND other.admin_account_id=$3)
  RETURNING id,created_at`, conn.UserID, conn.WorkspaceAdminAccountID, conn.AdminAccountID, conn.UpstreamSiteID, conn.UpstreamKeyID, conn.UpstreamGroupID, conn.OperationID, conn.AdminAccountName, conn.OwnGroupIDs, conn.OwnGroupNames, conn.GroupType, conn.ProvisioningMode, conn.UpstreamPlatform, conn.AdminPlatform, conn.PricingMappingEnabled, conn.UpstreamGroupName).Scan(&conn.ID, &created)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return requestError(ErrorConnectionExists)
@@ -895,6 +893,10 @@ func normalizedConnectionGroupNames(values []string) []string {
 // this connection. If another pricing-enabled connection still references the
 // same target, its shared mapping is preserved.
 func (r *Repository) DeleteRealConnectionWithPricingMapping(ctx context.Context, conn RealConnection, removePricingMapping bool) error {
+	return r.deleteRealConnectionWithPricingMapping(ctx, conn, removePricingMapping, true)
+}
+
+func (r *Repository) deleteRealConnectionWithPricingMapping(ctx context.Context, conn RealConnection, removePricingMapping, localOnly bool) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -906,12 +908,23 @@ func (r *Repository) DeleteRealConnectionWithPricingMapping(ctx context.Context,
 		}
 	}()
 
-	if removePricingMapping && conn.PricingMappingEnabled {
+	localUnlink := localOnly && conn.AdminAccountID != "" && conn.Status != ConnectionStatusMissing
+	if localUnlink && (conn.AdminPlatform == "sub2api" || needsLegacyDisconnectPlatform(conn)) {
+		if err = followAccountLock(ctx, tx, conn); err != nil {
+			return err
+		}
+	}
+	mappingNeeded := removePricingMapping && conn.PricingMappingEnabled
+	var legacyPlatform upstream.Platform
+	if mappingNeeded || localUnlink && needsLegacyDisconnectPlatform(conn) {
 		state, err := scanState(tx.QueryRow(ctx, `SELECT user_id, admin_account_id, base_url, email, session, mappings, own_groups FROM my_site_states WHERE user_id = $1 AND admin_account_id = $2 FOR UPDATE`, conn.UserID, conn.WorkspaceAdminAccountID), r.box)
 		if err != nil {
 			return err
 		}
 		if state != nil {
+			legacyPlatform = state.Session.Platform
+		}
+		if mappingNeeded && state != nil {
 			target := UpstreamGroupRef{SiteID: conn.UpstreamSiteID, GroupName: conn.UpstreamGroupName}
 			for _, oldName := range normalizedConnectionGroupNames(conn.OwnGroupNames) {
 				var shared bool
@@ -933,6 +946,11 @@ func (r *Repository) DeleteRealConnectionWithPricingMapping(ctx context.Context,
 			if err := updateStateInTx(ctx, tx, *state, r.box); err != nil {
 				return err
 			}
+		}
+	}
+	if localUnlink && needsDisconnectRuntimeCleanup(conn, legacyPlatform) {
+		if err = recordManualUnlink(ctx, tx, conn); err != nil {
+			return err
 		}
 	}
 	commandTag, err := tx.Exec(ctx, `DELETE FROM real_connections WHERE id = $1 AND user_id = $2 AND workspace_admin_account_id = $3`, conn.ID, conn.UserID, conn.WorkspaceAdminAccountID)

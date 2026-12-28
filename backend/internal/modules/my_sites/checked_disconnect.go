@@ -318,6 +318,12 @@ func (r *Repository) deleteRealConnectionChecked(ctx context.Context, expected R
 			return &checkedDisconnectStorageError{Step: "确认并锁定工作区", Cause: err}
 		}
 	}
+	localUnlink := cleanup == nil && expected.AdminAccountID != "" && expected.Status != ConnectionStatusMissing
+	if localUnlink && (expected.AdminPlatform == "sub2api" || needsLegacyDisconnectPlatform(expected)) {
+		if err = followAccountLock(lockCtx, tx, expected); err != nil {
+			return &checkedDisconnectStorageError{Step: "锁定所选主站账号", Cause: err}
+		}
+	}
 	var state *State
 	mappingStateRequired := cleanup != nil || removePricing && expected.PricingMappingEnabled
 	if mappingStateRequired || needsLegacyDisconnectPlatform(expected) {
@@ -408,6 +414,11 @@ func (r *Repository) deleteRealConnectionChecked(ctx context.Context, expected R
 	names, err := json.Marshal(current.OwnGroupNames)
 	if err != nil {
 		return failure("读取这条对接的主站分组名称", err)
+	}
+	if localUnlink && needsDisconnectRuntimeCleanup(*current, legacyPlatform) {
+		if err = recordManualUnlink(ctx, tx, *current); err != nil {
+			return failure("保存手动解除记录", err)
+		}
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM real_connections WHERE id=$1 AND user_id=$2 AND workspace_admin_account_id=$3
  AND upstream_site_id=$4 AND upstream_group_id=$5 AND upstream_group_name=$6 AND upstream_key_id=$7

@@ -37,32 +37,45 @@ func (s *PlatformService) LatestMainUsageReference(ctx context.Context, session 
 		return MainUsageReference{}, errors.New("主站最近请求列表不完整")
 	}
 	var found MainUsageReference
+	ambiguous := false
 	for _, item := range items {
 		row, _ := item.(map[string]any)
 		id, _ := row["upstream_request_id"].(string)
 		if billingPositiveID(row["account_id"]) != accountID {
 			return MainUsageReference{}, errors.New("主站返回了其他账号的用量，已放弃本轮核对")
 		}
-		if id == "" {
-			continue
-		}
 		raw, _ := row["created_at"].(string)
 		at, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil || at.IsZero() || !SafeAIBillingRequestID(id) {
+		if err != nil || at.IsZero() {
 			return MainUsageReference{}, errors.New("主站请求时间或上游请求号无法确认")
 		}
-		if found.CreatedAt.Before(at) {
+		if at.After(found.CreatedAt) {
 			found = MainUsageReference{id, at}
+			ambiguous = false
+		} else if at.Equal(found.CreatedAt) && found.ID != id {
+			ambiguous = true
 		}
 	}
+	if ambiguous {
+		return MainUsageReference{}, errors.New("主站同一时刻有多条不同请求，无法唯一确定最近用量，请再成功调用一次")
+	}
+	if found.ID != "" && !SafeAIBillingRequestID(found.ID) {
+		return MainUsageReference{}, errors.New("主站最近一笔用量的上游请求号无法确认")
+	}
 	return found, nil
+}
+
+// A Sub2API usage row can store the forwarded correlation ID in the
+// client namespace. Match exactly one prefix, never an arbitrary suffix.
+func billingRequestMatches(id string, actual any) bool {
+	return actual == id || (!strings.HasPrefix(id, "client:") && actual == "client:"+id)
 }
 
 func (s *Service) VerifyUsageReference(ctx context.Context, user, ws, site string, ref MainUsageReference) (string, error) {
 	if !SafeAIBillingRequestID(ref.ID) || ref.CreatedAt.IsZero() {
 		return "", errors.New("请求资料不完整")
 	}
-	query := AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: site, Window: AIQueryWindow{From: ref.CreatedAt.Add(-10 * time.Minute), To: ref.CreatedAt.Add(10 * time.Minute)}}, Mode: "request", Kind: "consumption", RequestID: ref.ID, PageSize: 100, MaxPages: 5}
+	query := AIBillingRecordQuery{AIBillingSummaryQuery: AIBillingSummaryQuery{SiteID: site, Window: AIQueryWindow{From: ref.CreatedAt.Add(-10 * time.Minute), To: ref.CreatedAt.Add(10 * time.Minute)}}, Mode: "request", Kind: "consumption", RequestID: ref.ID, PageSize: 100, MaxPages: 5, verifyWindow: true}
 	result := s.ReadAIBillingRecords(ctx, user, ws, query, func(c context.Context) bool { return c.Err() == nil }, NewAIReadSlots())
 	if result.Status == "no_data" && result.Pagination != nil && result.Pagination.Complete {
 		return "", nil
@@ -76,7 +89,11 @@ func (s *Service) VerifyUsageReference(ctx context.Context, user, ws, site strin
 	record := result.Records[0]
 	at, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(record["created_at"]))
 	actual, _ := record["request_id"].(string)
-	if actual != ref.ID || at.Before(query.Window.From) || !at.Before(query.Window.To) {
+	matches := actual == ref.ID
+	if result.Platform == PlatformSub2API {
+		matches = billingRequestMatches(ref.ID, actual)
+	}
+	if !matches || at.Before(query.Window.From) || !at.Before(query.Window.To) {
 		return "", errors.New("上游返回的请求号或时间不一致")
 	}
 	field := "api_key_id"

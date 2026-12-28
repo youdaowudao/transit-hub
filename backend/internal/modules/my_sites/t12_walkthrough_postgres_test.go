@@ -23,7 +23,7 @@ func walkthroughConnection(id, account, group string) RealConnection {
 
 // SPEC T12 的操作步骤，在真实的本地存储（PostgreSQL 隔离 schema）里按合成数据走一遍：
 // 账号 141 和 416 号 Key 在上游分组 X、Y 下各有一条记录，主站账号 524 实际在用 X。
-//  1. 在 X 那一行直接登记 524，会被拒绝（同一个上游分组下已有有效记录）；
+//  1. 账号 141 已登记 X，再次登记同一条应被拒绝；
 //  2. 只在 X 那一行取消对接，选“仅取消关联”，不勾选“同时移除调价数据源”；
 //  3. 再在 X 登记 524，保存成功；
 //  4. X 行变成 524，Y 行仍是 141，没有被改动；X 的调价数据源保留，没有多出也没有丢失。
@@ -41,10 +41,10 @@ func TestT12WalkthroughCancelOldLinkThenRegisterTheAccountInUse(t *testing.T) {
 		}
 	}
 
-	// 1. 旧记录还在时，直接登记 524 会被拒绝。
-	blocked := walkthroughConnection("conn-x-524-blocked", "524", "X")
+	// 1. 同一账号重复登记同一个目标，仍应被拒绝。
+	blocked := walkthroughConnection("conn-x-repeated", "141", "X")
 	if err := repo.SaveRealConnectionWithPricingMapping(t.Context(), blocked); !errors.Is(err, requestError(ErrorConnectionExists)) {
-		t.Fatalf("同一个上游分组下已有有效记录时应拒绝登记，实际：%v", err)
+		t.Fatalf("同一账号重复登记同组应拒绝，实际：%v", err)
 	}
 
 	// 2. 只在 X 那一行取消对接：仅取消关联，保留调价数据源。
@@ -147,6 +147,20 @@ func TestCheckedUnlinkLegacyActiveRuntimeUsesStoredWorkspacePlatformPostgres(t *
 				t.Fatal(err)
 			}
 			assertCleanupConnectionCount(t, pool, conn.ID, 0)
+			var held int
+			if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM real_connection_changes WHERE kind='manual_unlinked' AND admin_account_id=$1", conn.AdminAccountID).Scan(&held); err != nil || held != tc.wantRuntime {
+				t.Fatal("checked legacy local unlink did not preserve the right platform", err)
+			}
+			conn.ID = "ordinary-legacy-active"
+			if err := repo.SaveRealConnection(t.Context(), conn); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.DeleteRealConnectionWithPricingMapping(t.Context(), conn, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM real_connection_changes WHERE kind='manual_unlinked' AND admin_account_id=$1", conn.AdminAccountID).Scan(&held); err != nil || held != 2*tc.wantRuntime {
+				t.Fatal("ordinary legacy local unlink did not preserve the right platform", err)
+			}
 			if runtime.calls != tc.wantRuntime {
 				t.Fatalf("runtime cleanup calls=%d want=%d", runtime.calls, tc.wantRuntime)
 			}

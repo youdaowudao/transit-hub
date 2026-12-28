@@ -463,16 +463,69 @@ func ambiguousReferenceSource(candidate, other *upstream.Site) bool {
 	}
 	first, _ := (connectionContext{upstreamSite: candidate, upstreamSession: *candidate.Session}).importCredentialSession()
 	second, _ := (connectionContext{upstreamSite: other, upstreamSession: *other.Session}).importCredentialSession()
-	if first.BaseURL == "" || second.BaseURL == "" {
+	firstAddress, secondAddress := followAddress(first.BaseURL), followAddress(second.BaseURL)
+	if firstAddress == "" || secondAddress == "" {
 		return true
 	}
-	if first.BaseURL != second.BaseURL {
+	if firstAddress != secondAddress {
 		return false
 	}
 	// Same current endpoint and exact ID, with an unverifiable key, is enough
 	// to retain it. Different login labels are not proof the actual resource
 	// isn't shared (older records didn't preserve exact login identity).
 	return true
+}
+
+// A local unlink leaves the main account running. Keep only business IDs
+// in its history. Compare the sites' current billing addresses in one batch,
+// never bringing login records into this projection.
+func retainedBillingSource(a, b upstream.Site) bool {
+	if a.Platform == "" || b.Platform == "" {
+		return true
+	}
+	if a.Platform != b.Platform {
+		return false
+	}
+	left, right := followAddress(a.BaseURL), followAddress(b.BaseURL)
+	if left == "" || right == "" || left == right {
+		return true
+	}
+	first, second := followAddress(a.ImportBaseURL()), followAddress(b.ImportBaseURL())
+	return first == "" || second == "" || first == second
+}
+
+func (r *Repository) retainedBillingReferences(ctx context.Context, user, workspace string, ids []string) (map[string]bool, error) {
+	held := make(map[string]bool)
+	if len(ids) == 0 {
+		return held, nil
+	}
+	rows, err := r.db.Query(ctx, `SELECT DISTINCT c.id,u.upstream_site_id=c.upstream_site_id,
+	    coalesce(owner.platform,''),coalesce(owner.base_url,''),coalesce(owner.api_url,''),
+	    coalesce(detached.platform,''),coalesce(detached.base_url,''),coalesce(detached.api_url,'')
+	    FROM real_connections c
+	    JOIN real_connection_changes u ON u.user_id=c.user_id AND u.kind='manual_unlinked'
+	       AND u.old_value->>'keyId'=c.upstream_key_id
+	    LEFT JOIN upstream_sites detached ON detached.user_id=u.user_id
+	         AND detached.admin_account_id=u.workspace_admin_account_id AND detached.id=u.upstream_site_id
+	    LEFT JOIN upstream_sites owner ON owner.user_id=c.user_id
+	         AND owner.admin_account_id=c.workspace_admin_account_id AND owner.id=c.upstream_site_id
+	    WHERE c.user_id=$1 AND c.workspace_admin_account_id=$2 AND c.id=ANY($3::text[])`, user, workspace, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var same bool
+		var owner, detached upstream.Site
+		if err = rows.Scan(&id, &same, &owner.Platform, &owner.BaseURL, &owner.APIURL, &detached.Platform, &detached.BaseURL, &detached.APIURL); err != nil {
+			return nil, err
+		}
+		if same || retainedBillingSource(owner, detached) {
+			held[id] = true
+		}
+	}
+	return held, rows.Err()
 }
 
 func (r *Repository) ReadSharedCleanupKey(ctx context.Context, conn RealConnection, currentSite *upstream.Site) (bool, error) {
@@ -516,7 +569,34 @@ func (r *Repository) ReadSharedCleanupKey(ctx context.Context, conn RealConnecti
 			}
 		}
 	}
-	return false, rows.Err()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	// Check after active references. A concurrent local unlink atomically
+	// replaces the active row with this non-secret billing reference.
+	retained, err := r.retainedBillingReferences(ctx, conn.UserID, conn.WorkspaceAdminAccountID, []string{conn.ID})
+	return retained[conn.ID], err
+}
+
+// A group page may contain only one member of a shared bill. Don't offer
+// destructive actions on that member after the other one was unlinked.
+func (r *Repository) protectUnlinkedKeys(ctx context.Context, user, workspace string, items []RealConnection) error {
+	var ids []string
+	for _, c := range items {
+		if c.CanDeleteRemote && c.UpstreamKeyID != "" {
+			ids = append(ids, c.ID)
+		}
+	}
+	held, err := r.retainedBillingReferences(ctx, user, workspace, ids)
+	if err != nil {
+		return err
+	}
+	for i, c := range items {
+		if held[c.ID] {
+			items[i].CanDeleteRemote = false
+		}
+	}
+	return nil
 }
 
 func (r *Repository) LockCleanupSite(ctx context.Context, tx pgx.Tx, conn RealConnection) (*upstream.Site, error) {

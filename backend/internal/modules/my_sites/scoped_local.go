@@ -65,6 +65,11 @@ func (s *Service) ListScopedRealConnections(ctx context.Context, userID string, 
 		}
 		items[i] = publicRealConnection(items[i])
 	}
+	if r, ok := repo.(*Repository); ok {
+		if err = r.protectUnlinkedKeys(ctx, userID, workspace, items); err != nil {
+			return ScopedListResponse{}, scopedReadFailure("核对已解除账号的共用账单", err)
+		}
+	}
 	return ScopedListResponse{WorkspaceAdminAccountID: workspace, Items: items}, nil
 }
 func decodeScopedBody(w http.ResponseWriter, r *http.Request, dto any) error {

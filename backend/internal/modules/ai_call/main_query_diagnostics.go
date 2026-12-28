@@ -126,7 +126,14 @@ func mainUpstreamAttempt(value any) mainObject {
 	if address := mainSafeURL(mainGet(value, "upstream_url")); address != "" {
 		row["upstream_url"] = address
 	}
-	mainDTOUnknown(row, value, "upstream_url upstream_response_body reported_headers message detail")
+	// Stream labels can contain provider text. Project only counters and flags.
+	mainNested(row, value, "stream_output", func(v any) mainObject {
+		output := mainFields(v, "data_index sequence_number", "", "queue_heartbeat keepalive")
+		mainNested(output, v, "written", mainTypedFields("", "", "text reasoning tool other unknown", "", ""))
+		mainDTOUnknown(output, v, "first_event subtype reason write written data_index sequence_number queue_heartbeat keepalive")
+		return output
+	})
+	mainDTOUnknown(row, value, "upstream_url upstream_response_body reported_headers message detail stream_output")
 	return row
 }
 

@@ -359,7 +359,7 @@ func (s *Service) AccountMappingReason(ctx context.Context, user, workspace, acc
 		return ""
 	}
 	switch all[account] {
-	case historicalBindingReason, "本轮核对超时，下轮重试", invalidMainGroups, errMainRequestAbsent.Error(), errBillNotFound.Error(), "主站账号尚未产生请求，等待首次用量后再登记", "站点名单读取失败，请检查上游登录和调度站缓存", "未找到地址唯一且已登录的上游站点", "请求号核对失败，请检查站点登录和账单完整性":
+	case manualUnlinkReason, historicalBindingReason, "本轮核对超时，下轮重试", invalidMainGroups, errMainRequestAbsent.Error(), errBillNotFound.Error(), "主站账号尚未产生请求，等待首次用量后再登记", "站点名单读取失败，请检查上游登录和调度站缓存", "未找到地址唯一且已登录的上游站点", "请求号核对失败，请检查站点登录和账单完整性":
 		return all[account]
 	}
 	return ""

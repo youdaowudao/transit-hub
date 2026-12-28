@@ -49,7 +49,7 @@ func (req RealConnectRequest) reusesKey() bool     { return req.UpstreamKeyID !=
 func (req RealConnectRequest) reusesAccount() bool { return req.AdminResourceID != "" }
 func (req RealConnectRequest) provisioningMode() string {
 	switch {
-	case req.reusesKey() && req.reusesAccount():
+	case req.VerifyByRequest, req.reusesKey() && req.reusesAccount():
 		return ProvisioningModeExisting
 	case req.reusesKey():
 		return ProvisioningModeManagedAccount
@@ -442,7 +442,7 @@ func (s *Service) connectReusedAccount(ctx context.Context, user, workspace stri
 		f.AdminResourceID, f.UpstreamKeyID, f.UpstreamResourceName = observed.ID, credential.ID, resourceName
 		f.Diagnostics[0] = newImportDiagnostic("persistence", "local", f.Message, err, "本地关联保存未确认；已有主站账号和 Key 保留，请核对本地对接及主站实际凭据后，使用已有资源绑定，不要重复新建")
 		if errors.Is(err, requestError(ErrorConnectionExists)) {
-			f.Diagnostics[0].Detail = "该账号或目标分组已有不同的对接，已保留账号和 Key，请核对已登记的上游站点和 Key 编号。"
+			f.Diagnostics[0].Detail = "该主站账号已有不同的对接，已保留账号和 Key，请核对已登记的上游站点和 Key 编号。"
 		}
 		return RealConnectResponse{}, f
 	}

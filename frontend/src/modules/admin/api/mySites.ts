@@ -328,7 +328,7 @@ const parseImportSuccess = (payload: unknown, request: RealConnectRequest, works
     !source.ownGroupIds.every(positiveResourceId) || new Set(source.ownGroupIds).size !== source.ownGroupIds.length ||
     !safeText(source.adminAccountName) || !safeText(source.createdAt)) throw pendingImportError()
   if (request.upstreamKeyId || request.adminResourceId) {
-    const expectedMode = request.upstreamKeyId ? (request.adminResourceId ? 'existing' : 'managed_account') : 'managed_key'
+    const expectedMode = request.verifyByRequest ? 'existing' : request.upstreamKeyId ? (request.adminResourceId ? 'existing' : 'managed_account') : 'managed_key'
     if (source.provisioningMode !== expectedMode || (request.upstreamKeyId && source.upstreamKeyId !== request.upstreamKeyId) ||
       (request.adminResourceId && source.adminAccountId !== request.adminResourceId) || source.status !== 'active') throw pendingImportError()
   }

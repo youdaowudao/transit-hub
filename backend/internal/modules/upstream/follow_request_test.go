@@ -19,7 +19,9 @@ func TestConnectionFollowVerifyUsageReference(t *testing.T) {
 	}{
 		{"unique", row, 200, 1, "22", false},
 		{"mismatch", strings.Replace(row, "fixture-request", "other-request", 1), 200, 1, "", false},
-		{"clientPrefix", strings.Replace(row, "fixture-request", "client:fixture-request", 1), 200, 1, "", true},
+		{"clientPrefix", strings.Replace(row, "fixture-request", "client:fixture-request", 1), 200, 1, "22", false},
+		{"ambiguousPrefix", row + "," + strings.Replace(strings.Replace(row, "fixture-request", "client:fixture-request", 1), "22", "33", 1), 200, 2, "", true},
+		{"doublePrefix", strings.Replace(row, "fixture-request", "client:client:fixture-request", 1), 200, 1, "", false},
 		{"ambiguous", row + "," + strings.Replace(row, "22", "25", 1), 200, 2, "", true},
 		{"missingPage", row, 200, 2, "", true},
 		{"serverError", row, 500, 1, "", true},
@@ -44,6 +46,30 @@ func TestConnectionFollowVerifyUsageReference(t *testing.T) {
 			}
 		})
 	}
+	t.Run("busy-site-window", func(t *testing.T) {
+		calls := 0
+		service := billingRecordFixture(PlatformSub2API, func(req *http.Request) (int, string) {
+			calls++
+			if req.URL.Query().Get("sort_order") != "desc" || req.URL.Query().Get("page") != fmt.Sprint(calls) {
+				t.Fatal("wrong cursor or sort order")
+			}
+			items := make([]string, 0, 100)
+			for i := 0; i < 100; i++ {
+				n := 100*(calls-1) + i
+				id := "other"
+				if n == 505 {
+					id = "client:fixture-request"
+				}
+				stamp := ref.CreatedAt.Add(time.Duration(1-n) * time.Second)
+				items = append(items, fmt.Sprintf(`{"id":%d,"request_id":"%s","api_key_id":22,"created_at":"%s"}`, 99000-n, id, stamp.Format(time.RFC3339)))
+			}
+			return 200, fmt.Sprintf(`{"code":0,"data":{"page":%d,"page_size":100,"total":16453,"items":[%s]}}`, calls, strings.Join(items, ","))
+		})
+		id, err := service.VerifyUsageReference(t.Context(), "user", "workspace", "site", ref)
+		if err != nil || id != "22" || calls != 7 {
+			t.Fatalf("wrong result or incomplete window: pages=%d err=%v", calls, err)
+		}
+	})
 	t.Run("newapi", func(t *testing.T) {
 		s := billingRecordFixture(PlatformNewAPI, func(req *http.Request) (int, string) {
 			if req.Method != "GET" {

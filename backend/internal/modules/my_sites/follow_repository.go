@@ -19,6 +19,7 @@ type followRow struct {
 	RealConnection
 	version                      string
 	verifiedAtCompletion         bool
+	selectedSite                 bool
 	siteStamp                    *int64
 	duplicates                   []followRow
 	proof                        *followProof
@@ -73,11 +74,44 @@ func (r *Repository) ensureFollowSchema(ctx context.Context) error {
  CREATE INDEX IF NOT EXISTS follow_change_scope ON real_connection_changes(user_id,workspace_admin_account_id,detected_at DESC,seq DESC);`)
 	return err
 }
+
+// Explicit local unlink must survive the next usage and scheduler restart.
+// Store only the numeric billing resource ID. The main account still exists
+// and can use it after unlink, even after all other bindings have disappeared.
+// A later operator-initiated registration is still allowed.
+const manualUnlinkReason = "已手动解除本地对接，需要恢复时请到分组倍率按请求号登记"
+
+func recordManualUnlink(ctx context.Context, tx pgx.Tx, c RealConnection) error {
+	_, err := tx.Exec(ctx, `INSERT INTO real_connection_changes(id,user_id,workspace_admin_account_id,connection_id,admin_account_id,upstream_site_id,kind,old_value,new_value,detected_at,source)
+       VALUES($1,$2,$3,$4,$5,$6,'manual_unlinked',jsonb_build_object('keyId',$7::text),'{}',clock_timestamp(),'manual')`, "unlink-"+c.ID, c.UserID, c.WorkspaceAdminAccountID, c.ID, c.AdminAccountID, c.UpstreamSiteID, c.UpstreamKeyID)
+	return err
+}
+
+func (r *Repository) unlinkedAccounts(ctx context.Context, user, ws string) (map[string]bool, error) {
+	rows, err := r.db.Query(ctx, `SELECT DISTINCT admin_account_id FROM real_connection_changes
+        WHERE user_id=$1 AND workspace_admin_account_id=$2 AND kind='manual_unlinked'`, user, ws)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	excluded := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		excluded[id] = true
+	}
+	return excluded, rows.Err()
+}
+
 func (r *Repository) followRows(ctx context.Context, user, ws, site string) ([]followRow, error) {
 	rows, err := r.db.Query(ctx, `SELECT id,admin_account_id,admin_account_name,own_group_ids,own_group_names,
  upstream_site_id,upstream_group_id,upstream_group_name,upstream_key_id,upstream_platform,admin_platform,provisioning_mode,
- pricing_mapping_enabled,status,main_status,main_schedulable,main_synced_at,key_verified_at,upstream_state,last_confirmed_state,upstream_verified_at,upstream_changed_at,upstream_reason,xmin::text
- FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2
+ pricing_mapping_enabled,status,main_status,main_schedulable,main_synced_at,key_verified_at,upstream_state,last_confirmed_state,upstream_verified_at,upstream_changed_at,upstream_reason,xmin::text,
+ EXISTS(SELECT 1 FROM real_connection_changes c WHERE c.user_id=$1 AND c.workspace_admin_account_id=$2
+ AND c.admin_account_id=r.admin_account_id AND c.connection_id=r.id AND c.upstream_site_id=r.upstream_site_id AND c.source='manual_request' AND c.kind='request_registered')
+ FROM real_connections r WHERE user_id=$1 AND workspace_admin_account_id=$2
  AND admin_platform IN ('','sub2api') AND ($3='' OR upstream_site_id=$3) ORDER BY admin_account_id,created_at,id`, user, ws, site)
 	if err != nil {
 		return nil, err
@@ -88,7 +122,7 @@ func (r *Repository) followRows(ctx context.Context, user, ws, site string) ([]f
 		var v followRow
 		v.UserID = user
 		v.WorkspaceAdminAccountID = ws
-		if err = rows.Scan(&v.ID, &v.AdminAccountID, &v.AdminAccountName, &v.OwnGroupIDs, &v.OwnGroupNames, &v.UpstreamSiteID, &v.UpstreamGroupID, &v.UpstreamGroupName, &v.UpstreamKeyID, &v.UpstreamPlatform, &v.AdminPlatform, &v.ProvisioningMode, &v.PricingMappingEnabled, &v.Status, &v.mainStatus, &v.schedulable, &v.synced, &v.verified, &v.state, &v.confirmed, &v.checked, &v.changed, &v.reason, &v.version); err != nil {
+		if err = rows.Scan(&v.ID, &v.AdminAccountID, &v.AdminAccountName, &v.OwnGroupIDs, &v.OwnGroupNames, &v.UpstreamSiteID, &v.UpstreamGroupID, &v.UpstreamGroupName, &v.UpstreamKeyID, &v.UpstreamPlatform, &v.AdminPlatform, &v.ProvisioningMode, &v.PricingMappingEnabled, &v.Status, &v.mainStatus, &v.schedulable, &v.synced, &v.verified, &v.state, &v.confirmed, &v.checked, &v.changed, &v.reason, &v.version, &v.selectedSite); err != nil {
 			return nil, err
 		}
 		result = append(result, v)
@@ -115,7 +149,10 @@ func (v followRow) upstreamValue() followValue {
 // The writer locks the workspace state before any connection, in the same
 // order as manual group reassignment and disconnect. Mappings alone are read.
 func updateFollowMappings(ctx context.Context, tx pgx.Tx, old, next followRow) error {
-	if !old.PricingMappingEnabled || next.PricingMappingEnabled && old.target() == next.target() && slices.Equal(old.OwnGroupNames, next.OwnGroupNames) {
+	if !old.PricingMappingEnabled && !next.PricingMappingEnabled {
+		return nil
+	}
+	if old.PricingMappingEnabled && next.PricingMappingEnabled && old.target() == next.target() && slices.Equal(old.OwnGroupNames, next.OwnGroupNames) {
 		return nil
 	}
 	var st State
@@ -219,7 +256,7 @@ func (s *Service) writeFollow(ctx context.Context, r *Repository, old, next foll
 			return errFollowStale
 		}
 	}
-	if old.PricingMappingEnabled || len(next.duplicates) > 0 {
+	if old.PricingMappingEnabled || next.PricingMappingEnabled || len(next.duplicates) > 0 {
 		if _, err = tx.Exec(ctx, `SELECT 1 FROM my_site_states WHERE user_id=$1 AND admin_account_id=$2 FOR UPDATE`, old.UserID, old.WorkspaceAdminAccountID); err != nil {
 			return err
 		}
@@ -234,6 +271,11 @@ func (s *Service) writeFollow(ctx context.Context, r *Repository, old, next foll
 		at = finished
 	}
 	if old.ID == "" {
+		if next.PricingMappingEnabled {
+			if err = updateFollowMappings(ctx, tx, old, next); err != nil {
+				return err
+			}
+		}
 		if err = insertFollow(ctx, tx, r, next); err != nil {
 			return err
 		}

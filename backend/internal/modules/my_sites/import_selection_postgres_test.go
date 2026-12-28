@@ -22,7 +22,7 @@ func TestImportSelectionPostgresAtomicTargetCompetition(t *testing.T) {
 			results := make(chan error, 2)
 			var wg sync.WaitGroup
 			for i := 0; i < 2; i++ {
-				conn := RealConnection{ID: fmt.Sprintf("selection-%d", i), UserID: "user-1", WorkspaceAdminAccountID: "workspace-1", UpstreamSiteID: "selection-source", UpstreamGroupID: "70", UpstreamGroupName: fmt.Sprintf("source-%d", i), UpstreamKeyID: fmt.Sprintf("key-%d", i), AdminAccountID: fmt.Sprintf("account-%d", i), OwnGroupIDs: []string{"7"}, OwnGroupNames: []string{"own-a"}, GroupType: "openai", ProvisioningMode: ProvisioningModeManaged, Status: ConnectionStatusActive, UpstreamPlatform: "sub2api", AdminPlatform: "sub2api", PricingMappingEnabled: mapping, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+				conn := RealConnection{ID: fmt.Sprintf("selection-%d", i), UserID: "user-1", WorkspaceAdminAccountID: "workspace-1", UpstreamSiteID: "selection-source", UpstreamGroupID: "70", UpstreamGroupName: "shared-group", UpstreamKeyID: "shared-key", AdminAccountID: fmt.Sprintf("account-%d", i), OwnGroupIDs: []string{"7"}, OwnGroupNames: []string{"own-a"}, GroupType: "openai", ProvisioningMode: ProvisioningModeManaged, Status: ConnectionStatusActive, UpstreamPlatform: "sub2api", AdminPlatform: "sub2api", PricingMappingEnabled: mapping, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -43,11 +43,11 @@ func TestImportSelectionPostgresAtomicTargetCompetition(t *testing.T) {
 					t.Fatalf("unexpected transaction result: %v", err)
 				}
 			}
-			if success != 1 || rejected != 1 {
-				t.Fatal("same target was not saved exactly once")
+			if success != 2 || rejected != 0 {
+				t.Fatal("different accounts must both be saved in one group")
 			}
 			connections, err := repo.ListRealConnections(t.Context(), "user-1", "workspace-1")
-			if err != nil || len(connections) != 1 {
+			if err != nil || len(connections) != 2 {
 				t.Fatal("database contains duplicate or missing connection")
 			}
 			state, err := repo.Get(t.Context(), "user-1", "workspace-1")
@@ -55,7 +55,7 @@ func TestImportSelectionPostgresAtomicTargetCompetition(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mapping && (len(state.Mappings) != 1 || len(state.Mappings[0].UpstreamTargets) != 1 || state.Mappings[0].UpstreamTargets[0].GroupName != connections[0].UpstreamGroupName) {
-				t.Fatal("losing transaction wrote its mapping")
+				t.Fatal("shared target should occur once")
 			}
 			if !mapping && len(state.Mappings[0].UpstreamTargets) != 0 {
 				t.Fatal("disabled mapping changed pricing")
@@ -65,6 +65,7 @@ func TestImportSelectionPostgresAtomicTargetCompetition(t *testing.T) {
 			}
 			fresh := connections[0]
 			fresh.ID = "after-missing"
+			fresh.AdminAccountID = "new-account"
 			fresh.OperationID = "after-missing"
 			if err := repo.SaveRealConnectionWithPricingMapping(t.Context(), fresh); err != nil {
 				t.Fatal("missing historical target blocked rebuilding")
@@ -73,6 +74,7 @@ func TestImportSelectionPostgresAtomicTargetCompetition(t *testing.T) {
 				t.Fatal(err)
 			}
 			fresh.ID = "after-legacy-active"
+			fresh.OperationID = "separate-operation"
 			if err := repo.SaveRealConnectionWithPricingMapping(t.Context(), fresh); !errors.Is(err, requestError(ErrorConnectionExists)) {
 				t.Fatal("historical empty active status allowed duplicate")
 			}

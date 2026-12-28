@@ -33,7 +33,7 @@ func TestImportSelectionAtomicSaveRejectsActiveTargetWithAndWithoutMapping(t *te
 		t.Run(map[bool]string{false: "mapping-off", true: "mapping-on"}[mapping], func(t *testing.T) {
 			base := &c5Transaction{t: t}
 			tx := &importSelectionDuplicateTx{base}
-			conn := RealConnection{ID: "second-connection", UserID: "user-1", WorkspaceAdminAccountID: "admin-1", UpstreamSiteID: "site-1", UpstreamGroupID: "70", AdminPlatform: "sub2api", Status: ConnectionStatusActive, PricingMappingEnabled: mapping}
+			conn := RealConnection{ID: "second-connection", AdminAccountID: "22", UserID: "user-1", WorkspaceAdminAccountID: "admin-1", UpstreamSiteID: "site-1", UpstreamGroupID: "70", AdminPlatform: "sub2api", Status: ConnectionStatusActive, PricingMappingEnabled: mapping}
 			err := saveRealConnectionWithPricingMappingTx(t.Context(), tx, conn)
 			if connectionCommitOutcome(err) != CommitConfirmedNotCommitted || !errors.Is(err, requestError(ErrorConnectionExists)) || len(base.statements) != 0 || base.commits != 0 {
 				t.Fatal("atomic save wrote a duplicate active target or pricing mapping")

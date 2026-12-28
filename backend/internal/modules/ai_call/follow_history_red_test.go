@@ -78,6 +78,23 @@ type followFixture struct {
 	now          time.Time
 }
 
+// SyncAndCollectKeyUsage can see a published usage snapshot before the
+// follower commits its connection and change history. Those are the actual
+// inputs to the account and pricing assertions in this fixture.
+type fixtureFollowCompletion struct {
+	upstream.KeyFollower
+	done chan error
+}
+
+func (f fixtureFollowCompletion) FollowUpstreamKeys(ctx context.Context, site upstream.Site, snapshot upstream.KeyUsageSnapshot) error {
+	err := f.KeyFollower.FollowUpstreamKeys(ctx, site, snapshot)
+	select {
+	case f.done <- err:
+	default:
+	}
+	return err
+}
+
 func newFollowFixture(t *testing.T) *followFixture {
 	t.Helper()
 	ctx := t.Context()
@@ -178,7 +195,8 @@ func newFollowFixture(t *testing.T) *followFixture {
 	main := my_sites.NewService(connections, platform, svc)
 	main.SetAdminAccountResolver(followResolver{})
 	main.SetCleanupNoticeWriter(notifications.NewService(notifications.NewRepository(db)))
-	svc.SetKeyFollower(main)
+	initialFollow := make(chan error, 1)
+	svc.SetKeyFollower(fixtureFollowCompletion{KeyFollower: main, done: initialFollow})
 	t.Cleanup(svc.Close)
 	run, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -193,6 +211,14 @@ func newFollowFixture(t *testing.T) *followFixture {
 
 	if err := connections.Save(ctx, my_sites.State{UserID: user, AdminAccountID: ws, Session: session, BaseURL: session.BaseURL}); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case err := <-initialFollow:
+		if err != nil {
+			t.Fatalf("initial upstream registration follow failed: %v", err)
+		}
+	case <-run.Done():
+		t.Fatal("waiting for persistence of initial connection history", run.Err())
 	}
 	var stamp time.Time
 	if err := db.QueryRow(ctx, "SELECT created_at FROM admin_accounts WHERE id=$1", ws).Scan(&stamp); err != nil {

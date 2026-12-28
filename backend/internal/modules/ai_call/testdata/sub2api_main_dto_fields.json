@@ -132,6 +132,7 @@
       "reported_headers": "object",
       "scope": "string",
       "stage": "string",
+      "stream_output": "object",
       "upstream_request_id": "string",
       "upstream_response_body": "string",
       "upstream_status_code": "number",
@@ -702,5 +703,5 @@
       "user_name": "string"
     }
   },
-  "source_revision": "b980b4b8a"
+  "source_revision": "f8ca8fa94"
 }

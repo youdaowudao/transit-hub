@@ -185,6 +185,7 @@ type RealConnectRequest struct {
 	UpstreamKeyID          string                        `json:"upstreamKeyId,omitempty"`
 	AdminGroupID           string                        `json:"adminGroupId,omitempty"`
 	AdminResourceID        string                        `json:"adminResourceId,omitempty"`
+	VerifyByRequest        bool                          `json:"verifyByRequest,omitempty"`
 	ReplaceAdminCredential bool                          `json:"replaceAdminCredential,omitempty"`
 }
 

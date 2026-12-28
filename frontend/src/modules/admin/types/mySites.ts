@@ -106,6 +106,7 @@ export interface RealConnectRequest {
   upstreamKeyId?: string
   adminGroupId?: string
   adminResourceId?: string
+  verifyByRequest?: boolean
   replaceAdminCredential?: boolean
 }
 

@@ -53,6 +53,13 @@ func insertFollow(ctx context.Context, tx pgx.Tx, r *Repository, next followRow)
 	if err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM real_connections WHERE user_id=$1 AND workspace_admin_account_id=$2 AND admin_account_id=$3)`, next.UserID, next.WorkspaceAdminAccountID, next.AdminAccountID).Scan(&free); err != nil {
 		return err
 	}
+	if next.OperationID == "" && free {
+		// A local unlink may have committed during the upstream lookup.
+		if err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM real_connection_changes
+         WHERE user_id=$1 AND workspace_admin_account_id=$2 AND admin_account_id=$3 AND kind='manual_unlinked')`, next.UserID, next.WorkspaceAdminAccountID, next.AdminAccountID).Scan(&free); err != nil {
+			return err
+		}
+	}
 	if !free {
 		return errFollowStale
 	}
@@ -98,7 +105,7 @@ func (s *Service) mergeDuplicate(ctx context.Context, r *Repository, rows []foll
 	return s.writeFollow(ctx, r, old, next, "upgrade", at, changes)
 }
 
-func (s *Service) followTraceCandidate(ctx context.Context, repo *Repository, session upstream.Session, user, ws string, a upstream.AdminGroupAccountInfo, names map[string]string, old followRow, site upstream.Response, cursor int64, evidence *time.Time) error {
+func (s *Service) followTraceCandidate(ctx context.Context, repo *Repository, session upstream.Session, user, ws string, a upstream.AdminGroupAccountInfo, names map[string]string, old followRow, site upstream.Response, cursor int64, evidence *time.Time, registration *RealConnectRequest) error {
 	reference, err := s.platformService.LatestMainUsageReference(ctx, session, a.ID)
 	if err != nil {
 		return err
@@ -138,22 +145,35 @@ func (s *Service) followTraceCandidate(ctx context.Context, repo *Repository, se
 	}
 	// The expensive read is only for a proven switch or first registration.
 	current, err := s.workspaceUpstreamSite(ctx, user, ws, site.ID)
-	if err != nil || current.Session == nil || current.Platform != site.Platform || !matchesFollowAddress(a.BaseURL, current.BaseURL, current.APIURL) || current.APIURL != site.APIURL {
+	if err != nil || current.Session == nil || current.Platform != site.Platform || current.BaseURL != site.BaseURL || current.APIURL != site.APIURL || (registration == nil && !old.selectedSite && !matchesFollowAddress(a.BaseURL, current.BaseURL, current.APIURL)) {
 		return errors.New("上游站点或登录已变化")
 	}
-	var detail upstream.Sub2APIKeyItem
-	switch current.Platform {
-	case upstream.PlatformSub2API:
-		detail, err = s.platformService.ReadImportSub2APIKeyContext(ctx, *current.Session, keyID, upstream.ImportCredentialOptions{DisableRedirects: true})
-	case upstream.PlatformNewAPI:
-		detail, err = s.platformService.ReadFollowNewAPIToken(ctx, *current.Session, keyID)
-	default:
-		return errors.New("无法识别上游类型")
+	readDetail := func() (upstream.Sub2APIKeyItem, error) {
+		switch current.Platform {
+		case upstream.PlatformSub2API:
+			return s.platformService.ReadImportSub2APIKeyContext(ctx, *current.Session, keyID, upstream.ImportCredentialOptions{DisableRedirects: true})
+		case upstream.PlatformNewAPI:
+			return s.platformService.ReadFollowNewAPIToken(ctx, *current.Session, keyID)
+		default:
+			return upstream.Sub2APIKeyItem{}, errors.New("无法识别上游类型")
+		}
 	}
+	detail, err := readDetail()
 	if err != nil {
 		return errors.New("按编号读取上游登记资料失败")
 	}
-	item := &detail
+	releaseKey, err := s.tryBeginConnectionKeyUse(user, detail.Key)
+	if err != nil {
+		return errors.New("所用 Key 正在办理对接或清理，请稍后重试")
+	}
+	defer releaseKey()
+	// A managed cleanup may have completed while the first response was in
+	// flight. Re-read under the same lock and keep it until commit.
+	confirmed, err := readDetail()
+	if err != nil || confirmed.ID != keyID || confirmed.Key != detail.Key || confirmed.GroupID != detail.GroupID || confirmed.GroupName != detail.GroupName {
+		return errFollowStale
+	}
+	item := &confirmed
 	if (item.GroupID == "" && item.GroupName != "") || repo.box == nil {
 		return errors.New("上游分组编号缺失或未配置加密存储")
 	}
@@ -243,6 +263,17 @@ func (s *Service) followTraceCandidate(ctx context.Context, repo *Repository, se
 		source = "upgrade"
 	}
 
+	if registration != nil {
+		if next.state != followOK || group == nil || group.ID == "" || next.UpstreamGroupID != registration.UpstreamGroupID {
+			return errRequestGroup
+		}
+		next.OperationID = registration.OperationID
+		next.PricingMappingEnabled = registration.AddToPricingMapping != nil && *registration.AddToPricingMapping
+		// Only unattended registrations are eligible for takeover by a
+		// concurrent import. Preserve operator-confirmed identity and choices.
+		changes[0].kind = "request_registered"
+		source = manualProofSource
+	}
 	next.verifiedAtCompletion = true
 	if err = s.writeFollow(ctx, repo, old, next, source, now, changes); err != nil {
 		return fmt.Errorf("%w: %w", errSaveFollow, err)
@@ -258,6 +289,18 @@ func (s *Service) traceDue(ctx context.Context, user, ws string, rows []followRo
 	byAccount := map[string][]followRow{}
 	for _, v := range rows {
 		byAccount[v.AdminAccountID] = append(byAccount[v.AdminAccountID], v)
+	}
+	if ctx.Err() != nil {
+		for _, a := range accounts {
+			if a.Type == "apikey" && a.LastUsedAt != nil && tracker.pending(a.ID, *a.LastUsedAt) {
+				tracker.record(a.ID, "本轮核对超时，下轮重试", false, *a.LastUsedAt)
+			}
+		}
+		return 0, nil
+	}
+	paused, err := s.connRepository.(*Repository).unlinkedAccounts(ctx, user, ws)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errSaveFollow, err)
 	}
 	var sites []upstream.Response
 	var ready bool
@@ -280,6 +323,10 @@ func (s *Service) traceDue(ctx context.Context, user, ws string, rows []followRo
 			if tracker.reasons != nil {
 				tracker.reasons[a.ID] = historicalBindingReason
 			}
+			continue
+		}
+		if len(byAccount[a.ID]) == 0 && paused[a.ID] {
+			tracker.record(a.ID, manualUnlinkReason, false, time.Time{})
 			continue
 		}
 		if a.LastUsedAt == nil {
@@ -328,6 +375,15 @@ func (s *Service) traceDue(ctx context.Context, user, ws string, rows []followRo
 				matches = append(matches, site)
 			}
 		}
+		// A manual match authorizes just the selected site for this one
+		// account. Never probe all logged-in sites or override a competing match.
+		if len(matches) == 0 && old.selectedSite && old.UpstreamSiteID != "" {
+			for _, site := range sites {
+				if site.ID == old.UpstreamSiteID {
+					matches = append(matches, site)
+				}
+			}
+		}
 		if len(matches) != 1 || matches[0].Status != upstream.StatusConnected || matches[0].Enabled != nil && !*matches[0].Enabled {
 			if err := s.failVerification(ctx, user, ws, old, "未找到地址唯一且已登录的上游站点"); err != nil {
 				return total, err
@@ -336,7 +392,7 @@ func (s *Service) traceDue(ctx context.Context, user, ws string, rows []followRo
 			continue
 		}
 		var proofTime time.Time
-		err := s.followTraceCandidate(ctx, s.connRepository.(*Repository), session, user, ws, a, groups, old, matches[0], tracker.cursors[a.ID], &proofTime)
+		err := s.followTraceCandidate(ctx, s.connRepository.(*Repository), session, user, ws, a, groups, old, matches[0], tracker.cursors[a.ID], &proofTime, nil)
 		if err != nil {
 			if errors.Is(err, errSaveFollow) {
 				return total, err

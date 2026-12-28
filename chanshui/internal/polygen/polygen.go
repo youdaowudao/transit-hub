@@ -436,7 +436,10 @@ func TechDoc(targetTokens int) string {
 	if targetTokens <= 0 {
 		return ""
 	}
-	rng := newFastRNG()
+	return techDocWithRNG(targetTokens, newFastRNG())
+}
+
+func techDocWithRNG(targetTokens int, rng *fastRNG) string {
 	targetBytes := targetTokens * 4
 	var b strings.Builder
 	b.Grow(targetBytes + 512)
@@ -465,7 +468,9 @@ func TechDoc(targetTokens int) string {
 	)
 
 	secIdx := 0
-	for b.Len() < targetBytes {
+	// Each section ends in two newlines. Returning a single newline removes
+	// one byte, so an exact raw match still needs the next section.
+	for b.Len() <= targetBytes {
 		secIdx++
 		title := rfcSectionTitles[(secIdx+rng.intn(len(rfcSectionTitles)))%len(rfcSectionTitles)]
 		svc := rng.pick(rfcServices)

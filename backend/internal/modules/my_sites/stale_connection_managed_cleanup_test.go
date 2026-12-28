@@ -21,6 +21,9 @@ func TestStaleManagedCleanupOwnershipAndFailureTransaction(t *testing.T) {
 		{name: "owned-success", deletes: 1},
 		{name: "same-id-different-value", mismatch: true, notices: 1},
 		{name: "alias-shared-other-workspace", shared: true},
+		{name: "shared-retained-after-local-unlink", shared: true},
+		{name: "shared-retained-after-local-unlink-default-port", shared: true},
+		{name: "shared-retained-after-local-unlink-host-case", shared: true},
 		{name: "upstream-rejected", remoteFailed: true, deletes: 1, notices: 1},
 		{name: "notice-save-rollback", remoteFailed: true, noticeFailed: true, deletes: 1, remaining: 1},
 	}
@@ -62,8 +65,20 @@ func TestStaleManagedCleanupOwnershipAndFailureTransaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			lookup := testUpstreamLookup{sites: map[string]*upstream.Site{site.ID: &site}}
+			retainedAlias := strings.HasPrefix(tc.name, "shared-retained-after-local-unlink")
 			if tc.shared {
 				alias := site
+				if retainedAlias {
+					switch tc.name {
+					case "shared-retained-after-local-unlink-default-port":
+						alias.BaseURL = strings.TrimRight(alias.BaseURL, "/") + ":443"
+					case "shared-retained-after-local-unlink-host-case":
+						alias.BaseURL = strings.ToUpper(alias.BaseURL)
+					}
+					localSession := *site.Session
+					localSession.BaseURL = alias.BaseURL
+					alias.Session = &localSession
+				}
 				alias.ID = "site-b"
 				alias.AdminAccountID = "workspace-2"
 				if err := sourceRepo.SaveSite(ctx, alias); err != nil {
@@ -71,6 +86,10 @@ func TestStaleManagedCleanupOwnershipAndFailureTransaction(t *testing.T) {
 				}
 				lookup.sites[alias.ID] = &alias
 				shared := connection
+				if retainedAlias {
+					shared.AdminPlatform = "sub2api"
+					shared.Status = ConnectionStatusActive
+				}
 				shared.ID = "shared-alias"
 				shared.UpstreamSiteID = alias.ID
 				shared.WorkspaceAdminAccountID = alias.AdminAccountID
@@ -78,6 +97,20 @@ func TestStaleManagedCleanupOwnershipAndFailureTransaction(t *testing.T) {
 				shared.ProvisioningMode = ProvisioningModeExisting
 				if err := repo.SaveRealConnection(ctx, shared); err != nil {
 					t.Fatal(err)
+				}
+				if retainedAlias {
+					if err := repo.DeleteRealConnectionWithPricingMapping(ctx, shared, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if retainedAlias {
+				single := []RealConnection{publicRealConnection(connection)}
+				if err := repo.protectUnlinkedKeys(ctx, "user-1", "workspace-1", single); err != nil || single[0].CanDeleteRemote {
+					t.Error("shared alias after unlink offered destructive action", err)
+				}
+				if guarded, err := repo.ReadSharedCleanupKey(ctx, connection, &site); err != nil || !guarded {
+					t.Error("manual cleanup did not confirm retained resource", err)
 				}
 			}
 			deletes := 0
@@ -123,7 +156,7 @@ func TestStaleManagedCleanupOwnershipAndFailureTransaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertCleanupConnectionCount(t, pool, "managed-old", tc.remaining)
-			if tc.shared {
+			if tc.shared && !retainedAlias {
 				assertCleanupConnectionCount(t, pool, "shared-alias", 1)
 			}
 			var notices int
@@ -143,5 +176,29 @@ func TestStaleManagedCleanupOwnershipAndFailureTransaction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConnectionFollowRetainedSource(t *testing.T) {
+	primary := upstream.Site{Platform: upstream.PlatformSub2API, BaseURL: "https://bill.example.invalid/Api/"}
+	for _, x := range []struct {
+		alias  string
+		retain bool
+	}{
+		{"https://BILL.example.invalid:443/Api", true},
+		{"https://bill.example.invalid/api", false},
+		{"https://bill.example.invalid:4430/Api", false},
+		{"", true},
+	} {
+		if retainedBillingSource(primary, upstream.Site{Platform: primary.Platform, BaseURL: x.alias}) != x.retain {
+			t.Error("billing authority comparison failed for fixture", x.alias)
+		}
+	}
+	primary.BaseURL = "http://development.invalid/Alpha"
+	if !retainedBillingSource(primary, upstream.Site{Platform: primary.Platform, BaseURL: "http://DEVELOPMENT.invalid:80/Alpha/"}) {
+		t.Error("explicit HTTP standard port failed to protect shared source")
+	}
+	if !retainedBillingSource(primary, upstream.Site{Platform: primary.Platform, BaseURL: "https://other.invalid", APIURL: primary.BaseURL}) {
+		t.Error("same billing endpoint not retained")
 	}
 }

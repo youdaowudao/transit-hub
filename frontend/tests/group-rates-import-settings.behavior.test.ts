@@ -244,6 +244,29 @@ describe('C5 actual API to group-rates import component', () => {
     expect(harness.requests[0]).toMatchObject({ ownGroupIds: ['10'], accountSettings: { passthrough: false } })
   })
 
+  it('registers an existing account by request without selecting or changing a credential', async () => {
+    harness.bindingResponse = async (req: RealConnectRequest) => {
+      const result = success(req)
+      return json({ ...result, configurationStatus: 'unavailable', configuration: undefined,
+        connection: { ...result.connection, provisioningMode: 'existing', canDeleteRemote: false, ownGroupIds: ['10'] } })
+    }
+    const wrapper = await openView()
+    await dialog(wrapper).findAll('button').find(b => b.text().trim() === '取消')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text().trim() === '按请求号登记')!.trigger('click')
+    await flushPromises()
+    await dialog(wrapper).get('#existing-admin-group').setValue('10')
+    await flushPromises()
+    await dialog(wrapper).get('input[type="radio"][value="101"]').setValue(true)
+    expect(dialog(wrapper).text()).not.toContain('确认必要时更换')
+    expect(dialog(wrapper).text()).not.toContain('新建 Key')
+    await submit(wrapper)
+    expect(harness.bindings).toHaveLength(1)
+    expect(harness.bindings[0]).toEqual(expect.objectContaining({ verifyByRequest: true, adminResourceId: '101', replaceAdminCredential: false, addToPricingMapping: false }))
+    expect(harness.bindings[0]).not.toHaveProperty('upstreamKeyId')
+    expect(harness.requests).toHaveLength(0)
+    expect(dialog(wrapper).get('[data-import-success]').text()).toContain('请求号已核对')
+  })
   it('keeps binding existing resources free of new account settings and resets settings on return', async () => {
     const wrapper = await openView()
     await dialog(wrapper).get('#import-concurrency').setValue('123')

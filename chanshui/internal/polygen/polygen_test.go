@@ -186,6 +186,17 @@ func TestRandomPrimitivesAndBounds(t *testing.T) {
 	}
 }
 
+func TestTechDocFinalLengthBoundary(t *testing.T) {
+	// For this fixture, the builder first hits exactly 8000 bytes with two trailing newlines.
+	doc := techDocWithRNG(2000, &fastRNG{state: 2})
+	if len(doc) < 8000 {
+		t.Fatalf("TechDoc length after final newline normalization = %d, want >= 8000", len(doc))
+	}
+	if !strings.HasSuffix(doc, "\n") || strings.HasSuffix(doc, "\n\n") {
+		t.Fatal("TechDoc must keep a single final newline")
+	}
+}
+
 func TestTechDocAndCodeReviewPolymorphicNoBannedStrings(t *testing.T) {
 	banned := []string{
 		"stable agent brief",

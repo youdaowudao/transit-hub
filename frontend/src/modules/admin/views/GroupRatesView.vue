@@ -113,6 +113,7 @@ const connectOwnGroups = ref<string[]>([])
 const connectMode = ref<'real' | 'bind'>('real')
 const connectKeyMode = ref<'new' | 'existing'>('new')
 const connectAccountMode = ref<'new' | 'existing'>('new')
+const verifyByRequest = ref(false)
 const replaceAdminCredential = ref(false)
 const usingExistingKey = computed(() => adminPlatform.value === 'sub2api' ? connectKeyMode.value === 'existing' : connectMode.value === 'bind')
 const usingExistingAccount = computed(() => adminPlatform.value === 'sub2api' ? connectAccountMode.value === 'existing' : connectMode.value === 'bind')
@@ -770,16 +771,10 @@ const realConnectionsForRate = (rate: GroupRate): RealConnection[] =>
     (Boolean(c.upstreamGroupId && rate.groupId) && c.upstreamGroupId === rate.groupId || ((!c.upstreamGroupId || !rate.groupId) && c.upstreamGroupName === rate.groupName))
   ))
 
-const realConnectionForRate = (rate: GroupRate): RealConnection | undefined => {
-  const matches = realConnectionsForRate(rate)
-  return matches.find(connection => !connection.status || connection.status === 'active') ?? matches[0]
-}
-
-const isRealConnected = (rate: GroupRate): boolean => {
-  const connection = realConnectionForRate(rate)
-  return Boolean(connection && (!connection.status || connection.status === 'active'))
-}
-const isMainAccountMissing = (rate: GroupRate): boolean => realConnectionForRate(rate)?.status === 'missing'
+const activeConnection = (connection: RealConnection) => !connection.status || connection.status === 'active'
+const isRealConnected = (rate: GroupRate) => realConnectionsForRate(rate).some(activeConnection)
+const isMainAccountMissing = (rate: GroupRate) => !isRealConnected(rate) && realConnectionsForRate(rate).some(c => c.status === 'missing')
+const canAppendAccount = (rate: GroupRate) => adminPlatform.value === 'sub2api' && isRealConnected(rate)
 const calculateProfitMargin = (saleMultiplier: number | null | undefined, costMultiplier: number | null): number | null => {
   if (saleMultiplier == null || costMultiplier == null || !Number.isFinite(saleMultiplier) || saleMultiplier <= 0) return null
   return (saleMultiplier - costMultiplier) / saleMultiplier
@@ -879,7 +874,7 @@ const siteMenuHealthItems = computed<SiteMenuHealthItem[]>(() => {
   else if (cells.kind === 'blank') disabledReason = rate.deleted
     ? '这个上游分组已删除，也没有对接主站账号，分组健康里没有可查看的内容。'
     : '这个上游分组还没对接主站账号，分组健康里没有它；需要时点右侧‘配置对接’。'
-  else if (cells.lines.length === 1 && cells.lines[0]?.key === 'missing') disabledReason = canEditMainSiteGroups(rate)
+  else if (cells.lines.length === 1 && cells.lines[0]?.key === 'missing') disabledReason = realConnectionsForRate(rate).some(conn => canEditMainSiteGroups(rate, conn))
     ? '对接记录里没有主站分组，无法定位；可点右侧‘修改主站分组’补上。'
     : '对接记录里没有主站分组，无法直接定位；请到分组健康，在左侧搜索框输入这个主站账号的名称查找。'
   if (disabledReason) return [{ key: 'disabled', label: '去分组健康', groupId: '', groupName: '', accountIds: [], disabledReason }]
@@ -930,9 +925,8 @@ const goToHealthGroup = async (item: SiteMenuHealthItem) => {
 }
 watch(rates, () => closeSiteMenu())
 
-const connectionOperationBlocked = (rate: GroupRate): boolean => {
+const connectionOperationBlocked = (connection?: RealConnection): boolean => {
   if (!connectionDataKnown.value) return true
-  const connection = realConnectionForRate(rate)
   if (!connection || !connectionMatchesScope(connection)) return false
   if (unconfirmedIds.value.has(connection.id) || changedIds.value.has(connection.id)) return true
   const frozen = checkIdentities.get(connection.id)
@@ -1317,7 +1311,7 @@ const canSubmitConnect = computed(() => {
     if (isLoadingAdminResources.value || !selectedAdminGroupId.value || !selectedAdminResourceId.value) return false
     if (adminPlatform.value === 'sub2api') {
       return eligibleAdminResources.value.some(item => item.id === selectedAdminResourceId.value) &&
-        (usingExistingKey.value || replaceAdminCredential.value)
+        (verifyByRequest.value || usingExistingKey.value || replaceAdminCredential.value)
     }
     return true
   }
@@ -1456,8 +1450,8 @@ const closeTypeEditor = () => {
   editTypeValue.value = ''
 }
 
-const openConnector = async (rate: GroupRate) => {
-  if (rate.deleted || !connectionDataKnown.value || realConnectionsForRate(rate).length || connectionOperationBlocked(rate) || isCheckingConnections.value || isAnyDialogOpen.value) return
+const openConnector = async (rate: GroupRate, verify = false) => {
+  if (rate.deleted || !connectionDataKnown.value || realConnectionsForRate(rate).some(connectionOperationBlocked) || (realConnectionsForRate(rate).length && !canAppendAccount(rate)) || (verify && adminPlatform.value !== 'sub2api') || isCheckingConnections.value || isAnyDialogOpen.value) return
   invalidatePage()
   invalidateAttention()
   connectorGeneration++
@@ -1471,15 +1465,16 @@ const openConnector = async (rate: GroupRate) => {
   connectRefreshError.value = ''
   connectGroupSelectionNotice.value = ''
   resetImportSettings()
+  verifyByRequest.value = verify
   connectingRate.value = rate
   connectOwnGroups.value = []
   connectMode.value = 'real'
   connectKeyMode.value = 'new'
-  connectAccountMode.value = 'new'
+  connectAccountMode.value = verify ? 'existing' : 'new'
   replaceAdminCredential.value = false
   selectedGroupType.value = defaultConnectPlatform.value
   selectedChannelType.value = 0
-  addToPricingMapping.value = true
+  addToPricingMapping.value = !verify
   connectOperationId.value = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
   const generation = connectorGeneration
   const workspace = currentAccount.value?.id
@@ -1512,6 +1507,7 @@ const adminResourceTypeLabel = (resource: AdminResourceOption): string => {
 const closeConnector = () => {
   if (connectSubmitLocked.value || connectOutcome.value === 'submitting') return
   connectorGeneration++
+  verifyByRequest.value = false
   connectingRate.value = null
   connectOwnGroups.value = []
   connectMode.value = 'real'
@@ -1775,6 +1771,7 @@ const submitRealConnect = async () => {
     ownGroupIds: useImportContract && usingExistingAccount.value ? [] : [...connectOwnGroups.value],
     addToPricingMapping: addToPricingMapping.value,
     operationId: connectOperationId.value,
+    ...(verifyByRequest.value ? { verifyByRequest: true } : {}),
     ...(useImportContract && usingExistingKey.value ? { upstreamKeyId: selectedKeyId.value } : {}),
     ...(useImportContract && usingExistingAccount.value ? { adminGroupId: selectedAdminGroupId.value, adminResourceId: selectedAdminResourceId.value, replaceAdminCredential: replaceAdminCredential.value } : {}),
     ...(isC5Import.value ? { accountSettings: {
@@ -1917,8 +1914,7 @@ const freezeExpectedConnection = (connection: RealConnection, workspace: string)
   ownGroupIds: [...new Set(connection.ownGroupIds ?? [])].sort(), ownGroupNames: [...new Set(connection.ownGroupNames ?? [])].sort(),
   pricingMappingEnabled: connection.pricingMappingEnabled ?? false,
 })
-const canEditMainSiteGroups = (rate: GroupRate): boolean => {
-  const connection = realConnectionForRate(rate)
+const canEditMainSiteGroups = (rate: GroupRate, connection: RealConnection): boolean => {
   return !rate.deleted && connectionDataKnown.value && Boolean(connection && (!connection.status || connection.status === 'active') && ['managed', 'managed_account'].includes(connection.provisioningMode || '') && connection.adminPlatform === 'sub2api' && connection.adminAccountId?.trim())
 }
 const resetGroupEditor = () => {
@@ -1970,9 +1966,8 @@ const readGroupEditor = async () => {
     groupEditorState.value = 'readFailed'
   } finally { if (isCurrent()) groupEditorController = null }
 }
-const openGroupEditor = (rate: GroupRate) => {
-  if (!canEditMainSiteGroups(rate) || connectionOperationBlocked(rate) || isAnyDialogOpen.value) return
-  const connection = realConnectionForRate(rate)!
+const openGroupEditor = (rate: GroupRate, connection: RealConnection) => {
+  if (!canEditMainSiteGroups(rate, connection) || connectionOperationBlocked(connection) || isAnyDialogOpen.value) return
   invalidatePage()
   invalidateAttention()
   resetGroupEditor()
@@ -2175,10 +2170,12 @@ const checkAttentionSite = async (connection: RealConnection) => {
   isCheckingConnections.value = false
   attentionCheckingSite.value = ''
 }
+const usesSharedKey = (connection: RealConnection) => realConnectionsData.value.some(other =>
+  other.id !== connection.id && other.upstreamSiteId === connection.upstreamSiteId && other.upstreamKeyId && other.upstreamKeyId === connection.upstreamKeyId)
 const canFullDisconnect = computed(() => {
   const connection = disconnectConnection.value
   return Boolean(connection && !disconnectIsMaintenance.value && connection.status !== 'missing' &&
-    connection.canDeleteRemote !== false && !['existing', 'managed_key', 'managed_account'].includes(connection.provisioningMode || ''))
+    !usesSharedKey(connection) && connection.canDeleteRemote !== false && !['existing', 'managed_key', 'managed_account'].includes(connection.provisioningMode || ''))
 })
 
 const selectDisconnect = (connection: RealConnection, labels: { siteId: string; siteName: string; groupName: string; pricingMapped?: boolean }, maintenance: boolean) => {
@@ -2193,10 +2190,9 @@ const selectDisconnect = (connection: RealConnection, labels: { siteId: string; 
   disconnectRemovePricing.value = maintenance ? false : connection.pricingMappingEnabled ?? Boolean(labels.pricingMapped)
   disconnectError.value = ''
 }
-const openDisconnect = (rate: GroupRate) => {
-  if (connectionOperationBlocked(rate)) return
-  const selected = realConnectionForRate(rate)
-  if (selected) selectDisconnect(selected, { siteId: rate.siteId, siteName: rate.siteName, groupName: rate.groupName, pricingMapped: rate.pricingMapped }, false)
+const openDisconnect = (rate: GroupRate, selected: RealConnection) => {
+  if (connectionOperationBlocked(selected) || isAnyDialogOpen.value) return
+  selectDisconnect(selected, { siteId: rate.siteId, siteName: rate.siteName, groupName: rate.groupName, pricingMapped: rate.pricingMapped }, false)
 }
 const openAttentionDisconnect = (connection: RealConnection) => {
   if (isCheckingConnections.value || !attentionKnown.value || isAnyDialogOpen.value) return
@@ -2224,7 +2220,7 @@ const submitDisconnect = async () => {
   disconnectError.value = ''
   try {
     await realDisconnect({ connectionId: conn.id, mode: maintenance ? 'unlink' : disconnectMode.value, removePricingMapping: disconnectRemovePricing.value,
-      ...(maintenance ? { expectedConnection: freezeExpectedConnection(conn, workspace) } : {}),
+      ...(maintenance || (conn.adminPlatform === 'sub2api' && disconnectMode.value === 'unlink') ? { expectedConnection: freezeExpectedConnection(conn, workspace) } : {}),
     })
     if (!isCurrent()) return
     closeDisconnect()
@@ -2686,43 +2682,43 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               <td class="px-4 py-2.5 text-muted-foreground tabular-nums">{{ formatDateTime(rate.updatedAt) }}</td>
               <td class="px-4 py-2.5 text-right">
                 <div v-if="!rate.deleted && connectionDataKnown" class="flex flex-col items-end gap-1">
-                  <span v-if="!isMainAccountMissing(rate) && connectionOperationBlocked(rate)" class="max-w-56 text-xs text-muted-foreground">{{ operationBlockedReason }}</span>
-                  <div class="flex flex-col items-stretch gap-1.5">
+                  <div v-if="!realConnectionsForRate(rate).length || canAppendAccount(rate)" class="flex flex-wrap justify-end gap-1.5">
+                    <Button variant="secondary" size="sm" class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs text-primary" :disabled="isActionLoading || isCheckingConnections || isAnyDialogOpen || realConnectionsForRate(rate).some(connectionOperationBlocked)" @click="openConnector(rate)">
+                      <Link2 class="h-3 w-3" />
+                      {{ canAppendAccount(rate) ? '添加对接' : t('admin.groupRates.actions.connect') }}
+                    </Button>
+                    <Button v-if="adminPlatform === 'sub2api'" variant="secondary" size="sm" class="!h-7 whitespace-nowrap !px-2.5 !text-xs" :disabled="isActionLoading || isCheckingConnections || isAnyDialogOpen || realConnectionsForRate(rate).some(connectionOperationBlocked)" @click="openConnector(rate, true)">按请求号登记</Button>
+                  </div>
+                  <div v-for="conn in realConnectionsForRate(rate)" :key="conn.id" :data-connection-id="conn.id" class="flex w-full max-w-56 flex-col items-stretch gap-1.5 border-b border-border/40 pb-2">
+                    <p class="max-w-full break-words text-xs font-medium">{{ conn.adminAccountName || '主站账号' }} · #{{ conn.adminAccountId }}</p>
+                    <span v-if="conn.ownGroupNames?.length" class="break-words text-xs text-muted-foreground">{{ conn.ownGroupNames.join('、') }}{{ conn.pricingMappingEnabled ? ' · 已加入调价' : '' }}</span>
+                    <span v-if="conn.upstreamKeyId" class="text-xs text-muted-foreground">Key #{{ conn.upstreamKeyId }}{{ usesSharedKey(conn) ? ' · 共用账单' : '' }}</span>
+                  <span v-if="conn.status !== 'missing' && connectionOperationBlocked(conn)" class="max-w-56 text-xs text-muted-foreground">{{ operationBlockedReason }}</span>
+
                   <Button
-                    v-if="canEditMainSiteGroups(rate)"
+                    v-if="canEditMainSiteGroups(rate, conn)"
                     variant="secondary"
                     size="sm"
                     class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs"
-                    :disabled="isActionLoading || isDisconnecting || connectionOperationBlocked(rate)"
-                    :title="connectionOperationBlocked(rate) ? operationBlockedReason : t('admin.groupRates.groupEditor.actionHint')"
-                    @click="openGroupEditor(rate)"
+                    :disabled="isActionLoading || isDisconnecting || connectionOperationBlocked(conn)"
+                    :title="connectionOperationBlocked(conn) ? operationBlockedReason : t('admin.groupRates.groupEditor.actionHint')"
+                    @click="openGroupEditor(rate, conn)"
                   >{{ t('admin.groupRates.groupEditor.action') }}</Button>
-                  <p v-if="isMainAccountMissing(rate)" class="max-w-56 text-xs text-muted-foreground">旧对接尚未清理完成，原记录不会用于日常调度。请稍后重新核对。</p>
+                  <p v-if="conn.status === 'missing'" class="max-w-56 text-xs text-muted-foreground">旧对接尚未清理完成，原记录不会用于日常调度。请稍后重新核对。</p>
                   <Button
-                    v-else-if="isRealConnected(rate)"
+                    v-else-if="activeConnection(conn)"
                     variant="destructive"
                     size="sm"
                     class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs"
-                    :disabled="isActionLoading || isDisconnecting || connectionOperationBlocked(rate)"
-                    :title="connectionOperationBlocked(rate) ? operationBlockedReason : undefined"
-                    @click="openDisconnect(rate)"
+                    :disabled="isActionLoading || isDisconnecting || connectionOperationBlocked(conn)"
+                    :title="connectionOperationBlocked(conn) ? operationBlockedReason : undefined"
+                    @click="openDisconnect(rate, conn)"
                   >
                     <X class="h-3 w-3" />
                     {{ t('admin.groupRates.disconnect.action') }}
                   </Button>
-                  <Button
-                    v-else-if="!realConnectionsForRate(rate).length"
-                    variant="secondary"
-                    size="sm"
-                    class="!h-7 gap-1 whitespace-nowrap !px-2.5 !text-xs text-primary hover:text-primary"
-                    :disabled="isActionLoading || isCheckingConnections || isAnyDialogOpen || connectionOperationBlocked(rate)"
-                    :title="connectionOperationBlocked(rate) ? operationBlockedReason : undefined"
-                    @click="openConnector(rate)"
-                  >
-                    <Link2 class="h-3 w-3" />
-                    {{ t('admin.groupRates.actions.connect') }}
-                  </Button>
                   </div>
+
                 </div>
               </td>
             </tr>
@@ -2872,7 +2868,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               {{ t('admin.groupRates.connect.titleWithGroup', { site: connectingRate.siteName, group: connectingRate.groupName }) }}
             </h2>
             <p class="mt-2 text-sm text-muted-foreground">
-              {{ adminPlatform === 'sub2api' ? '选择新建资源或使用已有资源，按你的选择建立对接。' : connectMode === 'bind' ? t('admin.groupRates.connect.bindDescription') : automaticConnectDescription }}
+              {{ verifyByRequest ? '选已有主站账号。调度站按最近一次请求号到所选站点查账，确认 Key 属于这个分组后登记。保留主站地址和 Key。' : adminPlatform === 'sub2api' ? '选择新建资源或使用已有资源，按你的选择建立对接。' : connectMode === 'bind' ? t('admin.groupRates.connect.bindDescription') : automaticConnectDescription }}
             </p>
           </div>
           <button class="shrink-0 rounded-lg p-2 text-muted-foreground transition-colors hover:bg-surface-line hover:text-foreground" :disabled="isActionLoading" @click="closeConnector">
@@ -2883,7 +2879,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
 
         <form class="space-y-5 p-6" @submit.prevent="submitConnector">
           <fieldset class="contents" :disabled="connectFormLocked">
-          <div v-if="adminPlatform === 'sub2api'" class="grid gap-3 sm:grid-cols-2">
+          <div v-if="adminPlatform === 'sub2api' && !verifyByRequest" class="grid gap-3 sm:grid-cols-2">
             <div class="rounded-xl border border-border/60 bg-surface/50 p-3 space-y-2" role="group" aria-label="上游 Key">
               <p class="text-sm font-semibold text-foreground">上游 Key</p>
               <div class="flex flex-wrap gap-2">
@@ -2901,8 +2897,8 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               <p class="text-xs leading-5 text-muted-foreground">{{ connectAccountMode === 'new' ? '按下方设置新建主站账号。' : '保留原账号配置；如需换上游，将只修改上游地址与 Key。' }}</p>
             </div>
           </div>
-          <p v-if="adminPlatform === 'sub2api' && connectCatalogBlocked" class="text-xs leading-5 text-warning">{{ automaticConnectDescription }}</p>
-          <p v-if="adminPlatform === 'sub2api' && (usingExistingKey || usingExistingAccount)" class="text-xs leading-5 text-muted-foreground">已有资源由你管理；解除时仅清除本地关联，不会删除原有账号或 Key。</p>
+          <p v-if="adminPlatform === 'sub2api' && !verifyByRequest && connectCatalogBlocked" class="text-xs leading-5 text-warning">{{ automaticConnectDescription }}</p>
+          <p v-if="adminPlatform === 'sub2api' && !verifyByRequest && (usingExistingKey || usingExistingAccount)" class="text-xs leading-5 text-muted-foreground">已有资源由你管理；解除时仅清除本地关联，不会删除原有账号或 Key。</p>
           <div v-if="adminPlatform !== 'sub2api'" class="grid gap-3 sm:grid-cols-2">
             <button
               type="button"
@@ -2977,7 +2973,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </div>
           </div>
 
-          <p v-if="adminPlatform === 'sub2api' && connectingRate?.platform === 'newapi' && (usingExistingAccount || !connectCatalogBlocked)" class="text-xs leading-5 text-muted-foreground">
+          <p v-if="adminPlatform === 'sub2api' && !verifyByRequest && connectingRate?.platform === 'newapi' && (usingExistingAccount || !connectCatalogBlocked)" class="text-xs leading-5 text-muted-foreground">
             {{ !usingExistingAccount ? '新建主站账号时会同时登记这个上游 Key 的分组（只在 Key 指定固定分组时），只供主站读取公开倍率和显示，不会修改成本倍率或调度。' : '开启定时登记后，已有账号的上游分组将在下一次任务中核对。' }}
           </p>
 
@@ -3225,7 +3221,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </div>
           </div>
 
-          <label v-if="adminPlatform === 'sub2api' && usingExistingAccount && selectedAdminResource" class="flex cursor-pointer items-start gap-3 rounded-lg border border-border/60 bg-surface p-4">
+          <label v-if="adminPlatform === 'sub2api' && !verifyByRequest && usingExistingAccount && selectedAdminResource" class="flex cursor-pointer items-start gap-3 rounded-lg border border-border/60 bg-surface p-4">
             <input v-model="replaceAdminCredential" type="checkbox" :disabled="connectFormLocked" class="mt-0.5 h-4 w-4 rounded border-border text-primary focus:ring-primary" />
             <span>
               <span class="text-sm font-medium text-foreground">确认必要时更换 {{ selectedAdminResource.name }} 的上游地址与 Key</span>
@@ -3249,16 +3245,17 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           </label>
 
           </fieldset>
-          <p v-if="connectOutcome === 'submitting' && adminPlatform === 'sub2api'" role="status" class="text-sm text-muted-foreground">{{ t('admin.groupRates.connect.importResult.submitting') }}</p>
+          <p v-if="connectOutcome === 'submitting' && verifyByRequest" role="status" class="text-sm text-muted-foreground">正在核对主站请求号和上游账单…</p>
+          <p v-else-if="connectOutcome === 'submitting' && adminPlatform === 'sub2api'" role="status" class="text-sm text-muted-foreground">{{ t('admin.groupRates.connect.importResult.submitting') }}</p>
           <div v-if="realConnectError" role="alert" class="flex items-start gap-3 rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning">
             <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
             <div class="min-w-0 space-y-1 break-words">
-              <p>{{ realConnectError }}</p>
+              <p>{{ verifyByRequest && connectDiagnostics[0]?.detail ? connectDiagnostics[0].detail : realConnectError }}</p>
               <p v-if="credentialMismatch">{{ credentialMismatch }}</p>
             </div>
           </div>
 
-          <div v-if="connectFailure && !credentialMismatch" class="space-y-2 break-words text-sm text-warning" data-import-failure>
+          <div v-if="!verifyByRequest && connectFailure && !credentialMismatch" class="space-y-2 break-words text-sm text-warning" data-import-failure>
             <p v-if="!connectInitialDiagnostic">{{ t('admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${connectFailure.stage}`) }}</p>
             <p v-if="connectFailure.message === 'admin.mySites.errors.upstreamKeyCleanupPendingVerification' && connectInitialDiagnostic && connectInitialDiagnostic.message !== connectFailure.message">{{ t(connectFailure.message) }}</p>
             <p>{{ t(`admin.groupRates.connect.importResult.cleanup.${connectFailure.cleanup}`) }}<template v-if="usingExistingKey || usingExistingAccount"> 已选择的已有资源不会被删除。</template></p>
@@ -3269,12 +3266,14 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             <p v-if="connectFailure.adminResourceId || connectFailure.upstreamKeyId || ['retained', 'pending'].includes(connectFailure.cleanup)">{{ t('admin.groupRates.connect.importResult.resourceIds', { accountName: labeledAccountName(usingExistingAccount ? selectedAdminResource?.name : undefined), adminResourceId: connectFailure.adminResourceId || (usingExistingAccount && selectedAdminResourceId) || t('admin.groupRates.connect.importResult.unknownId'), upstreamKeyId: connectFailure.upstreamKeyId || (usingExistingKey && selectedKeyId) || t('admin.groupRates.connect.importResult.unknownId') }) }}</p>
             <p v-if="connectFailure.upstreamResourceName">{{ t('admin.groupRates.connect.importResult.resourceName') }}：{{ connectFailure.upstreamResourceName }}</p>
           </div>
-          <div v-if="connectOutcome === 'pending'" role="status" class="space-y-2 break-words text-sm text-warning" data-import-pending>
+          <p v-if="verifyByRequest && connectOutcome === 'pending'" role="status" class="text-sm text-warning">保存结果还没确认。请关闭窗口，刷新分组倍率后核对所选账号。</p>
+          <div v-if="!verifyByRequest && connectOutcome === 'pending'" role="status" class="space-y-2 break-words text-sm text-warning" data-import-pending>
             <p>{{ t('admin.groupRates.connect.importResult.pending') }}</p>
             <p>{{ t('admin.groupRates.connect.importResult.operationId') }}：{{ connectOperationId }}</p>
           </div>
           <section v-if="connectOutcome === 'succeeded'" role="status" class="space-y-3 break-words rounded-xl border border-border/50 bg-surface/50 p-4" data-import-success>
-            <h3 class="text-sm font-semibold text-foreground">{{ t(connectHasModelWarning ? 'admin.groupRates.connect.importResult.warningSuccess' : connectResult?.configurationStatus === 'confirmed' ? 'admin.groupRates.connect.importResult.confirmed' : 'admin.groupRates.connect.importResult.unavailable') }}</h3>
+            <h3 v-if="verifyByRequest" class="text-sm font-semibold text-foreground">请求号已核对，已登记到所选分组</h3>
+            <h3 v-else class="text-sm font-semibold text-foreground">{{ t(connectHasModelWarning ? 'admin.groupRates.connect.importResult.warningSuccess' : connectResult?.configurationStatus === 'confirmed' ? 'admin.groupRates.connect.importResult.confirmed' : 'admin.groupRates.connect.importResult.unavailable') }}</h3>
             <template v-if="connectHasModelWarning">
               <p class="text-sm">{{ t('admin.groupRates.connect.importResult.warningExplanation') }}</p>
               <p class="text-sm">{{ t('admin.groupRates.connect.importResult.warningNext') }}</p>
@@ -3293,9 +3292,11 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
               <p class="text-sm">{{ connectModelSummary }}</p>
               <details v-if="connectConfiguration.models.length" class="text-sm"><summary class="cursor-pointer">{{ t('admin.groupRates.connect.importResult.modelList') }}</summary><ul class="mt-2 list-inside list-disc"><li v-for="model in connectConfiguration.models" :key="model">{{ model }}</li></ul></details>
             </template>
+            <p v-else-if="verifyByRequest" class="text-sm">{{ connectResult?.connection.adminAccountName }} · Key #{{ connectResult?.connection.upstreamKeyId }}</p>
             <p v-else class="text-sm">{{ displayAccountName(connectResult?.connection.adminAccountName) }} · {{ t('admin.groupRates.connect.importResult.accountId') }} {{ connectResult?.connection.adminAccountId }}</p>
           </section>
-          <div v-if="connectDiagnostics.length && !credentialMismatch" class="space-y-3 break-words text-sm text-warning" data-import-diagnostics>
+
+          <div v-if="!verifyByRequest && connectDiagnostics.length && !credentialMismatch" class="space-y-3 break-words text-sm text-warning" data-import-diagnostics>
             <div v-for="(diagnostic, index) in connectDiagnostics" :key="index" class="space-y-1">
               <p v-if="diagnostic.stage === 'newapi_group_registration'" class="font-medium">{{ t(diagnostic.message) }}</p>
               <p v-else class="font-medium">{{ t(diagnostic.message === 'admin.mySites.errors.importModelSyncWarning' ? 'admin.groupRates.connect.importResult.modelHint' : ['account_cleanup', 'key_cleanup'].includes(diagnostic.stage) ? 'admin.groupRates.connect.importResult.cleanupHint' : 'admin.groupRates.connect.importResult.stage') }}：{{ t(`admin.groupRates.connect.importResult.stages.${diagnostic.stage}`) }}</p>
@@ -3307,7 +3308,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </div>
           </div>
           <p v-if="connectDiagnosticsUnavailable" class="text-sm text-warning" data-import-diagnostics-unavailable>{{ t('admin.groupRates.connect.importResult.diagnosticsUnavailable') }}</p>
-          <p v-if="connectOutcome === 'succeeded'" class="text-xs text-muted-foreground">{{ t('admin.groupRates.connect.importResult.doneHint') }}</p>
+          <p v-if="connectOutcome === 'succeeded' && !verifyByRequest" class="text-xs text-muted-foreground">{{ t('admin.groupRates.connect.importResult.doneHint') }}</p>
           <p v-if="connectRefreshError" role="alert" class="text-sm text-warning" data-import-refresh-error>{{ connectRefreshError }}</p>
 
           <div class="flex justify-end gap-2">
@@ -3316,7 +3317,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
             </Button>
             <Button v-if="connectOutcome !== 'succeeded'" type="submit" class="gap-2" :disabled="isActionLoading || !canSubmitConnect">
               <Loader2 v-if="isActionLoading" class="h-4 w-4 animate-spin" />
-              {{ adminPlatform === 'sub2api' && usingExistingAccount ? '保存并对接' : t(connectMode === 'real' ? 'admin.groupRates.connect.submitManaged' : 'admin.groupRates.connect.submitExisting') }}
+              {{ verifyByRequest ? '核对并登记' : adminPlatform === 'sub2api' && usingExistingAccount ? '保存并对接' : t(connectMode === 'real' ? 'admin.groupRates.connect.submitManaged' : 'admin.groupRates.connect.submitExisting') }}
             </Button>
           </div>
         </form>
@@ -3417,6 +3418,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
           </button>
         </div>
 
+        <p v-if="disconnectConnection && usesSharedKey(disconnectConnection)" class="mx-6 mt-4 text-sm text-warning">其他主站账号也在使用这把 Key。解除后保留这把 Key 和主站账号。</p>
         <div v-if="disconnectError" class="mx-6 mt-6 flex items-start gap-3 rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning">
           <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
           <span class="min-w-0 break-words">{{ disconnectError }}</span>
@@ -3439,6 +3441,7 @@ const historyRowKey = (row: GroupRateHistoryRow, index: number): string => (
                 :disabled="isDisconnecting"
               />
               <div>
+                <span v-if="disconnectConnection?.adminPlatform === 'sub2api'" class="mb-1 block text-xs text-muted-foreground">解除后暂停自动登记这个主站账号。需要恢复时可按请求号重新登记。</span>
                 <span class="text-sm font-medium text-foreground">{{ disconnectIsMaintenance || adminPlatform === 'sub2api' ? '仅解除本地对接' : t(disconnectConnection?.status === 'missing' ? 'admin.groupRates.disconnect.cleanupLocalOnly' : 'admin.groupRates.disconnect.unlinkOnly') }}</span>
                 <p class="mt-1 text-xs text-muted-foreground">{{ disconnectIsMaintenance ? '不会删除主站账号或上游Key，调价映射按你在窗口中的选择处理。' : adminPlatform === 'sub2api' ? '不会删除主站账号或上游 Key，调价映射按你在窗口中的选择处理。' : t(disconnectConnection?.status === 'missing' ? 'admin.groupRates.disconnect.cleanupLocalOnlyHint' : 'admin.groupRates.disconnect.unlinkOnlyHint') }}</p>
               </div>

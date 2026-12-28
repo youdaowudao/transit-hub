@@ -113,7 +113,11 @@ func (s *Service) rejectDuplicateTarget(ctx context.Context, userID, adminAccoun
 	if s.connRepository == nil {
 		return nil
 	}
-	connections, err := s.connRepository.ListRealConnections(ctx, userID, adminAccountID)
+	read := s.connRepository.ListRealConnections
+	if repo, ok := s.connRepository.(*Repository); ok {
+		read = repo.ListRealConnectionMetadata
+	}
+	connections, err := read(ctx, userID, adminAccountID)
 	if err != nil {
 		return err
 	}
@@ -122,6 +126,9 @@ func (s *Service) rejectDuplicateTarget(ctx context.Context, userID, adminAccoun
 			continue
 		}
 		if conn.UpstreamGroupID == groupID || (conn.UpstreamGroupID == "" && conn.UpstreamGroupName == groupName && (groupID == "" || len(strict) > 0 && strict[0])) {
+			if len(strict) > 0 && strict[0] && conn.AdminAccountID != "" && (conn.AdminPlatform == "" || conn.AdminPlatform == string(upstream.PlatformSub2API)) && (conn.Status == "" || conn.Status == ConnectionStatusActive) {
+				continue
+			}
 			if len(strict) > 0 && strict[0] && conn.Status != "" && conn.Status != ConnectionStatusActive {
 				return importInvalid(ErrorConnectionExists, "这个分组仍有未解除的旧对接，本次未创建或修改资源；请先核对主站账号是否确已删除，或仅解除已确认不用的本地对接")
 			}
@@ -746,6 +753,14 @@ func (s *Service) realDisconnectConnection(ctx context.Context, userID string, r
 		if err != nil || upstreamSite == nil || upstreamSite.Session == nil || upstreamSite.UserID != userID || upstreamSite.AdminAccountID != adminAccountID {
 			return requestError(ErrorRequest)
 		}
+		if checker, ok := s.connRepository.(interface {
+			ReadSharedCleanupKey(context.Context, RealConnection, *upstream.Site) (bool, error)
+		}); ok {
+			shared, readErr := checker.ReadSharedCleanupKey(ctx, *conn, upstreamSite)
+			if readErr != nil || shared {
+				return &scopedRequestError{Status: 409, Message: "无法确认这把 Key 仅供所选账号使用", Detail: "其他对接可能还在使用这把 Key，本次保留账号、Key 和本地对接。", Next: "请重新读取对接并选择仅解除本地对接。"}
+			}
+		}
 		adminSession := state.Session
 		if conn.AdminPlatform != "" && conn.AdminPlatform != string(adminSession.Platform) {
 			return requestError(ErrorRequest)
@@ -779,6 +794,9 @@ func (s *Service) realDisconnectConnection(ctx context.Context, userID string, r
 				return err
 			}
 		}
+	}
+	if r, ok := s.connRepository.(*Repository); ok {
+		return r.deleteRealConnectionWithPricingMapping(ctx, *conn, removePricing, req.Mode == "unlink")
 	}
 	if repository, ok := s.connRepository.(ScopedRealDisconnectRepository); ok {
 		return repository.DeleteRealConnectionWithPricingMapping(ctx, *conn, removePricing)

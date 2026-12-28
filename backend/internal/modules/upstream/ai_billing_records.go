@@ -60,6 +60,7 @@ type AIBillingRecordQuery struct {
 	Page, PageSize, MaxPages               int
 	PreferNative                           bool
 	ReservePage                            func(int) bool
+	verifyWindow                           bool
 }
 
 type AIBillingPagination struct {
@@ -577,7 +578,7 @@ func (p billingRecordPlan) matches(row map[string]any, at time.Time) (match, ver
 	}
 	if q.RequestID != "" {
 		actual := row["request_id"]
-		if actual != q.RequestID && !(p.localID && !strings.HasPrefix(q.RequestID, "client:") && actual == "client:"+q.RequestID) {
+		if actual != q.RequestID && !(p.localID && billingRequestMatches(q.RequestID, actual)) {
 			return false, actual != nil && p.localID
 		}
 	}
@@ -625,6 +626,7 @@ type billingRecordState struct {
 	result                 *AIBillingRecords
 	seenPages, seenRecords map[string]bool
 	uncertain              bool
+	oldest                 time.Time
 	outputSize             int
 }
 
@@ -695,6 +697,9 @@ func (s *Service) prepareBillingRecordState(ctx context.Context, site *Site, q A
 			q.MaxPages = 2
 		}
 	}
+	if q.verifyWindow && !plan.newAPI {
+		q.MaxPages = 20
+	}
 	if q.Page < 1 || q.Page > 1000000 || q.PageSize < 1 || q.PageSize > 100 || q.MaxPages < 1 || q.MaxPages > 1000001-q.Page {
 		billingFailure(&result.AIBillingSummary, "not_supported", "页码及读取页数须为正整数，单页最多100条", false)
 		return nil
@@ -741,6 +746,14 @@ func (state *billingRecordState) applyPage(page int, raw map[string]any, readErr
 	for _, rawRow := range rows {
 		row, _ := rawRow.(map[string]any)
 		projected, created := projectBillingRecord(row, plan.newAPI, q.BindingID)
+		if q.verifyWindow && !plan.newAPI {
+			// Sub2API sorts consumption rows by created_at DESC, but filters
+			// server-side by calendar date only. Do not truncate ties at From.
+			if created.IsZero() || (!state.oldest.IsZero() && created.After(state.oldest)) {
+				state.uncertain = true
+			}
+			state.oldest = created
+		}
 		identities = append(identities, []any{projected["record_id"], projected["display_id"], projected["request_id"], projected["created_at"], projected["type"], projected["quota"], projected["token_id"], projected["actual_cost"]})
 		if id, ok := projected["record_id"].(string); ok {
 			if state.seenRecords[id] {
@@ -801,6 +814,9 @@ func (state *billingRecordState) applyPage(page int, raw map[string]any, readErr
 		pages.HasMore = offset+len(rows) < *total
 	} else {
 		state.uncertain = true
+	}
+	if q.verifyWindow && !plan.newAPI && !state.uncertain && !state.oldest.IsZero() && state.oldest.Before(plan.window.From) {
+		pages.HasMore = false
 	}
 	if pages.HasMore {
 		next := page + 1

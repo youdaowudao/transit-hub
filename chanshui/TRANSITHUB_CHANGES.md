@@ -1,4 +1,4 @@
-# TransitHub 对作者 v0.1.189 的补丁
+# TransitHub 对作者 v0.1.200 的补丁
 
 基线是 `UPSTREAM_VERSION` 的发布标签和提交号；不要用作者 `VERSION` 文件推算版本。以后更新时，从新发布标签重新导出作者代码，逐条移植下表并重跑验收；表中列出对应文件和适配用途。旧 TransitHub 自建执行、重试、成绩和指纹库不要搬回。
 
@@ -19,6 +19,8 @@
 
 P12 补充。`integrity.BaseModelName` 组合作者的前缀和路由后缀处理，供签名比对、用量标定、Claude 缓存与压缩、GPT 推理检查、DeepSeek 参考指纹、画图预算及旗舰型号判断使用。Kimi 代际识别和用量探针保留显式 thinking 标记。身份探针、分词器另有冒号别名处理。报告卡片复用 `modelFamily`，网页旗舰型号判断同步处理后缀。
 
+P12 身份测试沿用作者错误中明确返回型号的样例，带供应商、标签和路由后缀的 GPT 必须与原型号得到相同的身份判断和返回型号。指纹回归覆盖未校准基线别名、多重标签及已校准型号的跨家族替换。
+
 P13 检测表单及重试提示。保留作者跨协议专项，`web/lib/report-view.ts` 的 `additionalAuditEndpoints` 根据型号、接口、账号地址路径、检测方案和重试项列出可能额外访问的接口。首页单账号、批量检测和历史页重试按钮前显示接口和计费提示。仅测识图与推理时隐藏提示。相关文件为 `web/app/page.tsx`、`web/app/history/page.tsx`、`web/components/RetryFailedBar.tsx`、`web/lib/i18n-rows.ts` 和 `web/app/globals.css`。
 
 P12 的模型家族识别在 Go 和网页端均使用带前后缀处理的基础型号，确保带标签的 o 系列按 GPT 家族检测。用量判断区分显式开启和关闭思考。P13 对账号路径先解码，再按完整路径段判断 Anthropic 兼容接口。
@@ -27,7 +29,11 @@ P14 失败项重试。`internal/api/handlers.go` 从原任务选中的失败探�
 
 P11 的作者测试差异：用户要求直接删除公开接口说明页，且 TransitHub 的 `docs/` 忽略规则本就使源码不在干净检出中。随页删除 `web/tests/docs-page.test.cjs`，并只从 `ux-upgrades.test.cjs`、`seo-contract.test.cjs` 移除或反转该页的断言；不保留说明页夹具。首页 `SiteOverview` 的卡片、FAQ 及同条六语文案只保留密钥隐私与 30 天报告说明；`llms.txt` 不再链接作者站 OpenAPI。根布局的 JSON-LD 也不再列出公开接口。没有为这次文案收窄删减原有测试断言。
 
-为通过 `git diff --check` 去掉 `report-view.test.cjs` 末尾空行。P1 的作者测试题表已同步 v0.1.189，生产题表保留 27 道。新版按作者规则复核知识边界。
+为通过 `git diff --check` 去掉 `report-view.test.cjs` 末尾空行。P1 的作者测试题表自 v0.1.189 同步后未变，生产题表保留 27 道。新版按作者规则复核知识边界。
+
+P15 调度站在 `normalizeChoice` 校验单次、批量、单问和 AI 的型号，按作者规则过滤模型列表、阻止重试可疑旧型号，对我的报告及工作区历史隐藏误填内容。两个 Go 模块独立构建，升级时同步作者 `internal/api/handlers.go` 和调度站 `model_guard.go` 的三个型号检查函数。历史库保留原记录。
+
+P16 补齐 v0.1.200 旧报告保护。画廊及匹配摘要、gpt_official、旧报告的 pelican.best_match、证书验签和 SVG 徽章都使用对外安全型号。仅在读取历史时投影，正常型号及数据库原文保留。适配见 `internal/api/pelican.go`、`handlers.go`、`public.go`、`certificate.go` 及 `transithub_test.go`。
 
 ## 一键升级兼容（V3.2.53）
 

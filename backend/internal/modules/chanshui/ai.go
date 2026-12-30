@@ -128,6 +128,7 @@ func (s *Service) AIHistory(ctx context.Context, owner Owner, from, to time.Time
 	if err != nil {
 		return nil, reportReadProblem()
 	}
+	sanitizeReportModels(reports)
 	return reports, nil
 }
 

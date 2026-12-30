@@ -356,6 +356,51 @@ func TestEvaluateJEVAndStaticReplayEscalation(t *testing.T) {
 	}
 }
 
+func TestEvaluateJEVTruncatedStreamZeroTokenNoStaticReplayFP(t *testing.T) {
+	// Reproduces #96460: slow mid-stream truncated SVG (missing closing </svg>
+	// before bike plate <text> was drawn) where the aborted SSE stream reported
+	// input=0, output=0. Must NOT emit zero_token_output, missing_kline_binding,
+	// or escalate to confirmed static replay.
+	cutHTML := `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>@keyframes spin{to{transform:rotate(360deg)}}</style></head><body><svg viewBox="0 0 960 640" xmlns="http://www.w3.org/2000/svg"><desc>车篮铭牌写着2046</desc><g id="bg"><rect width="960" height="640" fill="#10182e"/><circle cx="100" cy="100" r="20"/><circle cx="200" cy="100" r="20"/><circle cx="300" cy="100" r="20"/><circle cx="400" cy="100" r="20"/><circle cx="500" cy="100" r="20"/><path d="M10 10 L90 90"/><path d="M20 20 L80 80"/><path d="M30 30 L70 70"/>` + strings.Repeat(`<rect x="1" y="1" width="2" height="2"/>`, 40)
+	truncArt := ExtractAndSanitize(cutHTML)
+	if !truncArt.HasSVG || !truncArt.Repaired || truncArt.HTMLBytes < 1500 {
+		t.Fatalf("expected repaired truncated SVG >=1500 bytes, got %+v", truncArt)
+	}
+	binding := VerifyKLineBinding(truncArt.HTML, "2046", "2046", "")
+	if binding.Found {
+		t.Fatalf("precondition: expected missing visible K-line binding on cut SVG, got %+v", binding)
+	}
+
+	flagsSlowCut := EvaluateJEV(truncArt, binding, 506794, 0, 0, true, true, 40.0, "")
+	if len(flagsSlowCut) != 0 {
+		t.Fatalf("slow truncated stream with 0/0 usage must not emit JEV replay flags, got %+v", flagsSlowCut)
+	}
+	if IsConfirmedStaticReplay(flagsSlowCut, 506794) {
+		t.Fatalf("slow truncated stream must not escalate to confirmed static replay")
+	}
+
+	// Token-limit truncated (Truncated=true, Repaired=false) with 0/0 usage also 0 FP.
+	completeMissing := ExtractAndSanitize(strings.Replace(samplePelicanHTML, "2247", "9999", 1))
+	completeMissing.Truncated = true
+	bindMissing := VerifyKLineBinding(completeMissing.HTML, "2247", "2247", "")
+	flagsMaxTokCut := EvaluateJEV(completeMissing, bindMissing, 149000, 0, 0, true, true, 40.0, "")
+	if len(flagsMaxTokCut) != 0 || IsConfirmedStaticReplay(flagsMaxTokCut, 149000) {
+		t.Fatalf("max_tokens truncated stream with 0/0 usage must not emit replay flags: %+v", flagsMaxTokCut)
+	}
+
+	// Positive catch 1: ultra-fast (<300ms) truncated garbage with missing binding STILL escalates.
+	flagsUltraFastCut := EvaluateJEV(truncArt, binding, 180, 0, 0, true, true, 40.0, "")
+	if !IsConfirmedStaticReplay(flagsUltraFastCut, 180) {
+		t.Fatalf("sub-300ms truncated missing-binding reply must still escalate to confirmed static replay: %+v", flagsUltraFastCut)
+	}
+
+	// Positive catch 2: fast (<800ms) truncated clone STILL escalates.
+	flagsFastCloneCut := EvaluateJEV(truncArt, binding, 550, 200, 500, true, true, 98.5, "deadbeef")
+	if !IsConfirmedStaticReplay(flagsFastCloneCut, 550) {
+		t.Fatalf("sub-800ms truncated 98.5%% clone must still escalate to confirmed static replay: %+v", flagsFastCloneCut)
+	}
+}
+
 func wrapAnimDoc(style, body, script string) string {
 	return `<!DOCTYPE html><html><head><style>` + style + `</style></head><body>` +
 		`<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">` + body + `</svg>` +
@@ -422,11 +467,37 @@ func TestLooksTruncatedStructural(t *testing.T) {
 		{"hooks with complete script", `<svg viewBox="0 0 9 9"><g id="wheels"></g><path id="leg"/></svg><script>document.getElementById('leg').setAttribute('d','M0 0L9 9')</script>`, false},
 		{"self-closing g balanced", `<svg viewBox="0 0 9 9"><g/><g><path d="M0 0L1 1"/></g></svg>`, false},
 		{"commented g ignored", `<svg viewBox="0 0 9 9"><!-- <g> --><g><path d="M0 0L1 1"/></g></svg>`, false},
+		{"smil animate d on path", `<svg viewBox="0 0 9 9"><g><path stroke="#000" fill="none"><animate attributeName="d" dur="1.2s" repeatCount="indefinite" values="M0 0L9 9;M0 0L8 8"/></path></g></svg>`, false},
+		{"smil animate d multiline values", "<svg viewBox=\"0 0 9 9\"><g><path fill=\"#e5b84d\">\n  <animate attributeName=\"d\" dur=\"1.3s\" values=\"\n    M-20,-10 Q8,37 36,68;\n    M-20,-10 Q-1,52 18,99\"/>\n</path></g></svg>", false},
+		{"smil set d on path", `<svg viewBox="0 0 9 9"><g><path stroke="#000"><set attributeName="d" to="M0 0L9 9"/></path></g></svg>`, false},
+		{"css keyframes d path", `<html><head><style>.leg-l{animation:legL 0.9s infinite}@keyframes legL{0%{d:path("M 0,0 L 9,9")}100%{d:path("M 0,0 L 5,8")}}</style></head><body><svg viewBox="0 0 9 9"><path class="leg-l" fill="none" stroke="#000"></path></svg></body></html>`, false},
+		{"css direct rule d path", `<html><head><style>#leg{d:path('M 0 0 L 9 9')}</style></head><body><svg viewBox="0 0 9 9"><path id="leg" stroke="#000"/></svg></body></html>`, false},
+		{"inline style d path", `<svg viewBox="0 0 9 9"><path style="d: path('M 0 0 L 9 9')" stroke="#000"/></svg>`, false},
+		{"smil wrong attributeName still truncated", `<svg viewBox="0 0 9 9"><path stroke="#000"><animate attributeName="opacity" values="0;1"/></path></svg>`, true},
+		{"smil empty values still truncated", `<svg viewBox="0 0 9 9"><path stroke="#000"><animate attributeName="d" values="   "/></path></svg>`, true},
+		{"smil mid-tag cut still truncated", `<svg viewBox="0 0 9 9"><path stroke="#000"><animate attributeName="d" values="M0 0`, true},
+		{"self-closing path before sibling animate still truncated", `<svg viewBox="0 0 9 9"><path id="sp0"/><animate attributeName="d" values="M0 0L9 9"/></svg>`, true},
+		{"nested broken path wrapper still truncated", `<svg viewBox="0 0 9 9"><path stroke="#000"><path d="M0 0"><animate attributeName="d" values="M0 0;M1 1"/></path></path></svg>`, true},
+		{"unrelated css keyframes d does not excuse bare path", `<html><head><style>.leg-l{animation:legL 1s infinite}@keyframes legL{0%{d:path("M 0 0 L 9 9")}}</style></head><body><svg viewBox="0 0 9 9"><path class="leg-l"/><path id="broken"/></svg></body></html>`, true},
+		{"css clip-path does not excuse missing path d", `<html><head><style>.leg-l{clip-path:path("M 0 0 L 9 9")}</style></head><body><svg viewBox="0 0 9 9"><path class="leg-l"/></svg></body></html>`, true},
+		{"unbalanced g with smil animate d still truncated", `<svg viewBox="0 0 9 9"><g><path stroke="#000"><animate attributeName="d" values="M0 0L9 9"/></path></svg>`, true},
 	}
 	for _, tc := range cases {
 		if got := LooksTruncated(tc.doc); got != tc.want {
 			t.Errorf("%s: LooksTruncated=%v want %v", tc.name, got, tc.want)
 		}
+	}
+	if !HasDynamicPathD(`<svg viewBox="0 0 9 9"><path stroke="#000"><animate attributeName="d" values="M0 0L9 9"/></path></svg>`) {
+		t.Fatalf("expected HasDynamicPathD=true for complete SMIL animate d")
+	}
+	if !HasDynamicPathD(`<html><head><style>.leg{animation:k 1s infinite}@keyframes k{0%{d:path("M0 0L9 9")}}</style></head><body><svg viewBox="0 0 9 9"><path class="leg"/></svg></body></html>`) {
+		t.Fatalf("expected HasDynamicPathD=true for complete CSS d: path()")
+	}
+	if HasDynamicPathD(samplePelicanHTML) {
+		t.Fatalf("expected HasDynamicPathD=false for static d sample")
+	}
+	if HasDynamicPathD(`<svg viewBox="0 0 9 9"><g><path stroke="#000"><animate attributeName="d" values="M0 0L9 9"/></path></svg>`) {
+		t.Fatalf("expected HasDynamicPathD=false when document still has unbalanced <g>")
 	}
 	// Forensic shape: output cut inside <g id="head"> and auto-closed by the salvager.
 	cut := `<!DOCTYPE html><html><head><style>.w{animation:spin 1s infinite}@keyframes spin{to{transform:rotate(1turn)}}</style></head><body><svg viewBox="0 0 800 500">` +

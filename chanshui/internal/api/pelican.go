@@ -280,11 +280,15 @@ func (s *Server) runPelicanProbe(
 		}
 	}
 
-	jevFlags := pelican.EvaluateJEV(art, binding, m.Ms, m.InputTokens, m.OutputTokens, m.UsagePresent, m.OutputReported, maxSkelSim, cloneShortID)
-	confirmedReplay := pelican.IsConfirmedStaticReplay(jevFlags, m.Ms)
-
 	truncatedByTokens := strings.EqualFold(m.StopReason, "max_tokens") || strings.EqualFold(m.StopReason, "length")
 	truncated := art.Truncated || truncatedByTokens || art.Repaired || (art.HasSVG && pelican.LooksTruncated(art.HTML))
+
+	evalArt := art
+	if truncated {
+		evalArt.Truncated = true
+	}
+	jevFlags := pelican.EvaluateJEV(evalArt, binding, m.Ms, m.InputTokens, m.OutputTokens, m.UsagePresent, m.OutputReported, maxSkelSim, cloneShortID)
+	confirmedReplay := pelican.IsConfirmedStaticReplay(jevFlags, m.Ms)
 	status := "ok"
 	note := "单文件内联 SVG 鹈鹕骑车二维循环动画生成成功，已在隔离沙箱中完成 K 线融合核验与全站相似度匹配。"
 	if !art.HasSVG {
@@ -417,7 +421,7 @@ func rankPelicanCandidates(
 		if best == nil || overall > best.Similarity || (overall == best.Similarity && c.CreatedAt > best.CreatedAt) {
 			best = &pelicanMatchBrief{
 				ReportID:           c.ReportID,
-				Model:              c.Model,
+				Model:              sanitizePublicModel(c.Model),
 				Similarity:         overall,
 				SkeletonSimilarity: skel,
 				SameModel:          modelCanon != "" && c.ModelCanon == modelCanon,
@@ -546,7 +550,7 @@ func (s *Server) pelicanGallery(w http.ResponseWriter, r *http.Request) {
 		}
 		return pelicanSlidePayload{
 			ReportID:           sc.art.ReportID,
-			Model:              sc.art.Model,
+			Model:              sanitizePublicModel(sc.art.Model),
 			CreatedAt:          sc.art.CreatedAt,
 			Score:              sc.art.VerdictScore,
 			Similarity:         simPtr,
@@ -566,7 +570,7 @@ func (s *Server) pelicanGallery(w http.ResponseWriter, r *http.Request) {
 
 	mineSlide := pelicanSlidePayload{
 		ReportID:      mine.ReportID,
-		Model:         mine.Model,
+		Model:         sanitizePublicModel(mine.Model),
 		CreatedAt:     mine.CreatedAt,
 		Score:         mine.VerdictScore,
 		SameModel:     true,
@@ -591,7 +595,7 @@ func (s *Server) pelicanGallery(w http.ResponseWriter, r *http.Request) {
 
 	resp := pelicanGalleryResponse{
 		ReportID:       mine.ReportID,
-		Model:          mine.Model,
+		Model:          sanitizePublicModel(mine.Model),
 		Mine:           mineSlide,
 		Peers:          make([]pelicanSlidePayload, 0, len(peerScored)),
 		SameModelTotal: len(sameCands),

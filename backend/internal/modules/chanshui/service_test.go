@@ -233,7 +233,7 @@ func TestModelsUseResolvedCredentialAndPreserveUpstreamOrder(t *testing.T) {
 		if r.URL.Path != "/api/models" || json.NewDecoder(r.Body).Decode(&body) != nil || body["key"] != testKey || body["base_url"] != "https://fixture.invalid" {
 			t.Fatal("model read used wrong endpoint or credential")
 		}
-		return fakeResponse(200, `{"models":["a-model","gpt-6.1-sol","z-model"]}`)
+		return fakeResponse(200, `{"models":["a-model","Bearer synthetic-model-fixture","gpt-6.1-sol","z-model"]}`)
 	}
 	w := request(t, s, "POST", "/targets/account-a/models", map[string]any{"groupId": "group-a", "expectedContext": startInput().ExpectedContext})
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `[{"id":"a-model"},{"id":"gpt-6.1-sol"},{"id":"z-model"}]`) || strings.Contains(w.Body.String(), testKey) || f.starts.Load() != 0 {

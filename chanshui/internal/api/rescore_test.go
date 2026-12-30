@@ -15,6 +15,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/pelican"
 )
 
 const rescoreTestModel = "claude-opus-5-5"
@@ -635,6 +636,181 @@ func TestRescoreClearsLegacyPelicanTemplateCloneAndUnflags(t *testing.T) {
 	}
 	if !artFast.Flagged {
 		t.Fatalf("fast static replay artwork must remain flagged after rescore, got %+v", artFast)
+	}
+}
+
+func TestRescoreClearsTruncatedPelicanZeroTokenStaticReplayFP(t *testing.T) {
+	db := openRescoreDB(t)
+	ctx := context.Background()
+
+	cutRawHTML := `<!DOCTYPE html><html><head><style>@keyframes spin{to{transform:rotate(360deg)}}</style></head><body><svg viewBox="0 0 960 640"><desc>2046</desc><g id="bg"><rect width="960" height="640"/>` + strings.Repeat(`<circle cx="10" cy="10" r="5"/>`, 50)
+	cutArt := pelican.ExtractAndSanitize(cutRawHTML)
+	if !cutArt.HasSVG || !cutArt.Repaired {
+		t.Fatalf("expected repaired truncated artwork, got %+v", cutArt)
+	}
+
+	truncID := "f2000000000000000000000000000003"
+	truncRaw, score := rescoreVerdictJSON(t, "gpt-6.2-sol", honestEvidence(711), func(v *Verdict) {
+		v.AntiCheat = &AntiCheatVerdict{
+			Detected:       true,
+			ConfirmedCount: 1,
+			PenalizedParts: []string{"pelican"},
+			Signals: []AntiCheatSignal{{
+				Code:     "pelican_static_replay",
+				Section:  "pelican",
+				Severity: "confirmed",
+				Title:    "鹈鹕画图静态模板本地回放",
+				Detail:   "鹈鹕画图在异常耗时/零 Token 条件下（14153 字节/506794ms）忽略动态 K 线总和或命中克隆模板，确认为本地预置静态回放。",
+			}},
+		}
+		v.Pelican = map[string]any{
+			"status": "ok", "has_svg": true, "has_animation": true,
+			"html_bytes": 14153, "ms": 506794,
+			"stop_reason": "end_turn", "truncated": true,
+			"input_tokens": 0, "output_tokens": 0,
+			"usage_present": true, "output_reported": true,
+			"confirmed_static_replay": true,
+			"kline_binding": map[string]any{
+				"mode": "kline_vision", "expected": "2046", "vision_answer": "2046",
+				"found": false, "placement": "missing", "status": "missing",
+			},
+			"jev_flags": []map[string]any{
+				{"code": "missing_kline_binding", "severity": "warn", "title": "未融入上轮 K 线数字总和", "detail": "missing"},
+				{"code": "zero_token_output", "severity": "warn", "title": "完整动画上报零输出 Token", "detail": "0 tok"},
+			},
+		}
+	})
+	seedRescoreRow(t, db, truncID, "web", "2026-12-29T03:20:00Z", "gpt-6.2-sol", truncRaw, score)
+	if err := db.SavePelicanArtwork(ctx, history.PelicanArtwork{
+		ReportID: truncID, Model: "gpt-6.2-sol", ModelCanon: "gpt-6.2-sol", Family: "gpt",
+		CreatedAt: "2026-12-29T03:20:00Z", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		Source: "web", VerdictScore: &score, HasSVG: true, HasAnimation: true,
+		KLineStatus: "missing", KLineExpected: "2046", ElementCount: cutArt.ElementCount, HTMLBytes: 14153,
+		HTML: cutArt.HTML, Flagged: true, Truncated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, diffs := runRescoreForTest(t, db, RescoreModeAntiCheat, true)
+	d := diffs[truncID]
+	if d.Decision != "write" || !hasCode(d.Removed, "pelican_static_replay") {
+		t.Fatalf("expected rescore to clear truncated pelican_static_replay FP, got %+v", d)
+	}
+	vAfter, _ := loadVerdict(t, db, truncID)
+	if _, hasAC := vAfter["anticheat"]; hasAC {
+		t.Fatalf("expected anticheat cleared on truncated report, got %+v", vAfter["anticheat"])
+	}
+	pm, _ := vAfter["pelican"].(map[string]any)
+	if _, hasCSR := pm["confirmed_static_replay"]; hasCSR {
+		t.Fatalf("expected confirmed_static_replay cleared, got %+v", pm["confirmed_static_replay"])
+	}
+	if flags, exists := pm["jev_flags"]; exists && flags != nil {
+		t.Fatalf("expected stale zero_token_output & missing_kline_binding cleared, got %+v", flags)
+	}
+	if trunc, _ := pm["truncated"].(bool); !trunc {
+		t.Fatalf("expected truncated=true preserved on pelican summary, got %+v", pm["truncated"])
+	}
+	artAfter, err := db.GetPelicanArtwork(ctx, truncID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if artAfter.Flagged || !artAfter.Truncated {
+		t.Fatalf("expected artwork unflagged while staying truncated, got flagged=%v truncated=%v", artAfter.Flagged, artAfter.Truncated)
+	}
+}
+
+func TestRescoreClearsDynamicPathDPelicanFalseTruncation(t *testing.T) {
+	db := openRescoreDB(t)
+	ctx := context.Background()
+
+	smilHTML := "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><svg viewBox=\"0 0 800 500\">" +
+		"<rect width=\"800\" height=\"500\" fill=\"#e0f2fe\"/>" +
+		"<g id=\"pelican\"><path stroke=\"#cf7717\" stroke-width=\"7\" fill=\"none\"><animate attributeName=\"d\" dur=\"1.2s\" repeatCount=\"indefinite\" values=\"\nM348 298L368 362;M348 298L392 362\"/></path>" +
+		"<text x=\"400\" y=\"300\">2465</text></g>\n</svg>\n\n</body></html>"
+	smilArt := pelican.ExtractAndSanitize(smilHTML)
+	if !smilArt.HasSVG || smilArt.Repaired || smilArt.Truncated {
+		t.Fatalf("complete SMIL artwork must not be repaired/truncated: %+v", smilArt)
+	}
+
+	cssHTML := "<!DOCTYPE html><html><head><style>.leg-r{animation:legR 0.9s infinite}@keyframes legR{0%{d:path(\"M 408,405 L 435,465\")}100%{d:path(\"M 408,405 L 440,430\")}}</style></head><body><svg viewBox=\"0 0 800 500\">" +
+		"<rect width=\"800\" height=\"500\" fill=\"#1a1e29\"/>" +
+		"<path class=\"leg-r\" fill=\"none\" stroke=\"#d35400\" stroke-width=\"6\"></path>" +
+		"<text x=\"400\" y=\"300\">2210</text>\n</svg>\n\n</body></html>"
+	cssArt := pelican.ExtractAndSanitize(cssHTML)
+	if !cssArt.HasSVG || cssArt.Repaired || cssArt.Truncated {
+		t.Fatalf("complete CSS d:path artwork must not be repaired/truncated: %+v", cssArt)
+	}
+
+	// Negative control: max_tokens truncation with SMIL animate must stay truncated.
+	maxTokID := "f2000000000000000000000000000013"
+	// Negative control: genuine scriptless bare <path id="leg"/> placeholder must stay truncated.
+	bareHTML := "<!DOCTYPE html><html><head></head><body><svg viewBox=\"0 0 800 500\"><rect width=\"800\" height=\"500\"/><path id=\"farLeg\" stroke=\"#000\"/><text x=\"400\" y=\"300\">2210</text></svg></body></html>"
+	bareArt := pelican.ExtractAndSanitize(bareHTML)
+
+	seed := func(id, model, stop, kline string, art pelican.SanitizedArtwork) {
+		raw, score := rescoreVerdictJSON(t, model, honestEvidence(712), func(v *Verdict) {
+			v.Pelican = map[string]any{
+				"status": "ok", "has_svg": true, "has_animation": true,
+				"html_bytes": len(art.HTML), "ms": 42000,
+				"stop_reason": stop, "truncated": true,
+				"note":          "鹈鹕画图输出不完整（缺少结尾闭合标签或存在未闭合分组），已自动补全，画面可能缺件；按截断样本处理，不进入画廊对比。",
+				"input_tokens":  1200,
+				"output_tokens": 9000,
+				"usage_present": true, "output_reported": true,
+				"kline_binding": map[string]any{
+					"mode": "kline_vision", "expected": kline, "vision_answer": kline,
+					"found": true, "placement": "integrated", "status": "integrated",
+				},
+			}
+		})
+		seedRescoreRow(t, db, id, "web", "2026-12-30T03:57:58Z", model, raw, score)
+		if err := db.SavePelicanArtwork(ctx, history.PelicanArtwork{
+			ReportID: id, Model: model, ModelCanon: model, Family: "claude",
+			CreatedAt: "2026-12-30T03:57:58Z", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+			Source: "web", VerdictScore: &score, HasSVG: true, HasAnimation: true,
+			KLineStatus: "integrated", KLineExpected: kline, ElementCount: art.ElementCount, HTMLBytes: len(art.HTML),
+			HTML: art.HTML, Flagged: false, Truncated: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	smilID := "f2000000000000000000000000000011"
+	cssID := "f2000000000000000000000000000012"
+	bareID := "f2000000000000000000000000000014"
+	seed(smilID, "claude-sonnet-5", "end_turn", "2465", smilArt)
+	seed(cssID, "gemini-3.8-flash", "stop", "2210", cssArt)
+	seed(maxTokID, "claude-sonnet-5", "max_tokens", "2465", smilArt)
+	seed(bareID, "gpt-6.2-sol", "end_turn", "2210", bareArt)
+
+	_, diffs := runRescoreForTest(t, db, RescoreModeAntiCheat, true)
+	for _, id := range []string{smilID, cssID} {
+		if diffs[id].Decision != "write" {
+			t.Fatalf("expected %s reconciled, got %+v", id, diffs[id])
+		}
+		vAfter, _ := loadVerdict(t, db, id)
+		pm, _ := vAfter["pelican"].(map[string]any)
+		if trunc, _ := pm["truncated"].(bool); trunc {
+			t.Fatalf("expected %s pelican.truncated cleared, got %+v", id, pm["truncated"])
+		}
+		if note, _ := pm["note"].(string); strings.Contains(note, "按截断样本处理") {
+			t.Fatalf("expected %s success note restored, got %q", id, note)
+		}
+		artAfter, err := db.GetPelicanArtwork(ctx, id)
+		if err != nil || artAfter.Truncated {
+			t.Fatalf("expected %s pelican_artworks.truncated=false, got art=%+v err=%v", id, artAfter, err)
+		}
+	}
+	for _, id := range []string{maxTokID, bareID} {
+		vAfter, _ := loadVerdict(t, db, id)
+		pm, _ := vAfter["pelican"].(map[string]any)
+		if trunc, _ := pm["truncated"].(bool); !trunc {
+			t.Fatalf("expected negative control %s to remain truncated=true, got %+v", id, pm["truncated"])
+		}
+		artAfter, err := db.GetPelicanArtwork(ctx, id)
+		if err != nil || !artAfter.Truncated {
+			t.Fatalf("expected negative control %s pelican_artworks.truncated=true, got art=%+v err=%v", id, artAfter, err)
+		}
 	}
 }
 

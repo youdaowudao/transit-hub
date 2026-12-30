@@ -70,6 +70,13 @@ func TestAIMainSourceDTOContract(t *testing.T) {
 					input[field] = "/v1/responses"
 				}
 			}
+			if name == "key" {
+				input["assistant_app"] = "codex"
+			}
+			if name == "user" {
+				input["enterprise_daily"] = mainObject{"daily_limit": 1, "daily_used": 1, "held": 0}
+				input["enterprise_group_access"] = mainObject{"restricted": true, "member_groups": []any{1}}
+			}
 			if name == "attempt" {
 				input["kind"] = "retry"
 				input["stream_output"] = mainObject{"data_index": json.Number("5"), "first_event": "synthetic-private-event", "written": mainObject{"text": true}}

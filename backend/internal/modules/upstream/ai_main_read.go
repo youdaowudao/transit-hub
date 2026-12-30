@@ -22,6 +22,17 @@ func WithAIMainRead(ctx context.Context, baseURL string, allowed func(context.Co
 }
 
 const mainAdminPrefix = "/api/v1/admin/"
+const RequestDiagnosticPath = mainAdminPrefix + "ops/request-diagnostics"
+
+func WithRequestDiagnostic(ctx context.Context, cursor string) (context.Context, error) {
+	scope, ok := ctx.Value(aiReadContextKey{}).(aiReadScope)
+	if !ok || !scope.mainQuery || cursor != "" && !ValidDiagnosticCursor(cursor) {
+		return ctx, errors.New("主站按单明细授权或续页参数无效")
+	}
+	scope.diagnostic = true
+	scope.diagnosticCursor = cursor
+	return context.WithValue(ctx, aiReadContextKey{}, scope), nil
+}
 
 // A POST is a read only for these three existing batch statistics endpoints.
 func mainBatchField(path string) string {
@@ -42,6 +53,8 @@ func mainReadGETPath(path string) bool {
 	}
 	relative := strings.TrimPrefix(path, mainAdminPrefix)
 	switch relative {
+	case "ops/request-diagnostics":
+		return true
 	case "ops/dashboard/snapshot-v2", "ops/dashboard/overview", "ops/dashboard/latency-histogram",
 		"ops/dashboard/error-distribution", "ops/dashboard/throughput-trend", "ops/dashboard/error-trend",
 		"dashboard/snapshot-v2", "dashboard/models", "dashboard/groups", "dashboard/user-breakdown",
@@ -97,6 +110,9 @@ func mainRawWhitelistPath(path string) bool {
 // The account usage GET defaults to an active provider query. Only its
 // explicitly passive, stored-data form belongs to the main-read scope.
 func mainReadQueryAllowed(path string, query url.Values) bool {
+	if path == RequestDiagnosticPath {
+		return len(query) == 2 && len(query["kind"]) == 1 && len(query["id"]) == 1 && (query.Get("kind") == "usage" || query.Get("kind") == "error") && mainNumericID(query.Get("id"))
+	}
 	for _, values := range query {
 		for _, value := range values {
 			if UnsafeAIQueryText(value) {
@@ -111,6 +127,21 @@ func mainReadQueryAllowed(path string, query url.Values) bool {
 	return !query.Has("force") && !query.Has("nocache") && !query.Has("include_detail") && !query.Has("include_upstream_diagnostic")
 }
 
+// Diagnostic cursors are opaque pagination handles. The main site verifies
+// the anchor, grant and snapshot on every page.
+func ValidDiagnosticCursor(value string) bool {
+	if len(value) == 0 || len(value) > 512 {
+		return false
+	}
+	for _, c := range value {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func mainNumericID(value string) bool {
 	id, err := strconv.ParseInt(value, 10, 64)
 	return err == nil && id > 0 && strconv.FormatInt(id, 10) == value
@@ -120,7 +151,7 @@ func mainNumericID(value string) bool {
 // externally supplied URL, authentication headers or arbitrary POST body.
 func (s *PlatformService) AIMainRead(ctx context.Context, session Session, path string, query url.Values, ids []int64) (map[string]any, error) {
 	scope, ok := ctx.Value(aiReadContextKey{}).(aiReadScope)
-	if !ok || !scope.mainQuery || session.Platform != PlatformSub2API || !session.IsAuthenticated() {
+	if !ok || !scope.mainQuery || (path == RequestDiagnosticPath) != scope.diagnostic || session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return nil, errors.New("当前工作区没有可用的主站读取范围")
 	}
 	options := adminAuthOptions(session)

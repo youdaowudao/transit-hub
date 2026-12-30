@@ -436,6 +436,7 @@
       "updated_at": "string"
     },
     "key": {
+      "assistant_app": "string",
       "created_at": "string",
       "current_concurrency": "number",
       "expires_at": "string",
@@ -637,16 +638,25 @@
       "balance_notify_extra_emails": "array",
       "balance_notify_threshold": "number",
       "balance_notify_threshold_type": "string",
+      "company_disabled": "bool",
+      "company_info": "object",
       "concurrency": "number",
       "created_at": "string",
       "deleted_at": "string",
       "email": "string",
+      "enterprise_daily": "object",
+      "enterprise_group_access": "object",
+      "enterprise_id": "number",
+      "enterprise_name": "string",
+      "enterprise_role": "string",
+      "enterprise_short_name": "string",
       "frozen_balance": "number",
       "group_rates": "object",
       "id": "number",
       "last_active_at": "string",
       "last_used_at": "string",
       "notes": "string",
+      "owner_api_disabled": "bool",
       "restrict_public_groups": "bool",
       "role": "string",
       "rpm_limit": "number",
@@ -703,5 +713,5 @@
       "user_name": "string"
     }
   },
-  "source_revision": "f8ca8fa94"
+  "source_revision": "d9b645e73"
 }

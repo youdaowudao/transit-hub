@@ -451,6 +451,12 @@ func projectBillingRecord(row map[string]any, newAPI bool, bindingID string) (ma
 		}
 	}
 	if !newAPI {
+		if _, ok := row["user_agent"]; ok {
+			ProjectAIClient(out, row, "user_agent")
+		}
+		if id, ok := row["session_id"].(string); ok && ValidAIUsageSessionID(id) {
+			out["session_id"] = id
+		}
 		if text, ok := row["message"].(string); ok {
 			if safe := SafeAIDiagnosticText(text); safe != "" {
 				out["message"] = safe

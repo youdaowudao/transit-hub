@@ -30,32 +30,31 @@ type caddyQueryItem struct {
 }
 
 type caddyFilters struct {
-	Start           time.Time `json:"start_time"`
-	End             time.Time `json:"end_time"`
-	SourceID        string    `json:"source_id"`
-	Host            string    `json:"host"`
-	Method          string    `json:"method"`
-	Path            string    `json:"path"`
-	Status          *int      `json:"status"`
-	MinDuration     *float64  `json:"min_duration_ms"`
-	MaxDuration     *float64  `json:"max_duration_ms"`
-	MinSize         *int64    `json:"min_size"`
-	MaxSize         *int64    `json:"max_size"`
-	MinBytesRead    *int64    `json:"min_bytes_read"`
-	MaxBytesRead    *int64    `json:"max_bytes_read"`
-	Protocol        string    `json:"protocol"`
-	RemoteIP        string    `json:"remote_ip"`
-	RequestID       string    `json:"request_id"`
-	ClientRequestID string    `json:"client_request_id"`
-	Keyword         string    `json:"keyword"`
-	GroupBy         string    `json:"group_by"`
-	PageSize        int       `json:"page_size"`
-	Cursor          string    `json:"cursor"`
-	Level           string    `json:"level"`
-	Component       string    `json:"component"`
-	UserID          int64     `json:"user_id"`
-	ErrorID         int64     `json:"error_id"`
-	ExplicitWindow  bool      `json:"-"`
+	Start        time.Time `json:"start_time"`
+	End          time.Time `json:"end_time"`
+	SourceID     string    `json:"source_id"`
+	Host         string    `json:"host"`
+	Method       string    `json:"method"`
+	Path         string    `json:"path"`
+	Status       *int      `json:"status"`
+	MinDuration  *float64  `json:"min_duration_ms"`
+	MaxDuration  *float64  `json:"max_duration_ms"`
+	MinSize      *int64    `json:"min_size"`
+	MaxSize      *int64    `json:"max_size"`
+	MinBytesRead *int64    `json:"min_bytes_read"`
+	MaxBytesRead *int64    `json:"max_bytes_read"`
+	Protocol     string    `json:"protocol"`
+	RemoteIP     string    `json:"remote_ip"`
+
+	Keyword   string `json:"keyword"`
+	GroupBy   string `json:"group_by"`
+	PageSize  int    `json:"page_size"`
+	Cursor    string `json:"cursor"`
+	Level     string `json:"level"`
+	Component string `json:"component"`
+	UserID    int64  `json:"user_id"`
+
+	ExplicitWindow bool `json:"-"`
 }
 
 type caddyCursor struct {
@@ -70,6 +69,7 @@ type caddyCursor struct {
 }
 
 type caddyPageResult struct {
+	Recheck    string `json:"recheck,omitempty"`
 	HasMore    bool   `json:"has_more"`
 	NextCursor string `json:"next_cursor,omitempty"`
 	Returned   int    `json:"returned"`
@@ -77,6 +77,7 @@ type caddyPageResult struct {
 }
 
 type caddyQueryResult struct {
+	Diagnostic            mainObject           `json:"diagnostic,omitempty"`
 	ID                    string               `json:"id"`
 	View                  string               `json:"view"`
 	Status                string               `json:"status"`
@@ -94,15 +95,12 @@ type caddyQueryResult struct {
 
 func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor, error) {
 	f := caddyFilters{PageSize: 50}
-	allowed := "source_id host request_id client_request_id keyword page_size cursor start_time end_time"
+	allowed := "source_id host keyword page_size cursor start_time end_time"
 	switch item.View {
-	case "access", "user", "request":
+	case "access", "user":
 		allowed += " method path status min_duration_ms max_duration_ms min_size max_size min_bytes_read max_bytes_read protocol remote_ip group_by"
 		if item.View == "user" {
 			allowed += " user_id"
-		}
-		if item.View == "request" {
-			allowed += " error_id"
 		}
 	case "runtime":
 		allowed += " level component"
@@ -121,33 +119,12 @@ func caddyParse(item caddyQueryItem, now time.Time) (caddyFilters, *caddyCursor,
 	if item.View == "user" && f.UserID <= 0 {
 		return f, nil, mainInvalid("user_id", "填写正整数用户编号")
 	}
-	if item.View == "request" {
-		selectors := 0
-		if f.RequestID != "" {
-			selectors++
-		}
-		if f.ClientRequestID != "" {
-			selectors++
-		}
-		if f.ErrorID > 0 {
-			selectors++
-		}
-		if selectors != 1 || f.ErrorID < 0 {
-			return f, nil, errors.New("请提供 request_id、client_request_id 或正整数 error_id 中的一项")
-		}
-	}
 	f.ExplicitWindow = item.Filters["start_time"] != nil || item.Filters["end_time"] != nil
 	if f.ExplicitWindow && (f.Start.IsZero() || f.End.IsZero() || !f.Start.Before(f.End)) {
 		return f, nil, errors.New("请同时填写带时区的 start_time 和 end_time，结束时刻必须晚于开始时刻")
 	}
-	for _, key := range []string{"source_id", "request_id", "client_request_id"} {
-		if v := item.Filters[key]; v != nil {
-			var value string
-			json.Unmarshal(v, &value)
-			if caddyID(value) == "" || key == "source_id" && !requestIDPattern.MatchString(value) {
-				return f, nil, mainInvalid(key, "填写有效编号")
-			}
-		}
+	if item.Filters["source_id"] != nil && (caddyID(f.SourceID) == "" || !requestIDPattern.MatchString(f.SourceID)) {
+		return f, nil, mainInvalid("source_id", "填写有效编号")
 	}
 	if f.Host != "" {
 		if !validCaddyHost(f.Host) {
@@ -222,6 +199,7 @@ func caddyFilterHash(workspace, view string, f caddyFilters) string {
 }
 
 func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		fail(w, 415, makeProblem("input", "请使用 application/json 提交 Caddy 查询；未执行读取", "not_started", true))
@@ -259,41 +237,24 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 	configured := s.caddy
 	workspace := workspaces[0]
 	reader := s.caddyReader(owner.WorkspaceID, workspace.CaddyConfig, workspace.CaddyOrigin, workspace.CaddyLocalAllowed)
+	revision := reader.pages.revision(owner.WorkspaceID)
 	allowed := func(checkCtx context.Context) bool {
+		if reader.pages.revision(owner.WorkspaceID) != revision {
+			return false
+		}
 		list, err := s.store.caddyWorkspaces(checkCtx, ips, owner.WorkspaceID)
 		return err == nil && len(list) == 1 && list[0].Owner == owner && s.caddy == configured && list[0].CaddyConfig == workspace.CaddyConfig && list[0].CaddyOrigin == workspace.CaddyOrigin && list[0].CaddyLocalAllowed == workspace.CaddyLocalAllowed
 	}
 	now := time.Now().UTC()
 	results := make([]caddyQueryResult, 0, len(input.Queries))
-	plans := make([]caddyPlannedQuery, 0, len(input.Queries))
-	seen := map[string]bool{}
-	for _, item := range input.Queries {
-		plan := caddyPlannedQuery{item: item, result: caddyQueryResult{ID: item.ID, View: item.View, Status: "invalid", Data: []map[string]any{}}}
-		if !requestIDPattern.MatchString(item.ID) || upstream.UnsafeAIQueryText(item.ID) || seen[item.ID] {
-			plan.result.ID = ""
-			plan.result.View = ""
-			plan.result.Error = makeProblem("input", "每项查询应提供唯一的字母、数字、下划线或连字符编号", "not_started", true)
-		} else {
-			seen[item.ID] = true
-			f, cursor, err := caddyParse(item, now)
-			if err != nil {
-				if !mainHas("access user request runtime", plan.result.View) {
-					plan.result.View = ""
-				}
-				if errors.Is(err, errMainUnsupported) {
-					plan.result.Status = "unsupported"
-					plan.result.View = ""
-				}
-				plan.result.Error = makeProblem("input", err.Error(), "not_started", true)
-			} else {
-				plan.filters = f
-				plan.prior = cursor
-				plan.valid = true
+	var mainBatch *mainQueryBatch
+	defer func() {
+		if mainBatch != nil {
+			for _, key := range mainBatch.consumedPages {
+				reader.pages.forget(key)
 			}
 		}
-		plans = append(plans, plan)
-	}
-	var mainBatch *mainQueryBatch
+	}()
 	mainTried := false
 	remaining := (8 << 20) - 512 - len(owner.WorkspaceID) - len(input.Queries)*1024
 	appendResult := func(result caddyQueryResult) {
@@ -301,45 +262,63 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 		remaining -= len(packed)
 		results = append(results, result)
 	}
-	for i := 0; i < len(plans); {
-		plan := plans[i]
-		if !plan.valid {
-			appendResult(plan.result)
-			i++
+	seen := map[string]bool{}
+	for _, item := range input.Queries {
+		result := caddyQueryResult{ID: item.ID, View: item.View, Status: "invalid", Data: []mainObject{}}
+		if !requestIDPattern.MatchString(item.ID) || upstream.UnsafeAIQueryText(item.ID) || seen[item.ID] {
+			result.ID, result.View = "", ""
+			result.Error = makeProblem("input", "每项查询应提供唯一且有效的编号", "not_started", true)
+			appendResult(result)
 			continue
 		}
-		if (plan.item.View == "user" || plan.item.View == "request") && !mainTried {
+		seen[item.ID] = true
+		if !mainHas("access user request runtime", item.View) {
+			result.View = ""
+			result.Status = "unsupported"
+			result.Error = makeProblem("input", errMainUnsupported.Error(), "not_started", true)
+			appendResult(result)
+			continue
+		}
+		// Route all point lookups before any archive planning, including mixed
+		// batches and old continuation requests. Never interpret them as ranges.
+		if item.View == "request" || hasPointSelector(item.Filters) {
+			point, err := parseDiagnostic(item)
+			point.generation = revision
+			if err != nil {
+				result.Error = makeProblem("anchor_required", err.Error(), "not_started", false)
+				appendResult(result)
+				continue
+			}
+			if !mainTried {
+				mainTried = true
+				mainBatch = newCaddyMainBatch(ctx, s, owner, ips, allowed)
+			}
+			appendResult(reader.readDiagnostic(ctx, owner.WorkspaceID, mainBatch, point, result, remaining))
+			continue
+		}
+		f, cursor, err := caddyParse(item, now)
+		if err != nil {
+			result.Error = makeProblem("input", err.Error(), "not_started", true)
+			appendResult(result)
+			continue
+		}
+		if item.View == "user" && !mainTried {
 			mainTried = true
 			mainBatch = newCaddyMainBatch(ctx, s, owner, ips, allowed)
 		}
-		// At most four narrow requests share a physical read, using their own
-		// bounded accumulators. Mixed views and continuations retain their
-		// independent snapshot/cursor handling.
-		if plan.shareable() {
-			end := i + 1
-			for end < len(plans) && end-i < 4 && plans[end].shareable() {
-				end++
-			}
-			if end-i > 1 {
-				for _, read := range reader.prepareNarrowRequests(ctx, owner.WorkspaceID, plans[i:end], mainBatch) {
-					appendResult(read.finish(remaining))
-				}
-				i = end
-				continue
-			}
-		}
-		appendResult(reader.execute(ctx, owner.WorkspaceID, plan.item, plan.filters, plan.prior, mainBatch, remaining))
-		i++
+		appendResult(reader.execute(ctx, owner.WorkspaceID, item, f, cursor, mainBatch, remaining))
 	}
 	if !allowed(r.Context()) {
+		reader.pages.revoke(owner.UserID, owner.WorkspaceID)
 		fail(w, 403, makeProblem("permission", "Caddy 日志读取许可、来源 IP 或日志源配置已变化，请核对 AI 调用设置；未返回查询结果", "not_started", false))
 		return
 	}
-	// Recheck the grants used by the derived main-site association before
-	// returning any affected result. An independent Caddy retry needs only
-	// caller-supplied conditions and can use the existing direct entry.
+	// Recheck permissions for derived data before returning it.
 	hasMain, hasDetails := false, false
 	for _, result := range results {
+		if result.Diagnostic != nil {
+			hasMain, hasDetails = true, true
+		}
 		if a := result.Association; a != nil && a.usedMain {
 			hasMain = true
 			hasDetails = hasDetails || a.usedDetails
@@ -347,20 +326,33 @@ func (s *Service) caddyQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	mainAllowed := !hasMain || mainBatch != nil && mainBatch.allowed(r.Context(), false)
 	detailsAllowed := !hasDetails || mainAllowed && mainBatch.allowed(r.Context(), true)
+	if !detailsAllowed {
+		reader.pages.revoke(owner.UserID, owner.WorkspaceID)
+	}
 	for i := range results {
 		result := &results[i]
 		a := result.Association
-		if a != nil && a.usedMain && (!mainAllowed || a.usedDetails && !detailsAllowed) {
+		revoked := result.Diagnostic != nil && (!detailsAllowed || mainBatch == nil || mainBatch.diagnosticRevoked)
+		if revoked || (a != nil && a.usedMain && (!mainAllowed || a.usedDetails && !detailsAllowed)) {
 			result.Status = "unavailable"
-			result.Error = makeProblem("permission", "主站关联读取许可已变化，已移除关联证据和派生候选；请检查许可，或使用已知来源 IP、请求号直接查询 Caddy", "not_started", true)
+			result.Error = makeProblem("permission", "主站或明细来源的许可无法确认，已移除关联结果，请核对读取和明细权限", "not_started", true)
 			clearCaddyResultData(result)
 		}
 	}
 	if !allowed(r.Context()) {
+		reader.pages.revoke(owner.UserID, owner.WorkspaceID)
 		fail(w, 403, makeProblem("permission", "Caddy 日志读取许可或来源 IP 已变化，未返回查询结果", "not_started", false))
 		return
 	}
 	reply(w, 200, map[string]any{"workspaceId": owner.WorkspaceID, "results": results, "field_units": map[string]string{"duration_ms": "ms", "bytes_read": "Caddy 读取的请求体字节", "size": "Caddy 记录的响应字节"}})
+}
+
+type caddyPreparedRead struct {
+	result  caddyQueryResult
+	current caddyCursor
+	scan    *caddyAccumulator
+	sources []caddySelectedSource
+	prior   *caddyCursor
 }
 
 type caddySelectedSource struct {
@@ -391,7 +383,7 @@ func (service *caddyService) prepareRead(ctx context.Context, workspace string, 
 		result.Error = makeProblem("source", "没有获准查询的 Caddy 日志源、域名或运行日志权限，请由运维核对当前工作区的日志源授权", "not_started", false)
 		return caddyPreparedRead{result: result}
 	}
-	if item.View == "user" || item.View == "request" {
+	if item.View == "user" {
 		started := time.Now()
 		result.Association = resolveMainEvidence(ctx, mainBatch, &f)
 		elapsed := float64(time.Since(started)) / float64(time.Millisecond)
@@ -532,6 +524,9 @@ func finishCaddyRead(result caddyQueryResult, current caddyCursor, scan *caddyAc
 		result.Missing = append(result.Missing, result.Association.Missing...)
 	}
 	result.Aggregate = scan.aggregate(complete)
+	if result.Association != nil && result.Aggregate != nil {
+		result.Aggregate["interpretation"] = "编号相同仅说明可关联，用户代理与工具名是入口声明；共享出口或同一会话不能证明客户身份。WS 可一条连接多轮，长连接可能尚未写入访问日志，状态 0 无法确认失败。"
+	}
 	records := scan.records()
 	if result.Association != nil {
 		for i := range records {
@@ -594,8 +589,8 @@ func caddyRestart(result caddyQueryResult, reason string) caddyQueryResult {
 }
 
 func clearCaddyResultData(result *caddyQueryResult) {
-	// The default window of an error-ID lookup can reveal the main-site
-	// error time. Discard it together with the derived evidence.
+	// Drop all derived information after revocation.
+	result.Diagnostic = nil
 	result.Window = nil
 	result.Data = []map[string]any{}
 	result.Aggregate = nil
@@ -703,7 +698,7 @@ func (scan *caddyAccumulator) add(record caddyRecord, coverage *caddyCoverage) {
 			scan.association.Exact++
 		case "address_candidate":
 			scan.association.Candidates++
-		case "no_match":
+		case "no_match", "conflict":
 			scan.association.Unmatched++
 		}
 	}
@@ -758,7 +753,7 @@ func (scan *caddyAccumulator) aggregate(complete bool) map[string]any {
 		out["group_by"] = scan.filters.GroupBy
 		out["groups"] = groups
 	}
-	if scan.view == "access" || scan.view == "user" || scan.view == "request" {
+	if scan.view == "access" || scan.view == "user" {
 		out["size_unit"] = "response_body_bytes"
 		out["bytes_read_unit"] = "request_body_bytes_read_by_caddy"
 		out["duration_unit"] = "ms"
@@ -790,11 +785,6 @@ func (scan *caddyAccumulator) matches(record caddyRecord) bool {
 	if f.MinDuration != nil || f.MaxDuration != nil {
 		n, ok := caddyFloat(data["duration_ms"])
 		if !ok || f.MinDuration != nil && n < *f.MinDuration || f.MaxDuration != nil && n > *f.MaxDuration {
-			return false
-		}
-	}
-	if scan.view != "request" {
-		if f.RequestID != "" && record.RequestID != f.RequestID || f.ClientRequestID != "" && record.ClientRequestID != f.ClientRequestID {
 			return false
 		}
 	}

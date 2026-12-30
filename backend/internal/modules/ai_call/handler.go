@@ -28,6 +28,7 @@ func RegisterRoutes(mux *http.ServeMux, s *Service) {
 	mux.HandleFunc("POST /api/ai/upstream-query", s.upstreamQuery)
 	mux.HandleFunc("POST /api/ai/main-query", s.mainQuery)
 	mux.HandleFunc("POST /api/ai/caddy-query", s.caddyQuery)
+	mux.HandleFunc("POST /api/ai/request-review", s.requestReview)
 	mux.HandleFunc("POST /api/ai/detections", s.create)
 	mux.HandleFunc("GET /api/ai/detections/{requestId}", s.get)
 	mux.HandleFunc("GET /api/ai/reports", s.history)
@@ -244,6 +245,10 @@ func (s *Service) settings(w http.ResponseWriter, r *http.Request) {
 			}
 			fail(w, 503, makeProblem("storage", "保存 AI 调用权限失败，请检查调度站数据库并刷新页面确认实际状态", "unknown", false))
 			return
+		}
+		// Even a later re-enable must start from a fresh authorized row.
+		if s.caddy != nil {
+			s.caddy.pages.grantChanged(owner.UserID, owner.WorkspaceID)
 		}
 	}
 	settings, err := s.store.settings(r.Context(), owner)

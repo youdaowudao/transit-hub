@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"transithub/backend/internal/modules/chanshui"
@@ -64,7 +65,7 @@ func newCaddyMainBatch(ctx context.Context, s *Service, owner chanshui.Owner, ip
 		list, err := s.store.mainWorkspaces(checkCtx, ips, owner.WorkspaceID)
 		return err == nil && len(list) == 1 && list[0].Owner == owner && (!details || (list[0].MainDetailsOrigin != "" && list[0].MainDetailsOrigin == session.BaseURL))
 	}
-	return &mainQueryBatch{service: s, owner: owner, session: session, allowed: allowed, platform: s.upstreamRead.platform.(mainQueryPlatform), cached: make(map[string]*mainQueryCached)}
+	return &mainQueryBatch{diagnosticIPs: ips, service: s, owner: owner, session: session, allowed: allowed, platform: s.upstreamRead.platform.(mainQueryPlatform), cached: make(map[string]*mainQueryCached)}
 }
 
 // Only these internal projections are callable by the association logic.
@@ -87,10 +88,10 @@ func mainCaddyEvidence(value any, kind string) mainObject {
 	}
 	mainNested(out, value, "request_observation", mainRequestObservation)
 	mainText(out, value, "user_agent")
-	if kind == "caddySystemLogs" {
-		mainNested(out, value, "extra", func(v any) mainObject {
-			return mainFields(v, "status content_length bytes_read read_ms", "error_kind protocol content_encoding", "chunked")
-		})
+	if kind == "caddyUsage" {
+		if id := caddyID(mainGet(value, "upstream_request_id")); id != "" {
+			out["upstream_request_id"] = id
+		}
 	}
 	// The raw error-record endpoint can contain a representative object.
 	if kind == "error" && mainGet(value, "representative") != nil {
@@ -126,7 +127,19 @@ func makeCaddyEvidence(kind string, raw map[string]any) (caddyEvidence, bool) {
 	if path == "" {
 		path = caddyString(raw["inbound_endpoint"])
 	}
-	return caddyEvidence{Kind: kind, Data: raw, Time: t.UTC(), Address: address, Path: path, RequestID: caddyID(raw["request_id"]), ClientRequestID: caddyID(raw["client_request_id"])}, true
+	e := caddyEvidence{Kind: kind, Data: raw, Time: t.UTC(), Address: address, Path: path, RequestID: caddyID(raw["request_id"]), ClientRequestID: caddyID(raw["client_request_id"])}
+	if kind == "usage" {
+		// Keep the billing id on the row. It may also be an upstream id (WS)
+		// or a task id. Only the observed gateway id identifies the ingress leg.
+		e.RequestID = usageGatewayID(raw)
+		transport := caddyString(mainGet(raw["request_observation"], "client_transport"))
+		if transport == "http" && e.ClientRequestID == "" {
+			if id, ok := strings.CutPrefix(caddyString(raw["request_id"]), "client:"); ok && !strings.Contains(id, ":") {
+				e.ClientRequestID = caddyID(id)
+			}
+		}
+	}
+	return e, true
 }
 
 func (a *caddyAssociation) missing(reason string) {
@@ -150,12 +163,6 @@ func (a *caddyAssociation) add(kind string, row map[string]any, filters caddyFil
 			return false
 		}
 	}
-	if filters.RequestID != "" && e.RequestID != filters.RequestID {
-		return false
-	}
-	if filters.ClientRequestID != "" && e.ClientRequestID != filters.ClientRequestID {
-		return false
-	}
 	if !filters.Start.IsZero() && (e.Time.Before(filters.Start) || !e.Time.Before(filters.End)) {
 		return true
 	}
@@ -178,6 +185,7 @@ func (a *caddyAssociation) readPage(ctx context.Context, b *mainQueryBatch, path
 	}
 	seenRows := 0
 	for page := 1; ; page++ {
+
 		params := mainCopyValues(query)
 		params.Set("page", strconv.Itoa(page))
 		if details {
@@ -207,11 +215,7 @@ func (a *caddyAssociation) readPage(ctx context.Context, b *mainQueryBatch, path
 				coverage.Reason = "主站返回无法确认关联对象或时间的记录，请核对接口字段；这部分未用于关联"
 				continue
 			}
-			if path == mainAdminPath+"/ops/requests" {
-				if id, ok := mainInteger(row["error_id"]); ok && id.Sign() > 0 && id.IsInt64() {
-					a.readError(ctx, b, id.Int64(), filters)
-				}
-			}
+
 		}
 		seenRows += len(rows)
 		total, known := mainInteger(mainGet(value, "total"))
@@ -246,37 +250,6 @@ func (a *caddyAssociation) readPage(ctx context.Context, b *mainQueryBatch, path
 	}
 }
 
-func (a *caddyAssociation) readError(ctx context.Context, b *mainQueryBatch, id int64, filters caddyFilters) {
-	path := mainAdminPath + "/ops/errors/" + strconv.FormatInt(id, 10)
-	coverage := caddyMainCoverage{Path: path, Complete: true}
-	defer func() {
-		a.Coverage = append(a.Coverage, coverage)
-		if !coverage.Complete {
-			a.missing(coverage.Reason)
-		}
-	}()
-	value, _, err := b.read(ctx, mainReadCall{Path: path, Projection: "caddyErrorDetail"})
-	if err != nil {
-		coverage.Complete = false
-		coverage.Reason = mainQueryReason(err)
-		return
-	}
-	a.usedMain = true
-	if !b.reserve(value) {
-		coverage.Complete = false
-		coverage.Reason = errMainBudget.Error()
-		return
-	}
-	row, _ := value.(map[string]any)
-	rowID, ok := mainInteger(row["id"])
-	if !ok || !rowID.IsInt64() || rowID.Int64() != id || !a.add("error", row, filters) {
-		coverage.Complete = false
-		coverage.Reason = "主站没有返回可确认此错误编号、请求和时间的记录，请核对错误编号"
-		return
-	}
-	coverage.Pages = 1
-}
-
 func caddyMainWindow(start, end time.Time) url.Values {
 	return url.Values{"start_time": {start.UTC().Format(time.RFC3339Nano)}, "end_time": {end.UTC().Format(time.RFC3339Nano)}}
 }
@@ -284,68 +257,42 @@ func caddyMainWindow(start, end time.Time) url.Values {
 func resolveMainEvidence(ctx context.Context, b *mainQueryBatch, filters *caddyFilters) *caddyAssociation {
 	a := &caddyAssociation{Evidence: []caddyEvidence{}, Complete: true}
 	if b == nil || !b.allowed(ctx, false) {
-		a.missing("当前工作区没有可用主站读取权限或连接，请检查主站登录和 AI 调用设置；可使用已知请求号或来源 IP 直接查询 Caddy")
-		return a
-	}
-	if filters.ErrorID > 0 {
-		target := *filters
-		target.Start = time.Time{}
-		a.readError(ctx, b, filters.ErrorID, target)
-		if !filters.ExplicitWindow && len(a.Evidence) == 1 {
-			stamp := a.Evidence[0].Time
-			filters.Start, filters.End = stamp.Add(-5*time.Minute), stamp.Add(5*time.Minute)
-		}
-		a.index()
+		a.missing("当前工作区没有可用主站读取权限或连接，请检查主站登录和 AI 调用设置；可使用已知来源 IP 查询授权范围")
 		return a
 	}
 	if filters.End.Sub(filters.Start) > 30*24*time.Hour {
 		a.missing("主站运维查询时段最长30天，请缩小范围以补充错误和请求记录")
 	} else {
 		query := caddyMainWindow(filters.Start, filters.End)
-		switch {
-		case filters.UserID > 0:
-			query.Set("user_id", strconv.FormatInt(filters.UserID, 10))
-			query.Set("display", "raw")
-			query.Set("scope", "all")
-			query.Set("finance", "include")
-			a.readPage(ctx, b, mainAdminPath+"/ops/error-records", "caddyErrorRecords", "error", query, false, *filters)
-		case filters.RequestID != "":
-			query.Set("request_id", filters.RequestID)
-			a.readPage(ctx, b, mainAdminPath+"/ops/requests", "caddyRequests", "request", query, false, *filters)
-		case filters.ClientRequestID != "":
-			query.Set("client_request_id", filters.ClientRequestID)
-			a.readPage(ctx, b, mainAdminPath+"/ops/system-logs", "caddySystemLogs", "system", query, false, *filters)
-		}
+		query.Set("user_id", strconv.FormatInt(filters.UserID, 10))
+		query.Set("display", "raw")
+		query.Set("scope", "all")
+		query.Set("finance", "include")
+		a.readPage(ctx, b, mainAdminPath+"/ops/error-records", "caddyErrorRecords", "error", query, false, *filters)
 	}
-	if filters.UserID > 0 || filters.RequestID != "" {
-		if !b.allowed(ctx, true) {
-			a.missing(mainQueryReason(errMainDetailsDisabled))
-			a.Coverage = append(a.Coverage, caddyMainCoverage{Path: mainAdminPath + "/usage", Reason: mainQueryReason(errMainDetailsDisabled)})
-		} else {
-			start := filters.Start.UTC().Truncate(time.Minute)
-			end := filters.End.UTC().Truncate(time.Minute)
-			if end.Before(filters.End) {
-				end = end.Add(time.Minute)
+	if !b.allowed(ctx, true) {
+		a.missing(mainQueryReason(errMainDetailsDisabled))
+		a.Coverage = append(a.Coverage, caddyMainCoverage{Path: mainAdminPath + "/usage", Reason: mainQueryReason(errMainDetailsDisabled)})
+	} else {
+		start := filters.Start.UTC().Truncate(time.Minute)
+		end := filters.End.UTC().Truncate(time.Minute)
+		if end.Before(filters.End) {
+			end = end.Add(time.Minute)
+		}
+		for start.Before(end) {
+			if ctx.Err() != nil {
+				a.missing(mainQueryReason(ctx.Err()))
+				break
 			}
-			for start.Before(end) {
-				if ctx.Err() != nil {
-					a.missing(mainQueryReason(ctx.Err()))
-					break
-				}
-				next := start.Add(3 * time.Hour)
-				if next.After(end) {
-					next = end
-				}
-				query := caddyMainWindow(start, next)
-				query.Set("exact_total", "true")
-				if filters.UserID > 0 {
-					query.Set("user_id", strconv.FormatInt(filters.UserID, 10))
-				} else {
-					query.Set("request_id", filters.RequestID)
-				}
-				a.readPage(ctx, b, mainAdminPath+"/usage", "caddyUsage", "usage", query, true, *filters)
-				start = next
+			next := start.Add(3 * time.Hour)
+			if next.After(end) {
+				next = end
 			}
+			query := caddyMainWindow(start, next)
+			query.Set("exact_total", "true")
+			query.Set("user_id", strconv.FormatInt(filters.UserID, 10))
+			a.readPage(ctx, b, mainAdminPath+"/usage", "caddyUsage", "usage", query, true, *filters)
+			start = next
 		}
 	}
 	a.index()
@@ -399,37 +346,53 @@ func (a *caddyAssociation) hasEvidence() bool {
 }
 
 func (a *caddyAssociation) associate(record caddyRecord, filters caddyFilters, includeEvidence bool) (map[string]any, bool) {
-	// Compare only the same semantic ID. An explicit caller-provided ID
-	// can be used even when the main site is unavailable.
-	if filters.RequestID != "" && record.RequestID != "" && !record.ResponseRequestID && record.RequestID != filters.RequestID ||
-		filters.ClientRequestID != "" && record.ClientRequestID != "" && record.ClientRequestID != filters.ClientRequestID {
-		return nil, false
-	}
 	var requests []caddyEvidence
 	if !record.ResponseRequestID {
 		requests = a.requestIDs[record.RequestID]
 	}
 	clients := a.clientIDs[record.ClientRequestID]
-	if len(requests) > 0 || len(clients) > 0 || filters.RequestID != "" && !record.ResponseRequestID && record.RequestID == filters.RequestID || filters.ClientRequestID != "" && record.ClientRequestID == filters.ClientRequestID {
-		out := map[string]any{"kind": "exact_id", "main_coverage_complete": a.Complete}
+	if len(requests)+len(clients) > 0 {
+		gateway := record.RequestID
+		if record.ResponseRequestID {
+			gateway = ""
+		}
+		selected := make([]caddyEvidence, 0, len(requests)+len(clients))
+		conflicts := 0
+		for index, set := range [][]caddyEvidence{requests, clients} {
+			for _, e := range set {
+				// A row matching both IDs is present in both indexes.
+				if gateway != "" && gateway == e.RequestID && record.ClientRequestID != "" && record.ClientRequestID == e.ClientRequestID && index == 1 {
+					continue
+				}
+				if gateway != "" && e.RequestID != "" && gateway != e.RequestID || record.ClientRequestID != "" && e.ClientRequestID != "" && record.ClientRequestID != e.ClientRequestID {
+					conflicts++
+					continue
+				}
+				selected = append(selected, e)
+			}
+		}
+		if conflicts > 0 {
+			return mainObject{"kind": "conflict", "conflicting_rows": conflicts, "main_coverage_complete": a.Complete, "reason": "网关号与本站响应关联号存在矛盾，不能据此确认客户或改写方"}, true
+		}
+		out := mainObject{"kind": "exact_id", "main_coverage_complete": a.Complete, "evidence_count": len(selected), "main_id_match": len(selected) > 0}
 		if includeEvidence {
-			exact := append(append([]caddyEvidence(nil), requests...), clients...)
-			out["evidence"] = caddyCandidateEvidence(record, exact)
+			rows := caddyCandidateEvidence(record, selected)
+			out["evidence"] = rows
+			out["evidence_truncated"] = len(selected) > len(rows)
 		}
 		return out, true
 	}
-	if filters.ErrorID > 0 && (record.RequestID != "" && !record.ResponseRequestID && len(a.requestIDs) > 0 || record.ClientRequestID != "" && len(a.clientIDs) > 0) {
-		return nil, false
-	}
-
 	address := caddyString(record.Data["remote_ip"])
 	candidates := a.addresses[address]
 	if len(candidates) > 0 {
-		out := map[string]any{"kind": "address_candidate", "address": address, "address_sharing": "未确认地址是否共享", "multiple_candidates": len(candidates) > 1, "main_coverage_complete": a.Complete}
+		out := map[string]any{"evidence_count": len(candidates), "kind": "address_candidate", "address": address, "address_sharing": "未确认地址是否共享", "multiple_candidates": len(candidates) > 1, "main_coverage_complete": a.Complete}
 		if !includeEvidence {
 			return out, true
 		}
-		out["evidence"] = caddyCandidateEvidence(record, candidates)
+		rows := caddyCandidateEvidence(record, candidates)
+
+		out["evidence"] = rows
+		out["evidence_truncated"] = len(rows) < len(candidates)
 		otherUser := map[string]bool{}
 		for _, candidate := range candidates {
 			if id, ok := mainInteger(candidate.Data["user_id"]); ok {
@@ -440,9 +403,6 @@ func (a *caddyAssociation) associate(record caddyRecord, filters caddyFilters, i
 			out["address_sharing"] = "存在共享地址证据"
 		}
 		return out, true
-	}
-	if record.ResponseRequestID && filters.RequestID != "" && record.RequestID == filters.RequestID {
-		return map[string]any{"kind": "no_match", "recorded_id_match": true, "reason": "命中 Caddy 已记录的响应 X-Request-ID；尚未确认它与主站请求编号含义相同", "main_coverage_complete": a.Complete}, true
 	}
 	if filters.RemoteIP != "" && address == filters.RemoteIP {
 		return map[string]any{"kind": "no_match", "reason": "按调用者提供的来源地址直接查询，未确认客户归属", "main_coverage_complete": a.Complete}, true
@@ -470,15 +430,12 @@ func caddyCandidateEvidence(record caddyRecord, evidence []caddyEvidence) []map[
 			deltas[e.Kind] = abs
 		}
 	}
-	for _, kind := range []string{"error", "usage", "request", "system"} {
-		event, exists := best[kind]
-		if !exists {
-			continue
-		}
+	emit := func(event caddyEvidence) {
+
 		row := mainFields(event.Data, "id error_id user_id status_code client_status_code upstream_status_code duration_ms", "request_id client_request_id created_at", "")
 		// These fields were already projected by mainCaddyEvidence before the
 		// association index was built.
-		for _, key := range []string{"request_observation", "extra", "user_agent"} {
+		for _, key := range []string{"request_observation", "user_agent", "user_agent_state", "upstream_request_id"} {
 			if val, exists := event.Data[key]; exists {
 				row[key] = val
 			}
@@ -494,11 +451,26 @@ func caddyCandidateEvidence(record caddyRecord, evidence []caddyEvidence) []map[
 		row["time_note"] = "Caddy 为完成时刻，主站为记录创建时刻；时间差仅作关联线索"
 		rows = append(rows, row)
 	}
+	for _, kind := range []string{"error", "usage", "request", "system"} {
+		if e, ok := best[kind]; ok {
+			emit(e)
+		}
+	}
+	// A single upgrade can carry many separately billed turns. Keep the
+	// nearest row for each source, then fill a bounded sample of other turns.
+	for _, e := range evidence {
+		if len(rows) >= 12 {
+			break
+		}
+		if e.Kind == "usage" && mainGet(e.Data["request_observation"], "ws_turn") != nil && mainGet(e.Data, "id") != mainGet(best[e.Kind].Data, "id") {
+			emit(e)
+		}
+	}
 	return rows
 }
 
 func caddyHasDirectCondition(filters caddyFilters) bool {
-	return filters.RemoteIP != "" || filters.RequestID != "" || filters.ClientRequestID != ""
+	return filters.RemoteIP != ""
 }
 
 func caddyAssociationMissing(a *caddyAssociation) string {

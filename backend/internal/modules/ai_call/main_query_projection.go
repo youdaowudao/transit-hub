@@ -3,6 +3,7 @@ package ai_call
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"strconv"
 	"strings"
@@ -324,7 +325,7 @@ func mainEndpoint(out mainObject, in any, key string) {
 	}
 	// These are the canonical endpoint constants understood by Sub2API.
 	// Unknown paths can contain account-specific or request-specific text.
-	if mainHas("/v1/messages /v1/systemone /v1/chat/completions /v1/embeddings /v1/audio/speech /v1/alpha/search /v1/responses /v1/responses/compact /v1/responses/input_tokens /v1/images/generations /v1/images/edits /v1/images/tasks /v1/videos/generations /v1/videos/edits /v1/videos/extensions /v1/videos /v1/files /api/v3/contents/generations/tasks /v1beta/models /v1beta/cachedContents /v1internal:streamGenerateContent", path) {
+	if mainHas("/v1/models /v1/messages/count_tokens /v1/realtime /v1/images/batches/models /backend-api/codex/models /backend-api/codex/responses /backend-api/codex/realtime/calls /v1/messages /v1/systemone /v1/chat/completions /v1/embeddings /v1/audio/speech /v1/alpha/search /v1/responses /v1/responses/compact /v1/responses/input_tokens /v1/images/generations /v1/images/edits /v1/images/tasks /v1/videos/generations /v1/videos/edits /v1/videos/extensions /v1/videos /v1/files /api/v3/contents/generations/tasks /v1beta/models /v1beta/cachedContents /v1internal:streamGenerateContent", path) {
 		out[key] = path
 	}
 }
@@ -391,7 +392,7 @@ func mainErrorDetail(value any) mainObject {
 		decoder := json.NewDecoder(strings.NewReader(raw))
 		decoder.UseNumber()
 		var attempts []any
-		if decoder.Decode(&attempts) == nil {
+		if decoder.Decode(&attempts) == nil && decoder.Decode(new(any)) == io.EOF {
 			out["upstream_errors"] = mainRows(attempts, mainUpstreamAttempt)
 		}
 	} else if attempts, ok := mainGet(value, "upstream_errors").([]any); ok {
@@ -407,11 +408,40 @@ func mainErrorDetail(value any) mainObject {
 	return out
 }
 
+// The usage DTO emits a nullable map[string]int. A map with malformed
+// counts must not be mistaken for a valid empty map.
+func mainImageSizes(out mainObject, value any) {
+	const field = "image_size_breakdown"
+	in, _ := value.(mainObject)
+	raw, ok := in[field]
+	if !ok {
+		return
+	}
+	if raw == nil {
+		out[field] = nil
+		return
+	}
+	sizes, ok := raw.(mainObject)
+	if !ok {
+		return
+	} // mainDTOUnknown reports the unexpected shape.
+	counts := mainObject{}
+	for key, n := range sizes {
+		if size, ok := mainInteger(n); ok && size.IsInt64() && size.Sign() >= 0 && mainModelLabel(key) {
+			counts[key] = n
+		}
+	}
+	out[field] = counts
+	if len(counts) != len(sizes) {
+		out["invalid_fields"] = []string{field}
+	}
+}
+
 func mainUsageDetail(value any) mainObject {
 	out := mainFields(value, mainEventIDs+" subscription_id channel_id "+mainAmounts+" cache_creation_5m_tokens cache_creation_1h_tokens cache_creation_30m_tokens cache_creation_12h_tokens input_cost output_cost cache_creation_cost cache_read_cost total_cost rate_multiplier account_rate_multiplier account_stats_cost billing_type duration_ms first_token_ms image_count image_input_tokens image_input_cost image_output_tokens image_output_cost", "created_at request_id model response_model upstream_model upstream_response_model model_mapping_chain upstream_request_id service_tier reasoning_effort upstream_reasoning_effort request_type billing_mode billing_tier image_size image_input_size image_output_size image_size_source media_type", "long_context_billing_applied stream openai_ws_mode native_compaction_v2 upstream_model_mismatch cache_ttl_overridden")
 	mainEndpoint(out, value, "inbound_endpoint")
 	mainEndpoint(out, value, "upstream_endpoint")
-	mainNumberMapField(out, value, "image_size_breakdown", false)
+	mainImageSizes(out, value)
 	mainNested(out, value, "user", func(v any) mainObject { return mainFields(v, "id", "email username status", "") })
 	mainNested(out, value, "api_key", mainKey)
 	mainNested(out, value, "group", func(v any) mainObject { return mainFields(v, "id rate_multiplier", "name platform status", "") })
@@ -437,12 +467,29 @@ func mainUser(value any, balance bool) mainObject {
 	mainNumberMapField(out, value, "group_rates", true)
 	mainText(out, value, "notes")
 	mainRowField(out, value, "subscriptions", mainSubscription)
-	mainDTOUnknown(out, value, "api_keys balance frozen_balance total_recharged balance_notify_enabled balance_notify_threshold_type balance_notify_threshold balance_notify_extra_emails notes")
+	for k, v := range mainFields(value, "enterprise_id", "enterprise_role enterprise_name enterprise_short_name", "company_disabled owner_api_disabled") {
+		out[k] = v
+	}
+	mainNested(out, value, "company_info", mainTypedFields("members", "", "disabled owner_api_disabled", "", ""))
+	mainNested(out, value, "enterprise_group_access", func(v any) mainObject {
+		access := mainFields(v, "", "", "restricted")
+		for _, name := range []string{"member_groups", "company_groups"} {
+			mainValueArray(access, v, name, true)
+		}
+		return access
+	})
+	if balance {
+		mainNested(out, value, "enterprise_daily", mainTypedFields("daily_limit daily_used held", "", "", "", ""))
+	}
+	mainDTOUnknown(out, value, "api_keys enterprise_daily balance frozen_balance total_recharged balance_notify_enabled balance_notify_threshold_type balance_notify_threshold balance_notify_extra_emails notes")
 	return out
 }
 
 func mainKey(value any) mainObject {
 	out := mainFields(value, "id user_id group_id quota quota_used current_concurrency rate_limit_5h rate_limit_1d rate_limit_7d usage_5h usage_1d usage_7d", "name status last_used_at expires_at created_at updated_at window_5h_start window_1d_start window_7d_start reset_5h_at reset_1d_at reset_7d_at", "deleted")
+	if app, ok := mainGet(value, "assistant_app").(string); ok && (app == "" || mainHas("codex image", app)) {
+		out["assistant_app"] = app
+	}
 	if masked := upstream.MaskAIKey(mainGet(value, "key")); masked != "" {
 		out["masked_key"] = masked
 	}
@@ -761,6 +808,9 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 	if !exists || value == nil {
 		return nil, errors.New("主站未返回可用业务数据，请检查对应接口后重试。")
 	}
+	if call.Projection == "requestDiagnostic" {
+		return projectDiagnostic(call, value)
+	}
 	if result, handled, err := projectNativeMain(call, value); handled {
 		return result, err
 	}
@@ -774,7 +824,7 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 	// A successful zero-row result must remain distinguishable from a changed schema.
 	collection := ""
 	switch call.Projection {
-	case "caddyErrorRecords", "caddyRequests", "caddySystemLogs", "caddyUsage", "errorRecords", "errorList", "requests", "systemLogs", "usageDetails", "keys", "catalogGroups", "catalogAccounts", "channels", "tasks", "performance":
+	case "caddyErrorRecords", "caddyUsage", "errorRecords", "errorList", "requests", "systemLogs", "usageDetails", "keys", "catalogGroups", "catalogAccounts", "channels", "tasks", "performance":
 		collection = "items"
 	case "models", "candidates":
 		collection = "models"
@@ -835,9 +885,7 @@ func projectMainRead(call mainReadCall, envelope map[string]any) (any, error) {
 		return out, nil
 	case "caddyErrorRecords":
 		return mainPage(value, func(v any) mainObject { return mainCaddyEvidence(v, "error") }), nil
-	case "caddyErrorDetail":
-		return mainCaddyEvidence(value, "detail"), nil
-	case "caddyRequests", "caddySystemLogs", "caddyUsage":
+	case "caddyUsage":
 		return mainPage(value, func(v any) mainObject { return mainCaddyEvidence(v, call.Projection) }), nil
 	case "errorRecords":
 		out := mainPage(value, mainErrorRecord)

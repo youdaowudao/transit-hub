@@ -70,17 +70,20 @@ type mainQuerySource struct {
 }
 
 type mainQueryBatch struct {
-	service     *Service
-	owner       chanshui.Owner
-	session     upstream.Session
-	allowed     func(context.Context, bool) bool
-	platform    mainQueryPlatform
-	asOf        time.Time
-	mu          sync.Mutex
-	cached      map[string]*mainQueryCached
-	outputSize  int
-	outputFull  bool
-	rosterBytes int
+	consumedPages     []diagnosticPageKey
+	diagnosticRevoked bool
+	diagnosticIPs     sourceIPs
+	service           *Service
+	owner             chanshui.Owner
+	session           upstream.Session
+	allowed           func(context.Context, bool) bool
+	platform          mainQueryPlatform
+	asOf              time.Time
+	mu                sync.Mutex
+	cached            map[string]*mainQueryCached
+	outputSize        int
+	outputFull        bool
+	rosterBytes       int
 }
 
 type mainQueryCached struct {
@@ -224,7 +227,12 @@ func (b *mainQueryBatch) execute(ctx context.Context, item mainQueryItem) mainQu
 			result.Error = makeProblem("input", "能力查询不接受筛选参数", "not_started", true)
 			return result
 		}
-		value := mainObject{"views": mainCapabilities(), "detail_granted": b.allowed(ctx, true), "source_authorization": "主站按已配置连接的实际权限返回数据；支持的视图不代表当前源版本或身份必然可读", "caddy": mainObject{"endpoint": "/api/ai/caddy-query", "fields": []string{"duration_ms", "bytes_read", "size", "status", "remote_ip", "remote_port", "client_ip", "protocol", "tls", "request_id", "client_request_id"}}}
+		value := mainObject{"views": mainCapabilities(), "detail_granted": b.allowed(ctx, true), "source_authorization": "主站按已配置连接的实际权限返回数据；支持的视图不代表当前源版本或身份必然可读", "caddy": mainObject{"endpoint": "/api/ai/caddy-query", "request": mainObject{"anchor": "request 视图只接受 usage_id 或 error_id，单条用量或错误明细的正整数行号，超过 2^53-1 请用十进制字符串", "continuation": "同一明细行号和返回的 page.recheck，失效时重查第一页", "permission": "须工作区同时授权主站、明细和 Caddy 读取，并批准对应来源和域名"}, "fields": []string{"duration_ms", "bytes_read", "size", "status", "remote_ip", "remote_port", "client_ip", "protocol", "tls", "request_id", "client_request_id"}}}
+		value["request_review"] = mainObject{
+			"endpoint": "/api/ai/request-review", "method": "POST",
+			"input":   "仅在管理员要求复查时提供 workspaceId、review_id，续页附同一编号和 page.recheck。复查号由主站管理员提供，每次读取一页。",
+			"meaning": "按 request_ref 与 ws_turn 分开核对，连接指标属于握手。写出成功或 HTTP 200 都无法证明客户端已收到。请同时报告未观测项、采集缺口及可重查条件。",
+		}
 		b.appendResult(&result, value, mainQuerySource{Path: "Hub", Method: "local", Status: "ok", ReceivedAt: time.Now().UTC()}, nil)
 		return result
 	}
@@ -323,20 +331,46 @@ func (b *mainQueryBatch) read(ctx context.Context, call mainReadCall) (any, main
 	if ctx.Err() != nil {
 		return nil, source, ctx.Err()
 	}
+	diagnostic := call.Path == diagnosticPath
+	if diagnostic != (call.Projection == "requestDiagnostic") || diagnostic && (!call.Details || call.finishDiagnostic == nil) {
+		return nil, source, errMainDetailsDisabled
+	}
 	if call.Details && !b.allowed(ctx, true) {
 		return nil, source, errMainDetailsDisabled
 	}
-	key, _ := json.Marshal([]any{call.Path, call.Query.Encode(), call.IDs, call.Projection, call.Details})
+	key, _ := json.Marshal([]any{call.Path, call.Query.Encode(), call.IDs, call.Projection, call.Details, call.pageRef})
 	return b.readCached(ctx, string(key), source, func() (any, error) {
 		scope, err := upstream.WithAIMainRead(ctx, b.session.BaseURL, func(checkCtx context.Context) bool { return b.allowed(checkCtx, call.Details) }, b.service.upstreamRead.slots)
 		if err != nil {
 			return nil, err
 		}
+		if diagnostic {
+			scope, err = upstream.WithRequestDiagnostic(scope, call.diagnosticCursor)
+			if err != nil {
+				return nil, err
+			}
+		}
 		envelope, err := b.platform.AIMainRead(scope, b.session, call.Path, call.Query, call.IDs)
 		if err != nil {
 			return nil, err
 		}
-		return projectMainRead(call, envelope)
+		result, err := projectMainRead(call, envelope)
+		if err != nil {
+			return nil, err
+		}
+		if diagnostic {
+			if !b.allowed(ctx, true) {
+				return nil, errMainDetailsDisabled
+			}
+			doc, ok := result.(mainObject)
+			if !ok {
+				return nil, errDiagnosticFormat
+			}
+			// Take ownership of the continuation before the batch cache stores
+			// the projected evidence. Only the local reference can be reused.
+			return call.finishDiagnostic(doc)
+		}
+		return result, nil
 	})
 }
 
@@ -734,7 +768,7 @@ func (b *mainQueryBatch) appendResult(result *mainQueryResult, value any, source
 	}
 	result.Data = append(result.Data, mainQueryPart{Source: source.Path, SourceIndex: len(result.Sources) - 1, Value: value})
 	if mainHasUnclassified(value) {
-		result.Missing = append(result.Missing, "主站返回了尚未分类或类型待核对的结构字段，详见 unclassified_fields；未返回其值")
+		result.Missing = append(result.Missing, "主站返回了尚未分类或类型待核对的结构字段，详见 unclassified_fields 或 invalid_fields，已跳过异常值")
 	}
 	if source.Path == mainAdminPath+"/accounts" {
 		if source.Filters["include_window_stats"] == "1" && mainGet(value, "stats_window") == nil {
@@ -773,6 +807,9 @@ func (b *mainQueryBatch) appendResult(result *mainQueryResult, value any, source
 func mainHasUnclassified(value any) bool {
 	switch obj := value.(type) {
 	case map[string]any:
+		if _, has := obj["invalid_fields"]; has {
+			return true
+		}
 		if _, has := obj["unclassified_fields"]; has {
 			return true
 		}
@@ -840,6 +877,9 @@ func (b *mainQueryBatch) timeline(ctx context.Context, result *mainQueryResult, 
 			result.Missing = append(result.Missing, "当前相对运维窗口无法精确传递给用量明细，请按同一请求号指定用量窗口查询")
 		}
 	}
+	if !hasSuccess {
+		result.Missing = append(result.Missing, "计费号、主站网关号和上游号可能不同。仅按同名编号无法确认用量归属，请用获准的 usage_id 或单条 error_id 在 caddy-query 的 request 视图核验")
+	}
 	if len(errorIDs) == 0 {
 		result.Missing = append(result.Missing, "当前请求记录未确认最终错误编号，独立上游失败或恢复记录可能缺失")
 	}
@@ -854,13 +894,26 @@ func (b *mainQueryBatch) timeline(ctx context.Context, result *mainQueryResult, 
 			return
 		}
 		safe := mainFields(row, "id user_id api_key_id account_id group_id error_id status_code upstream_status_code duration_ms first_token_ms", "request_id kind phase level component model platform", "")
+		if path == mainAdminPath+"/usage" || path == mainAdminPath+"/ops/system-logs" {
+			for _, key := range []string{"user_agent", "user_agent_state", "session_id", "request_observation", "extra", "upstream_request_id"} {
+				if x := mainGet(row, key); x != nil {
+					safe[key] = x
+				}
+			}
+			if path == mainAdminPath+"/usage" {
+				safe["matched_by"] = "billing_request_id"
+				if usageGatewayID(row) == requestID {
+					safe["matched_by"] = "gateway_request_id"
+				}
+			}
+		}
 		safe["source"], safe["time"] = path, stamp.UTC().Format(time.RFC3339Nano)
 		timeline = append(timeline, safe)
 	}
 	for _, part := range result.Data {
 		if rows, ok := mainGet(part.Value, "items").([]any); ok {
 			for _, row := range rows {
-				if mainHas(mainAdminPath+"/ops/requests "+mainAdminPath+"/usage "+mainAdminPath+"/ops/system-logs", part.Source) && mainGet(row, "request_id") != requestID {
+				if mainHas(mainAdminPath+"/ops/requests "+mainAdminPath+"/usage "+mainAdminPath+"/ops/system-logs", part.Source) && mainGet(row, "request_id") != requestID && !(part.Source == mainAdminPath+"/usage" && usageGatewayID(row) == requestID) {
 					continue
 				}
 				if instant, ok := mainGet(row, "created_at").(string); ok {

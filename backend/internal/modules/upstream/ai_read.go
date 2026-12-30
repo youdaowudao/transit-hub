@@ -20,6 +20,8 @@ import (
 // authorization check and shared concurrency gate for every outgoing request.
 type aiReadContextKey struct{}
 type aiReadScope struct {
+	diagnostic         bool
+	diagnosticCursor   string
 	base               *url.URL
 	paths              map[string]bool
 	allowed            func(context.Context) bool
@@ -105,6 +107,9 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	if scope.mainQuery {
 		routeAllowed = (readAllowed && mainReadGETPath(path) && mainReadQueryAllowed(path, req.URL.Query())) || (req.Method == http.MethodPost && req.Body != nil && req.URL.RawQuery == "" && mainBatchField(path) != "")
 	}
+	if (path == RequestDiagnosticPath) != scope.diagnostic {
+		routeAllowed = false
+	}
 	if !routeAllowed || req.URL.Scheme != scope.base.Scheme || req.URL.Host != scope.base.Host || req.URL.User != nil || req.URL.RawPath != "" || req.URL.Path != scope.base.Path+path {
 		return jsonResponse{}, &aiReadFailure{status: "not_supported", message: "请求地址超出已授权的只读接口范围"}
 	}
@@ -122,6 +127,13 @@ func (c *HTTPClient) restrictedRead(ctx context.Context, req *http.Request, scop
 	}
 	if !scope.allowed(ctx) {
 		return jsonResponse{}, &aiReadFailure{status: "not_authorized", message: "AI 读取许可已关闭或无法确认"}
+	}
+	if scope.diagnostic {
+		req.Header.Set("Cache-Control", "no-store")
+		req.Header.Del("X-Request-Diagnostics-Cursor")
+		if scope.diagnosticCursor != "" {
+			req.Header.Set("X-Request-Diagnostics-Cursor", scope.diagnosticCursor)
+		}
 	}
 	client := *c.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

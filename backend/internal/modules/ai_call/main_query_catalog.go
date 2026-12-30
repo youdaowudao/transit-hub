@@ -20,11 +20,14 @@ type mainQueryItem struct {
 }
 
 type mainReadCall struct {
-	Path       string
-	Query      url.Values
-	IDs        []int64
-	Projection string
-	Details    bool
+	finishDiagnostic func(mainObject) (mainObject, error)
+	pageRef          string
+	diagnosticCursor string
+	Path             string
+	Query            url.Values
+	IDs              []int64
+	Projection       string
+	Details          bool
 }
 
 type mainQueryPlan struct {

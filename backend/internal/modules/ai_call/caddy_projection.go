@@ -216,6 +216,7 @@ func projectCaddyURI(raw string) map[string]any {
 		out["path_incomplete"] = true
 	}
 	params := map[string][]string{}
+	modelVersion := path == "/models" || complete && mainHas("/v1/models /backend-api/codex/models", safe)
 	// Never decode the value of an unapproved parameter.
 	for _, pair := range strings.Split(query, "&") {
 		rawName, rawValue, ok := strings.Cut(pair, "=")
@@ -223,6 +224,12 @@ func projectCaddyURI(raw string) map[string]any {
 			continue
 		}
 		name, err := url.QueryUnescape(rawName)
+		if err == nil && modelVersion && name == "client_version" {
+			if version, err := url.QueryUnescape(rawValue); err == nil && upstream.AIClientVersion(version) {
+				params[name] = append(params[name], version)
+			}
+			continue
+		}
 		if err != nil || !mainHas("alt stream model page page_size limit offset format view duration duration_ms user_id group_id account_id api_key_id status min_duration_ms max_duration_ms exact_total include_stats include_performance resolved risk_only start_time end_time start_date end_date display scope finance sort_order sort_by period model_source endpoint_type kind platform", name) {
 			continue
 		}
@@ -231,6 +238,10 @@ func projectCaddyURI(raw string) map[string]any {
 		if err == nil && caddyQueryValue(name, value) {
 			params[name] = append(params[name], value)
 		}
+	}
+	if len(params["client_version"]) > 1 {
+		delete(params, "client_version")
+		out["client_version_state"] = "multiple"
 	}
 	if len(params) > 0 {
 		out["query"] = params
@@ -333,7 +344,11 @@ func projectCaddyHeaders(raw any, grant caddyGrant) map[string]any {
 						}
 					}
 				}
-			case "user-agent", "server":
+			case "user-agent":
+				if description := upstream.SafeAIUserAgent(value); description != "" {
+					safe = append(safe, description)
+				}
+			case "server":
 				if description := upstream.SafeAIDiagnosticText(value); description != "" {
 					safe = append(safe, description)
 				}
@@ -386,6 +401,7 @@ func projectCaddyRequest(out map[string]any, raw any, grant caddyGrant) {
 	for key, value := range projectCaddyURI(caddyString(mainGet(raw, "uri"))) {
 		out[key] = value
 	}
+	caddyClientSignals(out, mainGet(raw, "headers"))
 	if headers := projectCaddyHeaders(mainGet(raw, "headers"), grant); len(headers) > 0 {
 		out["headers"] = headers
 	}
@@ -452,6 +468,10 @@ func projectAccess(source caddySource, grant caddyGrant, raw map[string]any) (ca
 	}
 	if record.ClientRequestID != "" {
 		out["client_request_id"] = record.ClientRequestID
+		out["client_request_id_source"] = "log_field"
+		if caddyID(raw["client_request_id"]) == "" {
+			out["client_request_id_source"] = "response_header"
+		}
 	}
 	caddyMissingFields(out, "request_id", "client_request_id", "headers", "resp_headers", "client_ip", "remote_ip", "remote_port", "tls", "duration_ms", "size", "bytes_read", "status")
 	return record, true
@@ -575,6 +595,8 @@ func projectRuntime(source caddySource, grant caddyGrant, raw map[string]any) (c
 	}
 	if record.ClientRequestID != "" {
 		out["client_request_id"] = record.ClientRequestID
+		out["client_request_id_source"] = "log_field"
+
 	}
 	return record, true
 }

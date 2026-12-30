@@ -158,6 +158,7 @@ func mainSettings(v any) mainObject {
 		out[k] = val
 	}
 	mainText(out, v, "openai_codex_user_agent")
+	projectBusinessSettings(out, v)
 	mainRowField(out, v, "default_subscriptions", mainTypedFields("group_id validity_days", "", "", "", ""))
 	mainNested(out, v, "ws_ingress_config", func(v any) mainObject {
 		row := mainTypedFields("automatic_budget_bytes manual_budget_max_bytes default_ws_budget_bytes default_ws_connection_budget_bytes default_ws_user_budget_bytes detected_memory_limit_bytes http_body_limit_bytes message_limit_max_bytes", "config_state", "", "config_error", "")(v)
@@ -567,7 +568,11 @@ func projectNativeMain(call mainReadCall, value any) (any, bool, error) {
 		err = errors.New("主站未返回已确认的业务字段，请核对接口版本")
 	}
 	if obj, ok := result.(mainObject); err == nil && ok && !mainHas("subscription", call.Projection) {
-		mainNativeUnknown(obj, value, "")
+		excluded := ""
+		if call.Projection == "settings" {
+			excluded = knownExcludedSettings
+		}
+		mainNativeUnknown(obj, value, excluded)
 	}
 	if err == nil && mainHas("running openaiTokenStats", call.Projection) {
 		if _, exists := result.(mainObject)["items"]; !exists {

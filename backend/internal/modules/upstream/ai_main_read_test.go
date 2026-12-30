@@ -134,3 +134,62 @@ func TestAIMainReviewShortOpaqueDiagnostic(t *testing.T) {
 		}
 	}
 }
+
+func TestAIMainDiagnosticChannel(t *testing.T) {
+	const marker = "synthetic_opaque-page-01"
+	calls := 0
+	service := NewPlatformService(NewHTTPClient(&http.Client{Transport: aiReadTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		values := r.Header.Values("X-Request-Diagnostics-Cursor")
+		if r.Header.Values("X-Request-Diagnostics-Review") != nil {
+			t.Fatal("ordinary request carried a review selector")
+		}
+		if r.URL.RawQuery != "id=9007199254740993&kind=usage" || r.URL.Path != RequestDiagnosticPath || r.Method != "GET" || r.Body != nil || r.Header.Get("Cache-Control") != "no-store" || calls == 1 && len(values) != 0 || calls == 2 && (len(values) != 1 || values[0] != marker) {
+			t.Error("fixed path, exact integer and private header required")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"version":1}}`)), Request: r}, nil
+	})}))
+	session := Session{BaseURL: "https://fixture.example.test", Platform: PlatformSub2API, AdminAPIKey: "synthetic-admin"}
+	allowed := true
+	ctx, err := WithAIMainRead(t.Context(), session.BaseURL, func(context.Context) bool { return allowed }, NewAIReadSlots())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := url.Values{"kind": {"usage"}, "id": {"9007199254740993"}}
+	if _, err = service.AIMainRead(ctx, session, RequestDiagnosticPath, q, nil); err == nil {
+		t.Error("general read permitted diagnostics")
+	}
+	const reviewPath = RequestDiagnosticPath + "/review"
+	if _, err = service.AIMainRead(ctx, session, reviewPath, nil, nil); err == nil {
+		t.Fatal("ordinary administrator session permitted review")
+	}
+	for _, token := range []string{"", marker} {
+		scope, e := WithRequestDiagnostic(ctx, token)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = service.AIMainRead(scope, session, RequestDiagnosticPath, q, nil); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = service.AIMainRead(scope, session, mainAdminPrefix+"usage", nil, nil); e == nil {
+			t.Fatal("diagnostic scope reached other reads")
+		}
+		if _, e = service.AIMainRead(scope, session, reviewPath, nil, nil); e == nil {
+			t.Fatal("ordinary point lookup permitted review")
+		}
+	}
+	for _, token := range []string{"a=", "b+c", "a,b", "a/b", "a.b", "a~b", strings.Repeat("b", 513), "bad\nmore"} {
+		if _, e := WithRequestDiagnostic(ctx, token); e == nil {
+			t.Error("invalid cursor accepted")
+		}
+	}
+	for _, raw := range []string{"id=9&kind=usage&cursor=abc", "kind=usage&id=1&id=2", "kind=error&id=0", "kind=usage&id=-3", "kind=log&id=4", "kind=usage&id=4&host=other.invalid", "kind=usage&id=1&kind=error"} {
+		params, _ := url.ParseQuery(raw)
+		if mainReadQueryAllowed(RequestDiagnosticPath, params) {
+			t.Error("invalid diagnostic query accepted")
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("unexpected calls %d", calls)
+	}
+}

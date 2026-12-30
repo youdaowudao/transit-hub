@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"sync"
 	"time"
 
@@ -40,15 +41,16 @@ type taskStore interface {
 }
 
 type Service struct {
-	store        taskStore
-	workspace    workspaceResolver
-	detector     detector
-	available    bool
-	upstreamRead *upstreamReadService
-	caddy        *caddyService
-	wake         chan struct{}
-	cancel       context.CancelFunc
-	worker       sync.WaitGroup
+	reviewTransport func(workspace string) (http.RoundTripper, error)
+	store           taskStore
+	workspace       workspaceResolver
+	detector        detector
+	available       bool
+	upstreamRead    *upstreamReadService
+	caddy           *caddyService
+	wake            chan struct{}
+	cancel          context.CancelFunc
+	worker          sync.WaitGroup
 }
 
 func New(db *pgxpool.Pool, workspace workspaceResolver, detector detector, available bool) *Service {

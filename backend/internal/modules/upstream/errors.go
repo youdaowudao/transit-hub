@@ -754,8 +754,16 @@ func maskShortOpaqueDiagnosticWord(word string) string {
 	return word
 }
 
+// Canonical route names and fixed error codes are not free-form labels.
+// Match the entire token after URL, query and credential handling.
+const aiDiagnosticCodes = "rate_limit_exceeded invalid_request_error insufficient_quota context_length_exceeded server_error upstream_error service_unavailable connection_reset_by_peer invalid_response request_timeout upstream_request_timeout retry_exhausted retry_exhausted_failover first_output_timeout stream_missing_terminal stream_failed_after_output model_not_found unsupported_model upstream_rate_limited overloaded_error invalid_api_key"
+const aiDiagnosticRoutes = "/v1/responses /v1/responses/compact /v1/responses/input_tokens /v1/chat/completions /v1/messages/count_tokens /v1/messages /v1/images/generations /v1/embeddings"
+
 func SafeAIDiagnosticText(value string) string {
 	value = strings.TrimSpace(stripInvisible(value))
+	for _, tag := range strings.Fields("gateway upstream client proxy retry timeout HTTP WS ERROR WARN INFO DEBUG") {
+		value = strings.ReplaceAll(value, "["+tag+"]", "("+tag+")")
+	}
 	if value == "" || strings.ContainsAny(value, "{}[]<>\\`") {
 		return ""
 	}
@@ -775,7 +783,7 @@ func SafeAIDiagnosticText(value string) string {
 	value = longMessageToken.ReplaceAllString(value, "[已遮盖]")
 	value = aiShortOpaqueDiagnosticWord.ReplaceAllStringFunc(value, maskShortOpaqueDiagnosticWord)
 	value = aiOpaqueDiagnosticWord.ReplaceAllStringFunc(value, func(word string) string {
-		if looksLikePlainWord(word) {
+		if looksLikePlainWord(word) || strings.Contains(" "+aiDiagnosticCodes+" "+aiDiagnosticRoutes+" ", " "+word+" ") {
 			return word
 		}
 		return "[已遮盖]"

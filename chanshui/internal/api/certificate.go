@@ -179,7 +179,7 @@ func (s *Server) lookupReportForCert(id string) (*reportLookup, int) {
 		}
 		return &reportLookup{
 			ReportID:  t.ID,
-			Model:     t.Model,
+			Model:     sanitizePublicModel(t.Model),
 			CreatedAt: t.CreatedAt,
 			Status:    t.Status,
 			ExpiresAt: t.ExpiresAt,
@@ -197,7 +197,7 @@ func (s *Server) lookupReportForCert(id string) (*reportLookup, int) {
 			}
 			return &reportLookup{
 				ReportID:  rec.ReportID,
-				Model:     rec.Model,
+				Model:     sanitizePublicModel(rec.Model),
 				CreatedAt: rec.CreatedAt,
 				Status:    rec.Status,
 				ExpiresAt: rec.ExpiresAt,

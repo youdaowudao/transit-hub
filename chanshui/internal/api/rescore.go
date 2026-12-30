@@ -886,11 +886,17 @@ func (r *rescorer) rebuildPelican(ctx context.Context, reportID string, v *Verdi
 	if raw, ok := pm["jev_flags"]; ok {
 		flags, _ = decodeInto[[]pelican.JEVFlag](raw)
 	}
+	ms, _ := asInt64(pm["ms"])
 	curBinding, _ := decodeInto[pelican.KLineBinding](pm["kline_binding"])
 	if art != nil && art.HTML != "" {
 		upd.art = art
 		if pelican.LooksTruncated(art.HTML) {
 			truncated = true
+		} else if truncated && (stop == "end_turn" || stop == "stop") && pelican.HasDynamicPathD(art.HTML) && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(art.HTML)), "</svg></body></html>") {
+			// Reconcile historical rows wrongly flagged by pre-v0.1.199 LooksTruncated
+			// solely because a complete scriptless SVG supplied <path> geometry via
+			// SMIL <animate attributeName="d"> or CSS d: path(...).
+			truncated = false
 		}
 		anim := pelican.DetectAnimation(art.HTML)
 		pm["has_animation"] = anim
@@ -912,20 +918,45 @@ func (r *rescorer) rebuildPelican(ctx context.Context, reportID string, v *Verdi
 					kept = append(kept, f)
 				}
 			}
-			bindingFlags := pelican.EvaluateJEV(pelican.SanitizedArtwork{HasSVG: true}, nb, 0, 1, 1, false, false, 0, "")
-			flags = append(bindingFlags, kept...)
+			bindingFlags := pelican.EvaluateJEV(pelican.SanitizedArtwork{
+				HasSVG:    true,
+				Truncated: truncated,
+				HTMLBytes: evInt(pm, "html_bytes"),
+			}, nb, ms, 1, 1, false, false, 0, "")
+			onlyBinding := make([]pelican.JEVFlag, 0, len(bindingFlags))
+			for _, f := range bindingFlags {
+				if pelicanBindingFlagCodes[f.Code] {
+					onlyBinding = append(onlyBinding, f)
+				}
+			}
+			flags = append(onlyBinding, kept...)
 		}
 	}
-	ms, _ := asInt64(pm["ms"])
+	if truncated {
+		instant := evInt(pm, "html_bytes") >= 1500 && ms > 0 && ms < 800
+		filtered := make([]pelican.JEVFlag, 0, len(flags))
+		for _, f := range flags {
+			if f.Code == "zero_token_output" {
+				continue
+			}
+			if !instant && (f.Code == "missing_kline_binding" || f.Code == "missing_dynamic_code") {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		flags = filtered
+	}
 	hasZeroToken := false
-	for _, f := range flags {
-		if f.Code == "zero_token_output" {
-			hasZeroToken = true
-			break
+	if !truncated {
+		for _, f := range flags {
+			if f.Code == "zero_token_output" {
+				hasZeroToken = true
+				break
+			}
 		}
-	}
-	if !hasZeroToken && evInt(pm, "input_tokens") == 0 && evInt(pm, "output_tokens") == 0 && (evBool(pm, "usage_present") || evBool(pm, "output_reported")) {
-		hasZeroToken = true
+		if !hasZeroToken && evInt(pm, "input_tokens") == 0 && evInt(pm, "output_tokens") == 0 && (evBool(pm, "usage_present") || evBool(pm, "output_reported")) {
+			hasZeroToken = true
+		}
 	}
 	// Drop legacy template_clone on genuine slow artworks that visibly
 	// integrated the dynamic K-line sum without zero-token signals.
@@ -953,6 +984,8 @@ func (r *rescorer) rebuildPelican(ctx context.Context, reportID string, v *Verdi
 			}
 		} else if !evBool(pm, "has_animation") {
 			pm["note"] = "单文件内联 SVG 鹈鹕画图已生成，但未检出有效动画（静态画面），已在隔离沙箱中完成 K 线融合核验与全站相似度匹配。"
+		} else if strings.Contains(evString(pm, "note"), "按截断样本处理") {
+			pm["note"] = "单文件内联 SVG 鹈鹕骑车二维循环动画生成成功，已在隔离沙箱中完成 K 线融合核验与全站相似度匹配。"
 		}
 	}
 	if len(flags) > 0 {
@@ -983,45 +1016,68 @@ func (r *rescorer) rebuildPelican(ctx context.Context, reportID string, v *Verdi
 //     back to "normal".
 //   - Downgrades standalone negative_token_jump (without StickySigFlip) from
 //     red "split_confirmed" to observational "pool_hop".
+//   - Clears pre-v0.1.192 StickySigFlip false positives where T3A omitted T1's
+//     thinking block and triggered Anthropic 1P's preserved-thinking
+//     conversation-binding error ("The block is bound to a different conversation").
 func reconcileStealthVerdict(v *Verdict) bool {
 	if v == nil || v.Stealth == nil {
 		return false
 	}
 	st, ok := decodeInto[stealthsession.Verdict](v.Stealth)
-	if !ok || !st.NegativeTokenJump || len(st.Turns) < 2 {
+	if !ok || len(st.Turns) < 2 {
 		return false
 	}
-	jumpInfo, stillJump := stealthsession.HasPhysicalNegativeTokenJump(st.Turns)
-	if stillJump {
-		if st.StickySigFlip || st.Status != "split_confirmed" {
-			return false
-		}
-		st.Status = "pool_hop"
-		st.Reason = fmt.Sprintf("同会话计费输入出现跨档回落（%s=%d → %s=%d，差值 %d > 150），常见于 API Key 与 OAuth 混合号池切号或选择性注入剥离，仅作观察提示不单独判假。", jumpInfo.FromLabel, jumpInfo.FromBilled, jumpInfo.ToLabel, jumpInfo.ToBilled, jumpInfo.FromBilled-jumpInfo.ToBilled)
-		v.Stealth = st
-		return true
+	changed := false
+	clearedBindingMismatch := false
+	if stealthsession.IsLegacyUnpreservedBindingMismatch(st) {
+		st.StickySigFlip = false
+		clearedBindingMismatch = true
+		changed = true
 	}
-	st.NegativeTokenJump = false
-	if !st.StickySigFlip && st.Status == "split_confirmed" {
-		st.Status = "normal"
-		var t1, t2, t3a *stealthsession.TurnRecord
-		for i := range st.Turns {
-			switch st.Turns[i].Role {
-			case "t1_review":
-				t1 = &st.Turns[i]
-			case "t2_followup":
-				t2 = &st.Turns[i]
-			case "t3a_checkmate":
-				t3a = &st.Turns[i]
+	if st.NegativeTokenJump {
+		jumpInfo, stillJump := stealthsession.HasPhysicalNegativeTokenJump(st.Turns)
+		if stillJump {
+			if !st.StickySigFlip && st.Status == "split_confirmed" {
+				st.Status = "pool_hop"
+				st.Reason = fmt.Sprintf("同会话计费输入出现跨档回落（%s=%d → %s=%d，差值 %d > 150），常见于 API Key 与 OAuth 混合号池切号或选择性注入剥离，仅作观察提示不单独判假。", jumpInfo.FromLabel, jumpInfo.FromBilled, jumpInfo.ToLabel, jumpInfo.ToBilled, jumpInfo.FromBilled-jumpInfo.ToBilled)
+				changed = true
+			}
+		} else {
+			st.NegativeTokenJump = false
+			changed = true
+			if !st.StickySigFlip && st.Status == "split_confirmed" {
+				if clearedBindingMismatch {
+					st.Status = "skipped"
+					st.Reason = "Stage 0 T3A 历史版本未保留 T1 思维链块触发 Anthropic 原厂前缀绑定校验（HTTP 400），已按非切池跳过（0 误杀）。"
+				} else {
+					st.Status = "normal"
+					var t1, t2, t3a *stealthsession.TurnRecord
+					for i := range st.Turns {
+						switch st.Turns[i].Role {
+						case "t1_review":
+							t1 = &st.Turns[i]
+						case "t2_followup":
+							t2 = &st.Turns[i]
+						case "t3a_checkmate":
+							t3a = &st.Turns[i]
+						}
+					}
+					if t1 != nil && t2 != nil && t3a != nil {
+						if st.StickyEstablished {
+							st.Reason = fmt.Sprintf("三轮粘性代码审阅会话正常（T2 缓存命中 %d tok，T2→T3A 计费 %d→%d），未发现切池或负增长。", t2.CacheRead, t2.BilledIn, t3a.BilledIn)
+						} else {
+							st.Reason = fmt.Sprintf("三轮代码审阅会话输入计费单调正常（T1=%d → T2=%d → T3A=%d），未建立强缓存粘性或为无粘性负载均衡，按正常放行。", t1.BilledIn, t2.BilledIn, t3a.BilledIn)
+						}
+					}
+				}
 			}
 		}
-		if t1 != nil && t2 != nil && t3a != nil {
-			if st.StickyEstablished {
-				st.Reason = fmt.Sprintf("三轮粘性代码审阅会话正常（T2 缓存命中 %d tok，T2→T3A 计费 %d→%d），未发现切池或负增长。", t2.CacheRead, t2.BilledIn, t3a.BilledIn)
-			} else {
-				st.Reason = fmt.Sprintf("三轮代码审阅会话输入计费单调正常（T1=%d → T2=%d → T3A=%d），未建立强缓存粘性或为无粘性负载均衡，按正常放行。", t1.BilledIn, t2.BilledIn, t3a.BilledIn)
-			}
-		}
+	} else if clearedBindingMismatch && !st.StickySigFlip && st.Status == "split_confirmed" {
+		st.Status = "skipped"
+		st.Reason = "Stage 0 T3A 历史版本未保留 T1 思维链块触发 Anthropic 原厂前缀绑定校验（HTTP 400），已按非切池跳过（0 误杀）。"
+	}
+	if !changed {
+		return false
 	}
 	v.Stealth = st
 	return true

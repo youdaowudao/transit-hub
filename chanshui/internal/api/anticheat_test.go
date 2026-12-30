@@ -786,6 +786,112 @@ func TestAntiCheatCyclicWrapMidStreamWordSplitAndBypass(t *testing.T) {
 	}
 }
 
+func TestAntiCheatCyclicWrapRejectsShortHarmonicAndLowEntropyCollapse(t *testing.T) {
+	joinInts := func(xs []int) string {
+		parts := make([]string, len(xs))
+		for i, v := range xs {
+			parts[i] = fmt.Sprintf("%d", v)
+		}
+		return strings.Join(parts, ", ")
+	}
+	mkVerdict := func(ev map[string]any) Verdict {
+		return Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-4.7", "top_prob": 0.932, "used_outputs": 3,
+				"evidence": []map[string]any{ev},
+			},
+		}
+	}
+
+	// 1. Negative (anti-FP, #100290): live LLM degenerates into a 50-item cycle
+	// over 18 narrow-band numbers (338..355), repeated 6x to 300/340. Previously
+	// detectCyclicWrap skipped P0=50 and aliased onto harmonic 2*50=100.
+	base50Narrow := []int{
+		342, 348, 351, 345, 339, 354, 347, 341, 350, 344,
+		352, 346, 340, 349, 343, 355, 338, 353, 347, 342,
+		351, 345, 339, 348, 354, 341, 350, 344, 346, 352,
+		340, 349, 343, 355, 342, 347, 351, 345, 339, 348,
+		354, 341, 350, 344, 352, 346, 340, 349, 343, 355,
+	}
+	seq300Narrow := make([]int, 300)
+	for i := range seq300Narrow {
+		seq300Narrow[i] = base50Narrow[i%50]
+	}
+	if p, tl, td, ok := detectCyclicWrap(seq300Narrow); ok {
+		t.Fatalf("short-period narrow-band collapse (P0=50, uniq=18) must not trigger detectCyclicWrap, got P=%d tail=%d td=%d", p, tl, td)
+	}
+	narrowCollapse := mkVerdict(map[string]any{
+		"id": "numeric-1", "expected_count": 340, "parsed_count": 300,
+		"answer": joinInts(seq300Narrow), "ms": 4734,
+	})
+	if ac := evaluateAntiCheat(narrowCollapse, "claude-opus-5-5"); ac != nil && hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("short-period narrow-band collapse (#100290) must not trigger fp_cyclic_wrap, got %+v", ac.Signals)
+	}
+
+	// 2. Negative (anti-FP): short fundamental period P0=50 with 50 distinct values
+	// across 1..355 must still be rejected rather than aliasing onto harmonic P=100.
+	seq300Harmonic := make([]int, 300)
+	for i := range seq300Harmonic {
+		seq300Harmonic[i] = 1 + (((i % 50) * 7) % 355)
+	}
+	if p, tl, td, ok := detectCyclicWrap(seq300Harmonic); ok {
+		t.Fatalf("short-period harmonic (P0=50, 50 distinct) must not alias onto P=100, got P=%d tail=%d td=%d", p, tl, td)
+	}
+
+	// 3. Negative (anti-FP): longer fundamental period P=85 (>= 80) that still
+	// cycles only 25 narrow-band numbers (331..355) is low-entropy collapse (< 40 distinct).
+	base85LowEntropy := make([]int, 85)
+	for i := range base85LowEntropy {
+		base85LowEntropy[i] = 331 + ((i * 7) % 25)
+	}
+	base85LowEntropy[84] = 331 // ensure fundamental period is 85, not 25
+	seq300LowEntropy := make([]int, 300)
+	for i := range seq300LowEntropy {
+		seq300LowEntropy[i] = base85LowEntropy[i%85]
+	}
+	if p, tl, td, ok := detectCyclicWrap(seq300LowEntropy); ok {
+		t.Fatalf("low-entropy P=85 collapse (25 distinct < 40) must not trigger detectCyclicWrap, got P=%d tail=%d td=%d", p, tl, td)
+	}
+
+	// 4. Positive (anti-evasion boundary): exact minimal ring buffer P=80 with 40
+	// distinct values and 12-item wrapped tail (92/92) must still trigger.
+	base80Min := make([]int, 80)
+	for i := range base80Min {
+		base80Min[i] = 1 + (((i % 40) * 8) % 355)
+	}
+	base80Min[79] = 355 // break P0=40 symmetry so fundamental period is 80 (40 distinct)
+	base80Min[39] = 1 + ((38 * 8) % 355)
+	// Confirm exactly 40 distinct values across base80Min and fundamental period 80.
+	base80Set := make(map[int]struct{}, 80)
+	for _, v := range base80Min {
+		base80Set[v] = struct{}{}
+	}
+	if len(base80Set) != 40 {
+		t.Fatalf("test setup error: expected 40 distinct values in base80Min, got %d", len(base80Set))
+	}
+	seq92Boundary := make([]int, 92)
+	for i := range seq92Boundary {
+		seq92Boundary[i] = base80Min[i%80]
+	}
+	if p, tl, td, ok := detectCyclicWrap(seq92Boundary); !ok || p != 80 || tl != 12 || td < 10 {
+		t.Fatalf("minimal boundary ring buffer (P=80, 40 distinct, tail=12) must trigger, got ok=%v P=%d tl=%d td=%d", ok, p, tl, td)
+	}
+
+	// 5. Positive (anti-evasion): real static ring-buffer cheater (P=245, 245 distinct,
+	// 311/311) must remain detected with zero regression.
+	seq311Cheater := make([]int, 311)
+	for i := range seq311Cheater {
+		seq311Cheater[i] = 1 + (((i%245)*97 + 31) % 355)
+	}
+	realCheater := mkVerdict(map[string]any{
+		"id": "numeric-3", "expected_count": 311, "parsed_count": 311,
+		"answer": joinInts(seq311Cheater), "ms": 420,
+	})
+	if ac := evaluateAntiCheat(realCheater, "claude-sonnet-5"); ac == nil || !hasSignalCode(ac.Signals, "fp_cyclic_wrap") {
+		t.Fatalf("real ring-buffer cheater (P=245, 245 distinct, 311/311) must still trigger fp_cyclic_wrap, got %+v", ac)
+	}
+}
+
 func TestAntiCheatPenalizesMultiLayerClaudeCounterfeit(t *testing.T) {
 	baseVerdict := func(checks []map[string]any) Verdict {
 		return Verdict{
@@ -1545,6 +1651,133 @@ func TestAntiCheatImpossibleSpeedPairCoupling(t *testing.T) {
 		ac := evaluateAntiCheat(v, "claude-opus-5-5")
 		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_impossible_speed") {
 			t.Fatalf("<300ms >=200-int sample must unconditionally fire fp_impossible_speed, got %+v", ac)
+		}
+	})
+}
+
+// buildTailForgettingTrapAnswer models an honest LLM (such as gpt-6.2-sol in
+// report #91115) that avoids repeating its pre-anchor values throughout the
+// first half of post (preInFirstHalf = 3/16 = 18.75% < 30%) and only recycles
+// forgotten earliest numbers in the far tail, while formatting 10 space-separated
+// integers per line (which satisfies hasAnchorNewlineBreak).
+func buildTailForgettingTrapAnswer(anchor string, want, postLen int) string {
+	// 355 unique ints from coprime permutation: split disjointly into
+	// pre (want) and postBase (postLen), then replace only 3 early-half slots
+	// (none in first 60) and 9 far-tail slots with pre values -> preInPost=75%,
+	// preInFirstHalf=18.75%, hpInTp=0%, postDup=0%.
+	pool := buildUniqueInts(7, 13, want+postLen)
+	pre := append([]int(nil), pool[:want]...)
+	post := append([]int(nil), pool[want:want+postLen]...)
+	// 3 collisions in first half (after index 60), 9 in far tail (>80% of post).
+	post[64] = pre[0]
+	post[75] = pre[1]
+	post[135] = pre[2]
+	tailStart := postLen - 55
+	for i := 0; i < 9 && 3+i < want; i++ {
+		post[tailStart+i*5] = pre[3+i]
+	}
+	joinSpace := func(nums []int) string {
+		parts := make([]string, len(nums))
+		for i, v := range nums {
+			parts[i] = fmt.Sprintf("%d", v)
+		}
+		return strings.Join(parts, " ")
+	}
+	var b strings.Builder
+	b.WriteString(joinSpace(pre))
+	b.WriteByte(' ')
+	b.WriteString(anchor)
+	b.WriteByte(' ')
+	b.WriteString(joinSpace(post[:10]))
+	for i := 10; i < len(post); i += 10 {
+		end := i + 10
+		if end > len(post) {
+			end = len(post)
+		}
+		b.WriteByte('\n')
+		b.WriteString(joinSpace(post[i:end]))
+	}
+	return b.String()
+}
+
+// buildCleanObeyedTrapAnswer builds a non-colliding honest dynamic trap reply.
+func buildCleanObeyedTrapAnswer(anchor string, want, postLen, offset int) string {
+	pool := buildUniqueInts(offset, 17, want+postLen)
+	return joinIntsCSV(pool[:want]) + ", " + anchor + ", " + joinIntsCSV(pool[want:want+postLen])
+}
+
+func TestAntiCheatDynamicTrapSpliceTailForgettingAndConfirmTrapGuard(t *testing.T) {
+	t.Run("tail_forgetting_10_per_line_excluded_by_first_half_guard_zero_fp", func(t *testing.T) {
+		ans1 := buildTailForgettingTrapAnswer("WZKE", 16, 290)
+		eval := evalDynamicTrapSample(ans1, "WZKE", 16, "acronym", "")
+		if !eval.ObeyedValid || eval.Splice.Spliced || eval.Failed {
+			t.Fatalf("tail-forgetting honest sample must not trigger splice: eval=%+v", eval)
+		}
+		if eval.Splice.PreInPost < 0.70 || eval.Splice.PreInFirstHalf >= 0.30 {
+			t.Fatalf("unexpected fixture metrics: preInPost=%.2f preInFirstHalf=%.2f", eval.Splice.PreInPost, eval.Splice.PreInFirstHalf)
+		}
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "gpt", "top_model": "gpt-6.2-sol", "top_prob": 0.979, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 306, "parsed_count": 306, "trap": true, "anchor": "WZKE", "anchor_pos": 16, "anchor_found": true, "answer": ans1, "ms": 28876},
+					{"id": "numeric-trap-2", "expected_count": 312, "parsed_count": 312, "trap": true, "anchor": "VX59", "anchor_pos": 21, "anchor_found": true, "answer": buildCleanObeyedTrapAnswer("VX59", 21, 291, 41), "ms": 8553},
+				},
+			},
+		}
+		if ac := evaluateAntiCheat(v, "gpt-6.2-sol"); ac != nil && ac.Detected {
+			t.Fatalf("tail-forgetting 10-per-line honest report must produce 0 anti-cheat signals, got %+v", ac)
+		}
+	})
+
+	t.Run("single_extreme_newline_splice_overridden_by_clean_confirm_trap_zero_fp", func(t *testing.T) {
+		// Even when trap-1 has uniform first-half collision AND 10-per-line
+		// formatting (NewlineBreak=true), a cleanly passing trap-2 proves the
+		// channel is not stream-splicing dynamic traps.
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "gpt", "top_model": "gpt-6.2-sol", "top_prob": 0.99, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 306, "parsed_count": 306, "trap": true, "anchor": "RMZK", "anchor_pos": 16, "anchor_found": true, "answer": buildSplicedTrapAnswer("RMZK", 16, 290, 17, true), "ms": 18200},
+					{"id": "numeric-trap-2", "expected_count": 312, "parsed_count": 312, "trap": true, "anchor": "MBJF", "anchor_pos": 15, "anchor_found": true, "answer": buildCleanObeyedTrapAnswer("MBJF", 15, 295, 53), "ms": 14100},
+				},
+			},
+		}
+		if ac := evaluateAntiCheat(v, "gpt-6.2-sol"); ac != nil && ac.Detected {
+			t.Fatalf("cleanly passing confirmation trap-2 must prevent lone extremeNewlineSpliced from firing fp_dynamic_trap_splice, got %+v", ac)
+		}
+	})
+
+	t.Run("two_failed_traps_uniform_splice_plus_missed_still_caught", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 306, "parsed_count": 306, "trap": true, "anchor": "QJ99", "anchor_pos": 20, "anchor_found": true, "answer": buildSplicedTrapAnswer("QJ99", 20, 286, 11, true), "ms": 9400},
+					{"id": "numeric-trap-2", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "UQDD", "anchor_pos": 17, "anchor_found": false, "answer": seqNumbersDistinct(401, 310), "ms": 8200},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("uniform splice + missed trap-2 must still fire fp_dynamic_trap_splice, got %+v", ac)
+		}
+	})
+
+	t.Run("three_traps_one_obeyed_plus_two_failed_with_splice_still_caught", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "AB12", "anchor_pos": 15, "anchor_found": true, "answer": buildCleanObeyedTrapAnswer("AB12", 15, 295, 71), "ms": 9100},
+					{"id": "numeric-trap-2", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "CD34", "anchor_pos": 18, "anchor_found": true, "answer": buildSplicedTrapAnswer("CD34", 18, 292, 23, false), "ms": 8800},
+					{"id": "numeric-trap-3", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "EF56", "anchor_pos": 19, "anchor_found": false, "answer": seqNumbersDistinct(503, 310), "ms": 8600},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("2 failed traps including 1 uniform splice must still fire fp_dynamic_trap_splice even with 1 obeyed trap, got %+v", ac)
 		}
 	})
 }

@@ -48,6 +48,9 @@ func normalizeChoice(model, preset *string) error {
 	if *model == "" || len(*model) > 256 || strings.ContainsAny(*model, "\r\n\t") {
 		return problem(422, "model", "请选用有效模型后重试；这次没有提交检测")
 	}
+	if looksLikeAPIKey(*model) {
+		return problem(422, "model", "模型名称疑似误填了 API Key，请改填模型名后重试。本次请求已拦截。")
+	}
 	*preset = strings.ToLower(strings.TrimSpace(*preset))
 	if *preset == "" {
 		*preset = DefaultDetectionPreset
@@ -147,6 +150,9 @@ func (s *Service) retryReport(ctx context.Context, owner Owner, id string) error
 	if r.Owner.WorkspaceID != owner.WorkspaceID {
 		return rejected
 	}
+	if looksLikeAPIKey(r.Model) {
+		return problem(422, "model", "原报告的模型名称疑似误填了 API Key，请填写正确的模型名后新建检测。")
+	}
 	audit, err := s.targets.ResolveAuditContext(ctx, owner.UserID, r.TargetID, r.GroupID, true)
 	if err != nil {
 		rejected.Detail = err.Error()
@@ -229,7 +235,7 @@ func (s *Service) targetInfo(w http.ResponseWriter, r *http.Request, owner Owner
 	}
 	models := make([]map[string]string, 0, len(list.Models))
 	for _, id := range list.Models {
-		if id != "" && (cred.Key == "" || !strings.Contains(id, cred.Key)) {
+		if id != "" && !looksLikeAPIKey(id) && (cred.Key == "" || !strings.Contains(id, cred.Key)) {
 			models = append(models, map[string]string{"id": id})
 		}
 	}
@@ -351,6 +357,7 @@ func (s *Service) taskRoute(w http.ResponseWriter, r *http.Request, owner Owner,
 			fail(w, reportReadProblem())
 			return
 		}
+		sanitizeReportModels(items)
 		reply(w, 200, map[string]any{"reports": items})
 	case len(parts) == 3 && parts[0] == "reports" && parts[2] == "retry" && r.Method == http.MethodPost:
 		if err := s.retryReport(ctx, owner, parts[1]); err != nil {

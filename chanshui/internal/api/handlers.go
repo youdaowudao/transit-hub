@@ -401,6 +401,64 @@ func normalizeAPIKey(raw string) string {
 	return s
 }
 
+func isOpaqueKeyBody(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// looksLikeAPIKey detects API keys or auth headers accidentally pasted into the
+// model field so they are rejected before reaching the public history list and
+// redacted defensively if already present in legacy rows.
+func looksLikeAPIKey(model string) bool {
+	raw := strings.TrimSpace(model)
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "authorization:") || strings.HasPrefix(lower, "x-api-key:") {
+		return true
+	}
+	if strings.ContainsAny(raw, " \t\r\n/") {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(lower, "sk-") && len(raw) >= 24 && isOpaqueKeyBody(raw[3:]):
+		return true
+	case strings.HasPrefix(raw, "AIza") && len(raw) >= 30 && isOpaqueKeyBody(raw[4:]):
+		return true
+	case strings.HasPrefix(raw, "gsk_") && len(raw) >= 24 && isOpaqueKeyBody(raw[4:]):
+		return true
+	case strings.HasPrefix(lower, "xai-") && len(raw) >= 24 && isOpaqueKeyBody(raw[4:]):
+		return true
+	case strings.HasPrefix(raw, "cr_") && len(raw) >= 24 && isOpaqueKeyBody(raw[3:]):
+		return true
+	case strings.HasPrefix(raw, "csk-") && len(raw) >= 24 && isOpaqueKeyBody(raw[4:]):
+		return true
+	case strings.HasPrefix(lower, "nvapi-") && len(raw) >= 24 && isOpaqueKeyBody(raw[6:]):
+		return true
+	case strings.HasPrefix(raw, "hf_") && len(raw) >= 24 && isOpaqueKeyBody(raw[3:]):
+		return true
+	case (strings.HasPrefix(raw, "ghp_") || strings.HasPrefix(raw, "github_pat_")) && len(raw) >= 24 && isOpaqueKeyBody(raw):
+		return true
+	}
+	return false
+}
+
+func sanitizePublicModel(model string) string {
+	if looksLikeAPIKey(model) {
+		return "[redacted-api-key]"
+	}
+	return model
+}
+
 func (s *Server) validate(q *Request, model bool) error {
 	q.BaseURL = strings.TrimRight(strings.TrimSpace(q.BaseURL), "/")
 	q.Key = normalizeAPIKey(q.Key)
@@ -429,6 +487,9 @@ func (s *Server) validate(q *Request, model bool) error {
 	}
 	if model && (q.Model == "" || len(q.Model) > 256 || strings.ContainsAny(q.Model, "\r\n\t")) {
 		return fmt.Errorf("请填写有效的模型名称（1～256 字节，不含换行或制表符）")
+	}
+	if model && (looksLikeAPIKey(q.Model) || (len(q.Key) >= 16 && q.Model == q.Key)) {
+		return fmt.Errorf("模型名称疑似误填了 API Key，已拦截以防泄露，请填写真实模型名")
 	}
 	if q.Timeout == 0 {
 		q.Timeout = 360
@@ -726,14 +787,15 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawVerdict, _ := json.Marshal(t.Verdict)
-	trimmedVerdict := trimVisionImage(scrubReferenceSource(rawVerdict), t.ID)
+	trimmedVerdict := trimVisionImage(scrubPublicVerdict(rawVerdict), t.ID)
+	safeModel := sanitizePublicModel(t.Model)
 	payload := map[string]any{
 		"id": t.ID, "task_id": t.ID, "job_id": t.ID, "report_id": t.ID,
-		"status": t.Status, "model": t.Model,
+		"status": t.Status, "model": safeModel,
 		"created_at": t.CreatedAt, "expires_at": t.ExpiresAt,
 		"probes": t.Probes, "verdict": trimmedVerdict,
 	}
-	if cert := s.buildCertMeta(t.ID, t.CreatedAt, t.Model, t.Status, t.ExpiresAt, rawVerdict); cert != nil {
+	if cert := s.buildCertMeta(t.ID, t.CreatedAt, safeModel, t.Status, t.ExpiresAt, rawVerdict); cert != nil {
 		payload["cert"] = cert
 	}
 	if t.Warning != "" {
@@ -890,6 +952,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	}
 	bank := s.currentBank()
 	for i := range items {
+		items[i].Model = sanitizePublicModel(items[i].Model)
 		if items[i].TotalScore == nil {
 			continue
 		}
@@ -937,14 +1000,17 @@ func (s *Server) visitorMatches(r *http.Request, reportID string) bool {
 }
 
 func (s *Server) reportPayload(id int64, reportID, model, createdAt, status string, expiresAt int64, probes, verdict json.RawMessage) map[string]any {
+	// Legacy scoring depends on the original model family. Apply the display
+	// mask only after reconciliation, just like the verifier and badge.
 	if reconciled, _, changed := reconcileGPTVerdictJSON(model, verdict); changed {
 		verdict = reconciled
 	}
+	model = sanitizePublicModel(model)
 	payload := map[string]any{
 		"id": id, "report_id": reportID, "job_id": reportID,
 		"model":      model,
 		"created_at": createdAt, "status": status, "expires_at": expiresAt,
-		"probes": probes, "verdict_json": trimVisionImage(scrubReferenceSource(verdict), reportID),
+		"probes": probes, "verdict_json": trimVisionImage(scrubPublicVerdict(verdict), reportID),
 	}
 	if cert := s.buildCertMeta(reportID, createdAt, model, status, expiresAt, verdict); cert != nil {
 		payload["cert"] = cert
@@ -1087,31 +1153,55 @@ func (s *Server) visionImage(w http.ResponseWriter, r *http.Request) {
 	w.Write(png)
 }
 
-// 旧快照把采集端点写进了 reference.source，出站前统一摘掉。
-func scrubReferenceSource(verdict json.RawMessage) json.RawMessage {
+// scrubPublicVerdict keeps historical rows intact. A new report may also
+// contain a best match copied from an older artwork with a different model.
+func scrubPublicVerdict(verdict json.RawMessage) json.RawMessage {
 	var doc map[string]json.RawMessage
 	if len(verdict) == 0 || json.Unmarshal(verdict, &doc) != nil {
 		return verdict
 	}
-	var fp map[string]json.RawMessage
-	if raw, ok := doc["fingerprint"]; !ok || json.Unmarshal(raw, &fp) != nil {
+	changed := false
+	var fp, ref map[string]json.RawMessage
+	if json.Unmarshal(doc["fingerprint"], &fp) == nil && json.Unmarshal(fp["reference"], &ref) == nil {
+		if _, ok := ref["source"]; ok {
+			delete(ref, "source")
+			fp["reference"], _ = json.Marshal(ref)
+			doc["fingerprint"], _ = json.Marshal(fp)
+			changed = true
+		}
+	}
+	if clean, ok := redactVerdictModel(doc["gpt_official"]); ok {
+		doc["gpt_official"] = clean
+		changed = true
+	}
+	var drawing map[string]json.RawMessage
+	if json.Unmarshal(doc["pelican"], &drawing) == nil {
+		if clean, ok := redactVerdictModel(drawing["best_match"]); ok {
+			drawing["best_match"] = clean
+			doc["pelican"], _ = json.Marshal(drawing)
+			changed = true
+		}
+	}
+	if !changed {
 		return verdict
 	}
-	var ref map[string]json.RawMessage
-	if raw, ok := fp["reference"]; !ok || json.Unmarshal(raw, &ref) != nil {
-		return verdict
-	}
-	if _, ok := ref["source"]; !ok {
-		return verdict
-	}
-	delete(ref, "source")
-	fp["reference"], _ = json.Marshal(ref)
-	doc["fingerprint"], _ = json.Marshal(fp)
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return verdict
-	}
+	out, _ := json.Marshal(doc)
 	return out
+}
+
+func redactVerdictModel(raw json.RawMessage) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	var model string
+	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(fields["model"], &model) != nil {
+		return raw, false
+	}
+	safe := sanitizePublicModel(model)
+	if safe == model {
+		return raw, false
+	}
+	fields["model"], _ = json.Marshal(safe)
+	out, _ := json.Marshal(fields)
+	return out, true
 }
 
 // setReportCacheHeaders keeps running and retryable reports uncached while

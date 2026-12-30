@@ -410,3 +410,288 @@ func TestDynamicTrapUncalibratedLocalRefNeverConfirmsExposure(t *testing.T) {
 		})
 	}
 }
+
+func TestDynamicTrapUncalibratedClaimedLocalRefSymmetricGuard(t *testing.T) {
+	bank, err := fingerprint.LoadBank()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative 1 (FP fix, symmetric claimed-model guard): when the claimed model
+	// itself (or its alias, or the matched normal local reference baseline such
+	// as deepseek-v4.1-flash -> deepseek-v4.1-flash-1214) is an uncalibrated
+	// single-provider local reference, dynamic-trap attribution drift onto a
+	// calibrated 12-env model (e.g. glm-5.3-flash / glm-5.3-flashx) must NEVER
+	// trigger diverged/weakAttr/Path 1/Path 2 fp_dynamic_trap_mismatch.
+	for _, tc := range []struct {
+		name      string
+		claimed   string
+		normalFam string
+		normalTop string
+		driftA    string
+		driftB    string
+	}{
+		{"ds1214_claimed_drift_glm", "deepseek-v4.1-flash-1214", "deepseek", "deepseek-v4.1-flash-1214", "glm-5.3-flash", "glm-5.3-flashx"},
+		{"ds_alias_claimed_drift_glm", "deepseek-flash", "deepseek", "deepseek-v4.1-flash-1214", "glm-5.3-flash", "glm-5.3-flashx"},
+		{"ds_family_matched_uncal_normal", "deepseek-v4.1-flash", "deepseek", "deepseek-v4.1-flash-1214", "glm-5.3-flash", "glm-5.3-flashx"},
+		{"opus45_claimed_drift_gpt4o", "claude-opus-4-5", "claude", "claude-opus-4-5", "gpt-4o", "gpt-4o"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newTrapJudge(tc.claimed, bank, fingerprint.Attribution{
+				Family:        tc.normalFam,
+				TopModel:      tc.normalTop,
+				TopProb:       0.96,
+				UsedOutputs:   9,
+				LowConfidence: false,
+			}, 40000)
+			if !j.claimedUncalibrated {
+				t.Fatalf("%s: expected claimedUncalibrated=true", tc.name)
+			}
+			t1 := buildBankTrapRun(t, bank, "numeric-trap-1", tc.driftA, "GZHZ", 21, 340, 9101, true)
+			t2 := buildBankTrapRun(t, bank, "numeric-trap-2", tc.driftB, "EZ46", 16, 306, 9102, true)
+			if j.diverged(&t1) || j.weakAttr(&t1) || j.needsConfirm(&t1) || j.singleExposed(&t1) {
+				t.Fatalf("%s: clean obeyed trap on uncalibrated claimed ref must not diverge/weakAttr/needsConfirm/singleExpose", tc.name)
+			}
+			if exp := j.exposure([]*dynamicTrapRun{&t1, &t2}); exp != nil {
+				t.Fatalf("%s: Path 1 exposure must be nil for uncalibrated claimed ref, got %+v", tc.name, exp)
+			}
+			t1Failed := buildBankTrapRun(t, bank, "numeric-trap-1", tc.normalTop, "WK98", 16, 320, 9103, false)
+			if exp := j.exposure([]*dynamicTrapRun{&t1Failed, &t2}); exp != nil {
+				t.Fatalf("%s: Path 2 exposure must be nil for uncalibrated claimed ref, got %+v", tc.name, exp)
+			}
+			if st := summarizeDynamicTraps([]*dynamicTrapRun{&t1, &t2}, nil)["status"]; st != "passed" {
+				t.Fatalf("%s: summary status = %v, want passed", tc.name, st)
+			}
+		})
+	}
+
+	// Negative 2 (defense-in-depth): direct evalConfirmedTrapExposure call with
+	// an uncalibrated claimed model must return nil even without trapJudge.
+	directT1 := buildBankTrapRun(t, bank, "numeric-trap-1", "glm-5.3-flash", "GZHZ", 21, 340, 9151, true)
+	directT2 := buildBankTrapRun(t, bank, "numeric-trap-2", "glm-5.3-flashx", "EZ46", 16, 306, 9152, true)
+	if exp := evalConfirmedTrapExposure("deepseek-v4.1-flash-1214", "deepseek", []fingerprint.Output{directT1.out, directT2.out}, bank, 2); exp != nil {
+		t.Fatalf("direct evalConfirmedTrapExposure for uncalibrated claimed model must return nil, got %+v", exp)
+	}
+
+	// Positive 1 (anti-bypass): anchor compliance (fp_dynamic_trap_ignored) MUST
+	// stay 100% active on uncalibrated claimed models.
+	dsUncalJudge := newTrapJudge("deepseek-v4.1-flash-1214", bank, fingerprint.Attribution{
+		Family:        "deepseek",
+		TopModel:      "deepseek-v4.1-flash-1214",
+		TopProb:       0.98,
+		UsedOutputs:   3,
+		LowConfidence: false,
+	}, 20000)
+	miss1 := buildBankTrapRun(t, bank, "numeric-trap-1", "deepseek-v4.1-flash-1214", "GZHZ", 21, 340, 9201, false)
+	miss2 := buildBankTrapRun(t, bank, "numeric-trap-2", "deepseek-v4.1-flash-1214", "EZ46", 16, 306, 9202, false)
+	if !dsUncalJudge.failed(&miss1) || !dsUncalJudge.needsConfirm(&miss1) {
+		t.Fatalf("anchor-missing trap on uncalibrated claimed ref must still fail and require confirmation")
+	}
+	if st := summarizeDynamicTraps([]*dynamicTrapRun{&miss1, &miss2}, nil)["status"]; st != "ignored" {
+		t.Fatalf("two missed traps on uncalibrated claimed ref must still report status=ignored, got %v", st)
+	}
+
+	// Positive 2 (anti-bypass): calibrated claimed model whose normal sampling
+	// landed on an uncalibrated cross-family mismatch (normalMatched=false) MUST
+	// keep claimedUncalibrated=false so calibrated traps still expose cheating.
+	opusMismatchJudge := newTrapJudge("claude-opus-5-5", bank, fingerprint.Attribution{
+		Family:        "deepseek",
+		TopModel:      "deepseek-v4.1-flash-1214",
+		TopProb:       0.995,
+		UsedOutputs:   3,
+		LowConfidence: false,
+	}, 4000)
+	if opusMismatchJudge.claimedUncalibrated {
+		t.Fatalf("calibrated claimed model with mismatched uncalibrated normal top must NOT set claimedUncalibrated")
+	}
+	swap1 := buildBankTrapRun(t, bank, "numeric-trap-1", "gpt-4o", "FXJR", 18, 320, 9301, true)
+	swap2 := buildBankTrapRun(t, bank, "numeric-trap-2", "gpt-4o", "BNJQ", 22, 325, 9302, true)
+	if exp := opusMismatchJudge.exposure([]*dynamicTrapRun{&swap1, &swap2}); exp == nil {
+		t.Fatalf("calibrated claimed model swapped to calibrated gpt-4o on traps MUST still expose")
+	}
+
+	// Positive 3 (anti-bypass): calibrated deepseek-v4.1-flash whose normal
+	// sampling matched calibrated deepseek-v4.1-flash MUST keep
+	// claimedUncalibrated=false and still catch calibrated substitutions.
+	dsCalJudge := newTrapJudge("deepseek-v4.1-flash", bank, fingerprint.Attribution{
+		Family:        "deepseek",
+		TopModel:      "deepseek-v4.1-flash",
+		TopProb:       0.98,
+		UsedOutputs:   3,
+		LowConfidence: false,
+	}, 20000)
+	if dsCalJudge.claimedUncalibrated {
+		t.Fatalf("calibrated deepseek-v4.1-flash matching calibrated normal ref must NOT set claimedUncalibrated")
+	}
+	if exp := dsCalJudge.exposure([]*dynamicTrapRun{&swap1, &swap2}); exp == nil {
+		t.Fatalf("calibrated deepseek-v4.1-flash swapped to calibrated gpt-4o on traps MUST still expose")
+	}
+}
+
+func TestSummarizeDynamicTrapsExtremeSpliceConfirmGuard(t *testing.T) {
+	bank, err := fingerprint.LoadBank()
+	if err != nil {
+		t.Fatal(err)
+	}
+	minValid := bank.Numeric.MinimumValidNumbers
+
+	makeRun := func(id, anchor string, pos, expCount int, answer string) dynamicTrapRun {
+		trap := fingerprint.DynamicTrap{
+			Challenge: fingerprint.Challenge{ID: id, ExpectedCount: expCount},
+			Anchor:    anchor,
+			Position:  pos,
+			RuleKind:  "acronym",
+		}
+		return buildDynamicTrapRun(trap, gateway.Metrics{Answer: answer, Ms: 12000, Status: 200, Attempts: 1}, "", bank, minValid)
+	}
+
+	// Tail-forgetting 10-per-line trap-1 + clean trap-2 -> both obeyed, passed.
+	tail1 := makeRun("numeric-trap-1", "WZKE", 16, 306, buildTailForgettingTrapAnswer("WZKE", 16, 290))
+	clean2 := makeRun("numeric-trap-2", "VX59", 21, 312, buildCleanObeyedTrapAnswer("VX59", 21, 291, 41))
+	sumTail := summarizeDynamicTraps([]*dynamicTrapRun{&tail1, &clean2}, nil)
+	if sumTail["status"] != "passed" || sumTail["obeyed"] != 2 || sumTail["missed"] != 0 || sumTail["spliced"] != 0 {
+		t.Fatalf("tail-forgetting + clean trap-2 must summarize as passed (2 obeyed, 0 spliced), got %+v", sumTail)
+	}
+
+	// Uniform extreme+newlineBreak trap-1 + clean trap-2 -> passed (confirm trap overrides lone extremeSplice).
+	ext1 := makeRun("numeric-trap-1", "RMZK", 16, 306, buildSplicedTrapAnswer("RMZK", 16, 290, 17, true))
+	sumConfirm := summarizeDynamicTraps([]*dynamicTrapRun{&ext1, &clean2}, nil)
+	if sumConfirm["status"] != "passed" || sumConfirm["obeyed"] != 1 || sumConfirm["spliced"] != 1 {
+		t.Fatalf("lone extreme+newlineBreak with clean trap-2 must summarize as passed, got %+v", sumConfirm)
+	}
+
+	// Lone uniform extreme+newlineBreak (no obeyed trap, e.g. legacy 1-trap or trap-2 error) -> spliced.
+	sumSingle := summarizeDynamicTraps([]*dynamicTrapRun{&ext1}, nil)
+	if sumSingle["status"] != "spliced" || sumSingle["obeyed"] != 0 || sumSingle["spliced"] != 1 {
+		t.Fatalf("lone extreme+newlineBreak with 0 obeyed traps must still summarize as spliced, got %+v", sumSingle)
+	}
+
+	// Uniform extreme+newlineBreak + missed trap-2 -> spliced.
+	miss2 := makeRun("numeric-trap-2", "UQDD", 17, 310, seqNumbersDistinct(401, 310))
+	sumBothFail := summarizeDynamicTraps([]*dynamicTrapRun{&ext1, &miss2}, nil)
+	if sumBothFail["status"] != "spliced" || sumBothFail["missed"] != 2 || sumBothFail["spliced"] != 1 {
+		t.Fatalf("extreme splice + missed trap-2 must still summarize as spliced, got %+v", sumBothFail)
+	}
+}
+
+func cloneBankWithDistinctSWE21(t *testing.T, base *fingerprint.Bank) *fingerprint.Bank {
+	t.Helper()
+	sweIdx, donorIdx := -1, -1
+	for i, m := range base.Numeric.Models {
+		switch m.ID {
+		case "swe-2.1":
+			sweIdx = i
+		case "claude-haiku-4.5":
+			donorIdx = i
+		}
+	}
+	if sweIdx < 0 || donorIdx < 0 {
+		t.Fatalf("missing swe-2.1 (%d) or donor (%d) in numeric bank", sweIdx, donorIdx)
+	}
+	cp := *base
+	cp.Numeric.Models = append([]fingerprint.ModelDef(nil), base.Numeric.Models...)
+	cp.Numeric.Models[sweIdx].Counts = append([]int(nil), base.Numeric.Models[donorIdx].Counts...)
+	cp.Numeric.Robust.Hellinger.Centroids = append([][]float64(nil), base.Numeric.Robust.Hellinger.Centroids...)
+	cp.Numeric.Robust.Hellinger.Centroids[sweIdx] = base.Numeric.Robust.Hellinger.Centroids[donorIdx]
+	cp.Numeric.Robust.Hellinger.Centroids[donorIdx] = make([]float64, len(base.Numeric.Robust.Hellinger.Centroids[donorIdx]))
+	cp.Numeric.Robust.OrderedBlocks.Centroids = append([][]float64(nil), base.Numeric.Robust.OrderedBlocks.Centroids...)
+	cp.Numeric.Robust.OrderedBlocks.Centroids[sweIdx] = base.Numeric.Robust.OrderedBlocks.Centroids[donorIdx]
+	cp.Numeric.Robust.OrderedBlocks.Centroids[donorIdx] = make([]float64, len(base.Numeric.Robust.OrderedBlocks.Centroids[donorIdx]))
+	envs := make([][][]float64, len(base.Numeric.Robust.OrderedBlocks.EnvironmentCentroids))
+	for e, env := range base.Numeric.Robust.OrderedBlocks.EnvironmentCentroids {
+		row := append([][]float64(nil), env...)
+		row[sweIdx] = env[donorIdx]
+		row[donorIdx] = make([]float64, len(env[donorIdx]))
+		envs[e] = row
+	}
+	cp.Numeric.Robust.OrderedBlocks.EnvironmentCentroids = envs
+	return &cp
+}
+
+func TestKimiK3SWE21ThinkingBaselineAlias(t *testing.T) {
+	baseBank, err := fingerprint.LoadBank()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bank := cloneBankWithDistinctSWE21(t, baseBank)
+
+	swe1 := buildBankTrapRun(t, bank, "numeric-trap-1", "swe-2.1", "MBJK", 19, 321, 9501, true)
+	swe2 := buildBankTrapRun(t, bank, "numeric-trap-2", "swe-2.1", "RJ87", 17, 299, 9502, true)
+	if swe1.attr.TopModel != "swe-2.1" || swe2.attr.TopModel != "swe-2.1" {
+		t.Fatalf("synthetic swe-2.1 trap samples must attribute to swe-2.1, got %s / %s", swe1.attr.TopModel, swe2.attr.TopModel)
+	}
+
+	// Negative (zero-FP): honest kimi-k3 (thinking ON) attributing to swe-2.1 on
+	// normal sampling and dynamic traps must NOT diverge or expose fp_dynamic_trap_mismatch,
+	// and must keep full fingerprint points even at prob=0.9998.
+	k3Judge := newTrapJudge("kimi-k3", bank, fingerprint.Attribution{
+		Family:        "swe",
+		TopModel:      "swe-2.1",
+		TopProb:       0.9701,
+		UsedOutputs:   10,
+		LowConfidence: false,
+	}, 45000)
+	if !k3Judge.normalMatched {
+		t.Fatalf("kimi-k3 normal attribution to swe-2.1 must be normalMatched")
+	}
+	if k3Judge.diverged(&swe1) {
+		t.Fatalf("kimi-k3 clean obeyed trap attributing to swe-2.1 must NOT diverge")
+	}
+	if exp := k3Judge.exposure([]*dynamicTrapRun{&swe1, &swe2}); exp != nil {
+		t.Fatalf("kimi-k3 traps attributing to swe-2.1 must NOT expose fp_dynamic_trap_mismatch, got %+v", exp)
+	}
+	if exp := evalConfirmedTrapExposure("moonshotai/kimi-k3", "kimi", []fingerprint.Output{swe1.out, swe2.out}, bank, 2); exp != nil {
+		t.Fatalf("moonshotai/kimi-k3 direct exposure to swe-2.1 must return nil, got %+v", exp)
+	}
+	vK3 := Verdict{
+		Fingerprint: map[string]any{
+			"basis":          "numeric",
+			"family":         "swe",
+			"top_model":      "swe-2.1",
+			"top_prob":       0.9998,
+			"used_outputs":   10,
+			"low_confidence": false,
+		},
+	}
+	fpOnly := map[string]bool{"fingerprint": true}
+	if tot := buildTotalFor(vK3, "kimi-k3", fpOnly); tot.Score != 100 {
+		t.Fatalf("kimi-k3 attributed to swe-2.1 at 0.9998 must keep full fingerprint score 100, got %d", tot.Score)
+	}
+	if tot := buildTotalFor(vK3, "claude-opus-5-5", fpOnly); tot.Score != 0 {
+		t.Fatalf("claude-opus-5-5 attributed to swe-2.1 at 0.9998 must zero fingerprint score, got %d", tot.Score)
+	}
+	if tot := buildTotalFor(vK3, "kimi-k3.1-pro", fpOnly); tot.Score != 0 {
+		t.Fatalf("kimi-k3.1-pro attributed to swe-2.1 at 0.9998 must zero fingerprint score, got %d", tot.Score)
+	}
+
+	// Positive 1 (anti-bypass): kimi-k3 missing the dynamic anchor must STILL fail.
+	k3Miss1 := buildBankTrapRun(t, bank, "numeric-trap-1", "swe-2.1", "MBJK", 19, 321, 9511, false)
+	k3Miss2 := buildBankTrapRun(t, bank, "numeric-trap-2", "swe-2.1", "RJ87", 17, 299, 9512, false)
+	if !k3Judge.failed(&k3Miss1) || summarizeDynamicTraps([]*dynamicTrapRun{&k3Miss1, &k3Miss2}, nil)["status"] != "ignored" {
+		t.Fatalf("kimi-k3 ignoring dynamic anchor must still fail and report status=ignored")
+	}
+
+	// Positive 2 (anti-bypass): kimi-k3 swapped to an unrelated model (gpt-4o) MUST still expose.
+	gpt1 := buildBankTrapRun(t, bank, "numeric-trap-1", "gpt-4o", "FXJR", 18, 320, 9521, true)
+	gpt2 := buildBankTrapRun(t, bank, "numeric-trap-2", "gpt-4o", "BNJQ", 22, 325, 9522, true)
+	if exp := k3Judge.exposure([]*dynamicTrapRun{&gpt1, &gpt2}); exp == nil {
+		t.Fatalf("kimi-k3 swapped to gpt-4o on dynamic traps MUST still expose")
+	}
+
+	// Positive 3 (anti-bypass): claude-opus-5-5 or kimi-k3.2-flash swapped to swe-2.1 MUST still expose.
+	for _, claimed := range []string{"claude-opus-5-5", "kimi-k3.2-flash"} {
+		swappedJudge := newTrapJudge(claimed, bank, fingerprint.Attribution{
+			Family:        "swe",
+			TopModel:      "swe-2.1",
+			TopProb:       0.95,
+			UsedOutputs:   10,
+			LowConfidence: false,
+		}, 12000)
+		if !swappedJudge.diverged(&swe1) {
+			t.Fatalf("%s trap attributing to swe-2.1 MUST diverge", claimed)
+		}
+		if exp := swappedJudge.exposure([]*dynamicTrapRun{&swe1, &swe2}); exp == nil {
+			t.Fatalf("%s swapped to swe-2.1 on dynamic traps MUST still expose", claimed)
+		}
+	}
+}

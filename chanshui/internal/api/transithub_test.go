@@ -15,6 +15,7 @@ import (
 
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/pelican"
 )
 
 type hubRoundTrip func(*http.Request) (*http.Response, error)
@@ -435,5 +436,131 @@ func TestTransitHubAllowPlainPreservesSealedRequests(t *testing.T) {
 	}
 	if w := post(t, s, "/api/models", Request{BaseURL: "https://gateway.invalid", Key: "fixture-key"}); w.Code != 200 {
 		t.Fatalf("configured sealed request: %d", w.Code)
+	}
+}
+
+func TestTransitHubTaggedReferenceTrapVerdict(t *testing.T) {
+	bank, err := fingerprint.LoadBank()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := buildBankTrapRun(t, bank, "numeric-trap-1", "glm-5.3-flash", "GZHZ", 21, 340, 9101, true)
+	second := buildBankTrapRun(t, bank, "numeric-trap-2", "glm-5.3-flashx", "EZ46", 16, 306, 9102, true)
+	for _, tc := range []struct {
+		model   string
+		exposed bool
+	}{
+		{"deepseek-flash", false},
+		{"deepseek/[vip]deepseek-flash", false},
+		{"[relay]deepseek/[vip][fast]deepseek-v4.1-flash-1214[1m]", false},
+		{"deepseek/[vip]deepseek-v4.1-flash", true},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			j := newTrapJudge(tc.model, bank, fingerprint.Attribution{LowConfidence: true}, 40000)
+			got := j.exposure([]*dynamicTrapRun{&first, &second})
+			if (got != nil) != tc.exposed {
+				t.Errorf("exposed = %t, want %t", got != nil, tc.exposed)
+			}
+		})
+	}
+}
+
+func TestTransitHubLegacyModelReadBoundaries(t *testing.T) {
+	s := hubHandlerTestServer(t, nil)
+	s.certSecret = "fixture-only"
+	ctx := t.Context()
+	const synthetic = "Authorization: fixture-legacy-model"
+	const valid = "vendor/[vip]kimi-k3-thinking"
+	art := samplePelicanHTML("1234", "#e0f2fe", "#dc2626")
+	for i, model := range []string{synthetic, valid, synthetic} {
+		id := strings.Repeat(strconv.Itoa(i+1), 32)
+		via := "web"
+		if i == 2 {
+			via = "api"
+		}
+		verdict := json.RawMessage(fmt.Sprintf(`{"fingerprint":{"reference":{"source":"internal-fixture-source"}},"gpt_official":{"model":%q},"pelican":{"best_match":{"model":%q,"similarity":0.99}},"total":{"score":92,"max":100},"scoring_version":"fixture"}`, model, synthetic))
+		histID, err := s.store.CreateJob(ctx, history.Record{ReportID: id, Source: via, Model: model, BaseURL: "https://fixture.invalid", CreatedAt: time.Now().UTC().Format(time.RFC3339), Verdict: verdict, Questions: json.RawMessage(`[]`)}, json.RawMessage(`[]`), "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		score := 92
+		if err = s.store.UpdateJob(ctx, history.Record{ReportID: id, Status: "done", Verdict: verdict, TotalScore: &score}, json.RawMessage(`[]`)); err != nil {
+			t.Fatal(err)
+		}
+		if via == "web" {
+			seedPelicanArtwork(t, s, id, model, via, art, score)
+		}
+		prefix := "/api/reports/" + id
+		paths := []string{prefix, prefix + "/badge.svg", prefix + "/verify"}
+		if via == "api" {
+			paths = append(paths, "/api/v1/audits/"+id)
+		} else {
+			paths = append(paths, "/api/history/"+strconv.FormatInt(histID, 10), "/api/detect/"+id)
+		}
+		for _, path := range paths {
+			w := getJSON(t, s.Handler(), path)
+			if w.Code != 200 || strings.Contains(w.Body.String(), synthetic) || strings.Contains(w.Body.String(), "internal-fixture-source") || !strings.Contains(w.Body.String(), sanitizePublicModel(model)) {
+				t.Errorf("legacy model projection %s: status %d or invalid model", path, w.Code)
+			}
+			if path == prefix {
+				var report struct {
+					Cert *CertMeta `json:"cert"`
+				}
+				if json.Unmarshal(w.Body.Bytes(), &report) != nil || report.Cert == nil {
+					t.Fatal("missing certificate")
+				}
+				check := getJSON(t, s.Handler(), prefix+"/verify?sig="+report.Cert.Sig)
+				if !strings.Contains(check.Body.String(), `"verified":true`) {
+					t.Error("certificate from the displayed model did not verify")
+				}
+			}
+		}
+	}
+	for _, id := range []string{strings.Repeat("1", 32), strings.Repeat("2", 32)} {
+		w := getJSON(t, s.Handler(), "/api/reports/"+id+"/pelican")
+		var gallery pelicanGalleryResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &gallery) != nil || strings.Contains(w.Body.String(), synthetic) || !strings.Contains(w.Body.String(), valid) || gallery.BestMatch == nil {
+			t.Errorf("gallery failed to protect the model or lost the match: %d", w.Code)
+		}
+	}
+	row, err := s.store.GetPelicanArtwork(ctx, strings.Repeat("1", 32))
+	if err != nil || row == nil || row.Model != synthetic {
+		t.Fatal("read unexpectedly modified stored model")
+	}
+	best, _, _ := rankPelicanCandidates(pelican.ExtractFeatures(row.HTML), row.ModelCanon, row.ElementCount, []history.PelicanArtwork{*row}, nil)
+	if best == nil || best.Model != sanitizePublicModel(synthetic) {
+		t.Error("new report inherited original model from old artwork")
+	}
+}
+
+func TestTransitHubLegacyScoreBeforeModelMask(t *testing.T) {
+	s := hubHandlerTestServer(t, nil)
+	s.certSecret = "fixture-only"
+	const synthetic = "Bearer fixture/gpt-5.4"
+	id := strings.Repeat("c", 32)
+	raw := json.RawMessage(`{"sections":["tools","gpt_official"],"tools":{"pass":false},"gpt_official":{"status":"unofficial","model":"Bearer fixture/gpt-5.4","checks":[{"name":"responses_wire","pass":true,"status":200},{"name":"param_strictness","pass":true,"status":400}]},"total":{"score":0,"max":100,"mode":"channel"}}`)
+	seedLegacyReport(t, s.store, id, time.Now().UTC().Format(time.RFC3339), synthetic, raw, 0)
+	path := "/api/reports/" + id
+	w := getJSON(t, s.Handler(), path)
+	var report struct {
+		Cert    *CertMeta `json:"cert"`
+		Verdict struct {
+			Total struct {
+				Score *int `json:"score"`
+			} `json:"total"`
+		} `json:"verdict_json"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &report) != nil || report.Cert == nil || report.Verdict.Total.Score == nil {
+		t.Fatal("missing legacy report score or certificate")
+	}
+	if *report.Verdict.Total.Score != 50 {
+		t.Errorf("displayed score = %d, want 50", *report.Verdict.Total.Score)
+	}
+	if strings.Contains(w.Body.String(), synthetic) {
+		t.Error("original model reached the legacy report")
+	}
+	verified := getJSON(t, s.Handler(), path+"/verify?sig="+report.Cert.Sig)
+	if !strings.Contains(verified.Body.String(), `"verified":true`) || !strings.Contains(verified.Body.String(), `"score":50`) {
+		t.Fatal("legacy score and verification disagree")
 	}
 }

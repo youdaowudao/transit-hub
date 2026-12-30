@@ -243,3 +243,48 @@ func TestAdaptiveUnknownModelRequiresMessagesAuthentication(t *testing.T) {
 		t.Fatalf("adaptive Chat unexpectedly rejected: %d", w.Code)
 	}
 }
+
+type modelHistoryFixture struct{ *fakeReports }
+
+func (f modelHistoryFixture) listWorkspace(ctx context.Context, owner Owner, _, _ time.Time) ([]Report, error) {
+	return f.list(ctx, owner.UserID)
+}
+
+func TestModelFieldGuard(t *testing.T) {
+	s, author, targets := fixture(t)
+	input := startInput()
+	input.Model = "sk-" + strings.Repeat("fixture.", 4)
+	for path, body := range map[string]any{
+		"/detect":  input,
+		"/ask":     AskInput{DetectInput: input, Prompt: "fixture"},
+		"/batches": BatchInput{GroupID: input.GroupID, TargetIDs: []string{input.TargetID}, Model: input.Model},
+	} {
+		w := request(t, s, "POST", path, body)
+		if w.Code != 422 || !strings.Contains(w.Body.String(), "误填") || strings.Contains(w.Body.String(), input.Model) {
+			t.Errorf("%s: invalid model should be rejected without echo, got HTTP %d", path, w.Code)
+		}
+	}
+	ai := AIDetectionInput{AccountID: "637", GroupID: "group-a", Model: "Authorization: fixture"}
+	if err := ai.Normalize(); err == nil || strings.Contains(err.Error(), ai.Model) {
+		t.Error("AI accepted or echoed an authorization header in the model")
+	}
+	if targets.calls.Load() != 0 || author.starts.Load() != 0 || author.availableCalls.Load() != 0 {
+		t.Error("unexpected account or author access")
+	}
+	valid := "openai/[vip]gpt-6.2-astra[1m]"
+	s.reports = modelHistoryFixture{&fakeReports{items: []Report{
+		{Owner: testOwner, ReportID: testReportID, Model: input.Model},
+		{Owner: testOwner, ReportID: strings.Repeat("b", 32), Model: valid},
+	}}}
+	if w := request(t, s, "POST", "/reports/"+testReportID+"/retry", nil); w.Code != 422 || targets.calls.Load() != 0 {
+		t.Error("retry should require a corrected model before account resolution")
+	}
+	w := request(t, s, "GET", "/reports", nil)
+	if w.Code != 200 || strings.Contains(w.Body.String(), input.Model) || !strings.Contains(w.Body.String(), "[redacted-api-key]") || !strings.Contains(w.Body.String(), valid) {
+		t.Error("report history should conceal the synthetic field and preserve a routed model")
+	}
+	items, err := s.AIHistory(t.Context(), testOwner, time.Time{}, time.Now())
+	if err != nil || len(items) != 2 || items[0].Model != "[redacted-api-key]" || items[1].Model != valid {
+		t.Error("workspace history has incorrect model projection")
+	}
+}

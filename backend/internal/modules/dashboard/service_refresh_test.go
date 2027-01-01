@@ -26,6 +26,10 @@ func (f *fakeMySiteSync) SyncAdminSession(ctx context.Context, userID string, ad
 	return nil
 }
 
+func (f *fakeMySiteSync) RequireDashboardSession(ctx context.Context, userID string, adminAccountID string) (upstream.Session, error) {
+	return f.session, nil
+}
+
 func (f *fakeMySiteSync) RequireSession(ctx context.Context, userID string, adminAccountID string) (upstream.Session, error) {
 	return f.session, nil
 }

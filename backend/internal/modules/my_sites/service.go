@@ -1363,6 +1363,24 @@ func (s *Service) RequireSession(ctx context.Context, userID string, adminAccoun
 	return state.Session, nil
 }
 
+// RequireDashboardSession 只为仪表盘保留首次主站校验的 HTTP 状态，不转交原始响应或重新请求。
+func (s *Service) RequireDashboardSession(ctx context.Context, userID string, adminAccountID string) (upstream.Session, error) {
+	var status int
+	state, err := s.authenticatedStateObserved(ctx, userID, adminAccountID, func(_, target string, cause error) {
+		var detail *upstream.RequestError
+		if target == "main" && errors.As(cause, &detail) {
+			status = detail.StatusCode
+		}
+	})
+	if err != nil {
+		if status >= 400 && status < 600 {
+			return upstream.Session{}, &upstream.RequestError{MessageKey: ErrorAdminOnly, StatusCode: status}
+		}
+		return upstream.Session{}, err
+	}
+	return state.Session, nil
+}
+
 func (s *Service) mutateState(ctx context.Context, userID string, adminAccountID string, mutate StateMutation) (*State, error) {
 	if repo, ok := s.repository.(TransactionalStateRepository); ok {
 		return repo.MutateState(ctx, userID, adminAccountID, mutate)

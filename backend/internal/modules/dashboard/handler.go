@@ -703,8 +703,10 @@ func writeError(w http.ResponseWriter, err error) {
 	if errors.As(err, &requestErr) {
 		status := http.StatusBadRequest
 		switch requestErr {
-		case requestError(ErrorAdminOnly):
+		case requestError(ErrorAdminOnly), requestError(ErrorAccessDenied):
 			status = http.StatusForbidden
+		case requestError(ErrorEndpointNotFound), requestError(ErrorRateLimited), requestError(ErrorSiteUnavailable):
+			status = http.StatusBadGateway
 		case requestError(ErrorPlatformUnsupported):
 			status = http.StatusNotImplemented
 		case requestError(ErrorUpstreamKeyUsageUnavailable), requestError(ErrorUpstreamKeyRecordedTotalsUnavailable):

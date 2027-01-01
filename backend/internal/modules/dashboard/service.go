@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -74,11 +75,16 @@ type MySiteStateSync interface {
 	RequireSession(ctx context.Context, userID string, adminAccountID string) (upstream.Session, error)
 }
 
+type DashboardSessionSync interface {
+	MySiteStateSync
+	RequireDashboardSession(ctx context.Context, userID string, adminAccountID string) (upstream.Session, error)
+}
+
 // Service 负责仪表盘 admin 账户的登录、状态校验、退出与令牌自动刷新。
 type Service struct {
 	store      SessionStore
 	platform   PlatformClient
-	mySiteSync MySiteStateSync
+	mySiteSync DashboardSessionSync
 	accounts   AdminAccountService
 }
 
@@ -87,7 +93,7 @@ func NewService(store SessionStore, platform PlatformClient) *Service {
 }
 
 // SetMySiteSync 注入 MySiteStateSync 实现，在 httpserver 组装时调用。
-func (s *Service) SetMySiteSync(sync MySiteStateSync) {
+func (s *Service) SetMySiteSync(sync DashboardSessionSync) {
 	s.mySiteSync = sync
 }
 
@@ -118,7 +124,9 @@ func (s *Service) Status(ctx context.Context, userID string) (StatusResponse, er
 	if s.mySiteSync != nil {
 		reconciled, err := s.reconcileAdminSession(ctx, userID, adminAccountID, record)
 		if err != nil {
-			return statusFromRecord(*record, false), nil
+			status := statusFromRecord(*record, false)
+			status.ErrorKey = string(adminSiteError(err))
+			return status, nil
 		}
 		record = reconciled
 	} else if refreshed, changed := s.refreshIfNeeded(record); changed {
@@ -129,7 +137,9 @@ func (s *Service) Status(ctx context.Context, userID string) (StatusResponse, er
 	}
 
 	if err := s.platform.VerifyAdmin(record.Session); err != nil {
-		return statusFromRecord(*record, false), nil
+		status := statusFromRecord(*record, false)
+		status.ErrorKey = string(adminSiteError(err))
+		return status, nil
 	}
 	return statusFromRecord(*record, true), nil
 }
@@ -279,7 +289,7 @@ func (s *Service) Logout(ctx context.Context, userID string) error {
 // RefreshAdminSession 由前端主动触发，刷新当前 admin session 并重新校验 admin 身份。
 // 与 refreshIfNeeded（后台定时刷新，未变化时跳过校验）不同：这里无论 token 是否实际变化，
 // 都必须重新调用 VerifyAdmin，因为“更新管理员凭证”按钮的语义就是主动确认当前凭证仍然有效。
-// 刷新失败或校验失败统一返回 ErrorAdminOnly，不删除旧 session，让前端弹窗要求重新登录。
+// 刷新失败或校验失败保留旧会话，站点错误单独提示。
 func (s *Service) RefreshAdminSession(ctx context.Context, userID string) (StatusResponse, error) {
 	adminAccountID, err := s.requireCurrentAdminAccount(ctx, userID)
 	if err != nil {
@@ -295,10 +305,10 @@ func (s *Service) RefreshAdminSession(ctx context.Context, userID string) (Statu
 
 	refreshedSession, err := s.platform.RefreshSession(record.Session)
 	if err != nil {
-		return StatusResponse{}, requestError(ErrorAdminOnly)
+		return StatusResponse{}, mapPlatformError(err)
 	}
 	if err := s.platform.VerifyAdmin(refreshedSession); err != nil {
-		return StatusResponse{}, requestError(ErrorAdminOnly)
+		return StatusResponse{}, mapPlatformError(err)
 	}
 
 	next := *record
@@ -394,7 +404,7 @@ func (s *Service) reconcileAdminSession(ctx context.Context, userID string, admi
 			return nil, err
 		}
 	}
-	canonical, err := s.mySiteSync.RequireSession(ctx, userID, adminAccountID)
+	canonical, err := s.mySiteSync.RequireDashboardSession(ctx, userID, adminAccountID)
 	if err != nil {
 		return nil, err
 	}
@@ -466,10 +476,33 @@ func statusFromRecord(record AdminSession, authenticated bool) StatusResponse {
 	}
 }
 
+// 只根据站点响应状态给出固定提示，避免将上游正文或凭据带入登录弹窗。
+func adminSiteError(err error) requestError {
+	var detail *upstream.RequestError
+	if !errors.As(err, &detail) {
+		return ""
+	}
+	switch detail.StatusCode {
+	case http.StatusNotFound:
+		return requestError(ErrorEndpointNotFound)
+	case http.StatusForbidden:
+		return requestError(ErrorAccessDenied)
+	case http.StatusTooManyRequests:
+		return requestError(ErrorRateLimited)
+	}
+	if detail.StatusCode >= 500 && detail.StatusCode < 600 {
+		return requestError(ErrorSiteUnavailable)
+	}
+	return ""
+}
+
 // mapPlatformError 把 upstream 客户端的错误 key 归并到仪表盘自己的 i18n key。
 func mapPlatformError(err error) requestError {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return requestError(ErrorAdminOnly)
+	}
+	if key := adminSiteError(err); key != "" {
+		return key
 	}
 	switch err.Error() {
 	case upstream.ErrorInvalidURL:
@@ -477,7 +510,6 @@ func mapPlatformError(err error) requestError {
 	case upstream.ErrorNetwork:
 		return requestError(ErrorNetwork)
 	default:
-		// 登录失败或 /api/v1/auth/me 校验未通过，统一归为「非 admin / 鉴权失败」。
 		return requestError(ErrorAdminOnly)
 	}
 }

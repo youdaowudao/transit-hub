@@ -32,6 +32,7 @@ export function useDashboardAdmin() {
       const next = await getDashboardAdminStatus()
       status.value = next
       isModalOpen.value = !next.authenticated
+      errorKey.value = next.errorKey ?? null
     } catch (error) {
       const message = error instanceof Error ? error.message : 'admin.dashboard.adminAuth.errors.unknown'
       if (handleUnauthorized(message)) return
@@ -86,7 +87,9 @@ export function useDashboardAdmin() {
       if (handleUnauthorized(message)) return false
       status.value = { ...status.value, authenticated: false }
       isModalOpen.value = true
-      errorKey.value = 'admin.dashboard.adminAuth.errors.reloginRequired'
+      errorKey.value = message.startsWith('admin.dashboard.adminAuth.errors.') && message !== 'admin.dashboard.adminAuth.errors.adminOnly'
+        ? message
+        : 'admin.dashboard.adminAuth.errors.reloginRequired'
       return false
     } finally {
       isRefreshingCredentials.value = false

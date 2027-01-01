@@ -10,6 +10,7 @@ export type Sub2apiAuthMethod = DashboardAdminAuthMethod
 /** 后端返回的 admin 登录状态，用于决定是否弹窗与展示凭证过期时间。 */
 export interface DashboardAdminStatus {
   authenticated: boolean
+  errorKey?: string
   platform?: string
   baseUrl?: string
   authMethod?: string

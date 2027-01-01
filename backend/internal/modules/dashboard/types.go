@@ -24,6 +24,10 @@ const (
 	ErrorMissingCredentials                   = "admin.dashboard.adminAuth.errors.missingCredentials"
 	ErrorInvalidURL                           = "admin.dashboard.adminAuth.errors.invalidUrl"
 	ErrorAdminOnly                            = "admin.dashboard.adminAuth.errors.adminOnly"
+	ErrorEndpointNotFound                     = "admin.dashboard.adminAuth.errors.endpointNotFound"
+	ErrorAccessDenied                         = "admin.dashboard.adminAuth.errors.accessDenied"
+	ErrorRateLimited                          = "admin.dashboard.adminAuth.errors.rateLimited"
+	ErrorSiteUnavailable                      = "admin.dashboard.adminAuth.errors.siteUnavailable"
 	ErrorNetwork                              = "admin.dashboard.adminAuth.errors.network"
 	ErrorPlatformUnsupported                  = "admin.dashboard.adminAuth.errors.platformUnsupported"
 	ErrorUnknown                              = "admin.dashboard.adminAuth.errors.unknown"
@@ -68,6 +72,7 @@ type LoginRequest struct {
 // ExpiresAt 是登录凭证（access token）的过期毫秒时间戳，临期会自动刷新；nil 表示未知。
 type StatusResponse struct {
 	Authenticated bool   `json:"authenticated"`
+	ErrorKey      string `json:"errorKey,omitempty"`
 	Platform      string `json:"platform"`
 	BaseURL       string `json:"baseUrl"`
 	AuthMethod    string `json:"authMethod"`
